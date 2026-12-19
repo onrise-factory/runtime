@@ -3,7 +3,9 @@ package gallery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -37,11 +39,42 @@ const cellCenterScript = `(() => {
 // rowHeightScript reads the stashed long row's current rendered height.
 const rowHeightScript = `window.__longRow.getBoundingClientRect().height`
 
+// normalRowHeightScript reads a body row's rendered height from the
+// DataTable/normal entry, the first ".data-table" on /g/data per the
+// pinned registry order (DataTable/normal before DataTable/long-cell),
+// so the long row's height can be compared against an ordinary row's.
+const normalRowHeightScript = `document.querySelectorAll(".data-table")[0].querySelector("tbody tr").getBoundingClientRect().height`
+
+// tabToStashedLongCell presses Tab (via input.DispatchKeyEvent, never
+// chromedp.Click) until document.activeElement is the stashed long cell
+// itself, or fails after maxTabStops presses. A CSS selector cannot
+// single out this cell (its 200-character title is not expressible as a
+// selector), so this checks object identity against window.__longCell
+// instead of reusing tabToElement directly.
+func tabToStashedLongCell(ctx context.Context) error {
+	for i := 0; i < maxTabStops; i++ {
+		if err := chromedp.Do(ctx, chromedp.KeyEvent("\t")); err != nil {
+			return fmt.Errorf("press Tab: %w", err)
+		}
+		matches, err := evalBool(ctx, `document.activeElement === window.__longCell`)
+		if err != nil {
+			return fmt.Errorf("evaluate active element: %w", err)
+		}
+		if matches {
+			return nil
+		}
+	}
+	return fmt.Errorf("stashed long cell not reachable within %d Tab presses", maxTabStops)
+}
+
 // cellTextMetrics is everything the test needs to know about the stashed
 // long cell's .cell-text span at a given moment (resting, hovered or
 // focused).
 type cellTextMetrics struct {
 	Position     string  `json:"position"`
+	WhiteSpace   string  `json:"whiteSpace"`
+	Overflow     string  `json:"overflow"`
+	TextOverflow string  `json:"textOverflow"`
 	Text         string  `json:"text"`
 	ScrollWidth  float64 `json:"scrollWidth"`
 	ClientWidth  float64 `json:"clientWidth"`
@@ -67,6 +100,9 @@ const cellTextMetricsScript = `(() => {
 	const isOnTop = topEl === span || span.contains(topEl);
 	return JSON.stringify({
 		position: cs.position,
+		whiteSpace: cs.whiteSpace,
+		overflow: cs.overflow,
+		textOverflow: cs.textOverflow,
 		text: span.textContent,
 		scrollWidth: span.scrollWidth,
 		clientWidth: span.clientWidth,
@@ -83,20 +119,46 @@ const cellTextMetricsScript = `(() => {
 	});
 })()`
 
-// bgColorIsOpaque reports whether a CSS computed background-color string
-// (e.g. "rgb(255, 255, 255)" or "rgba(255, 255, 255, 0.5)") has alpha 1.
-// A color without an alpha component (the "rgb(...)" 3-value form) is
-// always fully opaque.
+// bgColorIsOpaque reports whether a CSS computed colour string has alpha
+// exactly 1, across every syntax getComputedStyle may hand back: the
+// literal "transparent" keyword, legacy comma syntax (rgb(), rgba()),
+// modern space/slash syntax (e.g. "rgb(0 0 0 / 50%)"), and any other
+// function notation (oklch(), oklab(), lab(), lch(), color(), ...) that
+// carries its alpha after a trailing "/". A colour with no alpha
+// component at all is fully opaque by definition.
 func bgColorIsOpaque(color string) bool {
-	if !strings.HasPrefix(color, "rgba(") {
-		return true
-	}
-	inside := strings.TrimSuffix(strings.TrimPrefix(color, "rgba("), ")")
-	parts := strings.Split(inside, ",")
-	if len(parts) != 4 {
+	color = strings.TrimSpace(color)
+	if color == "transparent" {
 		return false
 	}
-	return strings.TrimSpace(parts[3]) == "1"
+
+	if idx := strings.LastIndex(color, "/"); idx != -1 {
+		alpha := strings.TrimSpace(strings.TrimSuffix(color[idx+1:], ")"))
+		return alphaIsOne(alpha)
+	}
+
+	open := strings.Index(color, "(")
+	closeParen := strings.LastIndex(color, ")")
+	if open == -1 || closeParen == -1 || closeParen < open {
+		return true
+	}
+	parts := strings.Split(color[open+1:closeParen], ",")
+	if len(parts) < 4 {
+		return true
+	}
+	return alphaIsOne(strings.TrimSpace(parts[len(parts)-1]))
+}
+
+// alphaIsOne parses a single alpha component, as either a bare number
+// (0-1) or a percentage (0%-100%), and reports whether it is fully
+// opaque.
+func alphaIsOne(raw string) bool {
+	if pct, ok := strings.CutSuffix(raw, "%"); ok {
+		v, err := strconv.ParseFloat(strings.TrimSpace(pct), 64)
+		return err == nil && v == 100
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	return err == nil && v == 1
 }
 
 func readCellTextMetrics(ctx context.Context) (cellTextMetrics, error) {
@@ -141,6 +203,18 @@ func assertResting(t *testing.T, when string, m cellTextMetrics) {
 	if m.Position != "static" {
 		t.Errorf("%s: .cell-text position = %q, want \"static\"", when, m.Position)
 	}
+	if m.WhiteSpace != "nowrap" {
+		t.Errorf("%s: .cell-text white-space = %q, want \"nowrap\"", when, m.WhiteSpace)
+	}
+	if m.Overflow != "hidden" {
+		t.Errorf("%s: .cell-text overflow = %q, want \"hidden\"", when, m.Overflow)
+	}
+	if m.TextOverflow != "ellipsis" {
+		t.Errorf("%s: .cell-text text-overflow = %q, want \"ellipsis\"", when, m.TextOverflow)
+	}
+	if m.ScrollWidth <= m.ClientWidth {
+		t.Errorf("%s: .cell-text scrollWidth %v <= clientWidth %v (not actually truncated)", when, m.ScrollWidth, m.ClientWidth)
+	}
 }
 
 func TestDataTable_TruncatedCellRevealsWithoutChangingRowHeight(t *testing.T) {
@@ -168,6 +242,17 @@ func TestDataTable_TruncatedCellRevealsWithoutChangingRowHeight(t *testing.T) {
 	baselineHeight, err := chromedp.Run(ctx, chromedp.Evaluate[float64](rowHeightScript))
 	if err != nil {
 		t.Fatalf("read baseline row height: %v", err)
+	}
+	if baselineHeight != 32 {
+		t.Errorf("long row height at rest = %v, want exactly 32px", baselineHeight)
+	}
+
+	normalHeight, err := chromedp.Run(ctx, chromedp.Evaluate[float64](normalRowHeightScript))
+	if err != nil {
+		t.Fatalf("read DataTable/normal row height: %v", err)
+	}
+	if normalHeight != baselineHeight {
+		t.Errorf("long row height %v does not equal DataTable/normal's body row height %v", baselineHeight, normalHeight)
 	}
 
 	resting, err := readCellTextMetrics(ctx)
@@ -230,10 +315,17 @@ func TestDataTable_TruncatedCellRevealsWithoutChangingRowHeight(t *testing.T) {
 	}
 	assertResting(t, "after mouse-out", afterHover)
 
-	// Keyboard focus, via a direct .focus() call per the plan's allowed
-	// alternative to tabToElement.
-	if _, err := evalBool(ctx, `window.__longCell.focus(); document.activeElement === window.__longCell`); err != nil {
-		t.Fatalf("focus long cell: %v", err)
+	// Keyboard focus, via real Tab key presses (never a .focus() call),
+	// so this exercises the same tab order a real keyboard user drives.
+	if err := tabToStashedLongCell(ctx); err != nil {
+		t.Fatalf("tab to long cell: %v", err)
+	}
+	isActive, err := evalBool(ctx, `document.activeElement === window.__longCell`)
+	if err != nil {
+		t.Fatalf("read active element: %v", err)
+	}
+	if !isActive {
+		t.Fatal("after tabbing to the long cell, document.activeElement is not the long cell")
 	}
 
 	focusHeight, err := chromedp.Run(ctx, chromedp.Evaluate[float64](rowHeightScript))
@@ -250,8 +342,17 @@ func TestDataTable_TruncatedCellRevealsWithoutChangingRowHeight(t *testing.T) {
 	}
 	assertRevealed(t, "during focus", focused, resting.Text)
 
-	if _, err := evalBool(ctx, `window.__longCell.blur(); document.activeElement !== window.__longCell`); err != nil {
-		t.Fatalf("blur long cell: %v", err)
+	// Press Tab again to move focus away, clearing :focus the same way a
+	// real keyboard user would.
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\t")); err != nil {
+		t.Fatalf("press Tab to move focus away: %v", err)
+	}
+	stillActive, err := evalBool(ctx, `document.activeElement === window.__longCell`)
+	if err != nil {
+		t.Fatalf("read active element after tabbing away: %v", err)
+	}
+	if stillActive {
+		t.Fatal("after pressing Tab again, the long cell is still document.activeElement")
 	}
 
 	afterBlurHeight, err := chromedp.Run(ctx, chromedp.Evaluate[float64](rowHeightScript))
