@@ -8,8 +8,12 @@ main() {
   raw_arch=$(uname -m)
   case $raw_arch in x86_64|amd64) arch=amd64;; aarch64|arm64) arch=arm64;; *) fail "unsupported architecture: $raw_arch"; return 1;; esac
   tag=${ONRISE_VERSION:-}
-  case $tag in ''|*[!a-zA-Z0-9._-]*|[!a-zA-Z0-9v]*|v) fail "invalid release tag: $tag"; return 1;; esac
+  if [ -z "$tag" ]; then
+    latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/onrise-factory/runtime/releases/latest 2>/dev/null) || { fail 'could not resolve latest release'; return 1; }
+    case $latest in https://github.com/onrise-factory/runtime/releases/tag/*) tag=${latest##*/};; *) fail 'could not resolve latest release'; return 1;; esac
+  fi
   version=${tag#v}
+  case $version in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) fail "invalid release tag: $tag"; return 1;; esac
   archive="onrise_${version}_${os}_${arch}.tar.gz"
   base=${ONRISE_DOWNLOAD_BASE:-https://github.com/onrise-factory/runtime/releases/download}
   install_dir=${ONRISE_INSTALL_DIR:-$HOME/.local/bin}

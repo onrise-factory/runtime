@@ -21,7 +21,8 @@ export ONRISE_DOWNLOAD_BASE
 python3 -m http.server 18742 --bind 127.0.0.1 --directory "$work/www" >"$work/server.log" 2>&1 &
 server_pid=$!
 tries=0
-until curl -fsS -o /dev/null http://127.0.0.1:18742/; do
+until curl -fsS -o /dev/null http://127.0.0.1:18742/ 2>/dev/null; do
+  if ! kill -0 "$server_pid" 2>/dev/null; then echo 'local test server unavailable (port 18742 occupied?)' >&2; exit 1; fi
   tries=$((tries + 1))
   if [ "$tries" -ge 20 ]; then echo 'local test server unavailable (port 18742 occupied?)' >&2; exit 1; fi
   sleep 0.1
