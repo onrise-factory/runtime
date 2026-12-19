@@ -10,6 +10,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -293,6 +295,34 @@ func openSQLiteSystemDB(dbPath string) (*sql.DB, error) {
 // runAttempt. The returned cleanup must run before this process exits:
 // a test calling this more than once in one process must not leak DBOS's
 // background goroutines across calls (go test -race).
+// applicationVersionPath is where newContext records the ApplicationVersion
+// this process's own DBOS Context actually computed/runs with -- review
+// finding (round 2, issue 2): owner decision 2a's v1/v2 comparison must
+// come from the real recovery binaries themselves, not a separate helper
+// executable that merely proves two *values* differ. Every newContext call
+// (both Start's and Resume's) overwrites this file with its own ctx's
+// value, so a test must read it right after the specific binary it cares
+// about ran, before a later binary's own newContext call overwrites it.
+func applicationVersionPath(home string) string {
+	return filepath.Join(home, "application_version.txt")
+}
+
+// dbosLogPath is where newContext points DBOS's own slog.Logger, at Debug
+// level -- the default Config.Logger only logs at Info
+// (dbos-transact-golang@v1.11.0 dbos/dbos.go:154-155), which never prints
+// Launch's own recovery outcome ("Recovered pending workflows" vs. "No
+// pending workflows to recover", dbos/dbos.go:1067-1071): the two lines
+// that, read back from here, state in DBOS's own words whether this
+// process's Launch() found anything of its own ApplicationVersion to
+// recover.
+func dbosLogPath(home string) string {
+	return filepath.Join(home, "dbos.log")
+}
+
+func writeApplicationVersion(home, version string) error {
+	return os.WriteFile(applicationVersionPath(home), []byte(version), 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+}
+
 func newContext(home string) (tdbos.Context, func(), error) {
 	dbPath := filepath.Join(home, "dbos.sqlite")
 	db, err := openSQLiteSystemDB(dbPath)
@@ -300,14 +330,29 @@ func newContext(home string) (tdbos.Context, func(), error) {
 		return nil, nil, err
 	}
 
+	logFile, err := os.OpenFile(dbosLogPath(home), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		_ = db.Close()
+		return nil, nil, fmt.Errorf("opening %s: %w", dbosLogPath(home), err)
+	}
+	logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
 	ctx, err := tdbos.NewContext(context.Background(), tdbos.Config{
 		AppName:            appName,
 		SQLiteSystemDB:     db,
 		ApplicationVersion: applicationVersionOverride,
+		Logger:             logger,
 	})
 	if err != nil {
+		_ = logFile.Close()
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("dbos.NewContext: %w", err)
+	}
+
+	if err := writeApplicationVersion(home, ctx.GetApplicationVersion()); err != nil {
+		_ = logFile.Close()
+		_ = db.Close()
+		return nil, nil, err
 	}
 
 	tdbos.RegisterWorkflow(ctx, runAttempt)
@@ -315,6 +360,7 @@ func newContext(home string) (tdbos.Context, func(), error) {
 	cleanup := func() {
 		_ = tdbos.Shutdown(ctx, 10*time.Second)
 		_ = db.Close()
+		_ = logFile.Close()
 	}
 	return ctx, cleanup, nil
 }
