@@ -98,9 +98,48 @@
 		});
 	}
 
+	// Opens/closes every native <dialog> wired with data-action="open-dialog"
+	// / data-dialog-target, and returns keyboard focus to the element that
+	// had it when the dialog opened. Escape closes a native <dialog> by
+	// itself (browser default) and still fires "close", so no separate key
+	// handler is needed for that path.
+	function initDialogs() {
+		var openers = document.querySelectorAll('[data-action="open-dialog"]');
+		for (var i = 0; i < openers.length; i++) {
+			(function (opener) {
+				opener.addEventListener("click", function () {
+					var dialog = document.getElementById(opener.getAttribute("data-dialog-target"));
+					if (!dialog) {
+						return;
+					}
+					dialog.__opener = document.activeElement;
+					dialog.showModal();
+				});
+			})(openers[i]);
+		}
+
+		var dialogs = document.querySelectorAll("dialog");
+		for (var j = 0; j < dialogs.length; j++) {
+			(function (dialog) {
+				dialog.addEventListener("close", function () {
+					if (dialog.__opener) {
+						dialog.__opener.focus();
+					}
+				});
+				var closers = dialog.querySelectorAll('[data-action="close-dialog"]');
+				for (var k = 0; k < closers.length; k++) {
+					closers[k].addEventListener("click", function () {
+						dialog.close();
+					});
+				}
+			})(dialogs[j]);
+		}
+	}
+
 	document.addEventListener("DOMContentLoaded", function () {
 		initSidebar();
 		initThemeToggle();
 		initDensityToggle();
+		initDialogs();
 	});
 })();

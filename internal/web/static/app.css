@@ -142,6 +142,22 @@
 	gap: 0.75rem;
 }
 
+/* Dialog: sizing/padding only — the native <dialog>::backdrop needs no
+ * override, since it is not a Basecoat class and carries no data: URI. */
+.dialog {
+	max-width: 28rem;
+	padding: 1.5rem;
+	border-radius: 0.5rem;
+	border: none;
+}
+
+.dialog-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 0.5rem;
+	margin-top: 1rem;
+}
+
 /* AppShell layout: sidebar beside a topbar + main content column. */
 .shell {
 	display: flex;

@@ -116,4 +116,13 @@ var Entries = []Entry{
 			{Name: "Deploy", State: "failed"},
 		}})
 	}},
+	{Group: "actions", Name: "Dialog", Render: func() templ.Component {
+		return dialogDemo(components.DialogProps{
+			ID:           "demo-reject",
+			Title:        "Reject run?",
+			Body:         "This cannot be undone.",
+			ConfirmLabel: "Reject",
+			CancelLabel:  "Cancel",
+		}, "Open dialog")
+	}},
 }
