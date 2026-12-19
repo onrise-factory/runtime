@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/onrise-factory/runtime/internal/web/static"
 )
 
 // forbiddenPatterns are markup constructs that would let a component bypass
@@ -144,6 +146,58 @@ func customPropertiesWithDataURI(css []byte) map[string]bool {
 	return names
 }
 
+// overrideValueRe matches a root-absolute, local SVG url(), optionally
+// quoted, with nothing else in the value. RE2 has no backreferences, so
+// the optional quote is matched on each side independently rather than
+// required to match itself.
+var overrideValueRe = regexp.MustCompile(`(?i)^url\(['"]?(/static/[^'")]+\.svg)['"]?\)$`)
+
+// validOverrideValue reports whether value is a root-absolute, local SVG
+// url() — the only form allowed to override one of Basecoat's data: URI
+// custom properties under the CSP's default-src 'self' — and if so, the
+// /static/-rooted path it references.
+func validOverrideValue(value string) (path string, ok bool) {
+	m := overrideValueRe.FindStringSubmatch(strings.TrimSpace(value))
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+func TestValidOverrideValue(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"root-absolute local svg", `url(/static/icons/chevron-down-light.svg)`, true},
+		{"quoted root-absolute local svg", `url("/static/icons/chevron-down-light.svg")`, true},
+		{"data URI", `url(data:image/svg+xml;utf8,<svg/>)`, false},
+		{"remote URL", `url(https://example.com/icon.svg)`, false},
+		{"relative path, not root-absolute", `url(icons/chevron-down-light.svg)`, false},
+		{"non-url value", `none`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := validOverrideValue(tc.value); ok != tc.want {
+				t.Errorf("validOverrideValue(%q) ok = %v, want %v", tc.value, ok, tc.want)
+			}
+		})
+	}
+}
+
+// customPropertyValues returns every value declared for name in css, in
+// file order — both a :root value and a .dark override, when both exist.
+func customPropertyValues(css []byte, name string) []string {
+	var values []string
+	for _, m := range customPropertyDecl.FindAllSubmatch(css, -1) {
+		if string(m[1]) == name {
+			values = append(values, string(m[2]))
+		}
+	}
+	return values
+}
+
 func TestNoForbiddenDataURIs_Vendored(t *testing.T) {
 	vendoredCSS, err := os.ReadFile("static/vendor/basecoat/basecoat-mira.cdn.min.css")
 	if err != nil {
@@ -160,18 +214,24 @@ func TestNoForbiddenDataURIs_Vendored(t *testing.T) {
 	}
 
 	for name := range needsOverride {
-		declared := false
-		for _, m := range customPropertyDecl.FindAllSubmatch(appCSS, -1) {
-			if string(m[1]) != name {
+		values := customPropertyValues(appCSS, name)
+		if len(values) == 0 {
+			t.Errorf("app.css does not redeclare %s, which the vendored CSS sets to a data: URI", name)
+			continue
+		}
+		// Covers both the light (:root) and dark (.dark) override when
+		// app.css declares both: every declared value must pass, not just
+		// the first one found.
+		for _, value := range values {
+			path, ok := validOverrideValue(value)
+			if !ok {
+				t.Errorf("app.css overrides %s with %q; it must be a root-absolute local SVG url(), e.g. url(/static/icons/name.svg)", name, value)
 				continue
 			}
-			declared = true
-			if strings.Contains(string(m[2]), "data:") {
-				t.Errorf("app.css redeclares %s with a data: URI; it must use a non-data: value", name)
+			rel := strings.TrimPrefix(path, "/static/")
+			if _, err := static.Files.ReadFile(rel); err != nil {
+				t.Errorf("app.css overrides %s with %q, but %s is not embedded: %v", name, value, rel, err)
 			}
-		}
-		if !declared {
-			t.Errorf("app.css does not redeclare %s, which the vendored CSS sets to a data: URI", name)
 		}
 	}
 }
