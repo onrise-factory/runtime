@@ -10,11 +10,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/onrise-factory/runtime/spike/harness"
 	_ "github.com/onrise-factory/runtime/spike/harness/stub" // registers "stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"
 )
+
+var validKillPoints = map[string]bool{"K1": true, "K2": true, "K3": true, "K4": true, "K5": true, "K6": true, "K7": true}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -127,12 +134,149 @@ func runChild(cfg childConfig, stderr io.Writer) int {
 	return 0
 }
 
+// runParent is the default mode: build the fakes, drive harness.Run over
+// every kill point for -iterations each, and write the JSON+Markdown
+// results files (AC3, AC6, AC13's own timing is measured by the caller
+// invoking this binary, not by this function).
 func runParent(engine string, iterations int, seed int64, seedProvided bool, out string, stdout, stderr io.Writer) int {
-	fmt.Fprintln(stderr, "recovery: parent mode not yet implemented") //nolint:errcheck // best-effort diagnostic to the user's terminal
-	return 1
+	if engine == "" {
+		fmt.Fprintln(stderr, "recovery: -engine is required") //nolint:errcheck // best-effort diagnostic to the user's terminal
+		return 2
+	}
+	if _, ok := harness.Lookup(engine); !ok {
+		fmt.Fprintf(stderr, "recovery: unknown engine %q\n", engine) //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
+	if iterations <= 0 {
+		fmt.Fprintln(stderr, "recovery: -iterations must be positive") //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
+	if !seedProvided {
+		seed = rand.Int63() //nolint:gosec // a seed for reproducible test iteration, not a security-sensitive value
+	}
+	fmt.Fprintf(stdout, "seed=%d\n", seed) //nolint:errcheck // best-effort progress output to the user's terminal
+
+	buildDir, err := os.MkdirTemp("", "recovery-build-")
+	if err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+	defer func() { _ = os.RemoveAll(buildDir) }()
+
+	agentBin, githubBin, err := buildFakes(buildDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+
+	p := harness.RunParams{
+		Engine:        engine,
+		Iterations:    iterations,
+		Seed:          seed,
+		Binary:        os.Args[0],
+		AgentBinary:   agentBin,
+		GitHubBinary:  githubBin,
+		EngineVersion: engine,
+		Commit:        gitCommit(),
+	}
+	results, err := harness.Run(context.Background(), p)
+	if err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+
+	if err := os.MkdirAll(out, 0o750); err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+	date := time.Now().UTC().Format("20060102")
+	jsonPath := filepath.Join(out, fmt.Sprintf("%s-%s.json", engine, date))
+	mdPath := filepath.Join(out, fmt.Sprintf("%s-%s.md", engine, date))
+	if err := results.WriteJSON(jsonPath); err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+	if err := os.WriteFile(mdPath, []byte(results.Markdown()), 0o644); err != nil { //nolint:gosec // results files are committed, reviewer-readable artifacts, not secrets
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+	fmt.Fprintf(stdout, "wrote %s and %s\n", jsonPath, mdPath) //nolint:errcheck // best-effort progress output
+
+	return 0
 }
 
+// runReplay reproduces exactly one (seed, killpoint, iteration) attempt
+// and prints the pinned REPLAY line (AC12; verification.md's "Replay
+// output" section).
 func runReplay(engine string, seed int64, iteration int, killpoint string, stdout, stderr io.Writer) int {
-	fmt.Fprintln(stderr, "recovery: replay mode not yet implemented") //nolint:errcheck // best-effort diagnostic to the user's terminal
-	return 1
+	if engine == "" {
+		fmt.Fprintln(stderr, "recovery: -engine is required") //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
+	if _, ok := harness.Lookup(engine); !ok {
+		fmt.Fprintf(stderr, "recovery: unknown engine %q\n", engine) //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
+	if !validKillPoints[killpoint] {
+		fmt.Fprintf(stderr, "recovery: unknown -killpoint %q, want one of K1..K7\n", killpoint) //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
+
+	buildDir, err := os.MkdirTemp("", "recovery-build-")
+	if err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+	defer func() { _ = os.RemoveAll(buildDir) }()
+
+	agentBin, githubBin, err := buildFakes(buildDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+
+	p := harness.RunParams{
+		Engine:       engine,
+		Seed:         seed,
+		Binary:       os.Args[0],
+		AgentBinary:  agentBin,
+		GitHubBinary: githubBin,
+	}
+	rec, err := harness.RunOne(context.Background(), p, harness.KillPoint(killpoint), iteration)
+	if err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 1
+	}
+
+	failedInvariant := rec.FailedInvariant
+	if failedInvariant == "" {
+		failedInvariant = "-"
+	}
+	fmt.Fprintf(stdout, "REPLAY killpoint=%s iteration=%d seed=%d pass=%v failed_invariant=%s detail=%s\n", //nolint:errcheck // this line is the command's documented output
+		killpoint, iteration, rec.Seed, rec.Pass, failedInvariant, rec.Detail)
+	return 0
+}
+
+// buildFakes compiles the fakeagent and fakegithub binaries runParent and
+// runReplay both need, into destDir.
+func buildFakes(destDir string) (agentBin, githubBin string, err error) {
+	agentBin, err = harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakeagent", destDir)
+	if err != nil {
+		return "", "", err
+	}
+	githubBin, err = harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakegithub", destDir)
+	if err != nil {
+		return "", "", err
+	}
+	return agentBin, githubBin, nil
+}
+
+// gitCommit returns the current commit's SHA, best-effort, or "" if it
+// cannot be determined (e.g. not built from a git checkout).
+func gitCommit() string {
+	out, err := exec.Command("git", "rev-parse", "HEAD").Output() //nolint:gosec // fixed arguments, no external input
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
