@@ -24,3 +24,8 @@ func groupIsEmpty(pgid int) bool {
 func ownProcessGroup() (int, error) {
 	return syscall.Getpgid(0)
 }
+
+// processGroupID returns the current process group id of pid.
+func processGroupID(pid int) (int, error) {
+	return syscall.Getpgid(pid)
+}

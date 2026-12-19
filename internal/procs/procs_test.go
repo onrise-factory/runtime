@@ -32,6 +32,28 @@ func TestStart_ReturnsIdentityWithPIDAndGroupIDEqual(t *testing.T) {
 	}
 }
 
+func TestStart_SucceedsForImmediatelyExitingCommand(t *testing.T) {
+	// "true" exits essentially instantly, so across enough iterations
+	// readStartTime(pid) is very likely to run after the kernel has
+	// already turned the process into a zombie (exited, not yet reaped
+	// by this same Start call). Start must still succeed and hand back a
+	// working handle: the zombie policy belongs to the liveness lookup
+	// FindStale/StopIdentity use, not to the reader Start itself uses.
+	for i := range 200 {
+		cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+		h, err := Start(cmd)
+		if err != nil {
+			t.Fatalf("iteration %d: Start: %v", i, err)
+		}
+		if h == nil {
+			t.Fatalf("iteration %d: Start returned a nil handle with a nil error", i)
+		}
+		if _, err := h.Wait(); err != nil {
+			t.Fatalf("iteration %d: Wait: %v", i, err)
+		}
+	}
+}
+
 func TestStart_ReadStartTimeFails_KillsAndReapsBeforeReturning(t *testing.T) {
 	orig := readStartTime
 	t.Cleanup(func() { readStartTime = orig })

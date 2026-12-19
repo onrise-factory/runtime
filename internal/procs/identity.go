@@ -30,12 +30,32 @@ var DefaultLookup ProcessLookup = defaultLookup
 func defaultLookup(pid int) (Identity, error) {
 	startTime, err := readStartTime(pid)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, errZombieProcess) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			return Identity{}, ErrProcessNotFound
 		}
 		return Identity{}, err
 	}
-	return Identity{PID: pid, StartTime: startTime, GroupID: pid}, nil
+
+	zombie, err := isZombie(pid)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return Identity{}, ErrProcessNotFound
+		}
+		return Identity{}, err
+	}
+	if zombie {
+		return Identity{}, ErrProcessNotFound
+	}
+
+	groupID, err := processGroupID(pid)
+	if err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return Identity{}, ErrProcessNotFound
+		}
+		return Identity{}, err
+	}
+
+	return Identity{PID: pid, StartTime: startTime, GroupID: groupID}, nil
 }
 
 // SaveIdentities writes ids as one JSON array to w.

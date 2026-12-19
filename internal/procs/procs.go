@@ -32,12 +32,6 @@ const pollInterval = 20 * time.Millisecond
 // every process on the system.
 var ErrUnsafeGroup = errors.New("procs: refusing to signal an invalid or this process's own group")
 
-// errZombieProcess is returned by a platform readStartTime when the
-// process has already exited but not yet been reaped. defaultLookup
-// treats it the same as "not found": a zombie is not alive and must never
-// be treated as a live match by FindStale.
-var errZombieProcess = errors.New("procs: process is a zombie")
-
 // Identity identifies a process group this package started, in a form that
 // survives a save/reload across a restart without relying on PID alone —
 // PIDs are reused by the OS. StartTime is an opaque per-OS token: equal
