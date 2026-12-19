@@ -25,18 +25,32 @@ const STATUS_CREATOR = 'github-actions[bot]';
 const has = (obj, key) => Boolean(obj) && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key);
 const message = (err) => (err && err.message) || String(err);
 
-function claUrl(owner, repo) {
-  return `https://github.com/${owner}/${repo}/blob/main/CLA.md`;
+// The status's details link: how to sign, in CONTRIBUTING.md.
+function detailsUrl(owner, repo) {
+  return `https://github.com/${owner}/${repo}/blob/main/CONTRIBUTING.md#contributor-license-agreement`;
 }
 
 // --- signatures store --------------------------------------------------------
 
+// The blob API reads files up to 100 MB; the contents API inlines only files
+// up to 1 MB.
+const MAX_STORE_BYTES = 100 * 1024 * 1024;
+
 function makeSigApi(sigOctokit) {
   return {
+    // Reads the file's metadata through the contents API (the object media
+    // type answers for a file of any size, with empty content past 1 MB),
+    // then its bytes through the git blob API by the sha the metadata names.
     async getFile() {
       let res;
       try {
-        res = await sigOctokit.rest.repos.getContent({ owner: SIG_OWNER, repo: SIG_REPO, path: SIG_PATH, ref: SIG_BRANCH });
+        res = await sigOctokit.rest.repos.getContent({
+          owner: SIG_OWNER,
+          repo: SIG_REPO,
+          path: SIG_PATH,
+          ref: SIG_BRANCH,
+          headers: { accept: 'application/vnd.github.object+json' },
+        });
       } catch (err) {
         if (err && err.status === 404) {
           // 404 means either "file not created yet" (an empty store) or "store
@@ -56,12 +70,27 @@ function makeSigApi(sigOctokit) {
         }
         throw err;
       }
-      const data = res && res.data;
-      if (!data || typeof data.content !== 'string' || data.encoding !== 'base64' || !data.sha) {
-        throw new Error('CLA signatures file could not be read as base64 content');
+      const meta = res && res.data;
+      if (!meta || meta.type !== 'file' || typeof meta.sha !== 'string' || meta.sha === '' || !Number.isSafeInteger(meta.size) || meta.size < 0) {
+        throw new Error('CLA signatures file metadata is malformed');
       }
-      const content = Buffer.from(data.content, 'base64').toString('utf8');
-      return { sha: data.sha, records: cla.parseSignaturesFile(content) };
+      if (meta.size > MAX_STORE_BYTES) {
+        throw new Error(`CLA signatures file is ${meta.size} bytes, over the ${MAX_STORE_BYTES}-byte limit of the blob API`);
+      }
+      const blobRes = await sigOctokit.rest.git.getBlob({ owner: SIG_OWNER, repo: SIG_REPO, file_sha: meta.sha });
+      const blob = blobRes && blobRes.data;
+      if (!blob || blob.sha !== meta.sha || blob.encoding !== 'base64' || typeof blob.content !== 'string') {
+        throw new Error('CLA signatures blob could not be read as base64 content');
+      }
+      const bytes = Buffer.from(blob.content, 'base64');
+      if (bytes.length !== meta.size) throw new Error('CLA signatures blob does not have the size the file metadata gives');
+      let content;
+      try {
+        content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch (err) {
+        throw new Error('CLA signatures file is not valid UTF-8');
+      }
+      return { sha: meta.sha, records: cla.parseSignaturesFile(content) };
     },
     async putFile({ records, sha, added }) {
       const logins = (added || []).map((r) => r.login).join(', ');
@@ -86,16 +115,22 @@ function openSigApi(getOctokit) {
 
 // --- strong read of one pull request (REST) ----------------------------------
 
-async function readPull(github, owner, repo, number) {
-  const { data } = await github.rest.pulls.get({ owner, repo, pull_number: number });
-  if (!data || data.number !== number || !data.head || !cla.isRealSha(data.head.sha) || typeof data.state !== 'string') {
+// onHead gets the head SHA as soon as the response shows a real one, even
+// when the rest of the response turns out malformed, so a failing run still
+// marks that commit `error`.
+async function readPull(github, owner, repo, number, onHead = () => {}) {
+  const res = await github.rest.pulls.get({ owner, repo, pull_number: number });
+  const data = res && res.data;
+  const head = data && data.head && data.head.sha;
+  if (cla.isRealSha(head)) onHead(head);
+  if (!data || data.number !== number || !cla.isRealSha(head) || typeof data.state !== 'string') {
     throw new Error(`unexpected response reading pull request #${number}`);
   }
   return {
     number,
     open: data.state === 'open',
     merged: data.merged === true,
-    headSha: data.head.sha,
+    headSha: head,
     author: cla.normalizeActor(data.user),
     body: data.body,
   };
@@ -104,12 +139,14 @@ async function readPull(github, owner, repo, number) {
 // --- live listing of open pull requests (GraphQL) ----------------------------
 
 // GraphQL rejects a document that defines a fragment it does not use, so
-// each query appends only the fragments it needs.
+// each query appends only the fragments it needs. Comment ids come from
+// fullDatabaseId (a BigInt scalar, sent as a decimal string): databaseId is
+// an Int and is null for ids past 2^31.
 const ACTOR_FRAGMENT = `
 fragment ClaActor on Actor { __typename login ... on User { databaseId } ... on Bot { databaseId } }
 `;
 const COMMENT_FRAGMENT = `
-fragment ClaComment on IssueComment { databaseId url body lastEditedAt viewerDidAuthor author { ...ClaActor } }
+fragment ClaComment on IssueComment { fullDatabaseId url body lastEditedAt author { ...ClaActor } }
 `;
 
 const OPEN_PRS_QUERY = `
@@ -155,9 +192,30 @@ async function gql(github, query, vars) {
   return res;
 }
 
+// The cursor of the next page, or null on the last page. A pageInfo without
+// a boolean hasNextPage, or with a next page but no new, non-empty
+// endCursor, is a failed read: it is never taken as the end of the list.
+function nextCursor(pageInfo, what, previous) {
+  if (!pageInfo || typeof pageInfo !== 'object' || typeof pageInfo.hasNextPage !== 'boolean') {
+    throw shapeError(`${what}.pageInfo.hasNextPage`);
+  }
+  if (!pageInfo.hasNextPage) return null;
+  const cursor = pageInfo.endCursor;
+  if (typeof cursor !== 'string' || cursor === '' || cursor === previous) throw shapeError(`${what}.pageInfo.endCursor`);
+  return cursor;
+}
+
+// A canonical positive decimal string that is a safe integer, or undefined:
+// a comment without a usable id can never sign.
+function parseCommentId(value) {
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return undefined;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : undefined;
+}
+
 function normalizeComment(node) {
   if (!node || typeof node !== 'object') return undefined;
-  const comment = { id: node.databaseId, url: node.url, body: node.body, viewerDidAuthor: node.viewerDidAuthor, author: node.author };
+  const comment = { id: parseCommentId(node.fullDatabaseId), url: node.url, body: node.body, author: node.author };
   // Keep "no lastEditedAt key" distinguishable from "lastEditedAt: null".
   if (has(node, 'lastEditedAt')) comment.lastEditedAt = node.lastEditedAt;
   return comment;
@@ -166,15 +224,14 @@ function normalizeComment(node) {
 function normalizePullRequest(node) {
   if (!node || !Number.isSafeInteger(node.number) || !cla.isRealSha(node.headRefOid)) throw shapeError('pull request node');
   const comments = node.comments;
-  if (!comments || !comments.pageInfo || !Array.isArray(comments.nodes)) throw shapeError('pull request comments');
+  if (!comments || !Array.isArray(comments.nodes)) throw shapeError('pull request comments');
+  const cursor = nextCursor(comments.pageInfo, 'pullRequest.comments', null);
   return {
     number: node.number,
     headSha: node.headRefOid,
     author: cla.normalizeActor(node.author),
     comments: comments.nodes.map(normalizeComment).filter(Boolean),
-    commentsComplete: !comments.pageInfo.hasNextPage,
-    commentsCursor: comments.pageInfo.endCursor,
-    commentsError: false,
+    commentsCursor: cursor,
   };
 }
 
@@ -200,102 +257,106 @@ async function listOpenPullRequests(github, owner, repo, onHead = () => {}) {
     }
     for (const sha of headsIn(data)) onHead(sha);
     const conn = data && data.repository && data.repository.pullRequests;
-    if (!conn || !conn.pageInfo || !Array.isArray(conn.nodes)) throw shapeError('repository.pullRequests');
+    if (!conn || !Array.isArray(conn.nodes)) throw shapeError('repository.pullRequests');
     for (const node of conn.nodes) prs.push(normalizePullRequest(node));
-    if (!conn.pageInfo.hasNextPage) break;
-    after = conn.pageInfo.endCursor;
+    const next = nextCursor(conn.pageInfo, 'repository.pullRequests', after);
+    if (next === null) break;
+    after = next;
   }
   return prs;
 }
 
-async function fetchRemainingComments(github, owner, repo, pr) {
-  let after = pr.commentsCursor;
-  while (!pr.commentsComplete) {
-    const data = await gql(github, PR_COMMENTS_QUERY, { owner, name: repo, number: pr.number, after });
-    const conn = data && data.repository && data.repository.pullRequest && data.repository.pullRequest.comments;
-    if (!conn || !conn.pageInfo || !Array.isArray(conn.nodes)) throw shapeError('pullRequest.comments');
-    pr.comments.push(...conn.nodes.map(normalizeComment).filter(Boolean));
-    pr.commentsComplete = !conn.pageInfo.hasNextPage;
-    after = conn.pageInfo.endCursor;
-  }
-}
-
-// Reads every remaining comment page (signing comments, and the bot's own
-// marker comment). A failed read marks that PR's comments as unreadable,
-// which fails its unsigned author's SHAs closed with an error.
-async function completeComments(github, owner, repo, openPRs, core) {
+// Reads every remaining comment page of every listed pull request. Any
+// failed or malformed page throws: the run then fails closed as a whole.
+async function completeComments(github, owner, repo, openPRs) {
   for (const pr of openPRs) {
-    if (pr.commentsComplete) continue;
-    try {
-      await fetchRemainingComments(github, owner, repo, pr);
-    } catch (err) {
-      pr.commentsError = true;
-      core.warning(`Unable to read all comments of #${pr.number}: ${message(err)}`);
+    let after = pr.commentsCursor;
+    while (after !== null) {
+      const data = await gql(github, PR_COMMENTS_QUERY, { owner, name: repo, number: pr.number, after });
+      const conn = data && data.repository && data.repository.pullRequest && data.repository.pullRequest.comments;
+      if (!conn || !Array.isArray(conn.nodes)) throw shapeError('pullRequest.comments');
+      pr.comments.push(...conn.nodes.map(normalizeComment).filter(Boolean));
+      after = nextCursor(conn.pageInfo, 'pullRequest.comments', after);
     }
+    pr.commentsCursor = null;
   }
 }
 
 // --- publishing ----------------------------------------------------------------
+//
+// GitHub keeps at most 1000 statuses per SHA and context. A run skips a
+// write when the latest `cla` status it wrote on the SHA already says the
+// same thing, so the limit is only reached by a head that flips state very
+// many times. Once a SHA is at the limit, every write to it is rejected,
+// `error` included: the run then fails, and the pull request's author has to
+// push a new commit (a new head SHA starts from zero).
 
-// Skips the write when the latest `cla` status on the SHA already says the
-// same thing (GitHub caps a SHA at 1000 statuses per context, and every run
-// revisits every open head). A failed read only means it writes anyway.
-async function publishStatus(github, owner, repo, sha, state, description) {
-  let current;
-  try {
-    const { data } = await github.rest.repos.listCommitStatusesForRef({ owner, repo, ref: sha, per_page: 100 });
-    current = Array.isArray(data) ? data.find((s) => s && s.context === cla.STATUS_CONTEXT) : undefined;
-  } catch (err) {
-    current = undefined;
-  }
-  if (
-    current &&
-    current.state === state &&
-    current.description === description &&
-    current.creator &&
-    current.creator.login === STATUS_CREATOR
-  ) {
-    return false;
-  }
+function isStatusLimit(err) {
+  if (!err || err.status !== 422) return false;
+  const data = err.response && err.response.data;
+  const text = `${err.message || ''} ${(data && data.message) || ''}`;
+  return /maximum number of statuses/i.test(text);
+}
+
+function statusProblem(sha, err) {
+  if (isStatusLimit(err)) return `${sha} has reached GitHub's limit of 1000 statuses; its pull request needs a new commit`;
+  return `Unable to publish the CLA status for ${sha}: ${message(err)}`;
+}
+
+// The latest `cla` status on the SHA if this workflow wrote it, otherwise
+// undefined (none in the first page, or another creator's is the latest).
+// Throws on a failed or malformed read.
+async function currentStatus(github, owner, repo, sha) {
+  const res = await github.rest.repos.listCommitStatusesForRef({ owner, repo, ref: sha, per_page: 100 });
+  const data = res && res.data;
+  if (!Array.isArray(data)) throw new Error(`unexpected response listing the statuses of ${sha}`);
+  const latest = data.find((s) => s && s.context === cla.STATUS_CONTEXT);
+  return latest && latest.creator && latest.creator.login === STATUS_CREATOR ? latest : undefined;
+}
+
+function sameStatus(current, want) {
+  return (
+    Boolean(current) &&
+    current.state === want.state &&
+    current.description === want.description &&
+    current.target_url === want.target_url
+  );
+}
+
+async function writeStatus(github, owner, repo, sha, want) {
   await github.rest.repos.createCommitStatus({
     owner,
     repo,
     sha,
-    state,
+    state: want.state,
     context: cla.STATUS_CONTEXT,
-    description,
-    target_url: claUrl(owner, repo),
+    description: want.description,
+    target_url: want.target_url,
   });
-  return true;
 }
 
-async function publishErrors(github, owner, repo, shas, description, core) {
-  for (const sha of shas) {
+// Publishes `error` on every SHA of `errors` (Map sha -> description). A
+// failed status read only means it writes anyway. Returns the problems with
+// the writes that failed.
+async function publishErrors(github, owner, repo, errors) {
+  const problems = [];
+  for (const [sha, description] of errors) {
     if (!cla.isRealSha(sha)) continue;
+    const want = { state: 'error', description: cla.truncate(description), target_url: detailsUrl(owner, repo) };
+    let current;
     try {
-      await publishStatus(github, owner, repo, sha, 'error', description);
+      current = await currentStatus(github, owner, repo, sha);
     } catch (err) {
-      core.warning(`Unable to publish error status for ${sha}: ${message(err)}`);
+      current = undefined;
+    }
+    if (sameStatus(current, want)) continue;
+    try {
+      await writeStatus(github, owner, repo, sha, want);
+    } catch (err) {
+      problems.push(statusProblem(sha, err));
     }
   }
-}
-
-async function syncComment(github, owner, repo, pr, want) {
-  const [oldest, ...duplicates] = cla.findMarkerComments(pr.comments);
-  if (!oldest) {
-    if (want.create) await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body: want.body });
-    return;
-  }
-  for (const dup of duplicates) {
-    try {
-      await github.rest.issues.deleteComment({ owner, repo, comment_id: dup.id });
-    } catch (err) {
-      if (!(err && err.status === 404)) throw err;
-    }
-  }
-  if (oldest.body !== want.body) {
-    await github.rest.issues.updateComment({ owner, repo, comment_id: oldest.id, body: want.body });
-  }
+  return problems;
 }
 
 // --- event ---------------------------------------------------------------------
@@ -310,8 +371,9 @@ function isPullRequestEvent(context) {
 }
 
 // What the event identifies: the triggering PR's number (to strong-read),
-// the head SHA the event carries (to mark `error` if the run fails), and
-// SHAs to recompute from live state. None of it is membership or consent.
+// the head SHA the event carries, and the SHAs to recompute from live state
+// (that head and, for a push, the head before it). All of them are marked
+// `error` if the run fails. None of it is membership or consent.
 function eventFacts(context) {
   const p = context.payload || {};
   const facts = { number: undefined, eventHead: undefined, recompute: [] };
@@ -349,19 +411,21 @@ async function record({ github, context, core, getOctokit, options = {} }) {
   const { owner, repo } = context.repo;
   const now = options.now || Date.now;
   const facts = eventFacts(context);
-  const errorShas = new Set(facts.eventHead ? [facts.eventHead] : []);
-  const fail = async (description, why) => {
-    await publishErrors(github, owner, repo, [...errorShas], description, core);
-    core.setFailed(errorShas.size > 0 ? why : `${why} (no commit could be identified to mark)`);
+  const errorShas = new Set(facts.recompute);
+  const fail = async (why) => {
+    const description = 'CLA check error: could not record a signature; sign again';
+    const problems = await publishErrors(github, owner, repo, new Map([...errorShas].map((sha) => [sha, description])));
+    for (const p of problems) core.warning(p);
+    const marked = errorShas.size > 0 ? why : `${why} (no commit could be identified to mark)`;
+    core.setFailed(problems.length > 0 ? `${marked}; ${problems.join('; ')}` : marked);
   };
 
   let live;
   try {
     if (facts.number === undefined) throw new Error('the event names no pull request');
-    live = await readPull(github, owner, repo, facts.number);
-    errorShas.add(live.headSha);
+    live = await readPull(github, owner, repo, facts.number, (sha) => errorShas.add(sha));
   } catch (err) {
-    await fail('CLA check error: could not record a signature; sign again', `Unable to read the pull request: ${message(err)}`);
+    await fail(`Unable to read the pull request: ${message(err)}`);
     return;
   }
 
@@ -375,20 +439,20 @@ async function record({ github, context, core, getOctokit, options = {} }) {
     return;
   }
 
-  const entry = cla.buildSignatureRecord({
-    author: consent.author,
-    method: consent.method,
-    repo: `${owner}/${repo}`,
-    pullRequest: consent.pullRequest,
-    signedAt: new Date(now()).toISOString(),
-    evidence: consent.evidence,
-  });
   try {
+    const entry = cla.buildSignatureRecord({
+      author: consent.author,
+      repo: `${owner}/${repo}`,
+      pullRequest: consent.pullRequest,
+      signedAt: new Date(now()).toISOString(),
+      evidence: consent.evidence,
+      runId: context.runId,
+    });
     const sigApi = openSigApi(getOctokit);
     const { appended } = await cla.appendSignatures(sigApi, [entry], { now, ...(options.append || {}) });
     core.info(appended.length > 0 ? `Recorded the CLA signature of @${entry.login}.` : `@${entry.login} was already recorded.`);
   } catch (err) {
-    await fail('CLA check error: could not record a signature; sign again', `Unable to record the CLA signature: ${message(err)}`);
+    await fail(`Unable to record the CLA signature: ${message(err)}`);
   }
 }
 
@@ -399,6 +463,12 @@ async function record({ github, context, core, getOctokit, options = {} }) {
 // Event SHAs are only recomputed from that live state. Signing comments
 // still on GitHub (durable, unedited, by the author) are recorded here too,
 // which is what `recheck` relies on.
+//
+// All or nothing: if any read or write fails (the store, the listing, the
+// strong read, a comment page, a signature write, a status read or a status
+// write), or the record job did not succeed, the run publishes `error` on
+// every SHA it identified and fails. No head is left green by a run that
+// could not finish.
 async function reconcile({ github, context, core, getOctokit, options = {} }) {
   if (!isPullRequestEvent(context)) {
     core.info('Not a pull request event; nothing to reconcile.');
@@ -408,13 +478,22 @@ async function reconcile({ github, context, core, getOctokit, options = {} }) {
   const now = options.now || Date.now;
   const facts = eventFacts(context);
   const recordResult = options.recordResult !== undefined ? options.recordResult : process.env.CLA_RECORD_RESULT;
-  // Anything but an explicit success (including a missing value) means the
-  // record job may have dropped a signature this event carried.
-  const recordFailed = recordResult !== 'success';
-  const known = new Set(facts.eventHead ? [facts.eventHead] : []);
-  const failClosed = async (description, why) => {
-    await publishErrors(github, owner, repo, [...known], description, core);
-    core.setFailed(known.size > 0 ? why : `${why} (no commit could be identified to mark)`);
+
+  // Every SHA identified so far: the event head (and the head before a push),
+  // every head the listing showed, and the strong read's head. The
+  // triggering PR's own heads get a more specific error description.
+  const known = new Set(facts.recompute);
+  const triggerShas = new Set(facts.eventHead ? [facts.eventHead] : []);
+  const addKnown = (sha) => {
+    if (cla.isRealSha(sha)) known.add(sha);
+  };
+  const failAll = async (why, description, triggerDescription = description) => {
+    const errors = new Map();
+    for (const sha of known) errors.set(sha, triggerShas.has(sha) ? triggerDescription : description);
+    const problems = await publishErrors(github, owner, repo, errors);
+    for (const p of problems) core.warning(p);
+    const marked = known.size > 0 ? why : `${why} (no commit could be identified to mark)`;
+    core.setFailed(problems.length > 0 ? `${marked}; ${problems.join('; ')}` : marked);
   };
 
   try {
@@ -431,7 +510,7 @@ async function reconcile({ github, context, core, getOctokit, options = {} }) {
     let listed;
     let listError;
     try {
-      listed = await listOpenPullRequests(github, owner, repo, (sha) => known.add(sha));
+      listed = await listOpenPullRequests(github, owner, repo, addKnown);
     } catch (err) {
       listError = err;
     }
@@ -441,99 +520,90 @@ async function reconcile({ github, context, core, getOctokit, options = {} }) {
     let strongError;
     try {
       if (facts.number === undefined) throw new Error('the event names no pull request');
-      strong = await readPull(github, owner, repo, facts.number);
-      known.add(strong.headSha);
+      strong = await readPull(github, owner, repo, facts.number, (sha) => {
+        addKnown(sha);
+        triggerShas.add(sha);
+      });
     } catch (err) {
       strongError = err;
     }
+    const listedTrigger = listed && listed.find((p) => p.number === facts.number);
+    if (listedTrigger) triggerShas.add(listedTrigger.headSha);
 
     if (listError) {
-      await failClosed(
-        'CLA check error: could not list open pull requests; comment recheck to retry',
-        `Unable to list open pull requests: ${message(listError)}`
-      );
+      await failAll(`Unable to list open pull requests: ${message(listError)}`, 'CLA check error: could not list open pull requests; comment recheck to retry');
       return;
     }
     if (storeError) {
-      await failClosed(
-        'CLA check error: could not read the signatures store; comment recheck to retry',
-        `Unable to read the CLA signatures store: ${message(storeError)}`
-      );
+      await failAll(`Unable to read the CLA signatures store: ${message(storeError)}`, 'CLA check error: could not read the signatures store; comment recheck to retry');
+      return;
+    }
+    if (strongError) {
+      await failAll(`Unable to read the triggering pull request: ${message(strongError)}`, 'CLA check error: could not read the triggering pull request; comment recheck to retry');
       return;
     }
 
-    let jobFailed = false;
-    let records = store.records;
-    await completeComments(github, owner, repo, listed, core);
+    try {
+      await completeComments(github, owner, repo, listed);
+    } catch (err) {
+      await failAll(`Unable to read every pull request comment: ${message(err)}`, 'CLA check error: could not read pull request comments; comment recheck to retry');
+      return;
+    }
 
-    const { newRecords, unreadableAuthorIds } = cla.collectDurableConsents({
+    let records = store.records;
+    const newRecords = cla.collectDurableConsents({
       openPRs: listed,
       records,
       repo: `${owner}/${repo}`,
       signedAt: new Date(now()).toISOString(),
     });
-    if (unreadableAuthorIds.size > 0) jobFailed = true;
-    const unrecordedAuthorIds = new Set();
     if (newRecords.length > 0) {
       try {
         ({ records } = await cla.appendSignatures(sigApi, newRecords, { now, ...(options.append || {}) }));
       } catch (err) {
-        for (const r of newRecords) unrecordedAuthorIds.add(r.id);
-        core.warning(`Unable to record CLA signatures: ${message(err)}`);
-        jobFailed = true;
+        await failAll(`Unable to record CLA signatures: ${message(err)}`, 'CLA check error: could not record a signature; comment recheck to retry');
+        return;
       }
     }
 
-    // Commits of the triggering PR that must read `error` this run.
-    const listedTrigger = listed.find((p) => p.number === facts.number);
-    const triggerShas = [facts.eventHead, listedTrigger && listedTrigger.headSha, strong && strong.headSha].filter(cla.isRealSha);
-    const forceErrorShas = new Map();
-    if (strongError) {
-      core.warning(`Unable to read the triggering pull request: ${message(strongError)}`);
-      for (const sha of triggerShas) forceErrorShas.set(sha, 'CLA check error: could not read this pull request; comment recheck to retry');
-      jobFailed = true;
-    }
-    if (recordFailed) {
-      core.warning(`The record job did not succeed (${recordResult || 'no result'}); a signature from this event may be missing.`);
-      for (const sha of triggerShas) forceErrorShas.set(sha, 'CLA check error: could not record a signature; sign again');
-      if (strong && strong.author.isUser) unrecordedAuthorIds.add(strong.author.id);
-      jobFailed = true;
+    // Anything but an explicit success (including a missing value) means the
+    // record job may have dropped a signature this event carried.
+    if (recordResult !== 'success') {
+      await failAll(
+        `The record job did not succeed (${recordResult || 'no result'}); a signature from this event may be missing`,
+        'CLA check error: this run could not finish; comment recheck to retry',
+        'CLA check error: could not record a signature; sign again'
+      );
+      return;
     }
 
     const membership = cla.buildMembership({ listed, strong });
-    const targets = [...facts.recompute, ...(strong ? [strong.headSha] : [])];
-    const decisions = cla.decideStatuses({ membership, targets, records, unreadableAuthorIds, unrecordedAuthorIds, forceErrorShas });
-    for (const decision of decisions) {
+    const targets = [...facts.recompute, strong.headSha];
+    const targetUrl = detailsUrl(owner, repo);
+    const decisions = cla.decideStatuses({ membership, targets, records }).map((d) => ({
+      sha: d.sha,
+      want: { state: d.state, description: d.description, target_url: targetUrl },
+    }));
+
+    // Every status read happens before any write.
+    const current = new Map();
+    try {
+      for (const d of decisions) current.set(d.sha, await currentStatus(github, owner, repo, d.sha));
+    } catch (err) {
+      await failAll(`Unable to read commit statuses: ${message(err)}`, 'CLA check error: could not read commit statuses; comment recheck to retry');
+      return;
+    }
+    for (const d of decisions) {
+      if (sameStatus(current.get(d.sha), d.want)) continue;
       try {
-        await publishStatus(github, owner, repo, decision.sha, decision.state, decision.description);
+        await writeStatus(github, owner, repo, d.sha, d.want);
       } catch (err) {
-        jobFailed = true;
-        core.warning(`Unable to publish CLA status for ${decision.sha}: ${message(err)}`);
-        if (decision.state !== 'error') {
-          await publishErrors(github, owner, repo, [decision.sha], 'CLA check error: could not publish this status; comment recheck to retry', core);
-        }
+        await failAll(statusProblem(d.sha, err), 'CLA check error: could not publish every status; comment recheck to retry');
+        return;
       }
     }
-
-    // The bot comment is advice only; the status above is what gates merging.
-    const byNumber = new Map(listed.map((p) => [p.number, p]));
-    for (const decision of decisions) {
-      for (const member of decision.members) {
-        const pr = member.listed ? byNumber.get(member.number) : undefined;
-        if (!pr || pr.commentsError || pr.headSha !== decision.sha) continue;
-        const want = cla.desiredComment(pr, decision, records, claUrl(owner, repo));
-        if (!want) continue;
-        try {
-          await syncComment(github, owner, repo, pr, want);
-        } catch (err) {
-          core.warning(`Unable to update the CLA comment on #${pr.number}: ${message(err)}`);
-        }
-      }
-    }
-
-    if (jobFailed) core.setFailed('The CLA reconcile could not establish every status; see the warnings above');
   } catch (err) {
-    await failClosed('CLA check error: unexpected failure; comment recheck to retry', `CLA reconcile failed: ${err && err.stack ? err.stack : err}`);
+    await failAll(`CLA reconcile failed: ${err && err.stack ? err.stack : err}`, 'CLA check error: unexpected failure; comment recheck to retry');
   }
 }
 
@@ -575,9 +645,14 @@ async function findViolationIssue(github, owner, repo, number) {
 }
 
 // After a merge, checks from live state that the merged PR's author is
-// signed or allowlisted. If not, or if that cannot be established, opens (or
-// reuses) a `cla-violation` issue for the PR and fails the job. This is the
-// backstop for races the `cla` status cannot rule out.
+// signed or allowlisted. If not, or if that cannot be established (including
+// a signatures store with any invalid entry), opens (or reuses) a
+// `cla-violation` issue for the PR and fails the job. This is the backstop
+// for races the `cla` status cannot rule out.
+//
+// Two audits of the same merge running at the same moment can each find no
+// open issue and both open one. That duplicate is accepted residual risk
+// (T3): it only adds a second issue for the same violation.
 async function audit({ github, context, core, getOctokit }) {
   const p = context.payload || {};
   const pr = p.pull_request;
@@ -641,4 +716,4 @@ async function audit({ github, context, core, getOctokit }) {
   core.setFailed(`${title}: ${reason}`);
 }
 
-module.exports = { record, reconcile, audit, eventFacts, isPullRequestEvent, listOpenPullRequests };
+module.exports = { record, reconcile, audit, eventFacts, isPullRequestEvent, listOpenPullRequests, makeSigApi };

@@ -13,7 +13,6 @@ const UNCHECKED = `- [ ] ${SENTENCE}`;
 
 const OWNER = 'onrise-factory';
 const REPO = 'runtime';
-const BOT_ACTOR = { __typename: 'Bot', login: 'github-actions', databaseId: 41898282 };
 
 const USERS = {
   alice: { login: 'alice', id: 101, type: 'User' },
@@ -32,35 +31,103 @@ const USERS = {
 
 const sha = (c) => c.repeat(40);
 
+// A store entry as CLA Assistant Lite v2.6.1 writes it.
+const lite = (login, id = USERS[login].id) => ({
+  name: login,
+  id,
+  comment_id: 9000 + id,
+  created_at: '2026-01-02T03:04:05Z',
+  repoId: 123456,
+  pullRequestNo: 1,
+});
+
 // =====================================================================
 // Pure helpers
 // =====================================================================
 
-test('hasCheckedBox requires a ticked box in front of the exact sentence', () => {
+test('hasCheckedBox requires the exact ticked template line as a real task-list item', () => {
   assert.equal(cla.hasCheckedBox(CHECKED), true);
   assert.equal(cla.hasCheckedBox(`- [X] ${SENTENCE}`), true);
   assert.equal(cla.hasCheckedBox(`intro\n\n${CHECKED}\n\nmore`), true);
+  assert.equal(cla.hasCheckedBox(`${CHECKED}\r\n\r\nRead the CLA.`), true, 'CRLF line endings');
+  assert.equal(cla.hasCheckedBox(`- [ ] other item\n${CHECKED}\n- [ ] another`), true, 'inside a list of task items');
   assert.equal(cla.hasCheckedBox(UNCHECKED), false);
   assert.equal(cla.hasCheckedBox(`[x] ${SENTENCE}`), false);
+  assert.equal(cla.hasCheckedBox(`  ${CHECKED}`), false, 'indented');
+  assert.equal(cla.hasCheckedBox(`${CHECKED} `), false, 'trailing space');
+  assert.equal(cla.hasCheckedBox(`${CHECKED}.`), false, 'trailing text');
+  assert.equal(cla.hasCheckedBox(`- [x]  ${SENTENCE}`), false, 'two spaces');
+  assert.equal(cla.hasCheckedBox(`* [x] ${SENTENCE}`), false, 'another bullet');
+  assert.equal(cla.hasCheckedBox(`- [x] ${SENTENCE.toLowerCase()}`), false, 'another case');
+  assert.equal(cla.hasCheckedBox(`${CHECKED}\nmore words`), false, 'a following line folds into the item');
   assert.equal(cla.hasCheckedBox('- [x] I agree to the terms'), false);
   assert.equal(cla.hasCheckedBox(undefined), false);
   assert.equal(cla.hasCheckedBox(null), false);
 });
 
-test('isSentenceComment matches only the whole sentence (trimmed, case-insensitive)', () => {
-  assert.equal(cla.isSentenceComment(`  ${SENTENCE.toLowerCase()}  `), true);
-  assert.equal(cla.isSentenceComment(`${SENTENCE}, thanks!`), false);
-  assert.equal(cla.isSentenceComment(`\`${SENTENCE}\``), false);
-  assert.equal(cla.isSentenceComment('recheck'), false);
+test('hasCheckedBox ignores ticked lines inside code, HTML comments and raw HTML', () => {
+  const hidden = [
+    ['a backtick fence', `\`\`\`\n${CHECKED}\n\`\`\``],
+    ['a tilde fence', `~~~md\n${CHECKED}\n~~~`],
+    ['an unclosed fence', `\`\`\`\n\n${CHECKED}\n`],
+    ['a fence closed only by a longer fence', `\`\`\`\`\n\`\`\`\n${CHECKED}\n\`\`\`\``],
+    ['a fence whose would-be closer has an info string', `\`\`\`\n\`\`\` x\n${CHECKED}\n\`\`\``],
+    ['inline code', `\`${CHECKED}\``],
+    ['a multi-line HTML comment', `<!--\n${CHECKED}\n-->`],
+    ['an HTML comment opened mid-line', `intro <!-- hidden\n${CHECKED}\n-->`],
+    ['an unclosed HTML comment', `<!--\n\n${CHECKED}\n`],
+    ['a trailing HTML comment on the line', `${CHECKED}<!-- x -->`],
+    ['a leading HTML comment on the line', `<!-- x -->${CHECKED}`],
+    ['a <details> HTML block', `<details>\n${CHECKED}\n</details>`],
+    ['a <pre> block across blank lines', `<pre>\n\n${CHECKED}\n</pre>`],
+    ['a math block', `$$\n${CHECKED}\n$$`],
+  ];
+  for (const [why, body] of hidden) assert.equal(cla.hasCheckedBox(body), false, why);
+  assert.equal(cla.hasCheckedBox(`<!-- note -->\n${CHECKED}`), true, 'after a closed comment line');
+  assert.equal(cla.hasCheckedBox(`\`\`\`\ncode\n\`\`\`\n${CHECKED}`), true, 'after a closed fence');
+  assert.equal(cla.hasCheckedBox(`<details>\n\n${CHECKED}\n\n</details>`), true, 'markdown inside <details> after a blank line');
 });
 
-test('findSignature matches by numeric id and rejects junk ids', () => {
-  const records = [{ login: 'alice', id: 111 }, { login: 'bob', id: '222' }];
-  assert.deepEqual(cla.findSignature(records, 222), { login: 'bob', id: '222' });
+test('templateLines counts real ticked and unticked template lines', () => {
+  assert.deepEqual(cla.templateLines(`${UNCHECKED}\n\nbody`), { ticked: 0, unticked: 1 });
+  assert.deepEqual(cla.templateLines(`<!--\n${UNCHECKED}\n-->`), { ticked: 0, unticked: 0 });
+  assert.deepEqual(cla.templateLines(`${CHECKED}\n${UNCHECKED}`), { ticked: 1, unticked: 1 });
+  assert.deepEqual(cla.templateLines(null), { ticked: 0, unticked: 0 });
+});
+
+test('isSentenceComment matches only the exact sentence, with at most one trailing line break', () => {
+  assert.equal(cla.isSentenceComment(SENTENCE), true);
+  assert.equal(cla.isSentenceComment(`${SENTENCE}\n`), true);
+  assert.equal(cla.isSentenceComment(`${SENTENCE}\r\n`), true);
+  for (const body of [
+    SENTENCE.toLowerCase(),
+    SENTENCE.toUpperCase(),
+    ` ${SENTENCE}`,
+    `\n${SENTENCE}`,
+    `${SENTENCE} `,
+    `${SENTENCE}\t`,
+    `${SENTENCE}\n\n`,
+    `${SENTENCE}\r`,
+    `${SENTENCE}.`,
+    `${SENTENCE}, thanks!`,
+    SENTENCE.replace('the CLA Document', 'the CLA  Document'),
+    `\`${SENTENCE}\``,
+    'recheck',
+    undefined,
+    null,
+  ]) {
+    assert.equal(cla.isSentenceComment(body), false, JSON.stringify(body));
+  }
+});
+
+test('findSignature matches a validated record by numeric id', () => {
+  const records = [lite('alice'), lite('bob')];
+  assert.equal(cla.findSignature(records, 102).name, 'bob');
   assert.equal(cla.findSignature(records, 3), undefined);
-  assert.equal(cla.findSignature(records, '111'), undefined, 'the looked-up id must be a number');
+  assert.equal(cla.findSignature(records, '102'), undefined, 'the looked-up id must be a number');
+  assert.equal(cla.findSignature([{ id: '102' }], 102), undefined, 'a string id never matches');
   assert.equal(cla.findSignature(undefined, 1), undefined);
-  assert.equal(cla.findSignature([{ login: 'x' }], undefined), undefined);
+  assert.equal(cla.findSignature(records, undefined), undefined);
 });
 
 test('isRealSha accepts full object ids and rejects the all-zero placeholder and junk', () => {
@@ -129,9 +196,11 @@ function prPayload({ action, author = 'bob', sender = author, body = CHECKED, fr
 
 test('eventConsent: a new sentence comment by the live author, sent by the author, signs', () => {
   const { consent } = cla.eventConsent('issue_comment', commentPayload(), live('bob'));
-  assert.equal(consent.method, 'comment');
+  assert.equal(consent.evidence.method, 'comment');
   assert.equal(consent.author.id, 102);
   assert.equal(consent.evidence.comment_id, 55);
+  assert.deepEqual(Object.keys(consent.evidence).sort(), ['comment_id', 'method', 'url'], 'no comment text');
+  assert.ok(cla.eventConsent('issue_comment', commentPayload({ body: `${SENTENCE}\r\n` }), live('bob')).consent, 'a trailing CRLF');
 });
 
 test('eventConsent: comments that must never sign', () => {
@@ -142,6 +211,8 @@ test('eventConsent: comments that must never sign', () => {
   reject(commentPayload({ sender: 'maint' }), undefined, 'sender is not the commenter');
   reject(commentPayload({ action: 'edited' }), undefined, 'an edit');
   reject(commentPayload({ body: `${SENTENCE}!` }), undefined, 'not the exact sentence');
+  reject(commentPayload({ body: SENTENCE.toLowerCase() }), undefined, 'lowercased');
+  reject(commentPayload({ body: `  ${SENTENCE}  ` }), undefined, 'padded with spaces');
   reject(commentPayload({ number: 8 }), undefined, 'a comment on another PR');
   const noUser = commentPayload();
   delete noUser.comment.user.type;
@@ -160,15 +231,18 @@ test('eventConsent: comments that must never sign', () => {
 
 test('eventConsent: the author ticking the box at open signs', () => {
   const { consent } = cla.eventConsent('pull_request_target', prPayload({ action: 'opened' }), live('bob', CHECKED));
-  assert.equal(consent.method, 'checkbox');
+  assert.equal(consent.evidence.method, 'checkbox');
   assert.equal(consent.author.id, 102);
+  assert.deepEqual(Object.keys(consent.evidence).sort(), ['event', 'method', 'url'], 'no description text');
 });
 
 test('eventConsent: the author\'s own edit from unticked to ticked signs, including after a maintainer edit', () => {
   const afterMaintainerEdit = `${UNCHECKED}\n\nmaintainer fixed the summary`;
   const { consent } = cla.eventConsent('pull_request_target', prPayload({ action: 'edited', from: afterMaintainerEdit, body: CHECKED }), live('bob', CHECKED));
-  assert.equal(consent.method, 'checkbox');
-  assert.ok(cla.eventConsent('pull_request_target', prPayload({ action: 'edited', from: null, body: CHECKED }), live('bob', CHECKED)).consent, 'empty previous body');
+  assert.equal(consent.evidence.method, 'checkbox');
+  assert.equal(consent.evidence.event, 'edited');
+  const crlf = `${UNCHECKED}\r\n\r\nRead the CLA.`;
+  assert.ok(cla.eventConsent('pull_request_target', prPayload({ action: 'edited', from: crlf, body: crlf.replace('[ ]', '[x]') }), live('bob', CHECKED)).consent, 'CRLF bodies');
 });
 
 test('eventConsent: ticks that must never sign', () => {
@@ -176,6 +250,8 @@ test('eventConsent: ticks that must never sign', () => {
   reject(prPayload({ action: 'edited', sender: 'maint', from: UNCHECKED }), live('bob', CHECKED), 'a maintainer ticking the box');
   reject(prPayload({ action: 'opened', sender: 'maint' }), live('bob', CHECKED), 'a PR opened by someone else on the author\'s behalf');
   reject(prPayload({ action: 'edited', from: CHECKED }), live('bob', CHECKED), 'the author editing around a box already ticked');
+  reject(prPayload({ action: 'edited', from: null }), live('bob', CHECKED), 'no previous body, so no unticked box to tick');
+  reject(prPayload({ action: 'edited', from: 'no template here' }), live('bob', CHECKED), 'the previous body had no unticked box');
   reject(prPayload({ action: 'edited' }), live('bob', CHECKED), 'an edit without changes.body (title or base edit)');
   reject({ ...prPayload({ action: 'edited' }), changes: { body: {} } }, live('bob', CHECKED), 'changes.body.from missing');
   reject({ ...prPayload({ action: 'edited' }), changes: { body: { from: 3 } } }, live('bob', CHECKED), 'changes.body.from malformed');
@@ -191,6 +267,34 @@ test('eventConsent: ticks that must never sign', () => {
   const noUrl = prPayload({ action: 'opened' });
   delete noUrl.pull_request.html_url;
   reject(noUrl, live('bob', CHECKED), 'evidence url missing');
+});
+
+test('eventConsent: an edit that only reveals a tick someone else wrote never signs', () => {
+  const reject = (from, body, why) =>
+    assert.equal(cla.eventConsent('pull_request_target', prPayload({ action: 'edited', from, body }), live('bob', body)).consent, undefined, why);
+  // A maintainer leaves an already-ticked line followed by an HTML comment;
+  // the author removes only the comment.
+  reject(`${CHECKED}<!-- todo -->`, CHECKED, 'a trailing comment removed');
+  reject(`${CHECKED} <!-- todo -->\n\nnotes`, `${CHECKED}\n\nnotes`, 'a trailing comment removed, with more text');
+  reject(`<!--\n${CHECKED}\n-->`, CHECKED, 'a comment around the line removed');
+  reject(`\`\`\`\n${CHECKED}\n\`\`\``, CHECKED, 'a code fence around the line removed');
+  reject(`<details>\n${CHECKED}\n</details>`, `<details>\n\n${CHECKED}\n\n</details>`, 'a raw HTML block opened up');
+  reject(`${CHECKED}\nfolded text`, CHECKED, 'a following line removed');
+  // The previous body holds the unticked line and a ticked one: deleting the
+  // unticked line ticks nothing.
+  reject(`${CHECKED}\n\n${UNCHECKED}`, CHECKED, 'an unticked duplicate deleted');
+  // A real unticked line stays, and removing a comment uncovers a ticked
+  // one next to it; or the unticked line is deleted as well.
+  reject(`<!--\n${CHECKED}\n-->\n\n${UNCHECKED}`, `${CHECKED}\n\n${UNCHECKED}`, 'a hidden tick uncovered beside a real unticked line');
+  reject(`<!--\n${CHECKED}\n-->\n\n${UNCHECKED}`, CHECKED, 'a hidden tick uncovered and the unticked line deleted');
+  reject(`\`${CHECKED}\`\n\n${UNCHECKED}`, CHECKED, 'inline code unwrapped and the unticked line deleted');
+  // An unticked line hidden in a comment is not a box the author could tick.
+  reject(`<!--\n${UNCHECKED}\n-->`, CHECKED, 'the unticked line was inside a comment');
+  // Ticking a box inside code or a comment shows nothing ticked.
+  const fenced = (mark) => `\`\`\`\n- [${mark}] ${SENTENCE}\n\`\`\``;
+  assert.equal(cla.eventConsent('pull_request_target', prPayload({ action: 'edited', from: `${UNCHECKED}\n\n${fenced(' ')}`, body: `${UNCHECKED}\n\n${fenced('x')}` }), live('bob', `${UNCHECKED}\n\n${fenced('x')}`)).consent, undefined, 'a tick inside a fence');
+  // Opening a pull request with the line ticked only inside a comment.
+  assert.equal(cla.eventConsent('pull_request_target', prPayload({ action: 'opened', body: `<!--\n${CHECKED}\n-->` }), live('bob', `<!--\n${CHECKED}\n-->`)).consent, undefined, 'opened, ticked only in a comment');
 });
 
 // --- durable comment fallback -----------------------------------------------
@@ -248,15 +352,11 @@ test('decideStatuses: success only when every PR at the SHA has a signed or allo
   const alice = cla.normalizeActor(USERS.alice);
   const bob = cla.normalizeActor(USERS.bob);
   const membership = cla.buildMembership({ listed: [{ number: 1, headSha: sha('a'), author: alice }, { number: 2, headSha: sha('a'), author: bob }] });
-  const [d1] = cla.decideStatuses({ membership, records: [{ id: 101 }] });
+  const [d1] = cla.decideStatuses({ membership, records: [lite('alice')] });
   assert.equal(d1.state, 'failure');
-  assert.deepEqual(d1.unsignedNumbers, [2]);
   assert.match(d1.description, /@bob/);
-  assert.equal(cla.decideStatuses({ membership, records: [{ id: 101 }, { id: 102 }] })[0].state, 'success');
-  assert.equal(cla.decideStatuses({ membership, records: [{ id: 101 }], unreadableAuthorIds: new Set([102]) })[0].state, 'error');
-  assert.equal(cla.decideStatuses({ membership, records: [{ id: 101 }], unrecordedAuthorIds: new Set([102]) })[0].state, 'error');
-  const forced = cla.decideStatuses({ membership, records: [{ id: 101 }, { id: 102 }], forceErrorShas: new Map([[sha('a'), 'forced']]) });
-  assert.equal(forced[0].state, 'error');
+  assert.doesNotMatch(d1.description, /@alice/);
+  assert.equal(cla.decideStatuses({ membership, records: [lite('alice'), lite('bob')] })[0].state, 'success');
   assert.deepEqual(cla.decideStatuses({ membership, targets: [sha('f')], records: [] }).map((d) => d.sha), [sha('a')], 'a target without members is left alone');
 });
 
@@ -268,18 +368,6 @@ test('status descriptions stay within the 140-character limit', () => {
   }));
   const [d] = cla.decideStatuses({ membership: cla.buildMembership({ listed }), records: [] });
   assert.ok(d.description.length <= 140);
-});
-
-test('comment bodies carry the marker; only bot-authored marker comments are recognized', () => {
-  for (const kind of ['unsigned', 'signed', 'blocked']) {
-    assert.ok(cla.buildCommentBody({ kind, claUrl: 'u', blockingPRs: [3] }).includes(cla.COMMENT_MARKER));
-  }
-  const body = cla.buildCommentBody({ kind: 'signed', claUrl: 'u' });
-  assert.equal(cla.isMarkerComment({ body, viewerDidAuthor: true, author: null }), true);
-  assert.equal(cla.isMarkerComment({ body, author: { __typename: 'Bot', login: 'github-actions' } }), true);
-  assert.equal(cla.isMarkerComment({ body, author: { __typename: 'User', login: 'github-actions' } }), false);
-  assert.equal(cla.isMarkerComment({ body: 'hi', viewerDidAuthor: true }), false);
-  assert.match(cla.buildCommentBody({ kind: 'blocked', claUrl: 'u', blockingPRs: [3, 4] }), /#3, #4/);
 });
 
 // =====================================================================
@@ -308,33 +396,41 @@ function toActor(user) {
 }
 
 class FakeStore {
-  constructor({ records = [], exists = true, reachable = true, shape = 'object' } = {}) {
+  constructor({ records = [], exists = true, reachable = true } = {}) {
     this.exists = exists;
     this.reachable = reachable;
     this.records = records.map((r) => ({ ...r }));
-    this.shape = shape;
+    this.raw = undefined; // file text served instead of `records`, as if written by hand
     this.version = 1;
     this.writes = 0;
     this.reads = 0;
+    this.blobReads = 0;
     this.failures = {};
     this.beforePut = undefined;
     const store = this;
+    const assertStore = (owner, repo) => assert.deepEqual([owner, repo], ['onrise-factory', 'cla-signatures']);
     this.octokit = {
       rest: {
         repos: {
-          async getContent({ owner, repo, path: p, ref }) {
+          async getContent({ owner, repo, path: p, ref, headers }) {
             assert.deepEqual([owner, repo, p, ref], ['onrise-factory', 'cla-signatures', 'signatures/v1.0/cla.json', 'main']);
+            assert.equal(headers && headers.accept, 'application/vnd.github.object+json');
             store.reads += 1;
             if (store.failures.get) throw store.failures.get;
             if (!store.reachable || !store.exists) throw httpError(404, 'Not Found');
-            const value = store.shape === 'array' ? store.records : { signedContributors: store.records };
-            return { data: { content: Buffer.from(JSON.stringify(value)).toString('base64'), encoding: 'base64', sha: store.sha } };
+            const bytes = store.bytes();
+            // Like the real API: content is inlined only up to 1 MB.
+            const inline = bytes.length <= 1024 * 1024;
+            return {
+              data: { type: 'file', sha: store.sha, size: bytes.length, encoding: inline ? 'base64' : 'none', content: inline ? bytes.toString('base64') : '' },
+            };
           },
           async getBranch() {
             if (!store.reachable) throw httpError(404, 'Not Found');
             return { data: {} };
           },
-          async createOrUpdateFileContents({ content, sha: given }) {
+          async createOrUpdateFileContents({ owner, repo, content, sha: given }) {
+            assertStore(owner, repo);
             if (store.beforePut) {
               const hook = store.beforePut;
               store.beforePut = undefined;
@@ -345,16 +441,32 @@ class FakeStore {
             if (store.exists && given !== store.sha) throw httpError(409, 'does not match');
             if (!store.exists && given) throw httpError(409, 'file does not exist');
             const parsed = JSON.parse(Buffer.from(content, 'base64').toString('utf8'));
+            assert.deepEqual(Object.keys(parsed), ['signedContributors']);
             store.records = parsed.signedContributors;
+            store.raw = undefined;
             store.exists = true;
-            store.shape = 'object';
             store.version += 1;
             store.writes += 1;
             return { data: { content: { sha: store.sha } } };
           },
         },
+        git: {
+          async getBlob({ owner, repo, file_sha }) {
+            assertStore(owner, repo);
+            store.blobReads += 1;
+            if (store.failures.blob) throw store.failures.blob;
+            if (file_sha !== store.sha) throw httpError(404, 'blob not found');
+            const bytes = store.bytes();
+            // The real API wraps base64 content in lines.
+            return { data: { sha: store.sha, size: bytes.length, encoding: 'base64', content: bytes.toString('base64').replace(/.{60}/g, '$&\n') } };
+          },
+        },
       },
     };
+  }
+
+  bytes() {
+    return Buffer.from(this.raw !== undefined ? this.raw : JSON.stringify({ signedContributors: this.records }, null, 2), 'utf8');
   }
 
   get sha() {
@@ -369,7 +481,7 @@ class FakeStore {
   }
 
   ids() {
-    return this.records.map((r) => Number(r.id));
+    return this.records.map((r) => r.id);
   }
 }
 
@@ -383,10 +495,10 @@ class FakeGitHub {
     this.clock = Date.parse('2026-12-19T00:00:00Z');
     this.statuses = new Map();
     this.statusWrites = 0;
-    this.commentWrites = 0;
     this.failures = {};
     this.listingLag = new Map(); // number -> { head } or { hidden: true }: what a lagging list shows
     this.omitLastEditedAt = false;
+    this.nullCommentIds = false;
     this.graphqlCalls = [];
     this.restCalls = [];
     this.labels = new Set();
@@ -418,34 +530,21 @@ class FakeGitHub {
         },
       },
       repos: {
-        async createCommitStatus({ owner, repo, sha: target, state, context, description }) {
+        async createCommitStatus({ owner, repo, sha: target, state, context, description, target_url }) {
           assert.equal(`${owner}/${repo}`, `${OWNER}/${REPO}`);
           fail('createStatus', target, state);
           assert.ok(['success', 'failure', 'error', 'pending'].includes(state));
           assert.ok(description.length <= 140);
           if (!gh.statuses.has(target)) gh.statuses.set(target, []);
-          gh.statuses.get(target).unshift({ state, description, context, creator: { login: 'github-actions[bot]' } });
+          gh.statuses.get(target).unshift({ state, description, context, target_url, creator: { login: 'github-actions[bot]' } });
           gh.statusWrites += 1;
         },
         async listCommitStatusesForRef({ ref }) {
+          fail('listStatuses', ref);
           return { data: (gh.statuses.get(ref) || []).slice(0, 100) };
         },
       },
       issues: {
-        async createComment({ issue_number, body }) {
-          gh.commentWrites += 1;
-          gh.prs.get(issue_number).comments.push({ id: gh.nextCommentId++, author: 'bot', body, lastEditedAt: null });
-        },
-        async updateComment({ comment_id, body }) {
-          gh.commentWrites += 1;
-          const c = gh.findComment(comment_id);
-          c.body = body;
-          c.lastEditedAt = gh.tick();
-        },
-        async deleteComment({ comment_id }) {
-          gh.commentWrites += 1;
-          for (const pr of gh.prs.values()) pr.comments = pr.comments.filter((c) => c.id !== comment_id);
-        },
         async getLabel({ name }) {
           fail('getLabel');
           if (!gh.labels.has(name)) throw httpError(404);
@@ -485,6 +584,7 @@ class FakeGitHub {
     return {
       eventName: 'pull_request_target',
       repo: { owner: OWNER, repo: REPO },
+      runId: 4242,
       payload: {
         action,
         number,
@@ -506,6 +606,7 @@ class FakeGitHub {
     return {
       eventName: 'issue_comment',
       repo: { owner: OWNER, repo: REPO },
+      runId: 4242,
       payload: {
         action,
         issue: { number, pull_request: { url: `https://api.github.com/repos/${OWNER}/${REPO}/pulls/${number}` } },
@@ -600,10 +701,6 @@ class FakeGitHub {
     return [...this.prs.values()].filter((p) => p.open).sort((a, b) => a.number - b.number);
   }
 
-  markers(number) {
-    return this.prs.get(number).comments.filter((c) => c.author === 'bot' && c.body.includes(cla.COMMENT_MARKER));
-  }
-
   // --- GraphQL, shaped like the real API ---
 
   page(list, after) {
@@ -613,14 +710,12 @@ class FakeGitHub {
   }
 
   commentNode(c) {
-    const fromBot = c.author === 'bot';
     const node = {
-      databaseId: c.id,
+      fullDatabaseId: this.nullCommentIds ? null : String(c.id),
       url: `https://github.com/${OWNER}/${REPO}/pull/x#issuecomment-${c.id}`,
       body: c.body,
       lastEditedAt: c.lastEditedAt,
-      viewerDidAuthor: fromBot,
-      author: fromBot ? BOT_ACTOR : toActor(c.author),
+      author: toActor(c.author),
     };
     if (this.omitLastEditedAt) delete node.lastEditedAt;
     return node;
@@ -701,7 +796,7 @@ async function runAudit(gh, context) {
 
 const num = (context) => context.payload.number || context.payload.issue.number;
 const commentId = (context) => context.payload.comment.id;
-const signed = (login) => ({ login, id: USERS[login].id });
+const signed = (login) => lite(login);
 
 // =====================================================================
 // The fake store enforces the sha precondition
@@ -710,11 +805,12 @@ const signed = (login) => ({ login, id: USERS[login].id });
 test('fake store rejects a write against a stale sha (409) and a missing sha (422)', async () => {
   const store = new FakeStore({ records: [signed('alice')] });
   const api = store.octokit.rest.repos;
-  const { data } = await api.getContent({ owner: 'onrise-factory', repo: 'cla-signatures', path: 'signatures/v1.0/cla.json', ref: 'main' });
+  const { data } = await api.getContent({ owner: 'onrise-factory', repo: 'cla-signatures', path: 'signatures/v1.0/cla.json', ref: 'main', headers: { accept: 'application/vnd.github.object+json' } });
   store.externalAppend(signed('bob'));
   const content = Buffer.from(JSON.stringify({ signedContributors: [] })).toString('base64');
-  await assert.rejects(api.createOrUpdateFileContents({ content, sha: data.sha }), (e) => e.status === 409);
-  await assert.rejects(api.createOrUpdateFileContents({ content }), (e) => e.status === 422);
+  const where = { owner: 'onrise-factory', repo: 'cla-signatures' };
+  await assert.rejects(api.createOrUpdateFileContents({ ...where, content, sha: data.sha }), (e) => e.status === 409);
+  await assert.rejects(api.createOrUpdateFileContents({ ...where, content }), (e) => e.status === 422);
   assert.deepEqual(store.ids(), [101, 102]);
 });
 
@@ -730,7 +826,7 @@ function sigApiFor(store) {
     },
     async putFile({ records, sha: given }) {
       const content = Buffer.from(cla.serializeSignatures(records)).toString('base64');
-      await store.octokit.rest.repos.createOrUpdateFileContents({ content, sha: given });
+      await store.octokit.rest.repos.createOrUpdateFileContents({ owner: 'onrise-factory', repo: 'cla-signatures', content, sha: given });
     },
   };
 }
@@ -767,7 +863,7 @@ test('appendSignatures gives up after a bounded number of conflicts', async () =
   const store = new FakeStore({ records: [] });
   const api = sigApiFor(store);
   let puts = 0;
-  const conflicting = { getFile: api.getFile, putFile: async (args) => { puts += 1; store.externalAppend({ login: `x${puts}`, id: 5000 + puts }); return api.putFile(args); } };
+  const conflicting = { getFile: api.getFile, putFile: async (args) => { puts += 1; store.externalAppend(lite('carol', 5000 + puts)); return api.putFile(args); } };
   await assert.rejects(cla.appendSignatures(conflicting, [signed('bob')], { ...noWait, maxAttempts: 4 }), /kept changing/);
   assert.equal(puts, 4);
   assert.ok(!store.ids().includes(102));
@@ -778,7 +874,7 @@ test('appendSignatures stops retrying at its deadline', async () => {
   const api = sigApiFor(store);
   let t = 0;
   let puts = 0;
-  const conflicting = { getFile: api.getFile, putFile: async (args) => { puts += 1; store.externalAppend({ login: 'x', id: 7000 + puts }); return api.putFile(args); } };
+  const conflicting = { getFile: api.getFile, putFile: async (args) => { puts += 1; store.externalAppend(lite('carol', 7000 + puts)); return api.putFile(args); } };
   await assert.rejects(
     cla.appendSignatures(conflicting, [signed('bob')], { maxAttempts: 100, deadlineMs: 5000, retryDelayMs: 1000, now: () => t, sleep: async (ms) => { t += ms; } }),
     /kept changing/
@@ -977,15 +1073,32 @@ test('allowlisted authors pass without a store write; other bots fail', async ()
   assert.equal(gh.store.writes, 0);
 });
 
-test('a store written as a bare array (older format) is read, and rewritten in the object shape', async () => {
-  const gh = new FakeGitHub({ store: new FakeStore({ records: [{ name: 'alice', id: 101 }], shape: 'array' }) });
+test('a Lite-format store is read as is; new signatures are appended in the new format, without any text', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [lite('alice')] }) });
   const a = num(gh.openPR('alice'));
   const b = num(gh.openPR('bob', { body: CHECKED }));
+  const c = num(gh.openPR('carol'));
   await deliver(gh, gh.prContext('opened', b));
-  assert.equal(gh.state(a), 'success');
-  assert.equal(gh.state(b), 'success');
-  assert.deepEqual(gh.store.ids(), [101, 102]);
-  assert.equal(gh.store.shape, 'object');
+  await deliver(gh, gh.comment(c, 'carol', `${SENTENCE}\n`));
+  for (const n of [a, b, c]) assert.equal(gh.state(n), 'success');
+  assert.deepEqual(gh.store.ids(), [101, 102, 103]);
+  assert.deepEqual(gh.store.records[0], lite('alice'), 'the Lite entry is kept as it was');
+  assert.deepEqual(gh.store.records[1], {
+    login: 'bob',
+    id: 102,
+    method: 'checkbox',
+    cla_version: '1.0',
+    repo: `${OWNER}/${REPO}`,
+    pull_request: b,
+    signed_at: gh.store.records[1].signed_at,
+    event: 'opened',
+    url: `https://github.com/${OWNER}/${REPO}/pull/${b}`,
+    run_id: 4242,
+  });
+  const comment = gh.store.records[2];
+  assert.deepEqual(Object.keys(comment).sort(), ['cla_version', 'comment_id', 'id', 'login', 'method', 'pull_request', 'repo', 'signed_at', 'url']);
+  assert.equal(comment.method, 'comment');
+  assert.ok(!gh.store.bytes().toString().includes(SENTENCE), 'neither the description nor the comment text is stored');
 });
 
 test('pagination: finds PRs and a durable signing comment beyond the first page', async () => {
@@ -1080,45 +1193,33 @@ test('one signature turns every PR of that author green, including PRs it was no
 });
 
 // =====================================================================
-// Bot comment
+// Statuses
 // =====================================================================
 
-test('bot comment: explains how to sign, then switches to signed; duplicates and impostor markers are handled', async () => {
-  const gh = new FakeGitHub();
-  const n = num(gh.openPR('bob'));
-  await deliver(gh, gh.prContext('opened', n));
-  assert.equal(gh.markers(n).length, 1);
-  assert.match(gh.markers(n)[0].body, /Sign it in one of two ways/);
-  gh.comment(n, 'carol', `fake ${cla.COMMENT_MARKER}`);
-  gh.prs.get(n).comments.push({ id: 99999, author: 'bot', body: gh.markers(n)[0].body, lastEditedAt: null }); // a racing duplicate
-  await deliver(gh, gh.comment(n, 'bob', SENTENCE));
-  const markers = gh.markers(n);
-  assert.equal(markers.length, 1);
-  assert.match(markers[0].body, /CLA is signed/);
-  assert.ok(gh.prs.get(n).comments.some((c) => c.author === USERS.carol), 'never touches a user\'s comment');
-});
-
-test('bot comment: a signed author blocked by an unsigned sibling is told which PR blocks them', async () => {
+test('an unchanged world produces no new statuses, and reconcile never writes a comment', async () => {
   const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
   const a = num(gh.openPR('alice'));
-  const b = num(gh.openPR('bob', { head: gh.head(a) }));
-  await deliver(gh, gh.prContext('opened', b));
-  assert.match(gh.markers(a)[0].body, new RegExp(`#${b}`));
-  assert.match(gh.markers(b)[0].body, /Sign it in one of two ways/);
-});
-
-test('an unchanged world produces no new statuses and no comment writes', async () => {
-  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
-  gh.openPR('alice');
   const b = num(gh.openPR('bob'));
   const recheck = gh.comment(b, 'maint', 'recheck');
   await deliver(gh, recheck);
+  assert.equal(gh.state(a), 'success');
+  assert.equal(gh.state(b), 'failure');
+  assert.equal(gh.statusOf(gh.head(b)).target_url, `https://github.com/${OWNER}/${REPO}/blob/main/CONTRIBUTING.md#contributor-license-agreement`);
   const statusWrites = gh.statusWrites;
-  const commentWrites = gh.commentWrites;
+  const comments = [...gh.prs.values()].map((p) => p.comments.length);
   await deliver(gh, recheck);
   await deliver(gh, recheck);
   assert.equal(gh.statusWrites, statusWrites);
-  assert.equal(gh.commentWrites, commentWrites);
+  assert.deepEqual([...gh.prs.values()].map((p) => p.comments.length), comments);
+  assert.equal(gh.rest.issues.createComment, undefined, 'the fake offers no comment writes at all');
+});
+
+test('a `cla` status another account wrote is overwritten, never trusted', async () => {
+  const gh = new FakeGitHub();
+  const n = num(gh.openPR('bob'));
+  gh.statuses.set(gh.head(n), [{ state: 'failure', description: 'CLA not signed by @bob', context: 'cla', target_url: `https://github.com/${OWNER}/${REPO}/blob/main/CONTRIBUTING.md#contributor-license-agreement`, creator: { login: 'maint' } }]);
+  await deliver(gh, gh.comment(n, 'maint', 'recheck'));
+  assert.equal(gh.statusOf(gh.head(n)).creator.login, 'github-actions[bot]');
 });
 
 // =====================================================================
@@ -1264,27 +1365,167 @@ test('fail closed: a malformed GraphQL response is an error, not an empty list',
   assert.equal(core.failed.length, 1);
 });
 
-test('fail closed: the strong read failing marks the triggering PR error and decides the rest', async () => {
-  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+// Two open PRs on separate SHAs, both signed: anything short of a fully
+// successful run must leave neither green.
+function signedPair({ pageSize = 2 } = {}) {
+  const gh = new FakeGitHub({ pageSize, store: new FakeStore({ records: [signed('alice'), signed('bob')] }) });
   const a = num(gh.openPR('alice'));
   const b = num(gh.openPR('bob'));
+  return { gh, a, b };
+}
+
+function assertAllError(gh, numbers, core) {
+  for (const n of numbers) assert.equal(gh.state(n), 'error', `#${n}`);
+  assertNoSuccess(gh);
+  assert.equal(core.failed.length, 1);
+}
+
+test('fail closed: the strong read failing marks every identified head error, siblings included', async () => {
+  const { gh, a, b } = signedPair();
+  await deliver(gh, gh.comment(b, 'maint', 'recheck'));
+  assert.equal(gh.state(a), 'success');
   gh.failures.pullsGet = httpError(502);
   const core = await runReconcile(gh, gh.comment(b, 'maint', 'recheck'));
-  assert.equal(gh.state(b), 'error');
-  assert.equal(gh.state(a), 'success');
+  assertAllError(gh, [a, b], core);
+  assert.match(gh.statusOf(gh.head(a)).description, /triggering pull request/);
+});
+
+test('fail closed: a malformed strong read still marks the head it showed', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('bob')] }) });
+  const n = num(gh.openPR('bob'));
+  gh.listingLag.set(n, { hidden: true });
+  const get = gh.rest.pulls.get;
+  gh.rest.pulls.get = async (args) => {
+    const res = await get(args);
+    delete res.data.state;
+    return res;
+  };
+  const core = await runReconcile(gh, gh.comment(n, 'maint', 'recheck'));
+  assert.equal(gh.state(n), 'error', 'the head came only from the malformed strong read');
   assert.equal(core.failed.length, 1);
 });
 
-test('fail closed: unreadable comment pages for an unsigned author make only that author\'s SHA error', async () => {
-  const gh = new FakeGitHub({ pageSize: 2, store: new FakeStore({ records: [signed('alice')] }) });
-  const a = num(gh.openPR('alice'));
-  const b = num(gh.openPR('bob'));
+test('fail closed: an unreadable comment page marks every identified head error', async () => {
+  const { gh, a, b } = signedPair();
   for (let i = 0; i < 3; i += 1) gh.comment(b, 'maint', `note ${i}`);
-  gh.failures.ClaPullRequestComments = (vars) => (vars.number === b ? httpError(500) : undefined);
+  gh.failures.ClaPullRequestComments = httpError(500);
   const core = await runReconcile(gh, gh.comment(b, 'maint', 'recheck'));
-  assert.equal(gh.state(b), 'error');
-  assert.equal(gh.state(a), 'success');
+  assertAllError(gh, [a, b], core);
+  assert.match(gh.statusOf(gh.head(a)).description, /comments/);
+});
+
+test('fail closed: a signature write failing marks every identified head error', async () => {
+  const { gh, a, b } = signedPair();
+  const c = num(gh.openPR('carol'));
+  gh.prs.get(c).comments.push({ id: 4545, author: USERS.carol, body: SENTENCE, lastEditedAt: null }); // durable, unrecorded
+  gh.store.failures.put = httpError(500);
+  const core = await runReconcile(gh, gh.comment(a, 'maint', 'recheck'));
+  assertAllError(gh, [a, b, c], core);
+});
+
+test('fail closed: a status write failing marks every identified head error, including ones already written green', async () => {
+  const { gh, a, b } = signedPair();
+  // The second success write fails; the first already landed green.
+  let writes = 0;
+  gh.failures.createStatus = (target, state) => (state === 'success' && ++writes === 2 ? httpError(500) : undefined);
+  const core = await runReconcile(gh, gh.comment(b, 'maint', 'recheck'));
+  assertAllError(gh, [a, b], core);
+  assert.match(gh.statusOf(gh.head(a)).description, /could not publish every status/);
+});
+
+test('fail closed: a status list failing is a failed run, never "no status yet, write success"', async () => {
+  const { gh, a, b } = signedPair();
+  gh.failures.listStatuses = (ref) => (ref === gh.head(b) ? httpError(502) : undefined);
+  const core = await runReconcile(gh, gh.comment(a, 'maint', 'recheck'));
+  assertAllError(gh, [a, b], core);
+  assert.match(core.failed[0], /commit statuses/);
+});
+
+test('fail closed: a SHA at the 1000-status limit fails the job and marks every other head error', async () => {
+  const { gh, a, b } = signedPair();
+  const limit = () => {
+    const err = httpError(422, 'Validation Failed');
+    err.response = { data: { message: 'This SHA and context has reached the maximum number of statuses.' } };
+    return err;
+  };
+  gh.failures.createStatus = (target) => (target === gh.head(b) ? limit() : undefined);
+  const core = await runReconcile(gh, gh.comment(b, 'maint', 'recheck'));
+  assert.equal(gh.state(a), 'error');
+  assert.equal(gh.statusOf(gh.head(b)), undefined, 'nothing can be written there');
   assert.equal(core.failed.length, 1);
+  assert.match(core.failed[0], /limit of 1000 statuses; its pull request needs a new commit/);
+  assertNoSuccess(gh);
+});
+
+test('fail closed: a failed run marks the head before a push and the head of a closed PR', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = num(gh.openPR('alice'));
+  const sync = gh.push(a);
+  gh.failures.ClaOpenPullRequests = httpError(502);
+  await runReconcile(gh, sync);
+  assert.equal(gh.statusOf(sync.payload.before).state, 'error', 'synchronize.before');
+  assert.equal(gh.state(a), 'error');
+  const closed = gh.close(a);
+  gh.failures.pullsGet = httpError(502);
+  const core = await runReconcile(gh, closed);
+  assert.equal(gh.statusOf(closed.payload.pull_request.head.sha).state, 'error', 'the closed PR head');
+  assert.equal(core.failed.length, 1);
+});
+
+test('fail closed: missing or malformed pageInfo is a failed listing, never the end of the list', async () => {
+  const mutations = [
+    ['pageInfo missing', (conn) => delete conn.pageInfo],
+    ['hasNextPage missing', (conn) => delete conn.pageInfo.hasNextPage],
+    ['hasNextPage not a boolean', (conn) => { conn.pageInfo.hasNextPage = 'false'; }],
+    ['endCursor missing on a page with more', (conn) => { conn.pageInfo.hasNextPage = true; delete conn.pageInfo.endCursor; }],
+    ['endCursor empty on a page with more', (conn) => { conn.pageInfo.hasNextPage = true; conn.pageInfo.endCursor = ''; }],
+  ];
+  for (const [why, mutate] of mutations) {
+    for (const where of ['pullRequests', 'comments', 'commentPage']) {
+      const gh = new FakeGitHub({ pageSize: 2, store: new FakeStore({ records: [signed('alice'), signed('bob'), signed('carol')] }) });
+      const a = num(gh.openPR('alice'));
+      const b = num(gh.openPR('bob'));
+      const c = num(gh.openPR('carol'));
+      for (let i = 0; i < 4; i += 1) gh.comment(a, 'maint', `note ${i}`);
+      const real = gh.graphql.bind(gh);
+      gh.graphql = async (query, vars) => {
+        const data = await real(query, vars);
+        if (where === 'pullRequests' && data.repository.pullRequests && !vars.after) mutate(data.repository.pullRequests);
+        if (where === 'comments' && data.repository.pullRequests && !vars.after) mutate(data.repository.pullRequests.nodes[0].comments);
+        if (where === 'commentPage' && data.repository.pullRequest) mutate(data.repository.pullRequest.comments);
+        return data;
+      };
+      const core = await runReconcile(gh, gh.comment(c, 'maint', 'recheck'));
+      for (const n of [a, b, c]) assert.equal(gh.state(n), 'error', `${why} (${where}): #${n}`);
+      assert.equal(core.failed.length, 1, `${why} (${where})`);
+    }
+  }
+});
+
+test('fail closed: a listing whose endCursor does not advance is a failure, not a loop', async () => {
+  const { gh, a, b } = signedPair({ pageSize: 1 });
+  const real = gh.graphql.bind(gh);
+  gh.graphql = async (query, vars) => {
+    const data = await real(query, { ...vars, after: null });
+    if (data.repository.pullRequests) data.repository.pullRequests.pageInfo = { hasNextPage: true, endCursor: 'same' };
+    return data;
+  };
+  const core = await runReconcile(gh, gh.comment(a, 'maint', 'recheck'));
+  assertAllError(gh, [a], core);
+  assert.equal(gh.state(b), undefined, 'never listed, never seen');
+});
+
+test('a comment without a usable id (null fullDatabaseId) never signs', async () => {
+  const gh = new FakeGitHub();
+  const n = num(gh.openPR('bob'));
+  gh.prs.get(n).comments.push({ id: 4646, author: USERS.bob, body: SENTENCE, lastEditedAt: null }); // no event delivered
+  gh.nullCommentIds = true;
+  await deliver(gh, gh.comment(n, 'maint', 'recheck'));
+  assert.equal(gh.state(n), 'failure');
+  assert.deepEqual(gh.store.ids(), []);
+  gh.nullCommentIds = false;
+  await deliver(gh, gh.comment(n, 'maint', 'recheck'));
+  assert.equal(gh.state(n), 'success');
 });
 
 test('fail closed: a record job that cannot read the PR marks the event head error and fails', async () => {
@@ -1347,6 +1588,174 @@ test('fail closed: a status write failing is followed by an error status attempt
   assert.equal(gh.state(num(opened)), 'error');
   assert.equal(reconcile.failed.length, 1);
   assertNoSuccess(gh);
+});
+
+// =====================================================================
+// Store validation and size
+// =====================================================================
+
+const newComment = (login, over = {}) => ({
+  login,
+  id: USERS[login].id,
+  method: 'comment',
+  cla_version: '1.0',
+  repo: `${OWNER}/${REPO}`,
+  pull_request: 3,
+  signed_at: '2026-12-19T00:00:00.000Z',
+  comment_id: 77,
+  url: `https://github.com/${OWNER}/${REPO}/pull/3#issuecomment-77`,
+  ...over,
+});
+const newCheckbox = (login, over = {}) => ({
+  login,
+  id: USERS[login].id,
+  method: 'checkbox',
+  cla_version: '1.0',
+  repo: `${OWNER}/${REPO}`,
+  pull_request: 3,
+  signed_at: '2026-12-19T00:00:00.000Z',
+  event: 'opened',
+  url: `https://github.com/${OWNER}/${REPO}/pull/3`,
+  run_id: 99,
+  ...over,
+});
+const without = (obj, key) => {
+  const copy = { ...obj };
+  delete copy[key];
+  return copy;
+};
+const fileOf = (entries) => JSON.stringify({ signedContributors: entries }, null, 2);
+// A valid file for alice, with carol's entry written as `carolJson`.
+const withCarol = (carolJson) => `{"signedContributors": [${JSON.stringify(lite('alice'))}, ${carolJson}]}`;
+
+const INVALID_STORES = [
+  ['a string id', fileOf([lite('alice'), { ...lite('carol'), id: '103' }])],
+  ['an exponent string id', fileOf([lite('alice'), { ...lite('carol'), id: '1.02e2' }])],
+  ['an exponent number id', withCarol('{"name":"carol","id":1.03e2,"comment_id":1,"created_at":"2026-01-02T03:04:05Z","repoId":1,"pullRequestNo":1}')],
+  ['a fractional-form id', withCarol('{"name":"carol","id":103.0,"comment_id":1,"created_at":"2026-01-02T03:04:05Z","repoId":1,"pullRequestNo":1}')],
+  ['a leading-zero number', withCarol('{"name":"carol","id":103,"comment_id":01,"created_at":"2026-01-02T03:04:05Z","repoId":1,"pullRequestNo":1}')],
+  ['an unsafe integer id', withCarol('{"name":"carol","id":9007199254740993,"comment_id":1,"created_at":"2026-01-02T03:04:05Z","repoId":1,"pullRequestNo":1}')],
+  ['a zero id', fileOf([lite('alice'), { ...lite('carol'), id: 0 }])],
+  ['a negative id', fileOf([lite('alice'), { ...lite('carol'), id: -103 }])],
+  ['a missing id', fileOf([lite('alice'), without(lite('carol'), 'id')])],
+  ['a Lite entry without its login', fileOf([lite('alice'), without(lite('carol'), 'name')])],
+  ['a Lite entry without its comment id', fileOf([lite('alice'), without(lite('carol'), 'comment_id')])],
+  ['a Lite entry with an extra key', fileOf([lite('alice'), { ...lite('carol'), body: SENTENCE }])],
+  ['a new entry without its login', fileOf([lite('alice'), without(newComment('carol'), 'login')])],
+  ['a new entry storing text', fileOf([lite('alice'), { ...newComment('carol'), body: SENTENCE }])],
+  ['a comment entry without its comment id', fileOf([lite('alice'), without(newComment('carol'), 'comment_id')])],
+  ['a checkbox entry without its run id', fileOf([lite('alice'), without(newCheckbox('carol'), 'run_id')])],
+  ['a checkbox entry with an unknown event', fileOf([lite('alice'), newCheckbox('carol', { event: 'synchronize' })])],
+  ['an unknown method', fileOf([lite('alice'), newComment('carol', { method: 'email' })])],
+  ['another CLA version', fileOf([lite('alice'), newComment('carol', { cla_version: '2.0' })])],
+  ['a non-GitHub evidence URL', fileOf([lite('alice'), newComment('carol', { url: 'https://evil.example/x' })])],
+  ['a null entry', fileOf([lite('alice'), null])],
+  ['a bare array', JSON.stringify([lite('alice')])],
+  ['an extra top-level key', JSON.stringify({ signedContributors: [lite('alice')], note: 'x' })],
+  ['invalid JSON', '{"signedContributors": ['],
+];
+
+test('validateEntry accepts the Lite format and both new-format methods', () => {
+  for (const entry of [lite('alice'), newComment('alice'), newCheckbox('alice', { event: 'edited' })]) cla.validateEntry(entry);
+  assert.deepEqual(cla.parseSignaturesFile(fileOf([lite('alice'), newComment('bob'), newCheckbox('carol')])).map((r) => r.id), [101, 102, 103]);
+  assert.deepEqual(cla.parseSignaturesFile('{"signedContributors": []}'), []);
+});
+
+test('store validation: every invalid store is rejected as a whole', () => {
+  for (const [why, raw] of INVALID_STORES) assert.throws(() => cla.parseSignaturesFile(raw), /CLA signatures file/, why);
+});
+
+test('store validation: one invalid entry makes the store untrusted; reconcile marks every head error, even a signed author\'s', async () => {
+  for (const [why, raw] of INVALID_STORES) {
+    const gh = new FakeGitHub();
+    const a = num(gh.openPR('alice'));
+    const c = num(gh.openPR('carol'));
+    gh.store.raw = raw;
+    const core = await runReconcile(gh, gh.comment(a, 'maint', 'recheck'));
+    assert.equal(gh.state(a), 'error', `${why}: alice is not trusted from a store that is not trusted`);
+    assert.equal(gh.state(c), 'error', why);
+    assert.match(gh.statusOf(gh.head(a)).description, /signatures store/, why);
+    assert.equal(core.failed.length, 1, why);
+    assertNoSuccess(gh);
+  }
+});
+
+test('store validation: record refuses to append to an invalid store, and the audit opens an issue', async () => {
+  for (const [why, raw] of INVALID_STORES) {
+    const gh = new FakeGitHub();
+    const b = num(gh.openPR('bob', { body: CHECKED }));
+    gh.store.raw = raw;
+    const record = await runRecord(gh, gh.prContext('opened', b));
+    assert.equal(record.failed.length, 1, why);
+    assert.equal(gh.store.writes, 0, why);
+    assert.equal(gh.state(b), 'error', why);
+    const a = num(gh.openPR('alice'));
+    const core = await runAudit(gh, gh.close(a, { merged: true }));
+    assert.equal(core.failed.length, 1, why);
+    assert.match(core.failed[0], /could not be checked/, why);
+    assert.equal(gh.issues.length, 1, why);
+  }
+});
+
+test('a record that would not validate is never written', async () => {
+  const store = new FakeStore({ records: [] });
+  await assert.rejects(cla.appendSignatures(sigApiFor(store), [{ ...newComment('bob'), body: SENTENCE }], noWait), /invalid/);
+  assert.equal(store.writes, 0);
+  // A checkbox signature needs the workflow run id as its evidence.
+  const gh = new FakeGitHub();
+  const opened = gh.openPR('bob', { body: CHECKED });
+  delete opened.runId;
+  const core = await runRecord(gh, opened);
+  assert.equal(core.failed.length, 1);
+  assert.equal(gh.store.writes, 0);
+});
+
+test('a store over 1 MB is read through the blob API and appended to', async () => {
+  const records = Array.from({ length: 7000 }, (_, i) => lite('alice', 20000 + i));
+  records.push(lite('alice'));
+  const gh = new FakeGitHub({ store: new FakeStore({ records }) });
+  assert.ok(gh.store.bytes().length > 1024 * 1024, `${gh.store.bytes().length} bytes`);
+  const a = num(gh.openPR('alice'));
+  const b = num(gh.openPR('bob', { body: CHECKED }));
+  const { record, reconcile } = await deliver(gh, gh.prContext('opened', b));
+  assert.deepEqual([record.failed, reconcile.failed], [[], []]);
+  assert.equal(gh.state(a), 'success');
+  assert.equal(gh.state(b), 'success');
+  assert.equal(gh.store.records.length, 7002);
+  assert.ok(gh.store.blobReads > 0);
+});
+
+test('fail closed: a store the blob API cannot serve is an error', async () => {
+  const cases = [
+    ['the blob read fails', (store) => { store.failures.blob = httpError(500); }],
+    ['the file is over 100 MB', (store) => {
+      const get = store.octokit.rest.repos.getContent;
+      store.octokit.rest.repos.getContent = async (args) => {
+        const res = await get(args);
+        res.data.size = 101 * 1024 * 1024;
+        return res;
+      };
+    }],
+    ['the blob size disagrees with the metadata', (store) => {
+      const get = store.octokit.rest.repos.getContent;
+      store.octokit.rest.repos.getContent = async (args) => {
+        const res = await get(args);
+        res.data.size += 1;
+        return res;
+      };
+    }],
+    ['the path is a directory', (store) => {
+      store.octokit.rest.repos.getContent = async () => ({ data: [] });
+    }],
+  ];
+  for (const [why, breakStore] of cases) {
+    const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+    const a = num(gh.openPR('alice'));
+    breakStore(gh.store);
+    const core = await runReconcile(gh, gh.comment(a, 'maint', 'recheck'));
+    assert.equal(gh.state(a), 'error', why);
+    assert.equal(core.failed.length, 1, why);
+  }
 });
 
 test('eventFacts: the payload only names a PR to strong-read and SHAs to recompute', () => {
@@ -1534,8 +1943,29 @@ const ORACLE_ALLOWLIST = [
   ['renovate[bot]', 'Bot'],
   ['github-actions[bot]', 'Bot'],
 ];
-const ORACLE_SENTENCE = 'i have read the cla document and i hereby sign the cla';
-const oracleTicked = (body) => typeof body === 'string' && body.split('\n').some((line) => /^[ \t]*-[ \t]*\[[xX]\][ \t]*I have read the CLA Document and I hereby sign the CLA[ \t]*$/.test(line));
+const ORACLE_SENTENCE = 'I have read the CLA Document and I hereby sign the CLA';
+const oracleSigningComment = (body) => [ORACLE_SENTENCE, `${ORACLE_SENTENCE}\n`, `${ORACLE_SENTENCE}\r\n`].includes(body);
+// The generator hides template lines only behind fences and comments written
+// on lines of their own, or behind a comment on the same line, so the oracle
+// models exactly that: a box counts on its own line, outside those, followed
+// by a blank line or the end.
+function oracleBoxes(body) {
+  const boxes = { ticked: 0, unticked: 0, tickedText: 0 };
+  const lines = body.split('\n');
+  let fence = false;
+  let comment = false;
+  lines.forEach((line, i) => {
+    boxes.tickedText += line.split(`[x] ${ORACLE_SENTENCE}`).length - 1;
+    if (!comment && line === '```') fence = !fence;
+    else if (!fence && line === '<!--') comment = true;
+    else if (comment && line === '-->') comment = false;
+    else if (!fence && !comment && (lines[i + 1] === undefined || lines[i + 1] === '')) {
+      if (line === `- [x] ${ORACLE_SENTENCE}`) boxes.ticked += 1;
+      if (line === `- [ ] ${ORACLE_SENTENCE}`) boxes.unticked += 1;
+    }
+  });
+  return boxes;
+}
 const oracleAllowlisted = (user) => ORACLE_ALLOWLIST.some(([login, type]) => user.login === login && user.type === type);
 const oracleCanSign = (user) => user.type === 'User' && user.login !== 'ghost' && user.id !== 10137 && !oracleAllowlisted(user);
 
@@ -1545,14 +1975,18 @@ function oracleEventConsent(gh, context) {
   if (context.eventName === 'issue_comment') {
     if (p.action !== 'created' || !p.issue.pull_request) return undefined;
     const pr = gh.prs.get(p.issue.number);
-    const ok = oracleCanSign(pr.author) && p.sender.id === pr.author.id && p.comment.user.id === pr.author.id && p.comment.body.trim().toLowerCase() === ORACLE_SENTENCE;
+    const ok = oracleCanSign(pr.author) && p.sender.id === pr.author.id && p.comment.user.id === pr.author.id && oracleSigningComment(p.comment.body);
     return ok ? pr.author.id : undefined;
   }
   if (p.action !== 'opened' && p.action !== 'edited') return undefined;
   const pr = gh.prs.get(p.number);
   if (!oracleCanSign(pr.author) || p.sender.id !== pr.author.id) return undefined;
-  if (!oracleTicked(p.pull_request.body) || !oracleTicked(pr.body)) return undefined;
-  if (p.action === 'edited' && !(p.changes && p.changes.body && !oracleTicked(p.changes.body.from))) return undefined;
+  if (oracleBoxes(p.pull_request.body).ticked === 0 || oracleBoxes(pr.body).ticked === 0) return undefined;
+  if (p.action === 'edited') {
+    if (!(p.changes && p.changes.body)) return undefined;
+    const before = oracleBoxes(p.changes.body.from);
+    if (before.ticked > 0 || before.unticked === 0 || oracleBoxes(p.pull_request.body).tickedText <= before.tickedText) return undefined;
+  }
   return pr.author.id;
 }
 
@@ -1562,7 +1996,7 @@ function oracleDurableConsents(gh) {
   const ids = new Set();
   for (const pr of gh.openPRs()) {
     if ((gh.listingLag.get(pr.number) || {}).hidden || !oracleCanSign(pr.author)) continue;
-    if (pr.comments.some((c) => c.author === pr.author && c.lastEditedAt === null && c.body.trim().toLowerCase() === ORACLE_SENTENCE)) ids.add(pr.author.id);
+    if (pr.comments.some((c) => c.author === pr.author && c.lastEditedAt === null && oracleSigningComment(c.body))) ids.add(pr.author.id);
   }
   return ids;
 }
@@ -1583,6 +2017,8 @@ function oracleStatuses(gh, storedIds) {
 
 const AUTHORS = ['alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'grace', 'tkhieu', 'ghost', 'renovate[bot]'];
 
+let lastStepKind;
+
 function randomStep(gh, rnd) {
   const pick = (list) => list[Math.floor(rnd() * list.length)];
   const open = gh.openPRs();
@@ -1590,7 +2026,8 @@ function randomStep(gh, rnd) {
   const kind =
     open.length === 0
       ? 'open'
-      : pick(['open', 'open', 'push', 'push-shared', 'leave-shared', 'sign', 'chatter', 'impostor', 'edit-comment', 'edit-comment', 'tick', 'tick', 'maint-edit', 'maint-tick', 'untick', 'title', 'close', 'reopen', 'recheck']);
+      : pick(['open', 'open', 'push', 'push-shared', 'leave-shared', 'sign', 'sign-variant', 'chatter', 'impostor', 'edit-comment', 'edit-comment', 'tick', 'tick', 'maint-edit', 'maint-tick', 'hide-tick', 'reveal', 'untick', 'title', 'close', 'reopen', 'recheck']);
+  lastStepKind = kind;
   if (kind === 'open') {
     const head = open.length > 0 && rnd() < 0.4 ? pick(open).head : newSha();
     return gh.openPR(pick(AUTHORS), { head, body: rnd() < 0.25 ? CHECKED : UNCHECKED });
@@ -1607,12 +2044,22 @@ function randomStep(gh, rnd) {
     }
     case 'sign':
       return gh.comment(pr.number, pr.author.login, SENTENCE);
+    case 'sign-variant':
+      return gh.comment(pr.number, pr.author.login, pick([`${SENTENCE}\n`, `${SENTENCE}\r\n`, ` ${SENTENCE}`, `${SENTENCE} `, `${SENTENCE}\n\n`, SENTENCE.toLowerCase(), `${SENTENCE}.`]));
+    case 'hide-tick': {
+      const hidden = pick([`<!--\n${CHECKED}\n-->`, `\`\`\`\n${CHECKED}\n\`\`\``, `${CHECKED}<!-- note -->`, `${CHECKED}\nfolded`]);
+      return gh.editBody(pr.number, rnd() < 0.7 ? 'maint' : pr.author.login, rnd() < 0.5 ? hidden : `${hidden}\n\n${UNCHECKED}`);
+    }
+    case 'reveal': {
+      const revealed = pr.body.split('\n').filter((l) => !['<!--', '-->', '```', 'folded'].includes(l)).join('\n').replace('<!-- note -->', '');
+      return gh.editBody(pr.number, pr.author.login, rnd() < 0.5 ? revealed : revealed.replace(`\n\n${UNCHECKED}`, ''));
+    }
     case 'chatter':
       return gh.comment(pr.number, rnd() < 0.7 ? pr.author.login : 'maint', 'thanks, will update');
     case 'impostor':
       return gh.comment(pr.number, pick(['maint', 'ghost', 'other[bot]']), SENTENCE);
     case 'edit-comment': {
-      const c = pick(pr.comments.filter((x) => x.author !== 'bot').concat([undefined]));
+      const c = pick(pr.comments.concat([undefined]));
       if (!c) return gh.comment(pr.number, 'maint', 'recheck');
       return gh.editComment(c.id, rnd() < 0.5 ? SENTENCE : 'changed my mind', rnd() < 0.5 ? undefined : 'maint');
     }
@@ -1642,6 +2089,9 @@ test('convergence: after cancelled, delayed, failing and stale runs with a laggi
   let comparedStatuses = 0;
   let staleFinals = 0;
   let laggedRuns = 0;
+  let uncoveredTicks = 0;
+  let acceptedVariants = 0;
+  let rejectedVariants = 0;
   for (let seed = 1; seed <= 250; seed += 1) {
     const rnd = mulberry32(seed);
     const pick = (list) => list[Math.floor(rnd() * list.length)];
@@ -1659,6 +2109,16 @@ test('convergence: after cancelled, delayed, failing and stale runs with a laggi
       if (core.failed.length === 0) {
         const id = oracleEventConsent(gh, context);
         if (id !== undefined) expectedIds.add(id);
+        const p = context.payload;
+        if (p.action === 'edited' && p.changes && p.changes.body && p.sender.id === gh.prs.get(p.number).author.id) {
+          const before = oracleBoxes(p.changes.body.from);
+          const after = oracleBoxes(p.pull_request.body);
+          if (after.ticked > 0 && before.ticked === 0 && after.tickedText === before.tickedText) uncoveredTicks += 1;
+        }
+        if (context.eventName === 'issue_comment' && p.action === 'created' && p.comment.body !== SENTENCE && p.comment.body.includes(SENTENCE)) {
+          if (id !== undefined) acceptedVariants += 1;
+          else rejectedVariants += 1;
+        }
       }
       return core.failed.length > 0 ? 'failure' : 'success';
     };
@@ -1672,7 +2132,7 @@ test('convergence: after cancelled, delayed, failing and stale runs with a laggi
       }
       if (listingFails) gh.failures.ClaOpenPullRequests = httpError(502);
       else for (const id of oracleDurableConsents(gh)) expectedIds.add(id);
-      if (rnd() < 0.1) gh.store.beforePut = (s) => s.externalAppend({ login: 'elsewhere', id: 8000 + s.version });
+      if (rnd() < 0.1) gh.store.beforePut = (s) => s.externalAppend(lite('carol', 8000 + s.version));
       await runReconcile(gh, context, recordResult);
       gh.store.beforePut = undefined;
       delete gh.failures.ClaOpenPullRequests;
@@ -1729,6 +2189,8 @@ test('convergence: after cancelled, delayed, failing and stale runs with a laggi
   assert.ok(comparedStatuses > 300, `compared ${comparedStatuses} statuses`);
   assert.ok(staleFinals > 150, `${staleFinals} histories ended with a stale run`);
   assert.ok(laggedRuns > 100, `${laggedRuns} runs saw a lagging listing`);
+  assert.ok(uncoveredTicks > 5, `${uncoveredTicks} author edits only uncovered a tick`);
+  assert.ok(acceptedVariants > 5 && rejectedVariants > 10, `${acceptedVariants} accepted and ${rejectedVariants} rejected sentence variants`);
 });
 
 // =====================================================================
@@ -1766,6 +2228,8 @@ test('workflow: record is never cancelled; reconcile is serialized; non-PR comme
   assert.match(reconcile, /cancel-in-progress: false/);
   assert.match(reconcile, /CLA_RECORD_RESULT: \$\{\{ needs\.record\.result \}\}/);
   assert.doesNotMatch(reconcile, /issues: write/);
+  assert.match(reconcile, /pull-requests: read/);
+  assert.doesNotMatch(reconcile, /pull-requests: write/, 'reconcile writes statuses only, never comments');
 
   const audit = jobBlock(yml, 'audit');
   assert.ok(audit.includes("if: github.event_name == 'pull_request_target' && github.event.action == 'closed' && github.event.pull_request.merged"));
