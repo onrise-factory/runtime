@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
@@ -387,32 +388,115 @@ func TestUpgrade_RemovedStep_AdditionalObservation_KillAtK3(t *testing.T) {
 	}
 }
 
+// appversionOf builds and runs spike/dbos/cmd/appversion under the given
+// tags and returns the ApplicationVersion that build computes for itself
+// by default (ApplicationVersion left unset): the last non-empty line of
+// its stdout (earlier lines are DBOS's own slog startup noise, also
+// written to stdout).
+func appversionOf(t *testing.T, tags []string) string {
+	t.Helper()
+	bin := buildTaggedAppversionBinary(t, tags, t.TempDir())
+	out, err := exec.Command(bin).Output() //nolint:gosec // bin is a binary this test just built from a fixed, test-controlled source path
+	if err != nil {
+		t.Fatalf("running appversion (tags=%v): %v", tags, err)
+	}
+	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	last := lines[len(lines)-1]
+	if last == "" {
+		t.Fatalf("appversion (tags=%v) printed no version line; full output:\n%s", tags, out)
+	}
+	return last
+}
+
+func buildTaggedAppversionBinary(t *testing.T, tags []string, destDir string) string {
+	t.Helper()
+	binPath := filepath.Join(destDir, "appversion")
+	args := []string{"build"}
+	if len(tags) > 0 {
+		args = append(args, "-tags="+strings.Join(tags, ","))
+	}
+	args = append(args, "-o", binPath, "github.com/onrise-factory/runtime/spike/dbos/cmd/appversion")
+	cmd := exec.Command("go", args...) //nolint:gosec // tags are test-controlled constants (see version_*.go), never external input
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go %v: %v\n%s", args, err, out)
+	}
+	return binPath
+}
+
 // TestUpgrade_DefaultVersion_SkipsRecovery is owner decision 2a: a rebuild
 // that leaves ApplicationVersion unset (DBOS's own default hash-of-source)
 // must NOT recover v1's waiting workflow, since Launch() skips workflows
-// tagged with a different ApplicationVersion.
+// tagged with a different ApplicationVersion. Review finding: both sides
+// of this comparison must themselves be built with the default version
+// (not one pinned, one default), and the test must show the two computed
+// versions actually differ and that the stored workflow row's own version
+// is the one v1 computed, not just that no status was reported within a
+// timeout.
 func TestUpgrade_DefaultVersion_SkipsRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	v1Bin := buildTaggedBinary(t, nil, t.TempDir())
-	defaultVersionBin := buildTaggedBinary(t, []string{"dbosstepv2", "dbosdefaultversion"}, t.TempDir())
+	// Both builds leave ApplicationVersion unset: v1DefaultBin is v1's
+	// agent-step body (the untagged default) with dbosdefaultversion;
+	// v2DefaultBin is v2's agent-step body with the same tag. Their
+	// default versions must differ for a real reason (different compiled
+	// bytes), confirmed independently below via appversionOf, not merely
+	// asserted.
+	v1DefaultBin := buildTaggedBinary(t, []string{"dbosdefaultversion"}, t.TempDir())
+	v2DefaultBin := buildTaggedBinary(t, []string{"dbosstepv2", "dbosdefaultversion"}, t.TempDir())
+
+	v1Version := appversionOf(t, []string{"dbosdefaultversion"})
+	v2Version := appversionOf(t, []string{"dbosstepv2", "dbosdefaultversion"})
+	if v1Version == "" || v2Version == "" {
+		t.Fatalf("appversionOf returned an empty version: v1=%q v2=%q", v1Version, v2Version)
+	}
+	if v1Version == v2Version {
+		t.Fatalf("v1 and v2 default ApplicationVersion are identical (%q): this test needs them to genuinely differ, not merely be two separate builds", v1Version)
+	}
+	t.Logf("default ApplicationVersion: v1=%s v2=%s", v1Version, v2Version)
 
 	f := newUpgradeFixture(t, "attempt-upgrade-2a")
 
 	startArgs := f.base
 	startArgs.action = "start"
-	if err := runToKillPoint(ctx, v1Bin, startArgs, "K5"); err != nil {
-		t.Fatalf("v1 start to K5: %v", err)
+	if err := runToKillPoint(ctx, v1DefaultBin, startArgs, "K5"); err != nil {
+		t.Fatalf("v1 (default version) start to K5: %v", err)
+	}
+
+	// Read back the workflow row's own stored ApplicationVersion directly
+	// -- this is v1DefaultBin's own computed default, independent of
+	// appversionOf's separate helper binary (which only proves the two
+	// *values* differ, not that this specific row holds v1's).
+	client, cleanupClient, err := newClient(f.home)
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	storedBefore, err := tdbos.RetrieveWorkflow[attemptResult](client, f.base.attemptID)
+	if err != nil {
+		cleanupClient()
+		t.Fatalf("RetrieveWorkflow (before v2 resume): %v", err)
+	}
+	statusBefore, err := storedBefore.GetStatus()
+	cleanupClient()
+	if err != nil {
+		t.Fatalf("GetStatus (before v2 resume): %v", err)
+	}
+	if statusBefore.ApplicationVersion == "" {
+		t.Fatal("stored workflow row has an empty ApplicationVersion before the v2 resume")
+	}
+	if statusBefore.ApplicationVersion == v2Version {
+		t.Fatalf("stored workflow row's ApplicationVersion (%s) already equals v2's computed default (%s) before v2 ever ran: the fixture is not isolating the two builds", statusBefore.ApplicationVersion, v2Version)
 	}
 
 	resumeArgs := f.base
 	resumeArgs.action = "resume"
 	shortCtx, shortCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer shortCancel()
-	ap, err := startChildBinary(shortCtx, defaultVersionBin, resumeArgs)
+	ap, err := startChildBinary(shortCtx, v2DefaultBin, resumeArgs)
 	if err != nil {
-		t.Fatalf("starting default-version resume: %v", err)
+		t.Fatalf("starting default-version (v2) resume: %v", err)
 	}
 	recovered := false
 	for {
@@ -430,12 +514,34 @@ func TestUpgrade_DefaultVersion_SkipsRecovery(t *testing.T) {
 	}
 	_ = ap.Wait()
 	if recovered {
-		t.Fatal("default-version resume reported a status, want none: it should never recover v1's differently-versioned workflow")
+		t.Fatal("v2 (default version) resume reported a status, want none: it should never recover v1's differently-versioned workflow")
 	}
 
-	// Confirm the workflow row itself still shows v1's pinned
-	// ApplicationVersion: Launch() skipped it entirely, exactly as
-	// research.md §2's "Behaviour on upgrade" row predicts.
+	// The observed outcome, tied directly to the version difference
+	// established above: the stored row's ApplicationVersion is
+	// unchanged -- still v1's, never touched by v2's resume attempt,
+	// because Launch() skipped recovering it entirely (research.md §2,
+	// "Behaviour on upgrade").
+	client2, cleanupClient2, err := newClient(f.home)
+	if err != nil {
+		t.Fatalf("newClient (after v2 resume): %v", err)
+	}
+	defer cleanupClient2()
+	storedAfter, err := tdbos.RetrieveWorkflow[attemptResult](client2, f.base.attemptID)
+	if err != nil {
+		t.Fatalf("RetrieveWorkflow (after v2 resume): %v", err)
+	}
+	statusAfter, err := storedAfter.GetStatus()
+	if err != nil {
+		t.Fatalf("GetStatus (after v2 resume): %v", err)
+	}
+	if statusAfter.ApplicationVersion != statusBefore.ApplicationVersion {
+		t.Fatalf("stored ApplicationVersion changed from %s to %s across the v2 resume attempt, want unchanged", statusBefore.ApplicationVersion, statusAfter.ApplicationVersion)
+	}
+	if statusAfter.ApplicationVersion == v2Version {
+		t.Fatalf("stored ApplicationVersion (%s) now equals v2's computed default (%s): v2 recovered and overwrote v1's row", statusAfter.ApplicationVersion, v2Version)
+	}
+
 	logPath := filepath.Join(f.home, "fakegithub.log.jsonl")
 	ghLog, err := ghlog.Open(logPath)
 	if err != nil {
