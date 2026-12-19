@@ -10,7 +10,7 @@ Use [Conventional Commits](https://www.conventionalcommits.org/) for every commi
 
 ## Pull requests
 
-One task, one pull request.
+One task per pull request.
 
 ## Standard checks
 
