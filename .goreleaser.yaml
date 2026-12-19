@@ -19,5 +19,42 @@ archives:
 checksum:
   name_template: checksums.txt
   algorithm: sha256
+changelog:
+  use: github
+  sort: asc
+  groups:
+    - title: Features
+      regexp: '^feat'
+      order: 0
+    - title: Bug fixes
+      regexp: '^fix'
+      order: 1
+    - title: Others
+      order: 999
+  filters:
+    exclude:
+      - '^docs'
+      - '^test'
+      - '^chore'
+      - '^Merge'
+release:
+  prerelease: auto
+homebrew_casks:
+  - name: onrise
+    repository:
+      owner: onrise-factory
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Casks
+    skip_upload: auto
+    homepage: https://github.com/onrise-factory/runtime
+    description: ONRISE runtime CLI
+    license: MIT
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/onrise"]
+          end
 snapshot:
   version_template: 0.0.0-SNAPSHOT
