@@ -118,6 +118,16 @@ var Entries = []Entry{
 	{Group: "data", Name: "Pagination/last", Render: func() templ.Component {
 		return components.Pagination(5, 5)
 	}},
+	{Group: "data", Name: "DataTable/normal", Render: func() templ.Component {
+		return components.DataTable(
+			[]string{"Issue", "State", "Factory"},
+			[][]string{
+				{"#61", "running", "onrise"},
+				{"#62", "queued", "onrise"},
+				{"#63", "succeeded", "onrise"},
+			},
+		)
+	}},
 }
 
 // filterBarSelects returns the FilterBar/empty and FilterBar/with-values
