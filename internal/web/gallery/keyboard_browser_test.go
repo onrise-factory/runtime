@@ -54,6 +54,20 @@ func activeElementHasVisibleFocusRing(ctx context.Context) (bool, error) {
 	return evalBool(ctx, `getComputedStyle(document.activeElement).outlineStyle !== "none"`)
 }
 
+// cobaltOutlineRGB is #0047ab (the :focus-visible rule's colour) as the
+// rgb() string getComputedStyle reports.
+const cobaltOutlineRGB = "rgb(0, 71, 171)"
+
+// activeElementFocusRingIsCobalt reports whether the focused element's
+// computed outline colour is the Cobalt the :focus-visible rule sets.
+func activeElementFocusRingIsCobalt(ctx context.Context) (bool, error) {
+	got, err := evalString(ctx, `getComputedStyle(document.activeElement).outlineColor`)
+	if err != nil {
+		return false, err
+	}
+	return got == cobaltOutlineRGB, nil
+}
+
 func TestSidebarToggle_KeyboardOperable(t *testing.T) {
 	skipOrFailIfNoChrome(t)
 
@@ -80,6 +94,11 @@ func TestSidebarToggle_KeyboardOperable(t *testing.T) {
 		t.Fatalf("read focus ring: %v", err)
 	} else if !hasRing {
 		t.Error("sidebar collapse toggle: no visible focus ring while focused")
+	}
+	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
+		t.Fatalf("read focus ring colour: %v", err)
+	} else if !isCobalt {
+		t.Error("sidebar collapse toggle: focus ring is not Cobalt")
 	}
 
 	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
@@ -135,6 +154,11 @@ func TestThemeAndDensityToggles_KeyboardOperable(t *testing.T) {
 	} else if !hasRing {
 		t.Error("theme toggle: no visible focus ring while focused")
 	}
+	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
+		t.Fatalf("read focus ring colour: %v", err)
+	} else if !isCobalt {
+		t.Error("theme toggle: focus ring is not Cobalt")
+	}
 
 	wasDark, err := evalBool(ctx, `document.documentElement.classList.contains("dark")`)
 	if err != nil {
@@ -158,6 +182,11 @@ func TestThemeAndDensityToggles_KeyboardOperable(t *testing.T) {
 		t.Fatalf("read focus ring: %v", err)
 	} else if !hasRing {
 		t.Error("density toggle: no visible focus ring while focused")
+	}
+	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
+		t.Fatalf("read focus ring colour: %v", err)
+	} else if !isCobalt {
+		t.Error("density toggle: focus ring is not Cobalt")
 	}
 
 	if err := chromedp.Do(ctx, chromedp.KeyEvent(" ")); err != nil {
