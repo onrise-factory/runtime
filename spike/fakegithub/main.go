@@ -2,6 +2,11 @@
 // every comment, pull request and approval it receives to an on-disk log
 // (spike/fakegithub/ghlog) before responding 200, so the log is intact even
 // if the server itself is killed and restarted against the same -log path.
+//
+// It behaves like real GitHub in one important way: it has no notion of a
+// hidden marker or of "duplicate" anything. It stores whatever it is given.
+// Detecting a duplicate marker or a branch with more than one pull request
+// is harness.CheckI1's job, reading the log afterward — not this server's.
 package main
 
 import (
@@ -9,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -16,16 +22,21 @@ import (
 	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
 )
 
+// maxBodyBytes bounds every request body this server accepts, matching
+// ghlog.MaxRecordBytes so a record at the limit is always readable back
+// without retuning the log's own scan buffer separately.
+const maxBodyBytes = ghlog.MaxRecordBytes
+
 type commentPayload struct {
-	ID     string `json:"id"`
-	Body   string `json:"body"`
-	Marker string `json:"marker,omitempty"`
+	ID   string `json:"id"`
+	Body string `json:"body"`
 }
 
 type pullRequestPayload struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Body  string `json:"body"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	Branch string `json:"branch,omitempty"`
 }
 
 type approvalPayload struct {
@@ -40,80 +51,67 @@ type server struct {
 	log *ghlog.Log
 }
 
-func (s *server) handleComments(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodPost:
-		s.postComment(w, r)
-	case http.MethodGet:
-		s.getComments(w)
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
+// decodeBody reads and JSON-decodes r's body into a fresh T, capped at
+// maxBodyBytes. On failure it writes an error status and returns ok=false;
+// the caller should return immediately without writing anything else.
+func decodeBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
+	var v T
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return v, false
 	}
+	return v, true
 }
 
-func (s *server) postComment(w http.ResponseWriter, r *http.Request) {
-	var p commentPayload
-	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if p.Marker != "" {
-		existing, err := s.log.Comments()
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		for _, c := range existing {
-			if c.Marker == p.Marker {
-				w.WriteHeader(http.StatusConflict)
-				return
-			}
-		}
-	}
-
-	rec := ghlog.CommentRecord{ID: p.ID, Body: p.Body, Marker: p.Marker}
-	if err := s.log.Append("comment", rec); err != nil {
+// appendAndRespond stores rec under kind and writes it back as the
+// response, or a 500 if the append fails. Callers hold s.mu.
+func (s *server) appendAndRespond(w http.ResponseWriter, kind string, rec any) {
+	if err := s.log.Append(kind, rec); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, rec)
 }
 
-func (s *server) getComments(w http.ResponseWriter) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	comments, err := s.log.Comments()
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+func (s *server) handleComments(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		p, ok := decodeBody[commentPayload](w, r)
+		if !ok {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.appendAndRespond(w, "comment", ghlog.CommentRecord{ID: p.ID, Body: p.Body})
+	case http.MethodGet:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		comments, err := s.log.Comments()
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		out := make([]commentPayload, 0, len(comments))
+		for _, c := range comments {
+			out = append(out, commentPayload{ID: c.ID, Body: c.Body})
+		}
+		writeJSON(w, http.StatusOK, out)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
-	out := make([]commentPayload, 0, len(comments))
-	for _, c := range comments {
-		out = append(out, commentPayload{ID: c.ID, Body: c.Body, Marker: c.Marker})
-	}
-	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) handlePulls(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
-		var p pullRequestPayload
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		p, ok := decodeBody[pullRequestPayload](w, r)
+		if !ok {
 			return
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		rec := ghlog.PullRequestRecord{ID: p.ID, Title: p.Title, Body: p.Body}
-		if err := s.log.Append("pull_request", rec); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, http.StatusOK, rec)
+		s.appendAndRespond(w, "pull_request", ghlog.PullRequestRecord{ID: p.ID, Title: p.Title, Body: p.Body, Branch: p.Branch})
 	case http.MethodGet:
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -131,19 +129,13 @@ func (s *server) handlePulls(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleApprovals(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
-		var p approvalPayload
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		p, ok := decodeBody[approvalPayload](w, r)
+		if !ok {
 			return
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		rec := ghlog.ApprovalRecord{Gate: p.Gate, Attempt: p.Attempt, Approver: p.Approver, Approved: p.Approved}
-		if err := s.log.Append("approval", rec); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, http.StatusOK, rec)
+		s.appendAndRespond(w, "approval", ghlog.ApprovalRecord{Gate: p.Gate, Attempt: p.Attempt, Approver: p.Approver, Approved: p.Approved})
 	case http.MethodGet:
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -166,13 +158,35 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
+// loopbackOnly rejects any -addr whose host is not localhost or a loopback
+// IP, so this fake test server can never be reached from outside the
+// machine it runs on.
+func loopbackOnly(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid -addr %q: %w", addr, err)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("-addr %q does not bind to loopback only; use 127.0.0.1 or ::1", addr)
+	}
+	return nil
+}
+
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8181", "address to listen on")
+	addr := flag.String("addr", "127.0.0.1:8181", "address to listen on (must be loopback)")
 	logPath := flag.String("log", "", "path to the on-disk log file")
 	flag.Parse()
 
 	if *logPath == "" {
 		_, _ = fmt.Fprintln(os.Stderr, "fakegithub: -log is required")
+		os.Exit(2)
+	}
+	if err := loopbackOnly(*addr); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fakegithub: %v\n", err)
 		os.Exit(2)
 	}
 
@@ -189,7 +203,7 @@ func main() {
 	mux.HandleFunc("/pulls", s.handlePulls)
 	mux.HandleFunc("/approvals", s.handleApprovals)
 
-	if err := http.ListenAndServe(*addr, mux); err != nil { //nolint:gosec // fake test server with no production exposure; timeouts aren't needed for this spike
+	if err := http.ListenAndServe(*addr, mux); err != nil { //nolint:gosec // loopbackOnly above already rejects any non-loopback bind; this is a fake test server with no production exposure
 		_, _ = fmt.Fprintf(os.Stderr, "fakegithub: %v\n", err)
 		os.Exit(1)
 	}

@@ -2,6 +2,7 @@ package ghlog
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -59,7 +60,7 @@ func TestLog_Reopen_AfterClose_ReadsSameRecords(t *testing.T) {
 	}
 }
 
-func TestLog_AppendComment_WithMarker_RoundTrips(t *testing.T) {
+func TestLog_AppendComment_WithHiddenMarkerInBody_RoundTrips(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gh.log.jsonl")
 	log, err := Open(path)
 	if err != nil {
@@ -67,7 +68,7 @@ func TestLog_AppendComment_WithMarker_RoundTrips(t *testing.T) {
 	}
 	defer func() { _ = log.Close() }()
 
-	want := CommentRecord{ID: "c1", Body: "hello", Marker: "abc123"}
+	want := CommentRecord{ID: "c1", Body: "hello <!-- marker:abc123 -->"}
 	if err := log.Append("comment", want); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -76,8 +77,33 @@ func TestLog_AppendComment_WithMarker_RoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Comments: %v", err)
 	}
-	if len(comments) != 1 || comments[0].Marker != "abc123" {
-		t.Errorf("comments = %+v, want marker=abc123", comments)
+	if len(comments) != 1 || comments[0].Body != want.Body {
+		t.Errorf("comments = %+v, want body %q (the marker lives in the body text, not a separate field)", comments, want.Body)
+	}
+}
+
+func TestLog_AppendComment_WithLargeBody_RoundTrips(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gh.log.jsonl")
+	log, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = log.Close() }()
+
+	// Larger than bufio.Scanner's default 64KiB token limit, to prove the
+	// log's own scan buffer was sized up to match MaxRecordBytes.
+	bigBody := strings.Repeat("x", 100*1024)
+	want := CommentRecord{ID: "c1", Body: bigBody}
+	if err := log.Append("comment", want); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	comments, err := log.Comments()
+	if err != nil {
+		t.Fatalf("Comments: %v", err)
+	}
+	if len(comments) != 1 || comments[0].Body != bigBody {
+		t.Errorf("len(comments) = %d, want 1 with the large body intact", len(comments))
 	}
 }
 

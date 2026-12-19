@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -108,7 +109,12 @@ func TestFakeGitHub_PostCommentThenGet_ReturnsIt(t *testing.T) {
 	}
 }
 
-func TestFakeGitHub_DuplicateMarker_Returns409(t *testing.T) {
+func TestFakeGitHub_DuplicateMarkerBody_BothStored(t *testing.T) {
+	// Real GitHub has no notion of a "hidden marker" and would happily
+	// accept two comments whose bodies happen to carry the same
+	// `<!-- marker:... -->` text: the marker convention is an application
+	// concern, detected afterward by harness.CheckI1 reading the log, not
+	// enforced by the fake transport itself.
 	binPath := buildFakeGitHub(t)
 	addr := freeAddr(t)
 	logPath := filepath.Join(t.TempDir(), "gh.log.jsonl")
@@ -116,21 +122,81 @@ func TestFakeGitHub_DuplicateMarker_Returns409(t *testing.T) {
 	cmd := startFakeGitHub(t, binPath, addr, logPath)
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 
-	first := postJSON(t, addr, "/comments", commentPayload{ID: "c1", Body: "hello", Marker: "m1"})
+	first := postJSON(t, addr, "/comments", commentPayload{ID: "c1", Body: "hello <!-- marker:m1 -->"})
 	if first.StatusCode != http.StatusOK {
 		t.Fatalf("first POST status = %d, want 200", first.StatusCode)
 	}
 	_ = first.Body.Close()
 
-	second := postJSON(t, addr, "/comments", commentPayload{ID: "c2", Body: "hello again", Marker: "m1"})
-	if second.StatusCode != http.StatusConflict {
-		t.Fatalf("second POST status = %d, want 409", second.StatusCode)
+	second := postJSON(t, addr, "/comments", commentPayload{ID: "c2", Body: "hello again <!-- marker:m1 -->"})
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("second POST status = %d, want 200 (the fake accepts duplicates like real GitHub would)", second.StatusCode)
 	}
 	_ = second.Body.Close()
 
 	comments := getComments(t, addr)
-	if len(comments) != 1 {
-		t.Errorf("comments = %+v, want exactly 1 (duplicate marker rejected)", comments)
+	if len(comments) != 2 {
+		t.Errorf("comments = %+v, want exactly 2 (both stored, duplicate detection is the harness's job)", comments)
+	}
+}
+
+func TestFakeGitHub_PullRequestWithBranch_RoundTrips(t *testing.T) {
+	binPath := buildFakeGitHub(t)
+	addr := freeAddr(t)
+	logPath := filepath.Join(t.TempDir(), "gh.log.jsonl")
+
+	cmd := startFakeGitHub(t, binPath, addr, logPath)
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
+	resp := postJSON(t, addr, "/pulls", pullRequestPayload{ID: "pr1", Title: "t", Body: "b", Branch: "feat/x"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /pulls status = %d, want 200", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	getResp, err := http.Get(fmt.Sprintf("http://%s/pulls", addr)) //nolint:gosec // test-only: addr is a loopback address this test reserved itself
+	if err != nil {
+		t.Fatalf("Get /pulls: %v", err)
+	}
+	defer func() { _ = getResp.Body.Close() }()
+	var prs []pullRequestPayload
+	if err := json.NewDecoder(getResp.Body).Decode(&prs); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(prs) != 1 || prs[0].Branch != "feat/x" {
+		t.Errorf("pulls = %+v, want branch=feat/x", prs)
+	}
+}
+
+func TestFakeGitHub_RejectsNonLoopbackAddr(t *testing.T) {
+	binPath := buildFakeGitHub(t)
+	logPath := filepath.Join(t.TempDir(), "gh.log.jsonl")
+
+	cmd := exec.Command(binPath, "-addr=0.0.0.0:18181", "-log="+logPath) //nolint:gosec // test-only: binPath is the binary this test just built
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("binary exited 0 for a non-loopback -addr; want it to refuse, output: %s", out)
+	}
+}
+
+func TestFakeGitHub_PostCommentOverSizeLimit_Rejected(t *testing.T) {
+	binPath := buildFakeGitHub(t)
+	addr := freeAddr(t)
+	logPath := filepath.Join(t.TempDir(), "gh.log.jsonl")
+
+	cmd := startFakeGitHub(t, binPath, addr, logPath)
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
+	tooBig := strings.Repeat("x", maxBodyBytes+1)
+	resp := postJSON(t, addr, "/comments", commentPayload{ID: "c1", Body: tooBig})
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusOK {
+		t.Errorf("POST over the size limit status = 200, want a rejection (e.g. 400/413)")
+	}
+
+	comments := getComments(t, addr)
+	if len(comments) != 0 {
+		t.Errorf("comments = %+v, want none stored for a rejected over-limit post", comments)
 	}
 }
 

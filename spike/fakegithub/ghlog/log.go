@@ -10,13 +10,14 @@ import (
 	"os"
 )
 
-// CommentRecord is one comment the fake GitHub server received. Marker, if
-// set, is the hidden marker a comment carries so a retried post can be
-// recognized as a duplicate of one already recorded.
+// CommentRecord is one comment the fake GitHub server received. A hidden
+// marker, if the poster embedded one, lives inside Body using the
+// `<!-- marker:VALUE -->` convention (see harness.ExtractMarker) — exactly
+// as it would on real GitHub, which knows nothing about markers as a
+// separate field.
 type CommentRecord struct {
-	ID     string `json:"id"`
-	Body   string `json:"body"`
-	Marker string `json:"marker,omitempty"`
+	ID   string `json:"id"`
+	Body string `json:"body"`
 }
 
 // ApprovalRecord is one approval decision the fake GitHub server received.
@@ -49,6 +50,15 @@ const (
 	kindApproval    = "approval"
 	kindPullRequest = "pull_request"
 )
+
+// MaxRecordBytes is the largest single record (comment body, approval or
+// pull request) the log, and anything writing to it over HTTP, will accept.
+// The scan buffer below is sized with headroom over this for the JSON
+// envelope, so a record at the limit always reads back whole instead of
+// hitting bufio.Scanner's much smaller default 64KiB token limit.
+const MaxRecordBytes = 256 * 1024
+
+const scanBufferBytes = MaxRecordBytes + 4096
 
 // Log is an append-only, line-delimited JSON log file. The zero value is not
 // usable; construct one with Open.
@@ -144,6 +154,7 @@ func (l *Log) scan(wantKind string, visit func(json.RawMessage) error) error {
 	defer func() { _ = f.Close() }()
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 4096), scanBufferBytes)
 	for scanner.Scan() {
 		var e entry
 		if err := json.Unmarshal(scanner.Bytes(), &e); err != nil {
