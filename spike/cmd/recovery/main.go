@@ -19,6 +19,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub"
+	_ "github.com/onrise-factory/runtime/spike/dbos" // registers "dbos" (P0-06)
 	"github.com/onrise-factory/runtime/spike/harness"
 	_ "github.com/onrise-factory/runtime/spike/harness/stub" // registers "stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"
 	_ "github.com/onrise-factory/runtime/spike/sqlitesm"     // registers "sqlitesm"
