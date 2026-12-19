@@ -157,3 +157,30 @@ html.dark .icon-moon {
 	gap: 0.25rem;
 	font-size: 0.8125rem;
 }
+
+/* Pagination: prev/next controls plus a page-position label. */
+.pagination-footer {
+	display: flex;
+	align-items: center;
+	gap: 1rem;
+}
+
+.pagination-prev,
+.pagination-next {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border: none;
+	background: transparent;
+	cursor: pointer;
+}
+
+.pagination-prev:disabled,
+.pagination-next:disabled {
+	cursor: default;
+	opacity: 0.4;
+}
+
+.icon-flip {
+	transform: scaleX(-1);
+}

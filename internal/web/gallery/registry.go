@@ -109,6 +109,15 @@ var Entries = []Entry{
 	{Group: "data", Name: "FilterBar/with-values", Render: func() templ.Component {
 		return components.FilterBar(filterBarSelects("running"), "retry issue")
 	}},
+	{Group: "data", Name: "Pagination/first", Render: func() templ.Component {
+		return components.Pagination(1, 5)
+	}},
+	{Group: "data", Name: "Pagination/middle", Render: func() templ.Component {
+		return components.Pagination(3, 5)
+	}},
+	{Group: "data", Name: "Pagination/last", Render: func() templ.Component {
+		return components.Pagination(5, 5)
+	}},
 }
 
 // filterBarSelects returns the FilterBar/empty and FilterBar/with-values
