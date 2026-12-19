@@ -125,4 +125,11 @@ var Entries = []Entry{
 			CancelLabel:  "Cancel",
 		}, "Open dialog")
 	}},
+	{Group: "actions", Name: "GateCard", Render: func() templ.Component {
+		return components.GateCard(components.GateCardProps{
+			RunID:        "123",
+			ApproveLabel: "Approve",
+			RejectLabel:  "Reject",
+		})
+	}},
 }

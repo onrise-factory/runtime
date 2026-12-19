@@ -158,6 +158,12 @@
 	margin-top: 1rem;
 }
 
+.gate-card {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+}
+
 /* AppShell layout: sidebar beside a topbar + main content column. */
 .shell {
 	display: flex;
