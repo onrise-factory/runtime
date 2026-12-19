@@ -8,6 +8,7 @@ package dbos
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -363,6 +364,27 @@ func (e *dbosEngine) Resume(_ context.Context, env *harness.Env, run harness.Run
 		// recovering (mirrors spike/harness/stub's own reconcileWorktree
 		// doc).
 		return nil
+	}
+
+	if _, retrieveErr := tdbos.RetrieveWorkflow[attemptResult](dctx, run.AttemptID); retrieveErr != nil {
+		if !errors.Is(retrieveErr, tdbos.ErrNonExistentWorkflow) {
+			return retrieveErr
+		}
+		// Start was killed at K1, before it ever called RunWorkflow: no
+		// workflow row exists for Launch's own recovery pass to find (it
+		// only recovers rows that are already PENDING). Start one now,
+		// exactly as Start itself would, from the base commit LoadCommits
+		// already gave us above.
+		handle, err := tdbos.RunWorkflow(dctx, runAttempt, attemptInput{AttemptID: run.AttemptID, BaseCommit: base}, tdbos.WithWorkflowID(run.AttemptID))
+		if err != nil {
+			return err
+		}
+		sig := <-ch
+		if sig.waitingApproval {
+			return nil
+		}
+		_, err = handle.GetResult()
+		return err
 	}
 
 	// The workflow may already be terminal with nothing left to recover
