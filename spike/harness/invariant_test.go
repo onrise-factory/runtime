@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,12 +24,30 @@ func openTestLog(t *testing.T) *ghlog.Log {
 	return log
 }
 
-func TestCheckI1_DuplicateMarker_Fails(t *testing.T) {
+func TestExtractMarker(t *testing.T) {
+	cases := []struct {
+		name, body, want string
+	}{
+		{"present", "hello <!-- marker:abc123 -->", "abc123"},
+		{"present with extra spacing", "hello <!--marker:abc123-->", "abc123"},
+		{"absent", "hello, no marker here", ""},
+		{"empty body", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExtractMarker(tc.body); got != tc.want {
+				t.Errorf("ExtractMarker(%q) = %q, want %q", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckI1_DuplicateMarkerInBody_Fails(t *testing.T) {
 	log := openTestLog(t)
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "a", Marker: "m1"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "a <!-- marker:m1 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "b", Marker: "m1"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "b <!-- marker:m1 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
@@ -61,10 +80,10 @@ func TestCheckI1_DuplicatePRBranch_Fails(t *testing.T) {
 
 func TestCheckI1_UniqueMarkersAndBranches_Passes(t *testing.T) {
 	log := openTestLog(t)
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Marker: "m1"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "<!-- marker:m1 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Marker: "m2"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "<!-- marker:m2 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	if err := log.Append("pull_request", ghlog.PullRequestRecord{ID: "pr1", Branch: "feat/x"}); err != nil {
@@ -80,36 +99,48 @@ func TestCheckI1_UniqueMarkersAndBranches_Passes(t *testing.T) {
 	}
 }
 
+func TestCheckI1_NoMarkerAtAll_Passes(t *testing.T) {
+	// A comment with no embedded marker at all carries nothing for I1 to
+	// compare, and must not be treated as a collision with another
+	// markerless comment.
+	log := openTestLog(t)
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "plain, no marker"}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "also plain, no marker"}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	ok, detail := CheckI1(log)
+	if !ok {
+		t.Errorf("CheckI1 ok = false, detail = %q, want true", detail)
+	}
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) //nolint:gosec // test-only: fixed git subcommands against a t.TempDir() path
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func initGitRepo(t *testing.T) (dir, commit string) {
 	t.Helper()
 	dir = t.TempDir()
-	run := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) //nolint:gosec // test-only: fixed git subcommands against a t.TempDir() path
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-	}
-	run("init", "-q")
+	runGit(t, dir, "init", "-q")
 	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	run("add", ".")
-	run("commit", "-q", "-m", "initial")
-
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "HEAD") //nolint:gosec // test-only: fixed git subcommand against a t.TempDir() path
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("rev-parse: %v", err)
-	}
-	commit = string(out)
-	for len(commit) > 0 && (commit[len(commit)-1] == '\n' || commit[len(commit)-1] == '\r') {
-		commit = commit[:len(commit)-1]
-	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "initial")
+	commit = runGit(t, dir, "rev-parse", "HEAD")
 	return dir, commit
 }
 
@@ -143,31 +174,74 @@ func TestCheckI2_NeedsReconcile_PassesRegardlessOfCommit(t *testing.T) {
 	}
 }
 
-func TestCheckI3_ApproverCountedOnce_Passes(t *testing.T) {
-	log := openTestLog(t)
-	if err := log.Append("approval", ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true}); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
-	if err := log.Append("approval", ghlog.ApprovalRecord{Gate: "g1", Attempt: "a2", Approver: "alice", Approved: true}); err != nil {
-		t.Fatalf("Append: %v", err)
+func TestCheckI2_DirtyWorktreeAtBaseCommit_Fails(t *testing.T) {
+	dir, commit := initGitRepo(t)
+	// An uncommitted edit: HEAD still matches the base commit, but the
+	// working tree itself is no longer clean.
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("dirty"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
 	}
 
-	ok, detail := CheckI3(log)
+	ok, detail := CheckI2(dir, commit, "deadbeef", false)
+	if ok {
+		t.Fatalf("CheckI2 ok = true, want false (uncommitted change present)")
+	}
+	if detail == "" {
+		t.Errorf("detail is empty, want an explanation naming the dirty worktree")
+	}
+}
+
+func TestCheckI2_DirtyWorktree_NeedsReconcile_StillPasses(t *testing.T) {
+	dir, _ := initGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("dirty"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	ok, detail := CheckI2(dir, "basesha", "resultsha", true)
+	if !ok {
+		t.Errorf("CheckI2 ok = false, detail = %q, want true (needs_reconcile allows any state)", detail)
+	}
+}
+
+func writeCountedApprovals(t *testing.T, records ...ghlog.ApprovalRecord) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "counted_approvals.jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // test-only: t.TempDir() path
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	for _, r := range records {
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	return path
+}
+
+func TestCheckI3_ApproverCountedOnce_Passes(t *testing.T) {
+	path := writeCountedApprovals(t,
+		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a2", Approver: "alice", Approved: true},
+	)
+
+	ok, detail := CheckI3(path)
 	if !ok {
 		t.Errorf("CheckI3 ok = false, detail = %q, want true", detail)
 	}
 }
 
-func TestCheckI3_SameApproverTwiceForGateAttempt_Fails(t *testing.T) {
-	log := openTestLog(t)
-	if err := log.Append("approval", ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true}); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
-	if err := log.Append("approval", ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true}); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
+func TestCheckI3_SameApproverCountedTwiceForGateAttempt_Fails(t *testing.T) {
+	path := writeCountedApprovals(t,
+		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+	)
 
-	ok, detail := CheckI3(log)
+	ok, detail := CheckI3(path)
 	if ok {
 		t.Fatalf("CheckI3 ok = true, want false")
 	}
@@ -176,20 +250,93 @@ func TestCheckI3_SameApproverTwiceForGateAttempt_Fails(t *testing.T) {
 	}
 }
 
-func TestCheckI4_RecoveredWithinThirtySeconds_Passes(t *testing.T) {
-	ok, detail := CheckI4(10*time.Second, "waiting_approval")
+func TestCheckI3_ObservesCountedRecord_NotDeliveryLog(t *testing.T) {
+	// An engine may be handed the same decision twice by the transport
+	// (e.g. a retried delivery) without that alone being a violation: I3
+	// is about how many times the engine ITSELF counted it, which is what
+	// the counted-approvals record (not a delivery log) reflects.
+	path := writeCountedApprovals(t,
+		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+	)
+
+	ok, detail := CheckI3(path)
 	if !ok {
-		t.Errorf("CheckI4 ok = false, detail = %q, want true", detail)
+		t.Errorf("CheckI3 ok = false, detail = %q, want true (one counted record, regardless of delivery retries)", detail)
 	}
 }
 
-func TestCheckI4_ElapsedOverThirtySeconds_NonTerminalStatus_Fails(t *testing.T) {
-	ok, detail := CheckI4(31*time.Second, "queued")
+func TestCheckI4_AlreadyRecovered_PassesImmediately(t *testing.T) {
+	calls := 0
+	poll := func() (string, error) {
+		calls++
+		return "waiting_approval", nil
+	}
+
+	start := time.Now()
+	ok, detail := CheckI4(poll, 2*time.Second)
+	elapsed := time.Since(start)
+
+	if !ok {
+		t.Errorf("CheckI4 ok = false, detail = %q, want true", detail)
+	}
+	if calls != 1 {
+		t.Errorf("poll called %d times, want exactly 1 (no unnecessary waiting)", calls)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Errorf("CheckI4 took %s to report an already-recovered status, want it to return immediately", elapsed)
+	}
+}
+
+func TestCheckI4_RecoversPartwayThroughWindow_Passes(t *testing.T) {
+	calls := 0
+	poll := func() (string, error) {
+		calls++
+		if calls < 3 {
+			return "queued", nil
+		}
+		return "running", nil
+	}
+
+	ok, detail := CheckI4(poll, 2*time.Second)
+	if !ok {
+		t.Errorf("CheckI4 ok = false, detail = %q, want true (recovered before the timeout)", detail)
+	}
+	if calls < 3 {
+		t.Errorf("poll called %d times, want it to have kept polling until recovery", calls)
+	}
+}
+
+func TestCheckI4_NeverRecovers_FailsAtTimeout(t *testing.T) {
+	poll := func() (string, error) {
+		return "queued", nil
+	}
+
+	start := time.Now()
+	ok, detail := CheckI4(poll, 150*time.Millisecond)
+	elapsed := time.Since(start)
+
 	if ok {
-		t.Fatalf("CheckI4 ok = true, want false")
+		t.Fatalf("CheckI4 ok = true, want false (status never recovered)")
 	}
 	if detail == "" {
 		t.Errorf("detail is empty, want a human-readable explanation")
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Errorf("CheckI4 returned after %s, want it to have waited out the full %s timeout before failing", elapsed, 150*time.Millisecond)
+	}
+}
+
+func TestCheckI4_PollError_FailsWithDetail(t *testing.T) {
+	poll := func() (string, error) {
+		return "", fmt.Errorf("boom")
+	}
+
+	ok, detail := CheckI4(poll, 2*time.Second)
+	if ok {
+		t.Fatalf("CheckI4 ok = true, want false")
+	}
+	if !strings.Contains(detail, "boom") {
+		t.Errorf("detail = %q, want it to mention the poll error", detail)
 	}
 }
 
@@ -233,6 +380,47 @@ func TestCheckI5_PIDStillAlive_Fails(t *testing.T) {
 	if detail == "" {
 		t.Errorf("detail is empty, want a human-readable explanation naming the live PID")
 	}
+}
+
+func TestCheckI5_OversizedFile_RejectedNotCrashed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "procs.json")
+	// Larger than CheckI5's own read bound; must be rejected cleanly
+	// rather than read unbounded into memory.
+	huge := make([]byte, maxProcsFileBytes+1024)
+	for i := range huge {
+		huge[i] = ' '
+	}
+	if err := os.WriteFile(path, huge, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	ok, detail := CheckI5(path)
+	if ok {
+		t.Fatalf("CheckI5 ok = true, want false for an oversized file")
+	}
+	if detail == "" {
+		t.Errorf("detail is empty, want an explanation")
+	}
+}
+
+func TestProcessAlive_ZombieTreatedAsNotAlive(t *testing.T) {
+	// Spawn a child, let it exit without being reaped by us, and confirm
+	// ProcessAlive reports it as not alive even while it is still a
+	// zombie in the process table (its PID not yet reclaimed).
+	cmd := exec.Command("true") //nolint:gosec // test-only: fixed, no attacker-controlled input
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pid := cmd.Process.Pid
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !ProcessAlive(pid) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Errorf("ProcessAlive(%d) stayed true, want it to report false once the process exits (even as a zombie)", pid)
 }
 
 func containsAll(s string, subs ...string) bool {

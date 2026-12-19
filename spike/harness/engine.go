@@ -57,14 +57,18 @@ type Engine interface {
 	Resume(ctx context.Context, env *Env, run RunSpec) error
 
 	// Approve delivers one approval decision for a run waiting at K5. It
-	// must persist the decision and announce K6 before counting it
-	// anywhere, so a decision already persisted for this gate+attempt is
-	// never counted twice (I3), including when Approve itself is
-	// interrupted and retried.
+	// must persist the decision and announce K6 — after the decision is
+	// stored, before the run resumes — without counting it: counting
+	// happens only on the Resume that follows, so a decision already
+	// counted for this gate+attempt is never counted twice (I3) even if
+	// the process is killed right after K6 and a fresh process later
+	// calls Resume.
 	Approve(ctx context.Context, env *Env, decision ApprovalDecision) error
 
-	// Cancel stops an in-progress run. It must stop every process the run
-	// started (I5) before announcing K7, and is a no-op returning nil on a
+	// Cancel stops an in-progress run. It must announce K7 first — cancel
+	// is in progress, not finished — then stop every process the run
+	// started (I5), including one left running by an earlier crash in a
+	// process that no longer exists; Cancel is a no-op returning nil on a
 	// run that is already cancelled or terminal.
 	Cancel(ctx context.Context, env *Env, run RunSpec) error
 }
