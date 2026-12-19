@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -253,7 +254,8 @@ func CheckI4(poll func() (status string, err error), timeout time.Duration) (ok 
 }
 
 type procEntry struct {
-	PID int `json:"pid"`
+	PID  int    `json:"pid"`
+	Role string `json:"role"`
 }
 
 // maxProcsFileBytes bounds how much of a procs.json file CheckI5 will read,
@@ -291,11 +293,93 @@ func CheckI5(procsPath string) (ok bool, detail string) {
 	}
 
 	for _, e := range entries {
+		if e.Role == "agent" {
+			// e.PID is a process-group leader's PID (see
+			// spike/harness/stub's killGroup): the leader can have
+			// already exited while a child it spawned, sharing the same
+			// group, is still running, so the group -- not just this one
+			// PID -- is what must be checked.
+			if ProcessGroupAlive(e.PID) {
+				return false, fmt.Sprintf("process group %d from an earlier attempt is still alive", e.PID)
+			}
+			continue
+		}
 		if ProcessAlive(e.PID) {
 			return false, fmt.Sprintf("process %d from an earlier attempt is still alive", e.PID)
 		}
 	}
 	return true, ""
+}
+
+// ProcessGroupAlive reports whether any genuinely running (not merely
+// zombie) process remains in the process group whose ID is pgid.
+// docs/MVP/tasks.md "Reconciling external effects" rule 2 ("kill the
+// whole process tree, don't rely on PIDs alone") applies just as much to
+// checking as it does to killing: a group's original leader can have
+// exited on its own (e.g. when its stdout pipe broke) while a child it
+// spawned, which inherits the same group unless it calls setpgid itself,
+// is still running. This cannot be answered with a single
+// kill(-pgid, 0): a process signal-killed moments ago is briefly a
+// zombie, visible to kill(2) as "existing" right up until its parent (or
+// the kernel's subreaper) reaps it, which would make a just-finished,
+// successful cleanup look like a leak. Enumerating every process's own
+// group membership and state, as this does, is the only way to tell the
+// two apart.
+func ProcessGroupAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	if alive, ok := processGroupAliveViaProc(pgid); ok {
+		return alive
+	}
+	return processGroupAliveViaPS(pgid)
+}
+
+// processGroupAliveViaProc answers ProcessGroupAlive by reading every
+// /proc/<pid>/stat line (Linux only; ok is false elsewhere, or if /proc
+// cannot be listed at all, so the caller falls back to ps).
+func processGroupAliveViaProc(pgid int) (alive, ok bool) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false, false
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)) //nolint:gosec // pid comes from reading /proc's own directory listing
+		if err != nil {
+			continue
+		}
+		state, gotPgrp, parsed := parseProcStat(data)
+		if parsed && gotPgrp == pgid && state != 'Z' {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// processGroupAliveViaPS answers ProcessGroupAlive on platforms without
+// /proc (e.g. macOS) by shelling out to the standard `ps` utility,
+// present by default on macOS and other Unixes, so this stays
+// stdlib-only: no new go.mod dependency.
+func processGroupAliveViaPS(pgid int) bool {
+	out, err := exec.Command("ps", "-axo", "pgid=,state=").Output() //nolint:gosec // fixed arguments, no external input
+	if err != nil {
+		return false
+	}
+	want := strconv.Itoa(pgid)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != want {
+			continue
+		}
+		if !strings.HasPrefix(fields[1], "Z") {
+			return true
+		}
+	}
+	return false
 }
 
 // ProcessAlive reports whether pid names a process that is genuinely still
@@ -316,7 +400,8 @@ func ProcessAlive(pid int) bool {
 // stdlib-only: no new go.mod dependency).
 func isZombie(pid int) bool {
 	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil { //nolint:gosec // pid is a harness-controlled integer, and this path only exists on Linux's /proc
-		return statFieldIsZombie(data)
+		state, _, ok := parseProcStat(data)
+		return ok && state == 'Z'
 	}
 
 	out, err := exec.Command("ps", "-o", "state=", "-p", fmt.Sprintf("%d", pid)).Output() //nolint:gosec // pid is a harness-controlled integer, not external input
@@ -327,19 +412,23 @@ func isZombie(pid int) bool {
 	return strings.HasPrefix(state, "Z")
 }
 
-// statFieldIsZombie parses the third whitespace-separated field of a
-// /proc/<pid>/stat line (the state character), accounting for the
+// parseProcStat parses the state character (field 3) and the process
+// group ID (field 5) of a /proc/<pid>/stat line, accounting for the
 // executable-name field possibly containing spaces inside parentheses.
-func statFieldIsZombie(stat []byte) bool {
+func parseProcStat(stat []byte) (state byte, pgrp int, ok bool) {
 	s := string(stat)
 	close := strings.LastIndex(s, ")")
 	if close < 0 || close+2 > len(s) {
-		return false
+		return 0, 0, false
 	}
 	rest := strings.TrimSpace(s[close+1:])
-	fields := strings.SplitN(rest, " ", 2)
-	if len(fields) == 0 {
-		return false
+	fields := strings.Fields(rest)
+	if len(fields) < 3 || len(fields[0]) == 0 {
+		return 0, 0, false
 	}
-	return fields[0] == "Z"
+	pgrp, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, false
+	}
+	return fields[0][0], pgrp, true
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/onrise-factory/runtime/spike/harness"
 )
@@ -67,37 +68,59 @@ func (e *engine) Start(_ context.Context, env *harness.Env, run harness.RunSpec)
 		return err
 	}
 
-	if env.AgentBinary != "" {
-		if _, err := e.runAgent(env, baseCommit); err != nil {
-			return err
-		}
-	} else {
-		if err := announce(env, "K2"); err != nil {
-			return err
-		}
-		if err := announce(env, "K3"); err != nil {
-			return err
-		}
-		if err := recordCommits(env, baseCommit, baseCommit); err != nil {
-			return err
-		}
+	if err := e.ensureResult(env, baseCommit); err != nil {
+		return err
 	}
 
 	return e.postComment(env, run)
 }
 
+// ensureResult makes sure commits.json has a non-empty result commit for
+// this attempt, running the agent (if one is configured) when it does
+// not. Start and Resume both call this through the same path: if a crash
+// landed after the worktree was reset to its base commit (reconcileWorktree)
+// but before a result was ever recorded, the only safe continuation is to
+// redo the work from that clean base -- never to act as though a result
+// already existed (docs/MVP/tasks.md "Reconciling external effects" rule
+// 3). This is deliberately simpler than marking the run needs_reconcile:
+// postComment and applyApproval both run only after this succeeds, so an
+// attempt with no recorded result cannot have had anything external (a
+// comment, a counted approval) happen yet, and redoing the agent step has
+// nothing to reconcile against.
+func (e *engine) ensureResult(env *harness.Env, baseCommit string) error {
+	_, result, err := LoadCommits(env)
+	if err != nil {
+		return err
+	}
+	if result != "" {
+		return nil
+	}
+	if env.AgentBinary == "" {
+		return recordCommits(env, baseCommit, baseCommit)
+	}
+	_, err = e.runAgent(env, baseCommit)
+	return err
+}
+
 // runAgent starts the fakeagent child, persisting its PID before
 // announcing K2 (so a kill right at that announcement still leaves
-// something for a later cleanup to find), waits for its edit and commits
-// it, then stops the agent's whole process group -- its job is done, and
-// this is ordinary lifecycle cleanup, not the cleanupLeftovers fallback --
-// before announcing K3 and recording the result commit.
+// something for a later cleanup to find -- merged with whatever
+// procs.json already recorded, so a redo through ensureResult never loses
+// the record of an earlier, still-possibly-alive attempt's process), waits
+// for its edit and commits it, then stops the agent's whole process group
+// -- its job is done, and this is ordinary lifecycle cleanup, not the
+// cleanupLeftovers fallback -- before announcing K3 and recording the
+// result commit.
 func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit string, err error) {
 	cmd, scanner, err := startAgent(env)
 	if err != nil {
 		return "", err
 	}
-	if err := writeProcs(env, []procEntry{{PID: cmd.Process.Pid, Role: "agent"}}); err != nil {
+	existing, err := readProcs(env)
+	if err != nil {
+		return "", err
+	}
+	if err := writeProcs(env, append(existing, procEntry{PID: cmd.Process.Pid, Role: "agent"})); err != nil {
 		return "", err
 	}
 	if err := announce(env, "K2"); err != nil {
@@ -112,21 +135,30 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 		return "", err
 	}
 
-	childPID, err := awaitAction(scanner, "spawn_child")
-	if err != nil {
+	if _, err := awaitAction(scanner, "spawn_child"); err != nil {
 		return "", fmt.Errorf("awaiting spawn_child: %w", err)
-	}
-	if err := writeProcs(env, []procEntry{
-		{PID: cmd.Process.Pid, Role: "agent"},
-		{PID: childPID, Role: "agent-child"},
-	}); err != nil {
-		return "", err
 	}
 
 	if err := killGroup(cmd.Process.Pid); err != nil {
 		return "", err
 	}
-	go drainAndReap(cmd, scanner)
+	// Synchronous, not backgrounded: CheckI5 must never race a reap this
+	// call started but did not wait for. The kill already made the
+	// agent's stdout pipe close and the process itself exit, so this
+	// returns quickly, not after any real wait.
+	drainAndReap(cmd, scanner)
+	// cmd.Wait above only confirms the agent leader is reaped. Its child
+	// is a separate process in the same group, signaled at the same
+	// moment but reaped by the kernel's own subreaper, not by this
+	// process (which is its grandparent, not its parent, and so cannot
+	// wait() on it directly); it can still be finishing its own exit for
+	// a brief moment after. Poll until the whole group is confirmed gone
+	// -- not a kill-path sleep, just confirming a kill already sent has
+	// taken full effect -- so CheckI5 never sees a kill that is still in
+	// flight and mistakes it for a leak.
+	if err := awaitGroupExit(cmd.Process.Pid, 2*time.Second); err != nil {
+		return "", err
+	}
 
 	if err := announce(env, "K3"); err != nil {
 		return "", err
@@ -135,6 +167,20 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 		return "", err
 	}
 	return resultCommit, nil
+}
+
+// awaitGroupExit polls (no fixed sleep deciding a kill's timing -- this
+// is after the kill, confirming it) until harness.ProcessGroupAlive(pgid)
+// is false or timeout elapses.
+func awaitGroupExit(pgid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for harness.ProcessGroupAlive(pgid) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return nil
 }
 
 // postComment posts the result comment for run exactly once, ever. If
@@ -179,19 +225,30 @@ func (e *engine) postComment(env *harness.Env, run harness.RunSpec) error {
 
 // Resume reconciles the worktree and process state an interruption may
 // have left behind, then re-does whatever idempotent work Start did not
-// finish: posting the result comment if it never durably landed, and
-// applying any approval decision that was persisted but never counted.
+// finish: redoing the agent step if its result was never recorded,
+// posting the result comment if it never durably landed, and applying
+// any approval decision that was persisted but never counted. Applying
+// the approval does not depend on the worktree having anything recorded
+// at all -- an Approve that landed before Start ever ran still counts,
+// exactly once, independent of whichever of these other steps had
+// something to do.
 func (e *engine) Resume(_ context.Context, env *harness.Env, run harness.RunSpec) error {
 	if e.cleanupLeftovers {
 		if err := cleanupLeftoverProcesses(env); err != nil {
 			return err
 		}
 	}
-	if err := e.reconcileWorktree(env); err != nil {
+	base, hasBase, err := e.reconcileWorktree(env)
+	if err != nil {
 		return err
 	}
-	if err := e.postComment(env, run); err != nil {
-		return err
+	if hasBase {
+		if err := e.ensureResult(env, base); err != nil {
+			return err
+		}
+		if err := e.postComment(env, run); err != nil {
+			return err
+		}
 	}
 	return e.applyApproval(env)
 }
@@ -199,22 +256,27 @@ func (e *engine) Resume(_ context.Context, env *harness.Env, run harness.RunSpec
 // reconcileWorktree returns the worktree to its recorded result commit if
 // one was saved, or its recorded base commit otherwise, discarding
 // anything else -- docs/MVP/tasks.md "Reconciling external effects" rule
-// 3. A missing commits.json means Start never got far enough to record
-// even the base commit, which cannot happen (it is recorded before K1,
-// the first kill point), so there is nothing to reconcile.
-func (e *engine) reconcileWorktree(env *harness.Env) error {
+// 3 -- and reports the base commit back to the caller, which needs it to
+// redo the agent step (ensureResult) if no result was ever recorded. A
+// missing commits.json means Start never got far enough to record even
+// the base commit, which can only happen before K1, the very first kill
+// point, before Start has done anything else worth reconciling.
+func (e *engine) reconcileWorktree(env *harness.Env) (base string, hasBase bool, err error) {
 	base, result, err := LoadCommits(env)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return "", false, nil
 		}
-		return err
+		return "", false, err
 	}
 	target := base
 	if result != "" {
 		target = result
 	}
-	return resetWorktreeTo(env.WorktreeDir, target)
+	if err := resetWorktreeTo(env.WorktreeDir, env.Home, target); err != nil {
+		return "", false, err
+	}
+	return base, true, nil
 }
 
 // applyApproval counts the persisted decision, if any, deferring to

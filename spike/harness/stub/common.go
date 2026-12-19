@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/onrise-factory/runtime/spike/harness"
 )
@@ -32,6 +33,23 @@ func marker(run harness.RunSpec) string {
 	return run.RunID + "/" + run.Step + "/" + run.AttemptID
 }
 
+// atomicWriteFile writes data to path by writing it to a temporary file
+// in the same directory first, then renaming it into place. A real
+// SIGKILL can land at any point after a kill-point announcement,
+// including mid-write of whatever this attempt's engine does next; a
+// plain os.WriteFile left truncated or partially written by such a kill
+// would corrupt a state file every later Resume depends on reading.
+// Rename is atomic on the same filesystem, so a reader of path only ever
+// sees path's previous complete content or this write's complete
+// content, never a mix of the two.
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // --- intent (K1) ---
 
 func recordIntent(env *harness.Env, run harness.RunSpec) error {
@@ -39,7 +57,7 @@ func recordIntent(env *harness.Env, run harness.RunSpec) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(intentPath(env), b, 0o600)
+	return atomicWriteFile(intentPath(env), b, 0o600)
 }
 
 // --- commits (I2) ---
@@ -59,7 +77,7 @@ func recordCommits(env *harness.Env, base, result string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(commitsPath(env), b, 0o600)
+	return atomicWriteFile(commitsPath(env), b, 0o600)
 }
 
 // LoadCommits returns the base/result commits an engine recorded for env,
@@ -96,7 +114,7 @@ func isPosted(env *harness.Env) (bool, error) {
 }
 
 func markPosted(env *harness.Env) error {
-	return os.WriteFile(postedPath(env), []byte("{}"), 0o600)
+	return atomicWriteFile(postedPath(env), []byte("{}"), 0o600)
 }
 
 // --- git worktree helpers (I2) ---
@@ -142,13 +160,54 @@ func commitWorktree(dir, msg string) (commit string, err error) {
 // resetWorktreeTo discards anything uncommitted and anything committed
 // past commit, returning dir to exactly that commit -- rule 3 of
 // docs/MVP/tasks.md "Reconciling external effects": "Return the worktree
-// to a known state."
-func resetWorktreeTo(dir, commit string) error {
+// to a known state." It refuses to run at all unless dir passes
+// confineToHome, since `git reset --hard` plus `git clean -fd` destroy
+// real, unrelated work if ever pointed outside this iteration's own
+// worktree.
+func resetWorktreeTo(dir, home, commit string) error {
+	if err := confineToHome(dir, home); err != nil {
+		return err
+	}
 	if _, err := runGit(dir, "reset", "--hard", commit); err != nil {
 		return err
 	}
 	_, err := runGit(dir, "clean", "-fd")
 	return err
+}
+
+// confineToHome refuses unless dir -- resolved through any symlinks --
+// sits strictly inside home and is itself a git worktree's toplevel, not
+// some parent or subdirectory of one. Env.WorktreeDir is caller-supplied
+// (ultimately from the orchestrator driving an iteration), so
+// resetWorktreeTo must not trust it blindly before running destructive
+// git commands against it.
+func confineToHome(dir, home string) error {
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolving worktree path %s: %w", dir, err)
+	}
+	resolvedHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return fmt.Errorf("resolving home path %s: %w", home, err)
+	}
+
+	rel, err := filepath.Rel(resolvedHome, resolvedDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("refusing to reset worktree %s: not strictly inside home %s", dir, home)
+	}
+
+	toplevel, err := runGit(resolvedDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return fmt.Errorf("resolving git toplevel of %s: %w", dir, err)
+	}
+	resolvedToplevel, err := filepath.EvalSymlinks(toplevel)
+	if err != nil {
+		return fmt.Errorf("resolving git toplevel path %s: %w", toplevel, err)
+	}
+	if resolvedToplevel != resolvedDir {
+		return fmt.Errorf("refusing to reset worktree %s: git toplevel %s is not the worktree itself", dir, resolvedToplevel)
+	}
+	return nil
 }
 
 // --- fake GitHub HTTP client (I1) ---
@@ -207,7 +266,7 @@ func persistDecision(env *harness.Env, d harness.ApprovalDecision) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(decisionPath(env), b, 0o600)
+	return atomicWriteFile(decisionPath(env), b, 0o600)
 }
 
 func loadDecision(env *harness.Env) (harness.ApprovalDecision, bool, error) {
@@ -238,7 +297,7 @@ func writeProcs(env *harness.Env, entries []procEntry) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(procsPath(env), b, 0o600)
+	return atomicWriteFile(procsPath(env), b, 0o600)
 }
 
 func readProcs(env *harness.Env) ([]procEntry, error) {
@@ -275,11 +334,20 @@ func killGroup(pgid int) error {
 	return nil
 }
 
-// cleanupLeftoverProcesses kills anything still alive from procs.json. It
-// is idempotent and safe to call whether or not anything is actually
-// running (e.g. the agent's own group was already stopped once its edit
-// was captured, the ordinary case; this is only the fallback for a
-// process an earlier, interrupted attempt left running).
+// cleanupLeftoverProcesses kills, best-effort, the whole process group of
+// every agent entry recorded in procs.json. It is idempotent and safe to
+// call whether or not anything is actually running (e.g. the agent's own
+// group was already stopped once its edit was captured, the ordinary
+// case; this is only the fallback for a process an earlier, interrupted
+// attempt left running). It does not first check whether the recorded
+// PID itself is still alive: that PID is the group's leader, and the
+// leader can have already exited (e.g. its stdout pipe broke when the
+// runtime that started it was killed) while a child it spawned, sharing
+// the same group, is still running -- the group is what must be killed,
+// regardless of the leader's own fate. Killing a PID the OS has since
+// reused for an unrelated process group is a known residual risk this
+// does not solve; the full process-tree tracking that closes it is
+// P0-08.
 func cleanupLeftoverProcesses(env *harness.Env) error {
 	entries, err := readProcs(env)
 	if err != nil {
@@ -289,10 +357,15 @@ func cleanupLeftoverProcesses(env *harness.Env) error {
 		if p.Role != "agent" {
 			continue
 		}
-		if harness.ProcessAlive(p.PID) {
-			if err := killGroup(p.PID); err != nil {
-				return err
-			}
+		if err := killGroup(p.PID); err != nil {
+			return err
+		}
+		// See runAgent's identical wait after its own killGroup call:
+		// confirming an already-sent kill has fully taken effect, not
+		// timing when to send it, so CheckI5 right after Resume never
+		// catches this group mid-exit and mistakes it for a leak.
+		if err := awaitGroupExit(p.PID, 2*time.Second); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -61,6 +61,11 @@ type Engine interface {
 	// worktree to its recorded base commit, or its recorded result commit
 	// if that was saved, discarding anything else (rule 3), and must stop
 	// any process an earlier, interrupted attempt left running (rule 2).
+	// If no result was ever recorded, Resume must never continue as
+	// though one existed — post the result comment, apply an approval
+	// meant for it — before either redoing the work from the worktree's
+	// now-reconciled base commit, or marking the run needs_reconcile:
+	// either is acceptable, but one of them is required.
 	Resume(ctx context.Context, env *Env, run RunSpec) error
 
 	// Approve delivers one approval decision for a run waiting at K5. It
