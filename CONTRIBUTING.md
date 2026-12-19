@@ -2,11 +2,16 @@
 
 ## Contributor License Agreement
 
-Read the [ONRISE Factory CLA v1.0](CLA.md). To sign, post this exact comment on your pull request:
+Read the [ONRISE Factory CLA v1.0](CLA.md). Sign it either way:
 
-> I have read the CLA Document and I hereby sign the CLA
+1. **Checkbox** — tick the box in your pull request's description (it's in the template): `- [ ] I have read the CLA Document and I hereby sign the CLA`. Only you, the pull request's author, can sign this way; a maintainer ticking it on your behalf does not count.
+2. **Comment** — post this exact sentence as a comment on your pull request, from your own account:
 
-The `cla` check verifies signatures before merge. Each signature is stored with the CLA version you signed.
+   > I have read the CLA Document and I hereby sign the CLA
+
+The `cla` check on your pull request's head commit verifies your signature before merge, and updates automatically when you tick the box or post the comment — no new push needed. If it's red, a bot comment on the pull request explains both ways to sign.
+
+Signatures are recorded in the private `onrise-factory/cla-signatures` repository, at `signatures/v1.0/cla.json`, one entry per contributor: GitHub login and numeric id, signing method, CLA version, the repository and pull request, a timestamp, and the pull request or comment text that was the signature.
 
 ## Commits
 
