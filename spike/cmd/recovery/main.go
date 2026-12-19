@@ -12,9 +12,9 @@ import (
 	"io"
 	"math/rand"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
+	"runtime/debug"
+	"syscall"
 	"time"
 
 	"github.com/onrise-factory/runtime/spike/fakeagent/agentmain"
@@ -87,7 +87,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runReplay(*engine, *seed, *iteration, *killpoint, stdout, stderr)
 	}
 
-	return runParent(*engine, *iterations, *seed, provided["seed"], *out, stdout, stderr)
+	return runParent(*engine, *iterations, *seed, provided["seed"], *out, stdout, stderr, time.Now)
 }
 
 type childConfig struct {
@@ -132,6 +132,10 @@ func runChild(cfg childConfig, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "recovery: unknown action %q\n", cfg.action) //nolint:errcheck // best-effort diagnostic
 		return 2
 	}
+	if err := checkAnnouncingFDs(); err != nil {
+		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
 
 	fd3 := os.NewFile(3, "fd3")
 	fd4 := os.NewFile(4, "fd4")
@@ -168,11 +172,33 @@ func runChild(cfg childConfig, stderr io.Writer) int {
 	return 0
 }
 
+// checkAnnouncingFDs is the second check behind the AnnouncingFDsEnv
+// marker: the marker alone is only this process's environment, which
+// could in principle be set without the fds it describes actually being
+// there (a hand-built env, a future test, a bug elsewhere) -- so this
+// confirms with fstat, not assumption, that fd 3 and fd 4 are actually
+// open and are pipes/FIFOs, the one thing harness.StartAnnouncingProcess
+// ever wires into those two fd numbers, before runChild wraps either one
+// in an *os.File. Anything else -- closed, or a regular file, socket or
+// a console inherited some other way -- fails this check.
+func checkAnnouncingFDs() error {
+	for _, fd := range [2]int{3, 4} {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			return fmt.Errorf("fd %d is not open (child mode must be started by the parent process): %w", fd, err)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFIFO {
+			return fmt.Errorf("fd %d is not a pipe (child mode must be started by the parent process)", fd)
+		}
+	}
+	return nil
+}
+
 // runParent is the default mode: build the fakes, drive harness.Run over
 // every kill point for -iterations each, and write the JSON+Markdown
 // results files (AC3, AC6, AC13's own timing is measured by the caller
 // invoking this binary, not by this function).
-func runParent(engine string, iterations int, seed int64, seedProvided bool, out string, stdout, stderr io.Writer) int {
+func runParent(engine string, iterations int, seed int64, seedProvided bool, out string, stdout, stderr io.Writer, now func() time.Time) int {
 	if engine == "" {
 		fmt.Fprintln(stderr, "recovery: -engine is required") //nolint:errcheck // best-effort diagnostic to the user's terminal
 		return 2
@@ -189,6 +215,12 @@ func runParent(engine string, iterations int, seed int64, seedProvided bool, out
 		seed = rand.Int63() //nolint:gosec // a seed for reproducible test iteration, not a security-sensitive value
 	}
 	fmt.Fprintf(stdout, "seed=%d\n", seed) //nolint:errcheck // best-effort progress output to the user's terminal
+
+	// Taken here, before harness.Run (which can run for a long time
+	// across every kill point and iteration), not after: verification.md
+	// pins the results filename's date to when the run starts, so a run
+	// that crosses midnight UTC still keeps one filename throughout.
+	date := now().UTC().Format("20060102")
 
 	buildDir, err := os.MkdirTemp("", "recovery-build-")
 	if err != nil {
@@ -223,9 +255,7 @@ func runParent(engine string, iterations int, seed int64, seedProvided bool, out
 		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
 		return 1
 	}
-	date := time.Now().UTC().Format("20060102")
-	jsonPath := filepath.Join(out, fmt.Sprintf("%s-%s.json", engine, date))
-	mdPath := filepath.Join(out, fmt.Sprintf("%s-%s.md", engine, date))
+	jsonPath, mdPath := resultsFilePaths(out, engine, date)
 	if err := results.WriteJSON(jsonPath); err != nil {
 		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
 		return 1
@@ -345,12 +375,33 @@ func copyBinary(src, dst string) (string, error) {
 	return dst, nil
 }
 
-// gitCommit returns the current commit's SHA, best-effort, or "" if it
-// cannot be determined (e.g. not built from a git checkout).
+// resultsFilePaths returns the JSON and Markdown paths one run's
+// results are written to, named with engine and date (an already
+// yyyymmdd-formatted UTC date, computed once by the caller at the
+// instant the run started -- see runParent -- never re-derived here
+// from the current time).
+func resultsFilePaths(out, engine, date string) (jsonPath, mdPath string) {
+	return filepath.Join(out, fmt.Sprintf("%s-%s.json", engine, date)),
+		filepath.Join(out, fmt.Sprintf("%s-%s.md", engine, date))
+}
+
+// gitCommit returns the git SHA this binary was built from, read from
+// the Go toolchain's own VCS stamping (runtime/debug.ReadBuildInfo's
+// "vcs.revision" setting) -- never by shelling out to git in whatever
+// directory happens to be the caller's current working directory,
+// which could be a different repository, or no repository at all, and
+// either way would report something other than this binary's own
+// provenance. Returns "" if unknown: a `go run` or `go test` build, or
+// one with VCS stamping disabled, carries no such setting.
 func gitCommit() string {
-	out, err := exec.Command("git", "rev-parse", "HEAD").Output() //nolint:gosec // fixed arguments, no external input
-	if err != nil {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" {
+			return s.Value
+		}
+	}
+	return ""
 }

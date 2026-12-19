@@ -127,6 +127,24 @@ type CountedApproval struct {
 	Approver string `json:"approver"`
 }
 
+// validHome rejects an empty or non-absolute home. Every function below
+// that takes a home resolves a state file relative to it (via
+// filepath.Join); filepath.Join("", "commits.json") is simply
+// "commits.json", a path relative to whatever the caller's current
+// working directory happens to be, not an error -- so a caller that
+// forgets to set up a home, or passes a relative one by mistake, would
+// otherwise read or write state scattered across the working directory
+// instead of failing loudly.
+func validHome(home string) error {
+	if home == "" {
+		return fmt.Errorf("home must not be empty")
+	}
+	if !filepath.IsAbs(home) {
+		return fmt.Errorf("home must be an absolute path, got %q", home)
+	}
+	return nil
+}
+
 // CountedApprovalsPath returns the path, under home (an iteration's
 // Env.Home), to the file every Engine implementation must append one
 // CountedApproval line to, via RecordApprovalCounted, each time it
@@ -148,6 +166,9 @@ func countedApprovalKey(gate, attempt, approver string) string {
 // counted-approvals file (CountedApprovalsPath). An Engine calls this
 // exactly once per decision it actually applies.
 func RecordApprovalCounted(home string, d ApprovalDecision) error {
+	if err := validHome(home); err != nil {
+		return err
+	}
 	path := CountedApprovalsPath(home)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
@@ -165,6 +186,9 @@ func RecordApprovalCounted(home string, d ApprovalDecision) error {
 // ApprovalCounted reports whether gate+attempt+approver already has a
 // recorded count under home.
 func ApprovalCounted(home, gate, attempt, approver string) (bool, error) {
+	if err := validHome(home); err != nil {
+		return false, err
+	}
 	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -196,6 +220,9 @@ func ApprovalCounted(home, gate, attempt, approver string) (bool, error) {
 // delivered; an engine that never counts a delivered decision has a
 // liveness problem outside I3's rule, not a safety one.
 func CheckI3(home string) (ok bool, detail string) {
+	if err := validHome(home); err != nil {
+		return false, err.Error()
+	}
 	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -243,6 +270,9 @@ func CommitsPath(home string) string {
 // driving a run directly in-process; a subprocess-based Engine normally
 // writes this file itself.
 func RecordCommits(home, base, result string) error {
+	if err := validHome(home); err != nil {
+		return err
+	}
 	b, err := json.Marshal(commitPair{Base: base, Result: result})
 	if err != nil {
 		return err
@@ -255,6 +285,9 @@ func RecordCommits(home, base, result string) error {
 // regardless of which Engine produced the state. Result is "" if only the
 // base commit has been recorded so far.
 func LoadCommits(home string) (base, result string, err error) {
+	if err := validHome(home); err != nil {
+		return "", "", err
+	}
 	data, err := os.ReadFile(CommitsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
 		return "", "", err
@@ -360,6 +393,34 @@ func CheckI5(procsPath string) (ok bool, detail string) {
 		}
 	}
 	return true, ""
+}
+
+// KillProcessGroupUntilDead sends SIGKILL to pgid's process group and
+// keeps re-sending it, on every poll tick, until ProcessGroupAlive(pgid)
+// reports false or timeout elapses. A single kill is not always enough:
+// a process can fork its own child between the kill and the confirmation
+// poll, so re-sending SIGKILL every tick (harmless once a target is
+// already dead; killPID treats ESRCH as success) closes that gap instead
+// of leaving a straggler unkilled. This is the harness-level orchestrator
+// path's equivalent of the stub package's own killGroupUntilDead, used
+// when the orchestrator itself (not an Engine) must guarantee a process
+// it started is really gone -- e.g. before calling AnnouncingProcess.Wait
+// on a child that might otherwise be blocked forever on its ack read, if
+// the announcement stream it was being read from broke first.
+func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := killPID(-pgid); err != nil {
+			return err
+		}
+		if !ProcessGroupAlive(pgid) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 // KillLeftoverProcesses reads procsPath (the same file CheckI5 checks) and

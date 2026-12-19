@@ -3,7 +3,9 @@ package harness
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -158,29 +160,124 @@ func TestRun_LeakedChild_K2_ReportsI5Failure(t *testing.T) {
 
 // TestRun_KillLatency_UnderTwoHundredMillis is AC2: the gap between the
 // parent observing the target kill-point announcement and the killed
-// process being fully reaped must be small, with no sleep deciding when
-// the kill is sent -- the rendezvous (fd 3 announce, blocked on fd 4's
-// ack) is what makes this provable rather than approximate.
+// process being fully reaped (killAt to killConfirmedAt, exactly what
+// verification.md's AC2 row names: "Scan()-return to cmd.Wait()-return")
+// must be small, with no sleep deciding when the kill is sent -- the
+// rendezvous (fd 3 announce, blocked on fd 4's ack) is what makes this
+// provable rather than approximate. Calls runChildKilledAt directly
+// (the actual kill path), not the whole attempt (restart, invariant
+// checks): a 5s allowance around all of that, as the previous version of
+// this test used, would pass even if the kill itself took 4 seconds.
 func TestRun_KillLatency_UnderTwoHundredMillis(t *testing.T) {
-	p := testParams("stub", 5)
-	p.Iterations = 1
+	home := t.TempDir()
+	worktree := filepath.Join(home, "worktree")
+	if err := os.MkdirAll(worktree, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	addr, _, stopGitHub, err := startFakeGitHub(context.Background(), testGitHubBinary, home)
+	if err != nil {
+		t.Fatalf("startFakeGitHub: %v", err)
+	}
+	defer stopGitHub()
+
+	f := childFlags{
+		engine:      "stub",
+		home:        home,
+		worktree:    worktree,
+		githubAddr:  addr,
+		agentBinary: testAgentBinary,
+		action:      "start",
+		runID:       "run-latency",
+		step:        "K3",
+		attemptID:   "attempt-latency",
+	}
+
+	killAt, killConfirmedAt, err := runChildKilledAt(context.Background(), testRecoveryBinary, f, "K3")
+	if err != nil {
+		t.Fatalf("runChildKilledAt: %v", err)
+	}
+	gap := killConfirmedAt.Sub(killAt)
+	if gap > 200*time.Millisecond {
+		t.Errorf("kill-to-reaped gap = %s, want under 200ms", gap)
+	}
+	_ = KillLeftoverProcesses(ProcsPath(home), 5*time.Second)
+}
+
+// TestKillChildAndWait_GarbledAnnouncementWithChildBlocked_ReturnsPromptlyNoLeak
+// is the regression for the hang runChildKilledAt/runChildToCompletion
+// used to risk: a failed read of the announcement stream (a garbled
+// line, here) abandons the fd-3/fd-4 rendezvous while the child may
+// still be blocked reading its own ack channel (fd 4) for an Ack this
+// process has now given up sending. This test's fake child
+// deliberately never gives up on that read even once fd 4 is closed
+// (EOF) -- unlike a well-behaved runtime, it keeps retrying forever --
+// specifically to prove killChildAndWait does not depend on the child
+// noticing EOF and exiting on its own: only a real SIGKILL of its
+// process group can end it. A raw shell child, not the real recovery
+// binary, since no real engine ever writes anything but valid JSON to
+// fd 3.
+func TestKillChildAndWait_GarbledAnnouncementWithChildBlocked_ReturnsPromptlyNoLeak(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", `
+echo 'not valid json' >&3
+while true; do
+  if read -r _byte <&4; then
+    exit 0
+  fi
+done
+`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	ap, err := StartAnnouncingProcess(cmd)
+	if err != nil {
+		t.Fatalf("StartAnnouncingProcess: %v", err)
+	}
+	pid := ap.Cmd.Process.Pid
+
+	if _, _, err := ap.Events.Next(); err == nil {
+		t.Fatalf("Events.Next() = nil error, want a JSON parse error for the garbled line")
+	}
 
 	start := time.Now()
-	rec, err := RunOne(context.Background(), p, "K3", 1)
+	killChildAndWait(ap)
 	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Errorf("killChildAndWait took %s, want well under 2s -- it must never wait on ap.Wait() alone to end a child stuck ignoring EOF on its ack read", elapsed)
+	}
+	if ProcessGroupAlive(pid) {
+		t.Errorf("process group %d (the fake child) is still alive after killChildAndWait -- leaked", pid)
+	}
+}
+
+// TestRunRestartTrackingStatus_ExitsZeroWithoutStatus_FailsI4 is the
+// regression for the synthesized "succeeded" status
+// runRestartTrackingStatus used to inject once its child exited cleanly
+// (exit 0), regardless of whether that child had ever actually reported
+// a real status on fd 3. A restarted runtime that exits 0 without ever
+// announcing a recovered status (running, waiting_approval, or a
+// terminal state) has not demonstrated recovery, whatever its own exit
+// code claims -- I4 exists specifically so that silent, unconfirmed
+// "success" like this fails rather than passes. Uses a one-line shell
+// script as the "restarted runtime" so the exit code is controlled
+// directly, with no stub Engine variant needed.
+func TestRunRestartTrackingStatus_ExitsZeroWithoutStatus_FailsI4(t *testing.T) {
+	scriptPath := filepath.Join(t.TempDir(), "exits-silently.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // test-only helper script, not production state
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	f := childFlags{engine: "stub", action: "resume", runID: "r", step: "K3", attemptID: "a"}
+	killAt := time.Now()
+	latencyMS, i4ok, i4detail, err := runRestartTrackingStatus(context.Background(), scriptPath, f, killAt, 300*time.Millisecond)
 	if err != nil {
-		t.Fatalf("RunOne: %v", err)
+		t.Fatalf("runRestartTrackingStatus: %v", err)
 	}
-	if !rec.Pass {
-		t.Fatalf("Pass = false, detail = %q", rec.Detail)
+	if i4ok {
+		t.Errorf("i4ok = true, want false: a restart that exits 0 without ever reporting a status must not pass I4 (detail: %q)", i4detail)
 	}
-	// The whole attempt (kill + restart + full invariant checking) must
-	// complete quickly; a kill-to-reap gap anywhere near seconds, let
-	// alone the 30s I4 timeout, would show up as a multi-second total
-	// here, which this bounds generously above the 200ms kill bound
-	// itself to leave room for the restart and checks that follow it.
-	if elapsed > 5*time.Second {
-		t.Errorf("one attempt (kill, restart, checks) took %s, want well under 5s", elapsed)
+	if i4detail == "" {
+		t.Error("i4detail = \"\", want a non-empty explanation of why I4 failed")
+	}
+	if latencyMS != 0 {
+		t.Errorf("latencyMS = %d, want 0: latency must come only from a real reported status, never synthesized from the exit", latencyMS)
 	}
 }
 

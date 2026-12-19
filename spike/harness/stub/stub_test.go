@@ -389,3 +389,38 @@ func TestResetWorktreeTo_AllowsWorktreeProperlyInsideHome(t *testing.T) {
 		t.Fatalf("resetWorktreeTo refused a worktree properly inside home: %v", err)
 	}
 }
+
+// TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD is the
+// regression for validEnvHome: filepath.Join("", "intent.json") is just
+// "intent.json", relative to the test binary's working directory, not
+// an error -- so recordIntent with an empty env.Home used to silently
+// write intent.json into the package directory. Checks the real working
+// directory (no chdir), since that is where the stray file used to land.
+func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+	strayIntent := filepath.Join(cwd, "intent.json")
+	strayCommits := filepath.Join(cwd, "commits.json")
+	_ = os.Remove(strayIntent)
+	_ = os.Remove(strayCommits)
+	t.Cleanup(func() {
+		_ = os.Remove(strayIntent)
+		_ = os.Remove(strayCommits)
+	})
+
+	env := &harness.Env{Home: ""}
+	if err := recordIntent(env, harness.RunSpec{RunID: "r1", Step: "s1", AttemptID: "a1"}); err == nil {
+		t.Fatal("recordIntent with empty env.Home = nil error, want an error")
+	}
+	if err := recordCommits(env, "base", "result"); err == nil {
+		t.Fatal("recordCommits with empty env.Home = nil error, want an error")
+	}
+	if _, statErr := os.Stat(strayIntent); !os.IsNotExist(statErr) {
+		t.Errorf("recordIntent wrote %s into the working directory", strayIntent)
+	}
+	if _, statErr := os.Stat(strayCommits); !os.IsNotExist(statErr) {
+		t.Errorf("recordCommits wrote %s into the working directory", strayCommits)
+	}
+}

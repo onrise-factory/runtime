@@ -33,6 +33,24 @@ func marker(run harness.RunSpec) string {
 	return run.RunID + "/" + run.Step + "/" + run.AttemptID
 }
 
+// validEnvHome rejects an empty or non-absolute env.Home. Every path
+// function above joins a filename onto env.Home with filepath.Join,
+// which happily returns a path relative to the caller's current working
+// directory when env.Home is "" or itself relative, rather than failing;
+// every writer and reader below that resolves a state file through one
+// of those paths calls this first, so a kill-harness test (or any other
+// caller) that forgets to set up Env.Home fails loudly instead of
+// scattering state files across the working directory.
+func validEnvHome(env *harness.Env) error {
+	if env.Home == "" {
+		return fmt.Errorf("env.Home must not be empty")
+	}
+	if !filepath.IsAbs(env.Home) {
+		return fmt.Errorf("env.Home must be an absolute path, got %q", env.Home)
+	}
+	return nil
+}
+
 // atomicWriteFile writes data to path by writing it to a temporary file
 // in the same directory first, then renaming it into place. A real
 // SIGKILL can land at any point after a kill-point announcement,
@@ -53,6 +71,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 // --- intent (K1) ---
 
 func recordIntent(env *harness.Env, run harness.RunSpec) error {
+	if err := validEnvHome(env); err != nil {
+		return err
+	}
 	b, err := json.Marshal(run)
 	if err != nil {
 		return err
@@ -73,6 +94,9 @@ type commitPair struct {
 // base commit exists (before K1) and again once the result commit exists
 // (after K3).
 func recordCommits(env *harness.Env, base, result string) error {
+	if err := validEnvHome(env); err != nil {
+		return err
+	}
 	b, err := json.Marshal(commitPair{Base: base, Result: result})
 	if err != nil {
 		return err
@@ -84,6 +108,9 @@ func recordCommits(env *harness.Env, base, result string) error {
 // for tests and the (future) orchestrator to feed into harness.CheckI2.
 // Result is "" if only the base commit has been recorded so far.
 func LoadCommits(env *harness.Env) (base, result string, err error) {
+	if err := validEnvHome(env); err != nil {
+		return "", "", err
+	}
 	data, err := os.ReadFile(commitsPath(env)) //nolint:gosec // env.Home is a harness-controlled per-iteration directory, never external input
 	if err != nil {
 		return "", "", err
@@ -103,6 +130,9 @@ func LoadCommits(env *harness.Env) (base, result string, err error) {
 // recorded that) leaves this absent, which is the one window where the
 // marker-check-before-posting behavior actually matters on resume.
 func isPosted(env *harness.Env) (bool, error) {
+	if err := validEnvHome(env); err != nil {
+		return false, err
+	}
 	_, err := os.Stat(postedPath(env))
 	if err == nil {
 		return true, nil
@@ -114,6 +144,9 @@ func isPosted(env *harness.Env) (bool, error) {
 }
 
 func markPosted(env *harness.Env) error {
+	if err := validEnvHome(env); err != nil {
+		return err
+	}
 	return atomicWriteFile(postedPath(env), []byte("{}"), 0o600)
 }
 
@@ -262,6 +295,9 @@ func markerAlreadyPostedHTTP(addr, m string) (bool, error) {
 // --- approval decision persistence (K6) ---
 
 func persistDecision(env *harness.Env, d harness.ApprovalDecision) error {
+	if err := validEnvHome(env); err != nil {
+		return err
+	}
 	b, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -270,6 +306,9 @@ func persistDecision(env *harness.Env, d harness.ApprovalDecision) error {
 }
 
 func loadDecision(env *harness.Env) (harness.ApprovalDecision, bool, error) {
+	if err := validEnvHome(env); err != nil {
+		return harness.ApprovalDecision{}, false, err
+	}
 	data, err := os.ReadFile(decisionPath(env)) //nolint:gosec // env.Home is a harness-controlled per-iteration directory, never external input
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -293,6 +332,9 @@ type procEntry struct {
 }
 
 func writeProcs(env *harness.Env, entries []procEntry) error {
+	if err := validEnvHome(env); err != nil {
+		return err
+	}
 	b, err := json.Marshal(entries)
 	if err != nil {
 		return err
@@ -301,6 +343,9 @@ func writeProcs(env *harness.Env, entries []procEntry) error {
 }
 
 func readProcs(env *harness.Env) ([]procEntry, error) {
+	if err := validEnvHome(env); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(procsPath(env)) //nolint:gosec // env.Home is a harness-controlled per-iteration directory, never external input
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

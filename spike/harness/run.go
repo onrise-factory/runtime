@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
@@ -123,7 +124,36 @@ func (f childFlags) args() []string {
 
 func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingProcess, error) {
 	cmd := exec.CommandContext(ctx, binary, f.args()...) //nolint:gosec // binary is the harness-built recovery binary; args are harness-controlled flags, never external input
+	// Its own process group (pgid == its own PID), distinct from this test
+	// process's group, so that a harness-level failure elsewhere in this
+	// file can safely SIGKILL that whole group (KillProcessGroupUntilDead)
+	// to guarantee the child is gone without any risk of also signaling
+	// this process's own group. This does not change what a kill point
+	// test (AnnouncingProcess.Kill) does -- that still signals just the
+	// one process, by design, so a real SIGKILL's inability to reach an
+	// already-spawned child stays exactly what I5 exercises.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return StartAnnouncingProcess(cmd)
+}
+
+// killChildAndWait guarantees ap's child is dead before returning, by
+// SIGKILLing its whole process group (safe: startChild gives each child
+// its own, via Setpgid) rather than trusting ap.Wait() alone to return
+// promptly. It is used on every otherwise-unrecoverable error path
+// below, in place of a bare ap.Wait(): abandoning the fd-3/fd-4
+// rendezvous (giving up on reading announcements, or failing to send an
+// Ack) can leave the child blocked reading its own ack channel for an
+// Ack this process has already given up sending, and this process's own
+// correctness must never depend on the child noticing that on its own
+// and exiting. Unlike AnnouncingProcess.Kill (used at an intended kill
+// point, where signaling only the one process, not everything it may
+// have spawned, is the point), this is a harness-level bailout, so
+// killing more than that one process is correct here.
+func killChildAndWait(ap *AnnouncingProcess) {
+	if ap.Cmd.Process != nil {
+		_ = KillProcessGroupUntilDead(ap.Cmd.Process.Pid, 5*time.Second)
+	}
+	_ = ap.Wait()
 }
 
 // runChildKilledAt starts the runtime-under-test, Acks every kill-point
@@ -132,19 +162,29 @@ func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingPr
 // announces target, while it is still blocked there. It returns the
 // instant the kill was sent, the anchor runRestartTrackingStatus's
 // latency measurement and CheckI4 both measure from.
-func runChildKilledAt(ctx context.Context, binary string, f childFlags, target KillPoint) (time.Time, error) {
+// killAt is the instant target's announcement was observed (ap.Events.Next
+// returning it -- the Scan() call verification.md's AC2 measures from);
+// killConfirmedAt is the instant ap.Wait() -- confirming the process is
+// actually dead, not merely signaled -- returned. AC2's 200ms bound is on
+// killConfirmedAt.Sub(killAt), the gap between those two calls, not on
+// this function's own total running time (restart and invariant checks
+// never happen here, let alone belong in that bound).
+func runChildKilledAt(ctx context.Context, binary string, f childFlags, target KillPoint) (killAt, killConfirmedAt time.Time, err error) {
 	ap, err := startChild(ctx, binary, f)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
 
-	var killAt time.Time
 	killed := false
 	for {
 		ev, ok, err := ap.Events.Next()
 		if err != nil {
-			_ = ap.Wait()
-			return time.Time{}, fmt.Errorf("reading announcements (action %s): %w", f.action, err)
+			// Abandoning the rendezvous here can leave the child blocked
+			// reading its own ack channel for an Ack this process has
+			// now given up sending; killChildAndWait guarantees it is
+			// dead instead of trusting it to notice and exit on its own.
+			killChildAndWait(ap)
+			return time.Time{}, time.Time{}, fmt.Errorf("reading announcements (action %s): %w", f.action, err)
 		}
 		if !ok {
 			break
@@ -155,23 +195,24 @@ func runChildKilledAt(ctx context.Context, binary string, f childFlags, target K
 		if ev.KillPoint == string(target) {
 			killAt = time.Now()
 			if err := ap.Kill(); err != nil {
-				_ = ap.Wait()
-				return time.Time{}, fmt.Errorf("sending SIGKILL (action %s, target %s): %w", f.action, target, err)
+				killChildAndWait(ap)
+				return time.Time{}, time.Time{}, fmt.Errorf("sending SIGKILL (action %s, target %s): %w", f.action, target, err)
 			}
 			killed = true
 			break
 		}
 		if err := ap.Ack(); err != nil {
-			_ = ap.Wait()
-			return time.Time{}, fmt.Errorf("acking past %s (action %s): %w", ev.KillPoint, f.action, err)
+			killChildAndWait(ap)
+			return time.Time{}, time.Time{}, fmt.Errorf("acking past %s (action %s): %w", ev.KillPoint, f.action, err)
 		}
 	}
 	_ = ap.Wait() // the kill makes this an expected non-nil error; nothing to assert on.
+	killConfirmedAt = time.Now()
 
 	if !killed {
-		return time.Time{}, fmt.Errorf("child (action %s) exited before ever announcing %s", f.action, target)
+		return time.Time{}, time.Time{}, fmt.Errorf("child (action %s) exited before ever announcing %s", f.action, target)
 	}
-	return killAt, nil
+	return killAt, killConfirmedAt, nil
 }
 
 // runChildToCompletion starts the runtime-under-test, Acks every
@@ -186,7 +227,7 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 	for {
 		ev, ok, err := ap.Events.Next()
 		if err != nil {
-			_ = ap.Wait()
+			killChildAndWait(ap)
 			return fmt.Errorf("reading announcements (action %s): %w", f.action, err)
 		}
 		if !ok {
@@ -196,7 +237,7 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 			continue
 		}
 		if err := ap.Ack(); err != nil {
-			_ = ap.Wait()
+			killChildAndWait(ap)
 			return fmt.Errorf("acking past %s (action %s): %w", ev.KillPoint, f.action, err)
 		}
 	}
@@ -213,8 +254,10 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 // waits for the process to fully exit before returning, so callers never
 // check I1/I2/I3/I5 against state the resumed process has not finished
 // writing yet, even though CheckI4 itself may already have observed
-// recovery (a status announcement) before that.
-func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, killAt time.Time) (latencyMS int64, i4ok bool, i4detail string, err error) {
+// recovery (a status announcement) before that. i4Timeout is I4Timeout
+// in every production caller; tests needing a bound shorter than the
+// real 30s recovery window pass their own.
+func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, killAt time.Time, i4Timeout time.Duration) (latencyMS int64, i4ok bool, i4detail string, err error) {
 	ap, err := startChild(ctx, binary, f)
 	if err != nil {
 		return 0, false, "", err
@@ -222,11 +265,23 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 
 	statusCh := make(chan string, 16)
 	readerDone := make(chan struct{})
+	var readerErr error
 	go func() {
 		defer close(readerDone)
 		for {
 			ev, ok, err := ap.Events.Next()
-			if err != nil || !ok {
+			if err != nil {
+				// A real transport failure, never treated the same as a
+				// clean EOF (ok=false, err=nil, the normal end of the
+				// stream once the child has fully exited): recorded
+				// for the caller to surface as a harness error, not
+				// silently discarded, since CheckI4 passing or failing
+				// on whatever statuses happened to arrive before this
+				// would otherwise hide a broken read.
+				readerErr = err
+				return
+			}
+			if !ok {
 				return
 			}
 			if ev.KillPoint != "" {
@@ -262,33 +317,38 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 	var i4OkLocal bool
 	var i4DetailLocal string
 	go func() {
-		i4OkLocal, i4DetailLocal = CheckI4(poll, I4Timeout)
+		i4OkLocal, i4DetailLocal = CheckI4(poll, i4Timeout)
 		close(i4Done)
 	}()
 
-	// The reader reaching EOF means the child closed fd 3, which only
-	// happens when it has fully exited (every event, and every Ack it is
-	// owed, already handled) -- only then is it safe to call Wait(),
-	// whose ack.Close() would otherwise race a still-pending Ack and
-	// deliver the child a premature EOF on its own ack read mid-flight.
+	// The reader reaching EOF or a real error means the child closed (or
+	// can no longer be trusted to still hold open) fd 3; either way, it
+	// is safe to call Wait() now, whose ack.Close() would otherwise race
+	// a still-pending Ack and deliver the child a premature EOF on its
+	// own ack read mid-flight if called any earlier.
 	<-readerDone
-	waitErr := ap.Wait()
-	fallbackAt := time.Now()
-	finalStatus := "succeeded"
-	if waitErr != nil {
-		finalStatus = "failed"
+	if readerErr != nil {
+		killChildAndWait(ap)
+		<-i4Done
+		return 0, false, "", fmt.Errorf("reading announcements during restart (action %s): %w", f.action, readerErr)
 	}
-	select {
-	case statusCh <- finalStatus:
-	default:
-	}
+	// A restart's exit code is deliberately not turned into a status:
+	// whether this restart recovered is exactly what CheckI4 decides
+	// from whatever real statuses the resumed process itself reported
+	// on fd 3, nothing more.
+	_ = ap.Wait()
 	<-i4Done
 
-	latencyAt := fallbackAt
-	if sawStatus {
-		latencyAt = firstStatusAt
+	// No status line ever means I4 cannot tell whether this restart
+	// actually recovered -- CheckI4 already reflects that by failing on
+	// timeout above, once the deadline has passed. Latency only means
+	// anything relative to a real reported status; synthesizing one
+	// from the moment the process happened to exit would claim recovery
+	// was observed when it never was.
+	if !sawStatus {
+		return 0, i4OkLocal, i4DetailLocal, nil
 	}
-	return latencyAt.Sub(killAt).Milliseconds(), i4OkLocal, i4DetailLocal, nil
+	return firstStatusAt.Sub(killAt).Milliseconds(), i4OkLocal, i4DetailLocal, nil
 }
 
 // runOneAttempt drives one (killPoint, iteration) attempt end to end: a
@@ -338,7 +398,7 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 	switch kp {
 	case "K1", "K2", "K3", "K4", "K5":
 		f.action = "start"
-		killAt, err = runChildKilledAt(ctx, p.Binary, f, kp)
+		killAt, _, err = runChildKilledAt(ctx, p.Binary, f, kp)
 	case "K6":
 		startF := f
 		startF.action = "start"
@@ -349,7 +409,7 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 		f.gate = "g1"
 		f.approver = "alice"
 		f.approved = true
-		killAt, err = runChildKilledAt(ctx, p.Binary, f, kp)
+		killAt, _, err = runChildKilledAt(ctx, p.Binary, f, kp)
 	case "K7":
 		startF := f
 		startF.action = "start"
@@ -357,7 +417,7 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 			return nil, fmt.Errorf("uninterrupted start before K7: %w", err)
 		}
 		f.action = "cancel"
-		killAt, err = runChildKilledAt(ctx, p.Binary, f, kp)
+		killAt, _, err = runChildKilledAt(ctx, p.Binary, f, kp)
 	default:
 		return nil, fmt.Errorf("unknown kill point %q", kp)
 	}
@@ -367,7 +427,7 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 
 	resumeF := f
 	resumeF.action = "resume"
-	latencyMS, i4ok, i4detail, err := runRestartTrackingStatus(ctx, p.Binary, resumeF, killAt)
+	latencyMS, i4ok, i4detail, err := runRestartTrackingStatus(ctx, p.Binary, resumeF, killAt, I4Timeout)
 	if err != nil {
 		return nil, fmt.Errorf("restart after %s: %w", kp, err)
 	}

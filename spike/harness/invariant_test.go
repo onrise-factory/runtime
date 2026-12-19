@@ -490,6 +490,40 @@ func TestProcsPath_IsUnderHome(t *testing.T) {
 	}
 }
 
+// TestRecordCommits_EmptyHome_ErrorsAndWritesNothingToCWD is the
+// regression for validHome: filepath.Join("", "commits.json") is simply
+// "commits.json", a path relative to whatever the test binary's working
+// directory happens to be -- not an error -- so RecordCommits("", ...)
+// used to silently write a commits.json file into the package directory
+// instead of failing. Runs with the test binary's actual working
+// directory (no chdir) so a regression would reproduce the real risk:
+// a stray file landing in the repository itself.
+func TestRecordCommits_EmptyHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+	strayPath := filepath.Join(cwd, "commits.json")
+	_ = os.Remove(strayPath)
+	t.Cleanup(func() { _ = os.Remove(strayPath) })
+
+	if err := RecordCommits("", "base123", "result456"); err == nil {
+		t.Fatal("RecordCommits(\"\", ...) = nil error, want an error rejecting the empty home")
+	}
+	if _, statErr := os.Stat(strayPath); !os.IsNotExist(statErr) {
+		t.Errorf("RecordCommits(\"\", ...) wrote %s into the working directory", strayPath)
+	}
+}
+
+// TestValidHome_RejectsRelative covers the other half of validHome: a
+// relative home is just as dangerous as an empty one, since
+// filepath.Join resolves it against the working directory too.
+func TestValidHome_RejectsRelative(t *testing.T) {
+	if err := RecordCommits("relative/path", "base", "result"); err == nil {
+		t.Fatal("RecordCommits(\"relative/path\", ...) = nil error, want an error rejecting the relative home")
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !strings.Contains(s, sub) {

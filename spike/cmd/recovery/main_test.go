@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -135,6 +137,25 @@ func TestRun_ChildMode_InProcess_NeverCrashesTheNetpoller(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 }
 
+// TestMain_ChildMode_MarkerSetButFDsNotPipes_ExitsTwo is the regression
+// for checkAnnouncingFDs: the harness.AnnouncingFDsEnv marker is only
+// this process's own environment, which something other than
+// harness.StartAnnouncingProcess could in principle set without wiring
+// up real pipes at fd 3/4 underneath it. Run as a real subprocess (so
+// fds 3/4 are genuinely whatever this test leaves them as, not just the
+// in-process test binary's own), with the marker set but no
+// ExtraFiles at all, so fd 3 and fd 4 are simply not open.
+func TestMain_ChildMode_MarkerSetButFDsNotPipes_ExitsTwo(t *testing.T) {
+	bin := buildRecoveryBinary(t)
+	cmd := exec.Command(bin, "-runtime-under-test", "-engine=stub", "-action=start") //nolint:gosec // test-only: bin is the binary this test just built
+	cmd.Env = append(os.Environ(), "ONRISE_RECOVERY_ANNOUNCING_FDS=1")
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+		t.Fatalf("exit error = %v (output: %s), want exit code 2", err, output)
+	}
+}
+
 // --- parent mode end to end, via the real built binary (AC3's own shape) ---
 
 var resultsFileNamePattern = regexp.MustCompile(`^stub-\d{8}\.(json|md)$`)
@@ -200,6 +221,103 @@ func TestMain_Stub_OneIterationPerKillPoint_WritesResults(t *testing.T) {
 	}
 }
 
+// TestRunParent_CapturesDateBeforeRun_EvenIfRunFails is the regression
+// for computing the results date after harness.Run instead of before
+// it: verification.md pins the filename's date to when the run starts,
+// not when it finishes, so a run that crosses midnight UTC keeps one
+// filename throughout. Calls runParent in-process directly: os.Args[0]
+// here is this test binary itself, not a real recovery binary, so
+// harness.Run reliably fails fast trying to re-exec it as the
+// runtime-under-test child -- which is exactly what this test needs,
+// not a nuisance to work around. If now() is only ever called after a
+// successful harness.Run (the bug this guards against), it would never
+// fire at all here, since this run never succeeds.
+func TestRunParent_CapturesDateBeforeRun_EvenIfRunFails(t *testing.T) {
+	var called int32
+	now := func() time.Time {
+		atomic.AddInt32(&called, 1)
+		return time.Now()
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runParent("stub", 1, 1, true, t.TempDir(), &stdout, &stderr, now)
+	if code == 0 {
+		t.Fatalf("runParent succeeded; this test relies on harness.Run failing fast (os.Args[0] here is the go test binary, not a real recovery binary)")
+	}
+	if atomic.LoadInt32(&called) == 0 {
+		t.Fatal("now() was never called: the results date must be captured once, before harness.Run, not derived afterward from a run that may still be failing or still in progress")
+	}
+}
+
+// TestMain_Commit_IsBuildTimeVCSRevision_NotCallersCWDRepo is the
+// regression for gitCommit shelling out to `git rev-parse HEAD` in
+// whatever directory happened to be the caller's cwd: that reports
+// whatever repository (or lack of one) the binary happened to be
+// invoked from, not the commit it was actually built from. Runs the
+// already-built binary with its working directory set to a brand new,
+// unrelated git repository, and confirms the reported commit is not
+// that repository's HEAD.
+func TestMain_Commit_IsBuildTimeVCSRevision_NotCallersCWDRepo(t *testing.T) {
+	bin := buildRecoveryBinary(t)
+	out := t.TempDir()
+
+	foreignRepo := t.TempDir()
+	runGitT(t, foreignRepo, "init")
+	runGitT(t, foreignRepo, "-c", "user.email=a@example.invalid", "-c", "user.name=a", "commit", "--allow-empty", "-m", "unrelated")
+	foreignSHA := strings.TrimSpace(runGitT(t, foreignRepo, "rev-parse", "HEAD"))
+
+	cmd := exec.Command(bin, "-engine=stub", "-iterations=1", "-out="+out) //nolint:gosec // test-only: bin is the binary this test just built
+	cmd.Dir = foreignRepo
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("recovery -engine=stub -iterations=1 (cwd=%s): %v\n%s", foreignRepo, err, output)
+	}
+
+	results := readResultsCommit(t, out)
+	if results == foreignSHA {
+		t.Fatalf("commit = %q, want anything but the unrelated foreign repo's HEAD (%q): gitCommit must read this binary's own build-time VCS revision, never shell out to git in the caller's cwd", results, foreignSHA)
+	}
+	if results == "" {
+		t.Skip("commit = \"\": this build carries no VCS revision (buildvcs disabled or not built from a git checkout); the negative assertion above is still what matters")
+	}
+}
+
+func runGitT(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) //nolint:gosec // test-only: fixed args plus a t.TempDir() path
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v (dir=%s): %v\n%s", args, dir, err, out)
+	}
+	return string(out)
+}
+
+func readResultsCommit(t *testing.T, out string) string {
+	t.Helper()
+	entries, err := os.ReadDir(out)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", out, err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(out, e.Name())) //nolint:gosec // test-only: under this test's own t.TempDir()
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", e.Name(), err)
+		}
+		var results struct {
+			Commit string `json:"commit"`
+		}
+		if err := json.Unmarshal(data, &results); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", e.Name(), err)
+		}
+		return results.Commit
+	}
+	t.Fatalf("no .json results file in %s", out)
+	return ""
+}
+
 var seedLinePattern = regexp.MustCompile(`seed=(-?\d+)`)
 
 // TestMain_Replay_SeedIterationKillpoint_ReproducesSameOutcome is AC12:
@@ -240,6 +358,7 @@ func TestMain_Replay_SeedIterationKillpoint_ReproducesSameOutcome(t *testing.T) 
 		KillPoints map[string]struct {
 			Records []struct {
 				Iteration       int    `json:"iteration"`
+				Seed            int64  `json:"seed"`
 				Pass            bool   `json:"pass"`
 				FailedInvariant string `json:"failed_invariant"`
 				Detail          string `json:"detail"`
@@ -260,6 +379,9 @@ func TestMain_Replay_SeedIterationKillpoint_ReproducesSameOutcome(t *testing.T) 
 	if rec.FailedInvariant != "I1" {
 		t.Fatalf("K4 record FailedInvariant = %q, want I1", rec.FailedInvariant)
 	}
+	if rec.Detail == "" {
+		t.Fatalf("K4 record Detail = \"\", want a non-empty explanation of the I1 failure")
+	}
 
 	replayCmd := exec.Command(bin, "-engine=stub-missing-marker", //nolint:gosec // test-only: bin is the binary this test just built
 		"-seed="+baseSeed, fmt.Sprintf("-iteration=%d", rec.Iteration), "-killpoint=K4")
@@ -276,6 +398,15 @@ func TestMain_Replay_SeedIterationKillpoint_ReproducesSameOutcome(t *testing.T) 
 	}
 	if !regexpMustMatch(t, `failed_invariant=I1`, line) {
 		t.Errorf("replay output = %q, want failed_invariant=I1", line)
+	}
+	// The replay must be exactly the recorded attempt, not merely one
+	// that happens to land on the same invariant failure: its derived
+	// seed and detail text must match the original record's exactly.
+	if want := fmt.Sprintf("seed=%d", rec.Seed); !strings.Contains(line, want) {
+		t.Errorf("replay output = %q, want to contain %q (the exact derived seed the original record used)", line, want)
+	}
+	if want := "detail=" + rec.Detail; !strings.Contains(line, want) {
+		t.Errorf("replay output = %q, want to contain %q (the exact detail text the original record reported)", line, want)
 	}
 }
 
