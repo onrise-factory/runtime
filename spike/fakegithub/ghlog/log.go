@@ -10,10 +10,13 @@ import (
 	"os"
 )
 
-// CommentRecord is one comment the fake GitHub server received.
+// CommentRecord is one comment the fake GitHub server received. Marker, if
+// set, is the hidden marker a comment carries so a retried post can be
+// recognized as a duplicate of one already recorded.
 type CommentRecord struct {
-	ID   string `json:"id"`
-	Body string `json:"body"`
+	ID     string `json:"id"`
+	Body   string `json:"body"`
+	Marker string `json:"marker,omitempty"`
 }
 
 // ApprovalRecord is one approval decision the fake GitHub server received.

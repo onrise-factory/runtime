@@ -59,6 +59,28 @@ func TestLog_Reopen_AfterClose_ReadsSameRecords(t *testing.T) {
 	}
 }
 
+func TestLog_AppendComment_WithMarker_RoundTrips(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gh.log.jsonl")
+	log, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = log.Close() }()
+
+	want := CommentRecord{ID: "c1", Body: "hello", Marker: "abc123"}
+	if err := log.Append("comment", want); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	comments, err := log.Comments()
+	if err != nil {
+		t.Fatalf("Comments: %v", err)
+	}
+	if len(comments) != 1 || comments[0].Marker != "abc123" {
+		t.Errorf("comments = %+v, want marker=abc123", comments)
+	}
+}
+
 func TestLog_Approvals_And_PullRequests_RoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gh.log.jsonl")
 	log, err := Open(path)
