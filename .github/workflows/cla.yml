@@ -6,38 +6,46 @@ on:
   issue_comment:
     types: [created, edited]
 
-# Every run is a full reconcile of every open pull request from live state
-# (see .github/scripts/cla.js), so runs only need to be serialized, never
-# merged: GitHub keeps at most one running and one pending run in this group
-# and cancels the older pending run when a newer one queues. The newest run
-# always survives and starts after every change that queued a run, so the
-# statuses it leaves are correct even when intermediate runs are cancelled.
-#
-# There is deliberately no job-level `if:` filter: a run that entered this
-# group but skipped its job could replace a pending reconcile and then do
-# nothing. Any PR or comment event therefore runs a full reconcile.
-concurrency:
-  group: cla-${{ github.repository }}
-  cancel-in-progress: false
+permissions: {}
 
-permissions:
-  statuses: write
-  pull-requests: write
-  contents: read
+# Three jobs (logic in .github/scripts/cla-run.js):
+#
+#   record    Stores the signature the triggering event itself carries (the
+#             author's own new signing comment, or the author's own edit that
+#             ticks the box). It has no concurrency group, so GitHub never
+#             cancels it while pending, and consent carried by an event is
+#             never lost to a cancelled run.
+#   reconcile Runs after record, in one job-level concurrency group, and
+#             decides the `cla` status of every open pull request head from
+#             live state only. GitHub keeps at most one running and one
+#             pending job in the group and cancels the older pending one
+#             when a newer one queues, so the last reconcile to start starts
+#             after every record job that preceded it has finished.
+#   audit     On a merge, re-checks the author against the signatures store
+#             and opens a `cla-violation` issue if they are not signed.
+#
+# Comments on issues that are not pull requests run nothing: record and
+# reconcile are skipped by `if:`. The reconcile group name also falls back to
+# the run's own id for such events, so even a skipped job could never take
+# the pending slot of the shared group.
+#
+# No job is named `cla`: the branch ruleset requires the `cla` commit status
+# that reconcile publishes, not a check run.
 
 jobs:
-  # The job is named "reconcile", not "cla": a run cancelled while pending
-  # leaves a cancelled check run named after the job. The branch ruleset must
-  # require the "cla" commit status this job publishes, not this check run.
-  reconcile:
+  record:
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
     steps:
       # Base repo's default branch only, never the PR head, so PR-controlled code never runs here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           CLA_SIGNATURES_PAT: ${{ secrets.CLA_SIGNATURES_PAT }}
@@ -46,5 +54,51 @@ jobs:
           # path relative to the job's cwd (GITHUB_WORKSPACE) and pass it the
           # injected github/context/core/getOctokit globals.
           script: |
-            const run = require('./.github/scripts/cla-run.js');
-            await run({ github, context, core, getOctokit });
+            const { record } = require('./.github/scripts/cla-run.js');
+            await record({ github, context, core, getOctokit });
+
+  reconcile:
+    needs: record
+    # Runs even when record failed, so a failed record still ends in `error`.
+    if: ${{ !cancelled() && (github.event_name == 'pull_request_target' || github.event.issue.pull_request) }}
+    concurrency:
+      group: ${{ (github.event_name == 'pull_request_target' || github.event.issue.pull_request) && format('cla-reconcile-{0}', github.repository) || format('cla-unused-{0}', github.run_id) }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLA_SIGNATURES_PAT: ${{ secrets.CLA_SIGNATURES_PAT }}
+          CLA_RECORD_RESULT: ${{ needs.record.result }}
+        with:
+          script: |
+            const { reconcile } = require('./.github/scripts/cla-run.js');
+            await reconcile({ github, context, core, getOctokit });
+
+  audit:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed' && github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLA_SIGNATURES_PAT: ${{ secrets.CLA_SIGNATURES_PAT }}
+        with:
+          script: |
+            const { audit } = require('./.github/scripts/cla-run.js');
+            await audit({ github, context, core, getOctokit });
