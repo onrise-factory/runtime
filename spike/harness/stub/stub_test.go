@@ -80,12 +80,25 @@ func startFakeGitHubServer(t *testing.T) (addr, logPath string) {
 	return "http://" + addr, logPath
 }
 
+// newWorktreeUnderHome returns a directory nested under home and creates
+// it: confineToHome (see resetWorktreeTo) requires Env.WorktreeDir to sit
+// strictly inside Env.Home, never a sibling of it.
+func newWorktreeUnderHome(t *testing.T, home string) string {
+	t.Helper()
+	dir := filepath.Join(home, "worktree")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", dir, err)
+	}
+	return dir
+}
+
 func newEnv(t *testing.T) *harness.Env {
 	t.Helper()
 	addr, _ := startFakeGitHubServer(t)
+	home := t.TempDir()
 	return &harness.Env{
-		Home:        t.TempDir(),
-		WorktreeDir: t.TempDir(),
+		Home:        home,
+		WorktreeDir: newWorktreeUnderHome(t, home),
 		GitHubAddr:  addr,
 	}
 }
@@ -305,5 +318,72 @@ func TestApprovalSequence_CrashAtK6_FreshResume(t *testing.T) {
 				t.Errorf("CheckI3 ok = %v, detail = %q, want %v", ok3, detail, tc.wantI3Pass)
 			}
 		})
+	}
+}
+
+// --- resetWorktreeTo confinement ---
+
+// initWorktreeWithMarker makes dir a one-commit git repo (like
+// initWorktreeRepo) and leaves one untracked file in it, so a test can
+// tell whether a later resetWorktreeTo actually ran `git clean -fd`
+// against dir (which would delete the marker) or correctly refused to.
+func initWorktreeWithMarker(t *testing.T, dir string) (commit string) {
+	t.Helper()
+	commit, err := initWorktreeRepo(dir)
+	if err != nil {
+		t.Fatalf("initWorktreeRepo(%s): %v", dir, err)
+	}
+	marker := filepath.Join(dir, "untouched.txt")
+	if err := os.WriteFile(marker, []byte("do not touch"), 0o600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", marker, err)
+	}
+	return commit
+}
+
+func assertMarkerUntouched(t *testing.T, dir string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "untouched.txt")) //nolint:gosec // test-only: dir is this test's own t.TempDir()
+	if err != nil || string(data) != "do not touch" {
+		t.Errorf("untracked file was touched despite resetWorktreeTo refusing: err=%v data=%q", err, data)
+	}
+}
+
+func TestResetWorktreeTo_RefusesPathOutsideHome(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir() // a sibling of home, not nested inside it
+	commit := initWorktreeWithMarker(t, outside)
+
+	if err := resetWorktreeTo(outside, home, commit); err == nil {
+		t.Fatalf("resetWorktreeTo did not refuse a worktree outside home")
+	}
+	assertMarkerUntouched(t, outside)
+}
+
+func TestResetWorktreeTo_RefusesSymlinkEscape(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	commit := initWorktreeWithMarker(t, outside)
+
+	link := filepath.Join(home, "worktree")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	if err := resetWorktreeTo(link, home, commit); err == nil {
+		t.Fatalf("resetWorktreeTo did not refuse a symlink escaping home")
+	}
+	assertMarkerUntouched(t, outside)
+}
+
+func TestResetWorktreeTo_AllowsWorktreeProperlyInsideHome(t *testing.T) {
+	home := t.TempDir()
+	worktree := newWorktreeUnderHome(t, home)
+	commit, err := initWorktreeRepo(worktree)
+	if err != nil {
+		t.Fatalf("initWorktreeRepo: %v", err)
+	}
+
+	if err := resetWorktreeTo(worktree, home, commit); err != nil {
+		t.Fatalf("resetWorktreeTo refused a worktree properly inside home: %v", err)
 	}
 }
