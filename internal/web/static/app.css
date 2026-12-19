@@ -45,6 +45,49 @@
 	outline-offset: 2px;
 }
 
+/*
+ * StatusBadge colour groups (AC1): neutral for queued/succeeded/cancelled
+ * and any unknown state (the base rule below, no override needed), Cobalt
+ * for running, and each of waiting_approval/blocked/needs_reconcile/
+ * failed its own distinct attention colour. Colour only varies through
+ * [data-state=...] — never a second class or inline style.
+ */
+.status-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.25rem;
+	padding: 0.125rem 0.625rem;
+	border-radius: 9999px;
+	font-size: 0.8125rem;
+	color: #3f3f46;
+	background: #e4e4e7;
+}
+
+.status-badge[data-state="running"] {
+	color: #ffffff;
+	background: #0047ab;
+}
+
+.status-badge[data-state="waiting_approval"] {
+	color: #78350f;
+	background: #fde68a;
+}
+
+.status-badge[data-state="blocked"] {
+	color: #ffffff;
+	background: #c2410c;
+}
+
+.status-badge[data-state="needs_reconcile"] {
+	color: #ffffff;
+	background: #7c3aed;
+}
+
+.status-badge[data-state="failed"] {
+	color: #ffffff;
+	background: #b91c1c;
+}
+
 /* AppShell layout: sidebar beside a topbar + main content column. */
 .shell {
 	display: flex;
