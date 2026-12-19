@@ -29,7 +29,14 @@ import (
 // from under it, and this agent's real work -- the edit, the child it
 // starts -- must not depend on that pipe staying open, or on winning a
 // race against how fast the kill lands.
+//
+// With -script, or with ScriptEnv set, it follows a JSON script instead
+// (see RunScript). ScriptEnv is honoured whatever the other arguments are,
+// so the fake agent can be installed under a real CLI's name.
 func Run(args []string, stdout io.Writer) int {
+	if path := scriptPath(args); path != "" {
+		return RunScript(path, "", stdout, os.Stderr)
+	}
 	fs := flag.NewFlagSet("fakeagent", flag.ContinueOnError)
 	worktree := fs.String("worktree", "", "worktree directory to edit a file in (agent mode)")
 	sleep := fs.Duration("sleep", 0, "duration to sleep before proceeding")
@@ -109,4 +116,16 @@ func editOneFile(worktree string) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+// scriptPath returns the script named by a -script flag, else by ScriptEnv,
+// else "".
+func scriptPath(args []string) string {
+	fs := flag.NewFlagSet("fakeagent", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	script := fs.String("script", "", "path to a JSON script to follow")
+	if fs.Parse(args) == nil && *script != "" {
+		return *script
+	}
+	return os.Getenv(ScriptEnv)
 }
