@@ -1,9 +1,8 @@
-// Package agentmain implements spike/fakeagent's logic as an importable
-// function, so spike/cmd/recovery can play the fakeagent role itself (via
-// argv0 dispatch) without needing a separately built fakeagent binary or a
-// Go toolchain at runtime. spike/fakeagent/main.go is a thin wrapper
-// around Run, kept as its own binary for AC4's own build/test target.
-package agentmain
+// Package fakeagent is a fake agent CLI shared by tests: it stands in for
+// a real agent CLI such as claude. Run is importable so a test binary (for
+// example spike/cmd/recovery, via argv0 dispatch) can play the fake agent
+// itself; cmd/fakeagent is a thin wrapper that builds it as its own binary.
+package fakeagent
 
 import (
 	"encoding/json"

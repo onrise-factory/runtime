@@ -1,10 +1,8 @@
-// Package githubmain implements spike/fakegithub's logic as an importable
-// function, so spike/cmd/recovery can play the fake GitHub server role
-// itself (via argv0 dispatch) without needing a separately built
-// fakegithub binary or a Go toolchain at runtime. spike/fakegithub/main.go
-// is a thin wrapper around Run, kept as its own binary for AC5's own
-// build/test target.
-package githubmain
+// Package fakegithub is a fake GitHub server shared by tests. Run is
+// importable so a test binary (for example spike/cmd/recovery, via argv0
+// dispatch) can play the server itself, Listen starts it in-process, and
+// cmd/fakegithub is a thin wrapper that builds it as its own binary.
+package fakegithub
 
 import (
 	"encoding/json"
@@ -16,7 +14,7 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
+	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
 
 // maxBodyBytes bounds every request body this server accepts, matching
