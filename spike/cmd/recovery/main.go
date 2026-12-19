@@ -21,6 +21,7 @@ import (
 	"github.com/onrise-factory/runtime/spike/fakegithub/githubmain"
 	"github.com/onrise-factory/runtime/spike/harness"
 	_ "github.com/onrise-factory/runtime/spike/harness/stub" // registers "stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"
+	_ "github.com/onrise-factory/runtime/spike/sqlitesm"     // registers "sqlitesm"
 )
 
 var validKillPoints = map[string]bool{"K1": true, "K2": true, "K3": true, "K4": true, "K5": true, "K6": true, "K7": true}
