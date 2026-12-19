@@ -16,10 +16,10 @@ type RunSpec struct {
 // ApprovalDecision is one approval or rejection delivered to a run that is
 // waiting at K5.
 type ApprovalDecision struct {
-	Gate     string
-	Attempt  string
-	Approver string
-	Approved bool
+	Gate     string `json:"gate"`
+	Attempt  string `json:"attempt"`
+	Approver string `json:"approver"`
+	Approved bool   `json:"approved"`
 }
 
 // Env gives an Engine the fakes and the kill-point channel for one attempt.
