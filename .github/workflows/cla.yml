@@ -6,10 +6,6 @@ on:
   issue_comment:
     types: [created]
 
-concurrency:
-  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: false
-
 permissions:
   statuses: write
   pull-requests: write
@@ -25,8 +21,15 @@ jobs:
       # Base repo's default branch only — never the PR head, so PR-controlled code never runs here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/github-script@d746ffe35508b1917358783b479e04febd2b8f71 # v9.0.0
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           CLA_SIGNATURES_PAT: ${{ secrets.CLA_SIGNATURES_PAT }}
         with:
-          script-path: .github/scripts/cla-run.js
+          # github-script v9 has no script-path input, and requiring
+          # '@actions/github' from this script does not resolve (it is not a
+          # dependency of this repo). Require the runner by relative path —
+          # resolved against the job's cwd, i.e. GITHUB_WORKSPACE — and pass
+          # it the injected github/context/core/getOctokit globals.
+          script: |
+            const run = require('./.github/scripts/cla-run.js');
+            await run({ github, context, core, getOctokit });
