@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -42,8 +43,9 @@ func helperCommand(mode string) *exec.Cmd {
 // startReadyHelper starts a helper in mode and blocks until it reports it
 // has finished setting up (e.g. installed a signal handler), so a test that
 // immediately signals the process afterward is not racing the helper's own
-// startup.
-func startReadyHelper(t *testing.T, mode string) *Handle {
+// startup. It returns the handle and the trimmed ready line, which for
+// modes that spawn a descendant also carries that descendant's PID.
+func startReadyHelper(t *testing.T, mode string) (*Handle, string) {
 	t.Helper()
 	cmd := helperCommand(mode)
 	stdout, err := cmd.StdoutPipe()
@@ -54,10 +56,11 @@ func startReadyHelper(t *testing.T, mode string) *Handle {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
 		t.Fatalf("waiting for helper ready signal: %v", err)
 	}
-	return h
+	return h, strings.TrimSpace(line)
 }
 
 func runHelperMode(mode string) int {
@@ -67,8 +70,39 @@ func runHelperMode(mode string) int {
 		_, _ = fmt.Fprintln(os.Stdout, "ready")
 		time.Sleep(time.Hour)
 		return 0
+	case "spawn-grandchild":
+		return spawnDescendantAndSleep(nil)
+	case "setsid-detach":
+		return spawnDescendantAndSleep(&syscall.SysProcAttr{Setsid: true})
 	default:
 		fmt.Fprintf(os.Stderr, "procs test helper: unknown mode %q\n", mode)
 		return 1
 	}
+}
+
+// spawnDescendantAndSleep starts a sleep-ignore-term descendant with attr
+// (nil keeps the parent's process group; Setsid detaches it into its own
+// session), waits for that descendant to report ready, then reports this
+// process's own readiness together with the descendant's PID, and sleeps.
+func spawnDescendantAndSleep(attr *syscall.SysProcAttr) int {
+	descendant := helperCommand("sleep-ignore-term")
+	descendant.SysProcAttr = attr
+
+	stdout, err := descendant.StdoutPipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := descendant.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	_, _ = fmt.Fprintf(os.Stdout, "ready %d\n", descendant.Process.Pid)
+	time.Sleep(time.Hour)
+	return 0
 }
