@@ -45,7 +45,7 @@ func TestScript_EditJSONLExit(t *testing.T) {
 	if code := RunScript(script, dir, &stdout, &stderr); code != 3 {
 		t.Fatalf("exit code = %d, want 3 (stderr: %s)", code, stderr.String())
 	}
-	got, err := os.ReadFile(filepath.Join(dir, "sub", "hello.txt"))
+	got, err := os.ReadFile(filepath.Join(dir, "sub", "hello.txt")) //nolint:gosec // test-only: a path under this test's temp directory
 	if err != nil || string(got) != "hi\n" {
 		t.Errorf("edited file = %q, %v; want %q", got, err, "hi\n")
 	}
