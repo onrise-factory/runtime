@@ -3,6 +3,7 @@ package static
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"
@@ -52,7 +53,12 @@ func TestEmbeddedFilesExist(t *testing.T) {
 }
 
 func TestVendorChecksums(t *testing.T) {
-	for _, row := range readVendorRows(t) {
+	rows := readVendorRows(t)
+
+	rowPaths := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		rowPaths[row.path] = true
+
 		data, err := Files.ReadFile(row.path)
 		if err != nil {
 			t.Errorf("Files.ReadFile(%q): %v", row.path, err)
@@ -63,5 +69,24 @@ func TestVendorChecksums(t *testing.T) {
 		if got != row.sha256 {
 			t.Errorf("%s: VENDOR.md says sha256 %s, embedded file hashes to %s", row.path, row.sha256, got)
 		}
+	}
+
+	// Walk the embedded vendor/ tree itself, so a file added there without
+	// a VENDOR.md row — unchecksummed, unlicensed in the record — fails
+	// loudly instead of silently shipping.
+	err := fs.WalkDir(Files, "vendor", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !rowPaths[path] {
+			t.Errorf("%s: embedded under vendor/ but has no row in VENDOR.md", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk embedded vendor/: %v", err)
 	}
 }
