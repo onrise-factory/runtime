@@ -458,6 +458,38 @@ func TestProcessAlive_ZombieTreatedAsNotAlive(t *testing.T) {
 	t.Errorf("ProcessAlive(%d) stayed true, want it to report false once the process exits (even as a zombie)", pid)
 }
 
+// --- generic, engine-neutral commits.json (I2) and procs.json (I5) paths ---
+
+func TestLoadCommits_MissingFile_ReturnsNotExist(t *testing.T) {
+	home := t.TempDir()
+	if _, _, err := LoadCommits(home); !os.IsNotExist(err) {
+		t.Errorf("LoadCommits on an empty home: err = %v, want os.IsNotExist", err)
+	}
+}
+
+func TestRecordThenLoadCommits_RoundTrips(t *testing.T) {
+	home := t.TempDir()
+	if err := RecordCommits(home, "base123", "result456"); err != nil {
+		t.Fatalf("RecordCommits: %v", err)
+	}
+	base, result, err := LoadCommits(home)
+	if err != nil {
+		t.Fatalf("LoadCommits: %v", err)
+	}
+	if base != "base123" || result != "result456" {
+		t.Errorf("LoadCommits = (%q, %q), want (%q, %q)", base, result, "base123", "result456")
+	}
+}
+
+func TestProcsPath_IsUnderHome(t *testing.T) {
+	home := t.TempDir()
+	got := ProcsPath(home)
+	want := filepath.Join(home, "procs.json")
+	if got != want {
+		t.Errorf("ProcsPath(%q) = %q, want %q", home, got, want)
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !strings.Contains(s, sub) {

@@ -221,6 +221,56 @@ func CheckI3(home string) (ok bool, detail string) {
 	return true, ""
 }
 
+// commitPair is the on-disk shape every Engine implementation writes to
+// CommitsPath (e.g. spike/harness/stub's identically-shaped commitsPath),
+// so the orchestrator can read base/result commits for CheckI2 without
+// importing any specific Engine's package.
+type commitPair struct {
+	Base   string `json:"base"`
+	Result string `json:"result"`
+}
+
+// CommitsPath returns the path, under home (an iteration's Env.Home), to
+// the file every Engine implementation records its base and result
+// commits to, for CheckI2 — engine-neutral, mirroring CountedApprovalsPath.
+func CommitsPath(home string) string {
+	return filepath.Join(home, "commits.json")
+}
+
+// RecordCommits writes base and result (result may be "" if not yet
+// known) to CommitsPath(home). Provided for tests and for an orchestrator
+// driving a run directly in-process; a subprocess-based Engine normally
+// writes this file itself.
+func RecordCommits(home, base, result string) error {
+	b, err := json.Marshal(commitPair{Base: base, Result: result})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(CommitsPath(home), b, 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+}
+
+// LoadCommits returns the base/result commits recorded under home
+// (CommitsPath), engine-neutral so the orchestrator can call CheckI2
+// regardless of which Engine produced the state. Result is "" if only the
+// base commit has been recorded so far.
+func LoadCommits(home string) (base, result string, err error) {
+	data, err := os.ReadFile(CommitsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		return "", "", err
+	}
+	var c commitPair
+	if err := json.Unmarshal(data, &c); err != nil {
+		return "", "", err
+	}
+	return c.Base, c.Result, nil
+}
+
+// ProcsPath returns the path, under home, to the file CheckI5 reads —
+// engine-neutral, mirroring CommitsPath and CountedApprovalsPath.
+func ProcsPath(home string) string {
+	return filepath.Join(home, "procs.json")
+}
+
 // I4Timeout is the real 30-second recovery window docs/MVP/tasks.md
 // requires; callers outside tests pass this to CheckI4.
 const I4Timeout = 30 * time.Second
