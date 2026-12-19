@@ -24,12 +24,11 @@ import (
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub"
 )
 
-// binDirEnv lets a re-executed copy of this test binary reuse the binaries
-// its parent already built.
-const binDirEnv = "ONRISE_E2E_BIN_DIR"
-
 // commandTimeout bounds every command a scenario runs.
 const commandTimeout = 30 * time.Second
+
+// deadProxy is a closed loopback port every proxy variable points at.
+const deadProxy = "http://127.0.0.1:9"
 
 // credentialVars must never reach onrise or the agent.
 var credentialVars = []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"}
@@ -38,9 +37,6 @@ var credentialVars = []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN",
 var binDir string
 
 func TestMain(m *testing.M) {
-	if binDir = os.Getenv(binDirEnv); binDir != "" {
-		os.Exit(m.Run())
-	}
 	dir, err := os.MkdirTemp("", "onrise-e2e-bin-")
 	if err == nil {
 		build := exec.Command("go", "build", "-o", dir+string(os.PathSeparator), //nolint:gosec // test-only: fixed packages into a fresh temp directory
@@ -66,14 +62,15 @@ func TestMain(m *testing.M) {
 // and is removed, and every process it started is killed, when the test
 // ends, whether it passed or failed.
 type Env struct {
-	Root     string             // removed at cleanup
-	Home     string             // ONRISE_HOME
-	UserHome string             // HOME, so no real user configuration is read
-	BinDir   string             // first on PATH; holds claude
-	RepoDir  string             // the bare repository
-	RepoURL  string             // file:// URL of RepoDir
-	WorkDir  string             // a clone of RepoURL; commands run here
-	GitHub   *fakegithub.Server // fake GitHub on 127.0.0.1
+	Root      string             // removed at cleanup
+	Home      string             // ONRISE_HOME
+	UserHome  string             // HOME, so no real user configuration is read
+	BinDir    string             // first on PATH; holds claude
+	RepoDir   string             // the bare repository
+	RepoURL   string             // file:// URL of RepoDir
+	WorkDir   string             // a clone of RepoURL; commands run here
+	GitHub    *fakegithub.Server // fake GitHub on 127.0.0.1
+	OnriseBin string             // the onrise binary Onrise runs
 
 	t    testing.TB
 	env  []string
@@ -86,13 +83,14 @@ func New(t testing.TB) *Env {
 	t.Helper()
 	root := t.TempDir()
 	e := &Env{
-		Root:     root,
-		Home:     filepath.Join(root, "onrise-home"),
-		UserHome: filepath.Join(root, "user-home"),
-		BinDir:   filepath.Join(root, "bin"),
-		RepoDir:  filepath.Join(root, "remote.git"),
-		WorkDir:  filepath.Join(root, "work"),
-		t:        t,
+		Root:      root,
+		Home:      filepath.Join(root, "onrise-home"),
+		UserHome:  filepath.Join(root, "user-home"),
+		BinDir:    filepath.Join(root, "bin"),
+		RepoDir:   filepath.Join(root, "remote.git"),
+		WorkDir:   filepath.Join(root, "work"),
+		OnriseBin: filepath.Join(binDir, "onrise"),
+		t:         t,
 	}
 	e.RepoURL = "file://" + e.RepoDir
 	for _, dir := range []string{e.Home, e.UserHome, e.BinDir, filepath.Join(root, "tmp")} {
@@ -126,10 +124,9 @@ func New(t testing.TB) *Env {
 
 // buildEnviron starts from an empty environment and adds only what the
 // fakes need, so no credential or real endpoint from the test runner leaks
-// in. Every proxy points at a closed loopback port, so a client that tries
-// to leave the machine fails instead of reaching the network.
+// in. Every proxy points at deadProxy, so a client that tries to leave the
+// machine fails instead of reaching the network.
 func (e *Env) buildEnviron() []string {
-	const deadProxy = "http://127.0.0.1:9"
 	return []string{
 		"PATH=" + e.BinDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + e.UserHome,
@@ -201,10 +198,10 @@ func (e *Env) Run(extra []string, name string, args ...string) Result {
 	return Result{Code: cmd.ProcessState.ExitCode(), Stdout: stdout.String(), Stderr: stderr.String()}
 }
 
-// Onrise runs the onrise binary built for this test binary.
+// Onrise runs OnriseBin, by default the onrise built for this test binary.
 func (e *Env) Onrise(args ...string) Result {
 	e.t.Helper()
-	return e.Run(nil, filepath.Join(binDir, "onrise"), args...)
+	return e.Run(nil, e.OnriseBin, args...)
 }
 
 // Claude runs the fake claude from PATH following script.
