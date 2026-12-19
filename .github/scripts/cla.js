@@ -50,10 +50,23 @@ function evaluateCheckboxSignature({ action, prAuthorId, senderId, prBody, previ
 // on the PR (not just the one from the triggering event) for one posted by
 // the author themselves. Matching by numeric id, not login, also protects
 // against a login being reused/renamed between the comment and this check.
+//
+// Only trust a comment that has never been edited: require created_at ===
+// updated_at. Without this, a maintainer with comment-edit rights could
+// rewrite an unrelated old comment by the author into the signing sentence
+// after the fact, forging a signature the author never made. A comment the
+// author posts fresh always has created_at === updated_at at that moment, so
+// direct signing from the issue_comment "created" event's own payload is
+// unaffected by this rule.
 function findSigningComment(comments, authorId) {
   if (!Array.isArray(comments)) return undefined;
   return comments.find(
-    (c) => c && c.user && Number(c.user.id) === Number(authorId) && isSentenceComment(c.body)
+    (c) =>
+      c &&
+      c.user &&
+      Number(c.user.id) === Number(authorId) &&
+      isSentenceComment(c.body) &&
+      c.created_at === c.updated_at
   );
 }
 
@@ -97,6 +110,8 @@ function buildCommentBody({ signed, claUrl, blockingPRs = [] }) {
     'Sign it either way:',
     '1. **Checkbox**: tick `- [ ] I have read the CLA Document and I hereby sign the CLA` in this pull request\'s description (you must be the one who ticks it).',
     '2. **Comment**: post the exact sentence `I have read the CLA Document and I hereby sign the CLA` as a comment on this pull request.',
+    '',
+    'Already signed but this check is still red? Comment `recheck` to force a fresh check without re-signing.',
     '',
     COMMENT_MARKER,
   ].join('\n');
@@ -169,6 +184,62 @@ async function appendSignature(sigApi, record, { maxRetries = 3 } = {}) {
   }
 }
 
+// Publish-then-reconcile: the single helper every status publication in
+// cla-run.js goes through (item 1 of the 261219-9 review round). It decides,
+// publishes, then immediately recomputes the decision — computeDecision must
+// do a fresh signatures-store read and a fresh open-PR enumeration on every
+// call, no caching — and republishes if the fresh recompute disagrees with
+// what was just published. Bounded to maxIterations total publishes; past
+// that it stops looping, but still leaves its latest decision published and
+// reports the mismatch through onNonConvergence instead of retrying forever.
+//
+// computeDecision's return value only needs {state, description, sha,
+// unsatisfiedNumbers} for the convergence check below; any other fields
+// (e.g. the fresh records/PR list a caller's publish() needs to build a
+// comment) are carried through untouched and ignored for comparison.
+//
+// Proof sketch (why the final published state is never a stale failure):
+// signatures are append-only — appendSignature never removes a record — so
+// the only wrong final state this could leave behind is a *failure*
+// published after some signer's write already made the true state success.
+// Split on when that write lands relative to this call's post-publish fresh
+// re-read:
+//   - before the re-read: the re-read observes the new record, this call's
+//     own next iteration recomputes success and republishes it, overwriting
+//     its own earlier failure.
+//   - after the re-read: the signer's own run, by this same rule, computes
+//     its decision from a store read that already includes its own
+//     just-written record, and publishes success itself.
+// Either way — by this run or by the signer's own run — a success state is
+// always the last write; no interleaving leaves a stale failure as the final
+// published state.
+async function decideThenPublish(computeDecision, publish, { maxIterations = 3, onNonConvergence } = {}) {
+  let decision = await computeDecision();
+  await publish(decision);
+  for (let i = 1; i < maxIterations; i += 1) {
+    const next = await computeDecision();
+    if (decisionsEqual(next, decision)) return decision;
+    decision = next;
+    await publish(decision);
+  }
+  const check = await computeDecision();
+  if (!decisionsEqual(check, decision) && typeof onNonConvergence === 'function') {
+    onNonConvergence(decision, check);
+  }
+  return decision;
+}
+
+function decisionsEqual(a, b) {
+  const key = (d) =>
+    JSON.stringify({
+      state: d.state,
+      description: d.description,
+      sha: d.sha,
+      unsatisfiedNumbers: d.unsatisfiedNumbers,
+    });
+  return key(a) === key(b);
+}
+
 module.exports = {
   SENTENCE,
   CLA_VERSION,
@@ -187,4 +258,5 @@ module.exports = {
   findMarkerComments,
   loadSignatures,
   appendSignature,
+  decideThenPublish,
 };

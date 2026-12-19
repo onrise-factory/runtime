@@ -102,11 +102,7 @@ async function listAllComments(github, owner, repo, issue_number) {
 // marker comment in the gap between our check and our create. Whatever the
 // final count, keep only the oldest (lowest id) and delete every duplicate,
 // then update the oldest with the current body.
-async function upsertComment(github, context, body) {
-  const { owner, repo } = context.repo;
-  const issue_number = context.payload.pull_request
-    ? context.payload.pull_request.number
-    : context.payload.issue.number;
+async function upsertComment(github, owner, repo, issue_number, body) {
   let comments = await listAllComments(github, owner, repo, issue_number);
   let markers = cla.findMarkerComments(comments);
   if (markers.length === 0) {
@@ -116,13 +112,20 @@ async function upsertComment(github, context, body) {
   }
   const [oldest, ...duplicates] = markers;
   for (const dup of duplicates) {
-    await github.rest.issues.deleteComment({ owner, repo, comment_id: dup.id });
+    try {
+      await github.rest.issues.deleteComment({ owner, repo, comment_id: dup.id });
+    } catch (err) {
+      // A concurrent run may have deleted this same duplicate in the gap
+      // between our listing and this delete. That outcome — the duplicate
+      // gone — is exactly what we wanted, so a 404 here is success, not a
+      // failure to propagate.
+      if (!(err && err.status === 404)) throw err;
+    }
   }
   await github.rest.issues.updateComment({ owner, repo, comment_id: oldest.id, body });
 }
 
-async function setStatus(github, context, sha, state, description) {
-  const { owner, repo } = context.repo;
+async function setStatus(github, owner, repo, sha, state, description) {
   await github.rest.repos.createCommitStatus({
     owner,
     repo,
@@ -163,6 +166,77 @@ async function openPRsSharingSha(github, owner, repo, sha) {
   return prs.filter((p) => p.head && p.head.sha === sha);
 }
 
+// Computes the CLA decision for one commit SHA: whether every open PR whose
+// head is exactly this SHA has a signed (or allowlisted) author. Always does
+// a fresh signatures-store read and a fresh open-PR enumeration — this is
+// what makes it safe to use as the computeDecision callback for
+// cla.decideThenPublish's reconcile loop, and what lets a later call in that
+// loop pick up a sibling PR opened after an earlier call's enumeration.
+//
+// forcePR, when given, is folded into the enumerated PR list by number if
+// the listing does not (yet) include it — e.g. right after "opened", the
+// pulls.list API may not be consistent yet. Without this, an empty or
+// incomplete listing could make an unsigned author's own PR look signed by
+// default just because the listing omitted it.
+async function decideForSha(github, sigApi, owner, repo, sha, forcePR) {
+  const freshRecords = await cla.loadSignatures(sigApi);
+  let shaPRs = await openPRsSharingSha(github, owner, repo, sha);
+  if (forcePR && !shaPRs.some((p) => p.number === forcePR.number)) {
+    shaPRs = [...shaPRs, { number: forcePR.number, user: forcePR.user, head: forcePR.head }];
+  }
+  const unsatisfied = shaPRs.filter((p) => !isAuthorOk(p.user, freshRecords));
+  const shaSigned = unsatisfied.length === 0;
+  return {
+    sha,
+    shaSigned,
+    state: shaSigned ? 'success' : 'failure',
+    description: shaSigned ? 'CLA signed' : 'CLA not signed — see comment for how to sign',
+    unsatisfiedNumbers: unsatisfied.map((p) => p.number).sort((a, b) => a - b),
+    prs: shaPRs,
+    freshRecords,
+  };
+}
+
+// Applies one decision's bot-comment rule to a single PR: if the SHA is not
+// fully signed, explain (to this PR's author) either how to sign or, if
+// they already have, which other PR is still blocking; if it is signed,
+// update an existing marker comment to the plain confirmation (never create
+// one just to say "signed" to a PR nobody has asked about).
+async function publishCommentForPR(github, owner, repo, pr, decision) {
+  if (!decision.shaSigned) {
+    const authorSigned = isAuthorOk(pr.user, decision.freshRecords);
+    const blockingPRs = decision.unsatisfiedNumbers.filter((n) => n !== pr.number);
+    await upsertComment(
+      github,
+      owner,
+      repo,
+      pr.number,
+      authorSigned
+        ? cla.buildCommentBody({ signed: true, claUrl: claUrl(owner, repo), blockingPRs })
+        : cla.buildCommentBody({ signed: false, claUrl: claUrl(owner, repo) })
+    );
+    return;
+  }
+  const comments = await listAllComments(github, owner, repo, pr.number);
+  if (cla.findMarkerComment(comments)) {
+    await upsertComment(github, owner, repo, pr.number, cla.buildCommentBody({ signed: true, claUrl: claUrl(owner, repo) }));
+  }
+}
+
+// The single publish step every decision (the main PR's own head SHA, or a
+// previous head SHA being reconciled) goes through: set the commit status,
+// then apply the comment rule to every PR the caller wants commented on.
+async function publishDecision(github, owner, repo, decision, commentPRs) {
+  await setStatus(github, owner, repo, decision.sha, decision.state, decision.description);
+  for (const pr of commentPRs) {
+    await publishCommentForPR(github, owner, repo, pr, decision);
+  }
+}
+
+function isRealSha(sha) {
+  return typeof sha === 'string' && sha.length > 0 && !/^0+$/.test(sha);
+}
+
 async function run({ github, context, core, getOctokit }) {
   const pat = process.env.CLA_SIGNATURES_PAT;
   const { owner, repo } = context.repo;
@@ -171,7 +245,7 @@ async function run({ github, context, core, getOctokit }) {
   if (!pr) return; // not a PR comment; nothing to do
 
   if (!pat) {
-    await setStatus(github, context, pr.head.sha, 'error', 'CLA check misconfigured: signatures credential missing');
+    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check misconfigured: signatures credential missing');
     core.setFailed('CLA_SIGNATURES_PAT is not set');
     return;
   }
@@ -183,12 +257,12 @@ async function run({ github, context, core, getOctokit }) {
   try {
     records = await cla.loadSignatures(sigApi);
   } catch (err) {
-    await setStatus(github, context, pr.head.sha, 'error', 'CLA check could not reach the signatures store');
+    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not reach the signatures store');
     core.setFailed('Unable to read CLA signatures store');
     return;
   }
 
-  let authorSigned = cla.isAllowlisted(pr.user.login) || Boolean(cla.findSignature(records, pr.user.id));
+  let authorSigned = isAuthorOk(pr.user, records);
   let writeFailed = false;
 
   // Checkbox signing stays event-based: only a real "opened with the box
@@ -241,11 +315,18 @@ async function run({ github, context, core, getOctokit }) {
   // — e.g. GitHub discarding a queued run in favor of a newer one — instead
   // of depending on that one run having actually executed.
   if (!authorSigned && !writeFailed) {
-    let comments = [];
+    let comments;
     try {
       comments = await listAllComments(github, owner, repo, pr.number);
     } catch (err) {
-      comments = [];
+      // Unlike the status-publication reads below, this failure is not
+      // retried by a reconcile loop — it happens before any decision is
+      // published. Treating it as "no comments" would risk publishing a
+      // failure status for an author who in fact already signed by comment.
+      // Fail closed instead.
+      await setStatus(github, owner, repo, pr.head.sha, 'error', "CLA check could not list this pull request's comments");
+      core.setFailed('Unable to list pull request comments for the CLA signature scan');
+      return;
     }
     const signingComment = cla.findSigningComment(comments, pr.user.id);
     if (signingComment) {
@@ -268,64 +349,61 @@ async function run({ github, context, core, getOctokit }) {
   }
 
   if (writeFailed) {
-    await setStatus(github, context, pr.head.sha, 'error', 'CLA check could not record the signature');
+    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not record the signature');
     core.setFailed('Unable to write CLA signature');
     return;
   }
 
-  // The status this run publishes always comes from a fresh read of the
-  // store, taken after any write just above. That way a run that started
-  // earlier but finishes later than another still reports the true current
-  // state instead of overwriting it with what it saw when it started.
-  let freshRecords;
+  // Decide, publish and reconcile for this PR's current head SHA. Every
+  // publication from here on goes through cla.decideThenPublish, so a run
+  // that computed its first decision from a since-superseded snapshot
+  // republishes once its own post-publish fresh re-read catches up (see the
+  // proof sketch on decideThenPublish itself).
   try {
-    freshRecords = await cla.loadSignatures(sigApi);
-  } catch (err) {
-    await setStatus(github, context, pr.head.sha, 'error', 'CLA check could not reach the signatures store');
-    core.setFailed('Unable to read CLA signatures store');
-    return;
-  }
-  authorSigned = cla.isAllowlisted(pr.user.login) || Boolean(cla.findSignature(freshRecords, pr.user.id));
-
-  let shaPRs;
-  try {
-    shaPRs = await openPRsSharingSha(github, owner, repo, pr.head.sha);
-  } catch (err) {
-    await setStatus(
-      github,
-      context,
-      pr.head.sha,
-      'error',
-      'CLA check could not list pull requests for this commit'
+    await cla.decideThenPublish(
+      () => decideForSha(github, sigApi, owner, repo, pr.head.sha, pr),
+      (decision) => publishDecision(github, owner, repo, decision, [pr]),
+      {
+        onNonConvergence: () => {
+          core.warning(
+            `CLA status for ${owner}/${repo}#${pr.number} (${pr.head.sha}) did not converge after retries; published the latest decision`
+          );
+        },
+      }
     );
-    core.setFailed('Unable to list pull requests sharing this commit');
+  } catch (err) {
+    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not finish evaluating this pull request');
+    core.setFailed(`Unable to decide CLA status: ${err && err.message}`);
     return;
   }
 
-  const unsatisfied = shaPRs.filter((p) => !isAuthorOk(p.user, freshRecords));
-  const shaSigned = unsatisfied.length === 0;
-  const otherBlockingNumbers = unsatisfied.filter((p) => p.number !== pr.number).map((p) => p.number);
-
-  await setStatus(
-    github,
-    context,
-    pr.head.sha,
-    shaSigned ? 'success' : 'failure',
-    shaSigned ? 'CLA signed' : 'CLA not signed — see comment for how to sign'
-  );
-
-  if (!shaSigned) {
-    await upsertComment(
-      github,
-      context,
-      authorSigned
-        ? cla.buildCommentBody({ signed: true, claUrl: claUrl(owner, repo), blockingPRs: otherBlockingNumbers })
-        : cla.buildCommentBody({ signed: false, claUrl: claUrl(owner, repo) })
-    );
-  } else {
-    const comments = await listAllComments(github, owner, repo, pr.number);
-    if (cla.findMarkerComment(comments)) {
-      await upsertComment(github, context, cla.buildCommentBody({ signed: true, claUrl: claUrl(owner, repo) }));
+  // On a synchronize push, the PR's head SHA moves on, but the SHA it just
+  // left behind may still be shared by sibling PRs that haven't pushed of
+  // their own accord. No event of theirs ever re-decides that old SHA, so a
+  // signer whose own PR already moved off it could otherwise be stuck red
+  // forever. Redo the decision for the previous head SHA too, for whichever
+  // open PRs still have it as their own head.
+  if (context.eventName === 'pull_request_target' && context.payload.action === 'synchronize') {
+    const before = context.payload.before;
+    if (isRealSha(before) && before !== pr.head.sha) {
+      try {
+        await cla.decideThenPublish(
+          () => decideForSha(github, sigApi, owner, repo, before),
+          (decision) => publishDecision(github, owner, repo, decision, decision.prs),
+          {
+            onNonConvergence: () => {
+              core.warning(
+                `CLA status for ${owner}/${repo} previous head ${before} did not converge after retries; published the latest decision`
+              );
+            },
+          }
+        );
+      } catch (err) {
+        // The main decision for the PR's current head already published
+        // successfully above; this secondary reconcile for a SHA the
+        // triggering PR no longer even points at is best-effort.
+        core.warning(`Unable to reconcile CLA status for previous head ${before}: ${err && err.message}`);
+      }
     }
   }
 }

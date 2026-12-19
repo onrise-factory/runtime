@@ -9,7 +9,7 @@ Read the [ONRISE Factory CLA v1.0](CLA.md). Sign it either way:
 
    > I have read the CLA Document and I hereby sign the CLA
 
-The `cla` check on your pull request's head commit verifies your signature before merge, and updates automatically when you tick the box or post the comment — no new push needed. If it's red, a bot comment on the pull request explains both ways to sign. If the check failed to record your signature (for example it stayed red right after you signed), tick the box again or post the sentence as a comment again — the check rescans your pull request's comments on every run, so a retry recovers it.
+The `cla` check on your pull request's head commit verifies your signature before merge, and updates automatically when you tick the box or post the comment — no new push needed. If it's red, a bot comment on the pull request explains both ways to sign. If the check failed to record your signature (for example it stayed red right after you signed), tick the box again or post the sentence as a comment again — the check rescans your pull request's comments on every run, so a retry recovers it. You can also comment `recheck` to force a fresh check without re-signing — useful if the check looks stuck red even though you (and everyone else sharing your commit) have already signed.
 
 The `cla` check is also red if another open pull request happens to point at the exact same commit (the same head SHA) as yours and its author has not signed — the bot comment will name that pull request instead of asking you to sign again; it needs to be the other pull request's author who signs.
 
