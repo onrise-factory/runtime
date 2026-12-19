@@ -5,6 +5,8 @@ package transcript
 
 import (
 	"bufio"
+	"encoding/json"
+	"fmt"
 	"io"
 )
 
@@ -31,6 +33,34 @@ type Line struct {
 	Truncated bool   // true only for a final line with no trailing newline
 }
 
+// LineTooLongError reports that line Number exceeded the configured maximum
+// and was discarded. The following call to Next continues with the next
+// line.
+type LineTooLongError struct {
+	Number int
+	Max    int
+}
+
+func (e *LineTooLongError) Error() string {
+	return fmt.Sprintf("transcript: line %d exceeds maximum size of %d bytes", e.Number, e.Max)
+}
+
+// InvalidJSONError reports that line Number was not valid JSON. The line's
+// bytes are still returned in the accompanying Line, and Next continues
+// normally afterward.
+type InvalidJSONError struct {
+	Number int
+	Err    error
+}
+
+func (e *InvalidJSONError) Error() string {
+	return fmt.Sprintf("transcript: line %d is not valid JSON: %v", e.Number, e.Err)
+}
+
+func (e *InvalidJSONError) Unwrap() error {
+	return e.Err
+}
+
 // Reader reads a transcript one line at a time with bounded memory.
 type Reader struct {
 	br      *bufio.Reader
@@ -53,35 +83,69 @@ func NewReader(r io.Reader, opts Options) *Reader {
 }
 
 // Next reads the next line. It returns (Line{}, io.EOF) once the stream is
-// exhausted. Next never retains more than one line's bytes.
+// exhausted. A line over the configured maximum is reported as a
+// *LineTooLongError (Line is the zero value); reading continues with the
+// next line on the following call. A line that is not valid JSON is
+// reported as an *InvalidJSONError alongside its Line.Data, and reading
+// continues normally. Next never retains more than one line's bytes.
 func (r *Reader) Next() (Line, error) {
 	if r.done {
 		return Line{}, io.EOF
 	}
 
 	r.buf = r.buf[:0]
+	overflow := false
+	gotAny := false
 	for {
 		chunk, err := r.br.ReadSlice('\n')
-		r.buf = append(r.buf, chunk...)
+		if len(chunk) > 0 {
+			gotAny = true
+		}
+		if !overflow {
+			if len(r.buf)+len(chunk) > r.maxLine {
+				overflow = true
+				r.buf = r.buf[:0]
+			} else {
+				r.buf = append(r.buf, chunk...)
+			}
+		}
 
 		switch err {
 		case nil:
 			r.line++
-			return Line{Number: r.line, Data: trimNewline(r.buf)}, nil
+			if overflow {
+				return Line{}, &LineTooLongError{Number: r.line, Max: r.maxLine}
+			}
+			return r.finishLine(trimNewline(r.buf), false)
 		case bufio.ErrBufferFull:
 			continue
 		case io.EOF:
 			r.done = true
-			if len(r.buf) == 0 {
+			if !gotAny {
 				return Line{}, io.EOF
 			}
 			r.line++
-			return Line{Number: r.line, Data: r.buf, Truncated: true}, nil
+			if overflow {
+				return Line{}, &LineTooLongError{Number: r.line, Max: r.maxLine}
+			}
+			return r.finishLine(r.buf, true)
 		default:
 			r.done = true
 			return Line{}, err
 		}
 	}
+}
+
+func (r *Reader) finishLine(data []byte, truncated bool) (Line, error) {
+	if err := checkValidJSON(data); err != nil {
+		return Line{Number: r.line, Data: data, Truncated: truncated}, &InvalidJSONError{Number: r.line, Err: err}
+	}
+	return Line{Number: r.line, Data: data, Truncated: truncated}, nil
+}
+
+func checkValidJSON(data []byte) error {
+	var v any
+	return json.Unmarshal(data, &v)
 }
 
 func trimNewline(b []byte) []byte {
