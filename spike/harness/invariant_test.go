@@ -28,8 +28,8 @@ func TestExtractMarker(t *testing.T) {
 	cases := []struct {
 		name, body, want string
 	}{
-		{"present", "hello <!-- marker:abc123 -->", "abc123"},
-		{"present with extra spacing", "hello <!--marker:abc123-->", "abc123"},
+		{"present", "hello <!-- onrise:abc123 -->", "abc123"},
+		{"present with extra spacing", "hello <!--onrise:abc123-->", "abc123"},
 		{"absent", "hello, no marker here", ""},
 		{"empty body", "", ""},
 	}
@@ -44,10 +44,10 @@ func TestExtractMarker(t *testing.T) {
 
 func TestCheckI1_DuplicateMarkerInBody_Fails(t *testing.T) {
 	log := openTestLog(t)
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "a <!-- marker:m1 -->"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "a <!-- onrise:m1 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "b <!-- marker:m1 -->"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "b <!-- onrise:m1 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
@@ -80,10 +80,10 @@ func TestCheckI1_DuplicatePRBranch_Fails(t *testing.T) {
 
 func TestCheckI1_UniqueMarkersAndBranches_Passes(t *testing.T) {
 	log := openTestLog(t)
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "<!-- marker:m1 -->"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c1", Body: "<!-- onrise:m1 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "<!-- marker:m2 -->"}); err != nil {
+	if err := log.Append("comment", ghlog.CommentRecord{ID: "c2", Body: "<!-- onrise:m2 -->"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	if err := log.Append("pull_request", ghlog.PullRequestRecord{ID: "pr1", Branch: "feat/x"}); err != nil {
@@ -203,45 +203,36 @@ func TestCheckI2_DirtyWorktree_NeedsReconcile_StillPasses(t *testing.T) {
 	}
 }
 
-func writeCountedApprovals(t *testing.T, records ...ghlog.ApprovalRecord) string {
+func writeCountedApprovals(t *testing.T, decisions ...ApprovalDecision) (home string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "counted_approvals.jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // test-only: t.TempDir() path
-	if err != nil {
-		t.Fatalf("OpenFile: %v", err)
-	}
-	defer func() { _ = f.Close() }()
-	for _, r := range records {
-		b, err := json.Marshal(r)
-		if err != nil {
-			t.Fatalf("Marshal: %v", err)
-		}
-		if _, err := f.Write(append(b, '\n')); err != nil {
-			t.Fatalf("Write: %v", err)
+	home = t.TempDir()
+	for _, d := range decisions {
+		if err := RecordApprovalCounted(home, d); err != nil {
+			t.Fatalf("RecordApprovalCounted: %v", err)
 		}
 	}
-	return path
+	return home
 }
 
 func TestCheckI3_ApproverCountedOnce_Passes(t *testing.T) {
-	path := writeCountedApprovals(t,
-		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
-		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a2", Approver: "alice", Approved: true},
+	home := writeCountedApprovals(t,
+		ApprovalDecision{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+		ApprovalDecision{Gate: "g1", Attempt: "a2", Approver: "alice", Approved: true},
 	)
 
-	ok, detail := CheckI3(path)
+	ok, detail := CheckI3(home)
 	if !ok {
 		t.Errorf("CheckI3 ok = false, detail = %q, want true", detail)
 	}
 }
 
 func TestCheckI3_SameApproverCountedTwiceForGateAttempt_Fails(t *testing.T) {
-	path := writeCountedApprovals(t,
-		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
-		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+	home := writeCountedApprovals(t,
+		ApprovalDecision{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+		ApprovalDecision{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
 	)
 
-	ok, detail := CheckI3(path)
+	ok, detail := CheckI3(home)
 	if ok {
 		t.Fatalf("CheckI3 ok = true, want false")
 	}
@@ -255,13 +246,45 @@ func TestCheckI3_ObservesCountedRecord_NotDeliveryLog(t *testing.T) {
 	// (e.g. a retried delivery) without that alone being a violation: I3
 	// is about how many times the engine ITSELF counted it, which is what
 	// the counted-approvals record (not a delivery log) reflects.
-	path := writeCountedApprovals(t,
-		ghlog.ApprovalRecord{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
+	home := writeCountedApprovals(t,
+		ApprovalDecision{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true},
 	)
 
-	ok, detail := CheckI3(path)
+	ok, detail := CheckI3(home)
 	if !ok {
 		t.Errorf("CheckI3 ok = false, detail = %q, want true (one counted record, regardless of delivery retries)", detail)
+	}
+}
+
+func TestCheckI3_NoRecordAtAll_Passes(t *testing.T) {
+	// I3 only forbids counting more than once; a decision that was
+	// delivered but never counted (or never delivered at all) is not an
+	// I3 violation.
+	home := t.TempDir()
+
+	ok, detail := CheckI3(home)
+	if !ok {
+		t.Errorf("CheckI3 ok = false, detail = %q, want true (no counted-approvals record at all)", detail)
+	}
+}
+
+func TestApprovalCounted_RoundTrips(t *testing.T) {
+	home := writeCountedApprovals(t, ApprovalDecision{Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true})
+
+	counted, err := ApprovalCounted(home, "g1", "a1", "alice")
+	if err != nil {
+		t.Fatalf("ApprovalCounted: %v", err)
+	}
+	if !counted {
+		t.Errorf("ApprovalCounted = false, want true")
+	}
+
+	counted, err = ApprovalCounted(home, "g1", "a1", "bob")
+	if err != nil {
+		t.Fatalf("ApprovalCounted: %v", err)
+	}
+	if counted {
+		t.Errorf("ApprovalCounted for a different approver = true, want false")
 	}
 }
 
@@ -358,6 +381,18 @@ func writeProcsJSON(t *testing.T, pids ...int) string {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	return path
+}
+
+func TestCheckI5_MissingFile_Passes(t *testing.T) {
+	// No procs.json at all means no process was ever recorded as
+	// started for this iteration: vacuously compliant, not a failure to
+	// clean one up.
+	path := filepath.Join(t.TempDir(), "procs.json")
+
+	ok, detail := CheckI5(path)
+	if !ok {
+		t.Errorf("CheckI5 ok = false, detail = %q, want true (no procs.json at all)", detail)
+	}
 }
 
 func TestCheckI5_NoPIDsAlive_Passes(t *testing.T) {

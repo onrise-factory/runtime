@@ -5,11 +5,14 @@ import (
 	"math/rand"
 )
 
-// RunSpec identifies one attempt. RunID and AttemptID are derived
+// RunSpec identifies one attempt. RunID, Step and AttemptID are derived
 // deterministically from the seed, kill point and iteration driving this
-// attempt, so the same triple always reproduces the same identifiers.
+// attempt, so the same triple always reproduces the same identifiers. The
+// triple is also what the hidden GitHub marker encodes (docs/MVP/tasks.md
+// "Reconciling external effects" rule 4): `<!-- onrise:run/step/attempt -->`.
 type RunSpec struct {
 	RunID     string
+	Step      string
 	AttemptID string
 }
 
@@ -38,14 +41,15 @@ type Env struct {
 // uphold the guarantee documented on it, independent of which engine
 // implementation produced the on-disk state the harness inspects afterward.
 type Engine interface {
-	// Start begins a new run from a clean worktree. It must call
-	// Env.Announce at K1 before the agent starts, at K2 while the agent
-	// process is running, at K3 after the agent changed the worktree but
-	// before the result is recorded, at K4 after GitHub accepted the
-	// comment but before the runtime recorded it, and at K5 once the run is
-	// waiting for approval. Start is called at most once per attempt; every
-	// call after a restart uses Resume, even for an attempt Start never
-	// finished.
+	// Start begins a new run from a clean worktree. It must record intent
+	// — the attempt id and the worktree's base commit (docs/MVP/tasks.md
+	// "Reconciling external effects" rule 1) — before announcing K1, call
+	// Env.Announce at K2 while the agent process is running, change the
+	// worktree and announce K3 before recording the result commit, at K4
+	// after GitHub accepted the comment but before the runtime recorded
+	// it, and at K5 once the run is waiting for approval. Start is called
+	// at most once per attempt; every call after a restart uses Resume,
+	// even for an attempt Start never finished.
 	Start(ctx context.Context, env *Env, run RunSpec) error
 
 	// Resume continues a run using only state recorded under Env.Home and
@@ -53,16 +57,21 @@ type Engine interface {
 	// Resume must be idempotent under a crash at any kill point: it must
 	// not repeat an external effect (duplicate comment, double-counted
 	// approval, a second agent child) and must reach the state Start would
-	// have reached without the crash.
+	// have reached without the crash. In particular it must return the
+	// worktree to its recorded base commit, or its recorded result commit
+	// if that was saved, discarding anything else (rule 3), and must stop
+	// any process an earlier, interrupted attempt left running (rule 2).
 	Resume(ctx context.Context, env *Env, run RunSpec) error
 
 	// Approve delivers one approval decision for a run waiting at K5. It
-	// must persist the decision and announce K6 — after the decision is
-	// stored, before the run resumes — without counting it: counting
-	// happens only on the Resume that follows, so a decision already
-	// counted for this gate+attempt is never counted twice (I3) even if
-	// the process is killed right after K6 and a fresh process later
-	// calls Resume.
+	// must persist the decision, then apply it — recording it with
+	// RecordApprovalCounted under CountedApprovalsPath(env.Home), the
+	// engine-neutral record CheckI3 reads — exactly once, before
+	// announcing K6 (after the decision is stored, before the run
+	// resumes). A decision already recorded as counted for this
+	// gate+attempt+approver must never be recorded again, including on a
+	// later Resume for the same decision: being delivered more than once
+	// is not itself a violation, but counting it more than once is (I3).
 	Approve(ctx context.Context, env *Env, decision ApprovalDecision) error
 
 	// Cancel stops an in-progress run. It must announce K7 first — cancel

@@ -3,8 +3,10 @@ package harness
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -28,11 +30,12 @@ var recoveredStatuses = map[string]bool{
 	"cancelled":        true,
 }
 
-// markerPattern matches the hidden-marker convention embedded in a comment
-// body: an HTML comment of the form "<!-- marker:VALUE -->". Real GitHub
-// has no notion of this; it is purely an application-level convention a
-// poster embeds in the comment text it sends.
-var markerPattern = regexp.MustCompile(`<!--\s*marker:(\S+?)\s*-->`)
+// markerPattern matches the hidden-marker convention docs/MVP/tasks.md
+// "Reconciling external effects" rule 4 specifies: an HTML comment of the
+// form "<!-- onrise:run/step/attempt -->". Real GitHub has no notion of
+// this; it is purely an application-level convention a poster embeds in
+// the comment text it sends.
+var markerPattern = regexp.MustCompile(`<!--\s*onrise:(\S+?)\s*-->`)
 
 // ExtractMarker returns the hidden marker embedded in body, or "" if body
 // carries none.
@@ -114,25 +117,89 @@ func CheckI2(worktreeDir, baseCommit, resultCommit string, needsReconcile bool) 
 	return false, fmt.Sprintf("worktree %s is at %s, want base commit %s or result commit %s", worktreeDir, actual, baseCommit, resultCommit)
 }
 
-// countedApprovalKey identifies one (gate, attempt, approver) triple.
+// CountedApproval is one gate+attempt+approver an Engine has actually
+// applied (counted), as opposed to merely received.
+type CountedApproval struct {
+	Gate     string `json:"gate"`
+	Attempt  string `json:"attempt"`
+	Approver string `json:"approver"`
+}
+
+// CountedApprovalsPath returns the path, under home (an iteration's
+// Env.Home), to the file every Engine implementation must append one
+// CountedApproval line to, via RecordApprovalCounted, each time it
+// actually counts an approval decision. This is part of the Engine
+// contract (see Engine.Approve's godoc), engine-neutral so CheckI3 holds
+// regardless of which Engine produced the state: it is deliberately not
+// the fake GitHub transport log, since a decision can be delivered to an
+// engine more than once (e.g. a retried call) without that alone
+// violating I3 -- what matters is how many times the engine counted it.
+func CountedApprovalsPath(home string) string {
+	return filepath.Join(home, "counted_approvals.jsonl")
+}
+
 func countedApprovalKey(gate, attempt, approver string) string {
 	return gate + "/" + attempt + "/" + approver
 }
 
-// CheckI3 verifies that no approver was COUNTED more than once for the same
-// gate and attempt, reading countedApprovalsPath: a record the engine
-// itself appends to each time it actually applies (counts) a decision. This
-// is deliberately not the fake GitHub delivery log — a decision can be
-// delivered to an engine more than once (e.g. a retried call) without that
-// alone violating I3; what matters is how many times the engine counted
-// it.
-func CheckI3(countedApprovalsPath string) (ok bool, detail string) {
-	data, err := os.ReadFile(countedApprovalsPath) //nolint:gosec // countedApprovalsPath is a harness-controlled path under ONRISE_HOME, never external input
+// RecordApprovalCounted appends d's gate, attempt and approver to home's
+// counted-approvals file (CountedApprovalsPath). An Engine calls this
+// exactly once per decision it actually applies.
+func RecordApprovalCounted(home string, d ApprovalDecision) error {
+	path := CountedApprovalsPath(home)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := json.Marshal(CountedApproval{Gate: d.Gate, Attempt: d.Attempt, Approver: d.Approver})
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+// ApprovalCounted reports whether gate+attempt+approver already has a
+// recorded count under home.
+func ApprovalCounted(home, gate, attempt, approver string) (bool, error) {
+	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	want := countedApprovalKey(gate, attempt, approver)
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec CountedApproval
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return false, err
+		}
+		if countedApprovalKey(rec.Gate, rec.Attempt, rec.Approver) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CheckI3 verifies that no approver was counted more than once for the
+// same gate and attempt, reading home's engine-neutral counted-approvals
+// record (CountedApprovalsPath). I3 only forbids counting more than once:
+// a missing or empty record -- no approval was ever counted for this
+// iteration -- is not itself a violation, even if a decision was
+// delivered; an engine that never counts a delivered decision has a
+// liveness problem outside I3's rule, not a safety one.
+func CheckI3(home string) (ok bool, detail string) {
+	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
 		if os.IsNotExist(err) {
 			return true, ""
 		}
-		return false, fmt.Sprintf("reading %s: %v", countedApprovalsPath, err)
+		return false, fmt.Sprintf("reading %s: %v", CountedApprovalsPath(home), err)
 	}
 
 	seen := map[string]bool{}
@@ -140,9 +207,9 @@ func CheckI3(countedApprovalsPath string) (ok bool, detail string) {
 		if line == "" {
 			continue
 		}
-		var rec ghlog.ApprovalRecord
+		var rec CountedApproval
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return false, fmt.Sprintf("parsing %s: %v", countedApprovalsPath, err)
+			return false, fmt.Sprintf("parsing %s: %v", CountedApprovalsPath(home), err)
 		}
 		key := countedApprovalKey(rec.Gate, rec.Attempt, rec.Approver)
 		if seen[key] {
@@ -195,19 +262,28 @@ type procEntry struct {
 const maxProcsFileBytes = 1 << 20 // 1 MiB
 
 // CheckI5 verifies that no process named in the procs.json file at
-// procsPath is still alive.
+// procsPath is still alive. A missing file is not a violation: it means no
+// process was ever recorded as started for this iteration, which is
+// vacuously compliant, not a failure to clean one up.
 func CheckI5(procsPath string) (ok bool, detail string) {
-	info, err := os.Stat(procsPath)
+	f, err := os.Open(procsPath) //nolint:gosec // procsPath is a harness-controlled path under ONRISE_HOME, never external input
 	if err != nil {
-		return false, fmt.Sprintf("stat %s: %v", procsPath, err)
+		if os.IsNotExist(err) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("opening %s: %v", procsPath, err)
 	}
-	if info.Size() > maxProcsFileBytes {
-		return false, fmt.Sprintf("%s is %d bytes, over the %d byte limit", procsPath, info.Size(), int64(maxProcsFileBytes))
-	}
+	defer func() { _ = f.Close() }()
 
-	data, err := os.ReadFile(procsPath) //nolint:gosec // procsPath is a harness-controlled path under ONRISE_HOME, size-checked above
+	// A single open plus a bounded reader, rather than a separate Stat
+	// followed by an unrestricted ReadFile, so the bound holds even
+	// against a file still being written concurrently.
+	data, err := io.ReadAll(io.LimitReader(f, maxProcsFileBytes+1))
 	if err != nil {
 		return false, fmt.Sprintf("reading %s: %v", procsPath, err)
+	}
+	if len(data) > maxProcsFileBytes {
+		return false, fmt.Sprintf("%s is over the %d byte limit", procsPath, int64(maxProcsFileBytes))
 	}
 	var entries []procEntry
 	if err := json.Unmarshal(data, &entries); err != nil {
