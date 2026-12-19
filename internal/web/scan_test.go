@@ -14,14 +14,19 @@ import (
 // <script src="..."> tag loading a same-origin file is allowed under the
 // CSP's default-src 'self' and is how AppShell loads its own scripts.
 var forbiddenPatterns = map[string]*regexp.Regexp{
-	"on*=":      regexp.MustCompile(`\son[a-zA-Z]+\s*=`),
-	"style=":    regexp.MustCompile(`\sstyle\s*=`),
-	"<style":    regexp.MustCompile(`<style`),
-	"data: URI": regexp.MustCompile(`data:`),
+	"on*=":      regexp.MustCompile(`(?i)\son[a-zA-Z]+\s*=`),
+	"style=":    regexp.MustCompile(`(?i)\sstyle\s*=`),
+	"<style":    regexp.MustCompile(`(?i)<style`),
+	"data: URI": regexp.MustCompile(`(?i)data:`),
 }
 
 // scriptTag matches a <script> element, capturing its attributes and body.
 var scriptTag = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+
+// srcAttr matches a real src attribute: it requires a word boundary before
+// "src", so it does not match an unrelated attribute like data-src that
+// merely contains "src=" as a substring.
+var srcAttr = regexp.MustCompile(`(?i)(?:^|\s)src\s*=`)
 
 // hasInlineScript reports whether data contains a <script> tag that is not
 // a bare same-origin "src" reference: either it has no src attribute, or
@@ -29,7 +34,7 @@ var scriptTag = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
 func hasInlineScript(data []byte) bool {
 	for _, m := range scriptTag.FindAllSubmatch(data, -1) {
 		attrs, body := string(m[1]), string(m[2])
-		if !strings.Contains(attrs, "src=") || strings.TrimSpace(body) != "" {
+		if !srcAttr.MatchString(attrs) || strings.TrimSpace(body) != "" {
 			return true
 		}
 	}
@@ -53,6 +58,29 @@ func templFiles(t *testing.T) []string {
 		t.Fatalf("walk internal/web: %v", err)
 	}
 	return files
+}
+
+// TestForbiddenPatterns_CaseInsensitive pins that an uppercase or
+// mixed-case bypass of each forbidden construct is still caught: HTML
+// attribute and element names are case-insensitive, so a scan that only
+// matches lowercase would miss ONCLICK=, STYLE=, <STYLE> or DATA:.
+func TestForbiddenPatterns_CaseInsensitive(t *testing.T) {
+	cases := []struct {
+		name   string
+		markup string
+	}{
+		{"on*=", `<button ONCLICK="doThing()">`},
+		{"style=", `<div STYLE="color:red">`},
+		{"<style", `<STYLE>body{color:red}</STYLE>`},
+		{"data: URI", `<img src="DATA:image/svg+xml,x">`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !forbiddenPatterns[tc.name].MatchString(tc.markup) {
+				t.Errorf("forbiddenPatterns[%q] did not match uppercase bypass %q", tc.name, tc.markup)
+			}
+		})
+	}
 }
 
 func TestNoForbiddenPatterns(t *testing.T) {
@@ -88,6 +116,8 @@ func TestHasInlineScript(t *testing.T) {
 		{"no src, inline body", `<script>alert(1)</script>`, true},
 		{"no src, empty body", `<script></script>`, true},
 		{"src plus inline body", `<script src="/static/app.js">alert(1)</script>`, true},
+		{"data-src is not a real src attribute", `<script data-src="/static/app.js"></script>`, true},
+		{"uppercase SRC attribute is still a real src", `<script SRC="/static/app.js"></script>`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
