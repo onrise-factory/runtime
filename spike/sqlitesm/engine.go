@@ -188,7 +188,10 @@ func loadRunSpec(db *sql.DB, attemptID string) (harness.RunSpec, bool, error) {
 // stub.Resume does: reset to the recorded result commit if one exists,
 // else the base commit; redo the agent step if its result was never
 // recorded; post the result comment if it never durably landed; apply any
-// approval decision that was persisted but never counted.
+// approval decision that was persisted but never counted; and, if a
+// decision reached this attempt but the post-approval step never
+// completed (e.g. a kill exactly at K6, after Approve stored and counted
+// the decision but before it ran), complete that step exactly once.
 func (e *engine) Resume(_ context.Context, env *harness.Env, run harness.RunSpec) error {
 	if err := cleanupLeftoverProcesses(env); err != nil {
 		return err
@@ -220,7 +223,13 @@ func (e *engine) Resume(_ context.Context, env *harness.Env, run harness.RunSpec
 		}
 	}
 
-	return applyApproval(db, env, run.AttemptID)
+	if err := applyApproval(db, env, run.AttemptID); err != nil {
+		return err
+	}
+	if err := markApproved(db, run.AttemptID); err != nil {
+		return err
+	}
+	return e.maybeRunPostApprovalStep(db, env, run.AttemptID)
 }
 
 // applyApproval counts every persisted decision for attemptID that has
@@ -274,9 +283,79 @@ func applyApproval(db *sql.DB, env *harness.Env, attemptID string) error {
 	return nil
 }
 
-// Approve persists decision, then applies it exactly once (applyApproval)
-// before calling the build-selected finalize step and announcing K6
-// (after the decision is stored, before the run resumes).
+// markApproved moves attemptID's status to 'approved' once a decision has
+// been persisted for it (a no-op if none has, or if the post-approval
+// step already finished -- see runPostApprovalStep -- since 'completed'
+// must never regress to 'approved'). Idempotent: setting the same status
+// again is harmless, so both Approve and Resume call this unconditionally.
+func markApproved(db *sql.DB, attemptID string) error {
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM approvals WHERE attempt_id = ?`, attemptID).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	return withImmediateTx(db, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE attempts SET status = 'approved' WHERE attempt_id = ? AND status != 'completed'`, attemptID)
+		return err
+	})
+}
+
+// runPostApprovalStep completes the post-approval step for run exactly
+// once, ever: it checks finalize_ran first (idempotency -- this must
+// behave the same whether called fresh from Approve or, after a kill
+// exactly at K6, from a later Resume), runs the build-selected finalize
+// step, then records that it ran (finalize_ran=1) and moves the attempt
+// to its terminal 'completed' status in one transaction -- so "completed"
+// is always an explicit, observed outcome, never confused with "the step
+// hasn't run yet", whether finalize did real work or (the default build's
+// no-op) nothing at all.
+func (e *engine) runPostApprovalStep(db *sql.DB, env *harness.Env, run harness.RunSpec) error {
+	var finalizeRan int
+	if err := db.QueryRow(`SELECT finalize_ran FROM attempts WHERE attempt_id = ?`, run.AttemptID).Scan(&finalizeRan); err != nil {
+		return err
+	}
+	if finalizeRan != 0 {
+		return nil
+	}
+	if err := finalize(env, run); err != nil {
+		return err
+	}
+	return withImmediateTx(db, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE attempts SET finalize_ran = 1, status = 'completed' WHERE attempt_id = ?`, run.AttemptID)
+		return err
+	})
+}
+
+// maybeRunPostApprovalStep runs runPostApprovalStep for attemptID if a
+// decision has reached it (nothing to finalize otherwise -- the attempt
+// is still waiting_approval, or was never started at all).
+func (e *engine) maybeRunPostApprovalStep(db *sql.DB, env *harness.Env, attemptID string) error {
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM approvals WHERE attempt_id = ?`, attemptID).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	run, found, err := loadRunSpec(db, attemptID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	return e.runPostApprovalStep(db, env, run)
+}
+
+// Approve persists decision, applies it exactly once (applyApproval) and
+// moves the attempt to 'approved', then announces K6 -- after the
+// decision is stored, before the run resumes, per harness.Engine's
+// contract -- and only then runs the post-approval step. A kill exactly
+// at K6 lands after the decision is durably stored and counted but
+// before that step has run; Resume completes it from there, exactly
+// once (runPostApprovalStep's own idempotency, not a second mechanism).
 func (e *engine) Approve(_ context.Context, env *harness.Env, decision harness.ApprovalDecision) error {
 	db, err := openDB(env.Home)
 	if err != nil {
@@ -299,18 +378,15 @@ func (e *engine) Approve(_ context.Context, env *harness.Env, decision harness.A
 	if err := applyApproval(db, env, decision.Attempt); err != nil {
 		return err
 	}
-
-	run, found, err := loadRunSpec(db, decision.Attempt)
-	if err != nil {
+	if err := markApproved(db, decision.Attempt); err != nil {
 		return err
 	}
-	if found {
-		if err := finalize(env, run); err != nil {
-			return err
-		}
+
+	if err := announce(env, "K6"); err != nil {
+		return err
 	}
 
-	return announce(env, "K6")
+	return e.maybeRunPostApprovalStep(db, env, decision.Attempt)
 }
 
 // Cancel announces K7 first -- cancellation is in progress, not finished

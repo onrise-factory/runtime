@@ -15,7 +15,13 @@ import (
 const dbFileName = "sqlitesm.db"
 
 // schema creates the two tables doc.go documents, scoped to D2's "narrow"
-// constraint: no DAG, retry-policy or scheduling table.
+// constraint: no DAG, retry-policy or scheduling table. status moves
+// running -> waiting_approval -> approved -> completed; completed is set
+// only once the post-approval step has actually run (finalize_ran=1),
+// whether that step did real work (the build-tagged fixtures) or nothing
+// at all (the default build's no-op) -- so "completed" plus
+// finalize_ran=1 is always a recorded, observed outcome, never confused
+// with "the post-approval step has not run yet" (finalize_ran=0).
 const schema = `
 CREATE TABLE IF NOT EXISTS attempts (
 	run_id        TEXT NOT NULL,
@@ -25,6 +31,7 @@ CREATE TABLE IF NOT EXISTS attempts (
 	result_commit TEXT NOT NULL DEFAULT '',
 	posted        INTEGER NOT NULL DEFAULT 0,
 	status        TEXT NOT NULL DEFAULT 'running',
+	finalize_ran  INTEGER NOT NULL DEFAULT 0,
 	finalized_by  TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (run_id, step, attempt_id)
 );
