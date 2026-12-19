@@ -4,10 +4,16 @@
 package gallery
 
 import (
+	"strings"
+
 	"github.com/a-h/templ"
 
 	"github.com/onrise-factory/runtime/internal/web/components"
 )
+
+// longCellFixture is AC2's pinned 200-character value: the only cell on
+// /g/data whose title is 200 characters long.
+var longCellFixture = strings.Repeat("Very long issue title that keeps going ", 6)[:200]
 
 // Entry is one gallery page row: a named example rendered by Render. Name
 // carries the component's exported function name as the text before the
@@ -94,4 +100,76 @@ var Entries = []Entry{
 	{Group: "status", Name: "StatusBadge/mystery_state", Render: func() templ.Component {
 		return components.StatusBadge("mystery_state")
 	}},
+	// The "data" group's order matches verification.md's pinned observable
+	// contract for GET /g/data: DataTable, Pagination, FilterBar,
+	// EmptyState, ErrorState.
+	{Group: "data", Name: "DataTable/normal", Render: func() templ.Component {
+		return components.DataTable(
+			[]string{"Issue", "State", "Factory"},
+			[][]string{
+				{"#61", "running", "onrise"},
+				{"#62", "queued", "onrise"},
+				{"#63", "succeeded", "onrise"},
+			},
+		)
+	}},
+	{Group: "data", Name: "DataTable/long-cell", Render: func() templ.Component {
+		return components.DataTable(
+			[]string{"Issue", "Title", "Factory"},
+			[][]string{
+				{"#64", longCellFixture, "onrise"},
+			},
+		)
+	}},
+	{Group: "data", Name: "Pagination/first", Render: func() templ.Component {
+		return components.Pagination(1, 5)
+	}},
+	{Group: "data", Name: "Pagination/middle", Render: func() templ.Component {
+		return components.Pagination(3, 5)
+	}},
+	{Group: "data", Name: "Pagination/last", Render: func() templ.Component {
+		return components.Pagination(5, 5)
+	}},
+	{Group: "data", Name: "FilterBar/empty", Render: func() templ.Component {
+		return components.FilterBar(filterBarSelects(""), "")
+	}},
+	{Group: "data", Name: "FilterBar/with-values", Render: func() templ.Component {
+		return components.FilterBar(filterBarSelects("running"), "retry issue")
+	}},
+	{Group: "data", Name: "EmptyState/no-runs-yet", Render: func() templ.Component {
+		return components.EmptyState("list-checks", "No runs yet", "Runs you start will show up here.")
+	}},
+	{Group: "data", Name: "EmptyState/page-failed-to-load", Render: func() templ.Component {
+		return components.EmptyState("triangle-alert", "Page failed to load", "Something went wrong while loading this page. Try refreshing.")
+	}},
+	{Group: "data", Name: "ErrorState/github-unreachable", Render: func() templ.Component {
+		return components.ErrorState("triangle-alert", "GitHub unreachable", "We could not reach GitHub. Check your connection and try again.")
+	}},
+}
+
+// filterBarSelects returns the FilterBar/empty and FilterBar/with-values
+// fixtures' State/Factory selects, with State's Selected set to
+// stateSelected.
+func filterBarSelects(stateSelected string) []components.FilterSelect {
+	return []components.FilterSelect{
+		{
+			Name:  "state",
+			Label: "State",
+			Options: []components.FilterOption{
+				{Value: "", Label: "All states"},
+				{Value: "running", Label: "Running"},
+				{Value: "failed", Label: "Failed"},
+			},
+			Selected: stateSelected,
+		},
+		{
+			Name:  "factory",
+			Label: "Factory",
+			Options: []components.FilterOption{
+				{Value: "", Label: "All factories"},
+				{Value: "onrise", Label: "ONRISE"},
+			},
+			Selected: "",
+		},
+	}
 }

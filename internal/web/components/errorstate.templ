@@ -1,0 +1,15 @@
+package components
+
+// ErrorState renders a generic error placeholder: an optional icon, a
+// title and a message. Pass "" for icon to omit it.
+templ ErrorState(icon string, title string, message string) {
+	<div class="error-state" role="alert">
+		if icon != "" {
+			<svg class="icon" aria-hidden="true">
+				<use href={ iconHref(icon) }></use>
+			</svg>
+		}
+		<h2>{ title }</h2>
+		<p>{ message }</p>
+	</div>
+}

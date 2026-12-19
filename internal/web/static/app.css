@@ -125,3 +125,128 @@ html.dark .icon-sun {
 html.dark .icon-moon {
 	display: inline;
 }
+
+/* EmptyState / ErrorState: centred icon, title and message placeholder. */
+.empty-state,
+.error-state {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 0.5rem;
+	padding: 3rem 1.5rem;
+	text-align: center;
+}
+
+.empty-state .icon,
+.error-state .icon {
+	width: 2rem;
+	height: 2rem;
+}
+
+/* FilterBar: a row of labelled filter fields. */
+.toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: end;
+	gap: 1rem;
+}
+
+.toolbar-field {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	font-size: 0.8125rem;
+}
+
+/* Pagination: prev/next controls plus a page-position label. */
+.pagination-footer {
+	display: flex;
+	align-items: center;
+	gap: 1rem;
+}
+
+.pagination-prev,
+.pagination-next {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border: none;
+	background: transparent;
+	cursor: pointer;
+}
+
+.pagination-prev:disabled,
+.pagination-next:disabled {
+	cursor: default;
+	opacity: 0.4;
+}
+
+.icon-flip {
+	transform: scaleX(-1);
+}
+
+/* DataTable: sticky 40px header, 32px rows (28px under compact density). */
+.data-table {
+	border-collapse: collapse;
+	width: 100%;
+}
+
+.data-table thead th {
+	position: sticky;
+	top: 0;
+	height: 40px;
+	box-sizing: border-box;
+	text-align: left;
+}
+
+.data-table tbody td {
+	height: 32px;
+	box-sizing: border-box;
+}
+
+[data-density="compact"] .data-table tbody td {
+	height: 28px;
+}
+
+/*
+ * Truncation and full-value reveal (AC2): a cell's text is clipped to one
+ * line with an ellipsis at rest. Hovering the cell with the mouse, or
+ * moving keyboard focus into it, turns its .cell-text span into an
+ * absolutely positioned, opaque overlay so the full value renders without
+ * reflowing the row — the row's and cell's declared height never change,
+ * only the overlay's own box, which sits outside normal flow.
+ *
+ * The overlay is anchored to the row, not the cell: a row spans the full
+ * table width, so its left edge sits near the table's own left edge
+ * regardless of which column is revealed, keeping a wide overlay inside
+ * the viewport even for a cell in a narrow middle or trailing column.
+ */
+.data-table tbody tr {
+	position: relative;
+}
+
+.data-table .cell-text {
+	display: block;
+	max-width: 320px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.data-table td:hover .cell-text,
+.data-table td:focus .cell-text {
+	position: absolute;
+	top: 0;
+	left: 0;
+	z-index: 10;
+	width: max-content;
+	max-width: min(40rem, calc(100vw - 2rem));
+	white-space: normal;
+	overflow-wrap: anywhere;
+	overflow: visible;
+	background-color: var(--popover, var(--background));
+	color: var(--popover-foreground, var(--foreground));
+	padding: 0.25rem 0.5rem;
+	box-shadow: var(--shadow-md, 0 4px 12px rgb(0 0 0 / 0.15));
+	border-radius: 0.25rem;
+}

@@ -200,3 +200,77 @@ func TestThemeAndDensityToggles_KeyboardOperable(t *testing.T) {
 		t.Errorf("density toggle: data-density = %q, want \"compact\"", density)
 	}
 }
+
+// TestPaginationAndDensityToggle_KeyboardOperable proves AC3: Pagination's
+// prev/next controls on /g/data, and the existing density toggle on a
+// different page, are both reachable by Tab alone and both show the
+// Cobalt focus ring while focused.
+func TestPaginationAndDensityToggle_KeyboardOperable(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	dataURL := srv.URL + "/g/data"
+	if err := chromedp.Do(ctx, chromedp.Navigate(dataURL)); err != nil {
+		t.Fatalf("navigate to %s: %v", dataURL, err)
+	}
+
+	// Pagination/middle is the only /g/data variant with both prev and
+	// next enabled: Pagination/first's prev and Pagination/last's next
+	// are disabled, hence not Tab stops, so the first reachable
+	// .pagination-prev and the .pagination-next immediately after it in
+	// tab order both belong to Pagination/middle.
+	if err := tabToElement(ctx, ".pagination-prev"); err != nil {
+		t.Fatalf("pagination prev: %v", err)
+	}
+	if hasRing, err := activeElementHasVisibleFocusRing(ctx); err != nil {
+		t.Fatalf("read focus ring: %v", err)
+	} else if !hasRing {
+		t.Error("pagination prev: no visible focus ring while focused")
+	}
+	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
+		t.Fatalf("read focus ring colour: %v", err)
+	} else if !isCobalt {
+		t.Error("pagination prev: focus ring is not Cobalt")
+	}
+
+	if err := tabToElement(ctx, ".pagination-next"); err != nil {
+		t.Fatalf("pagination next: %v", err)
+	}
+	if hasRing, err := activeElementHasVisibleFocusRing(ctx); err != nil {
+		t.Fatalf("read focus ring: %v", err)
+	} else if !hasRing {
+		t.Error("pagination next: no visible focus ring while focused")
+	}
+	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
+		t.Fatalf("read focus ring colour: %v", err)
+	} else if !isCobalt {
+		t.Error("pagination next: focus ring is not Cobalt")
+	}
+
+	// Re-confirm the existing density toggle still works on a different
+	// page now that /g/data's own tab stops exist elsewhere in the
+	// gallery; TestThemeAndDensityToggles_KeyboardOperable already proves
+	// it activates by keyboard and switches compact mode.
+	layoutURL := srv.URL + "/g/layout"
+	if err := chromedp.Do(ctx, chromedp.Navigate(layoutURL)); err != nil {
+		t.Fatalf("navigate to %s: %v", layoutURL, err)
+	}
+	if err := tabToElement(ctx, `[data-action="toggle-density"]`); err != nil {
+		t.Fatalf("density toggle: %v", err)
+	}
+	if hasRing, err := activeElementHasVisibleFocusRing(ctx); err != nil {
+		t.Fatalf("read focus ring: %v", err)
+	} else if !hasRing {
+		t.Error("density toggle: no visible focus ring while focused")
+	}
+	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
+		t.Fatalf("read focus ring colour: %v", err)
+	} else if !isCobalt {
+		t.Error("density toggle: focus ring is not Cobalt")
+	}
+}
