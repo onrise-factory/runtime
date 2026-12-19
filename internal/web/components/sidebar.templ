@@ -1,0 +1,51 @@
+package components
+
+// Sidebar renders the app's primary navigation: a flat list of items plus
+// one collapsible section, and the icon-rail collapse toggle. collapsed
+// sets the initial data-collapsed state; app.js persists and restores the
+// user's choice across reloads.
+templ Sidebar(items []NavItem, section NavSection, collapsed bool) {
+	<aside class="sidebar" data-collapsed={ sidebarCollapsedAttr(collapsed) }>
+		<nav>
+			<ul>
+				for _, item := range items {
+					<li>
+						<a href={ templ.URL(item.Href) }>
+							<svg class="icon" aria-hidden="true">
+								<use href={ iconHref(item.Icon) }></use>
+							</svg>
+							<span>{ item.Label }</span>
+						</a>
+					</li>
+				}
+				<li>
+					<details>
+						<summary>
+							<svg class="icon" aria-hidden="true">
+								<use href={ iconHref(section.Icon) }></use>
+							</svg>
+							<span>{ section.Label }</span>
+						</summary>
+						<ul>
+							for _, item := range section.Items {
+								<li>
+									<a href={ templ.URL(item.Href) }>
+										<svg class="icon" aria-hidden="true">
+											<use href={ iconHref(item.Icon) }></use>
+										</svg>
+										<span>{ item.Label }</span>
+									</a>
+								</li>
+							}
+						</ul>
+					</details>
+				</li>
+			</ul>
+		</nav>
+		<button type="button" class="sidebar-collapse-toggle" aria-label={ sidebarToggleLabel(collapsed) } data-action="toggle-sidebar">
+			<svg class="icon" aria-hidden="true">
+				<use href={ iconHref("panel-left") }></use>
+			</svg>
+		</button>
+	</aside>
+}

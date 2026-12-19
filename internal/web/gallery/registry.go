@@ -28,6 +28,23 @@ var Entries = []Entry{
 	{Group: "layout", Name: "PageHeader", Render: func() templ.Component {
 		return components.PageHeader("Runs", "All runs across every repository.")
 	}},
+	{Group: "layout", Name: "Sidebar", Render: func() templ.Component {
+		return components.Sidebar(
+			[]components.NavItem{
+				{Label: "Runs", Icon: "list-checks", Href: "/runs"},
+				{Label: "Repositories", Icon: "layers", Href: "/repos"},
+			},
+			components.NavSection{
+				Label: "Settings",
+				Icon:  "settings",
+				Items: []components.NavItem{
+					{Label: "General", Icon: "settings", Href: "/settings/general"},
+					{Label: "Approvals", Icon: "list-checks", Href: "/settings/approvals"},
+				},
+			},
+			false,
+		)
+	}},
 	{Group: "status", Name: "StatusBadge/queued", Render: func() templ.Component {
 		return components.StatusBadge("queued")
 	}},

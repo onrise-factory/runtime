@@ -56,3 +56,51 @@ func TestNoForbiddenPatterns(t *testing.T) {
 		}
 	}
 }
+
+// customPropertyDecl matches a CSS custom-property declaration, capturing
+// its name and raw value.
+var customPropertyDecl = regexp.MustCompile(`(--[a-zA-Z0-9-]+)\s*:\s*([^;]*);`)
+
+// customPropertiesWithDataURI returns the deduplicated set of custom
+// property names declared in css whose value contains a data: URI.
+func customPropertiesWithDataURI(css []byte) map[string]bool {
+	names := map[string]bool{}
+	for _, m := range customPropertyDecl.FindAllSubmatch(css, -1) {
+		if strings.Contains(string(m[2]), "data:") {
+			names[string(m[1])] = true
+		}
+	}
+	return names
+}
+
+func TestNoForbiddenDataURIs_Vendored(t *testing.T) {
+	vendoredCSS, err := os.ReadFile("static/vendor/basecoat/basecoat-mira.cdn.min.css")
+	if err != nil {
+		t.Fatalf("read vendored basecoat CSS: %v", err)
+	}
+	needsOverride := customPropertiesWithDataURI(vendoredCSS)
+	if len(needsOverride) < 1 {
+		t.Fatalf("expected at least 1 custom property with a data: URI in the vendored CSS, found 0 — regex is probably broken")
+	}
+
+	appCSS, err := os.ReadFile("static/app.css")
+	if err != nil {
+		t.Fatalf("read static/app.css: %v", err)
+	}
+
+	for name := range needsOverride {
+		declared := false
+		for _, m := range customPropertyDecl.FindAllSubmatch(appCSS, -1) {
+			if string(m[1]) != name {
+				continue
+			}
+			declared = true
+			if strings.Contains(string(m[2]), "data:") {
+				t.Errorf("app.css redeclares %s with a data: URI; it must use a non-data: value", name)
+			}
+		}
+		if !declared {
+			t.Errorf("app.css does not redeclare %s, which the vendored CSS sets to a data: URI", name)
+		}
+	}
+}

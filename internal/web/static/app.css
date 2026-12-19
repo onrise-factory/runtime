@@ -1,1 +1,46 @@
 /* ONRISE-authored styles layered on top of vendored Basecoat. */
+
+/*
+ * Basecoat's --chevron-down-icon, --chevron-down-icon-50 and --check-icon
+ * custom properties hold data: URIs (AC6). Override all three with
+ * root-absolute local SVGs, one set per colour scheme.
+ */
+:root {
+	--chevron-down-icon: url(/static/icons/chevron-down-light.svg);
+	--chevron-down-icon-50: url(/static/icons/chevron-down-light.svg);
+	--check-icon: url(/static/icons/chevron-down-light.svg);
+}
+
+.dark {
+	--chevron-down-icon: url(/static/icons/chevron-down-dark.svg);
+	--chevron-down-icon-50: url(/static/icons/chevron-down-dark.svg);
+	--check-icon: url(/static/icons/chevron-down-dark.svg);
+}
+
+/* Sidebar: 216px expanded, 56px icon rail when collapsed. */
+.sidebar {
+	display: flex;
+	flex-direction: column;
+	width: 216px;
+	transition: width 0.15s ease;
+}
+
+.sidebar[data-collapsed="true"] {
+	width: 56px;
+}
+
+.sidebar[data-collapsed="true"] nav span {
+	display: none;
+}
+
+.sidebar-collapse-toggle {
+	border: none;
+	background: transparent;
+	cursor: pointer;
+}
+
+/* Visible Cobalt focus ring for every interactive control in this part. */
+:focus-visible {
+	outline: 2px solid #0047ab;
+	outline-offset: 2px;
+}
