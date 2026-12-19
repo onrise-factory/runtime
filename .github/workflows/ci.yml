@@ -29,3 +29,61 @@ jobs:
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16.0
+
+  cross-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.6
+          args: build --snapshot --clean
+      - name: snapshot-six-targets
+        shell: bash
+        run: |
+          mapfile -t binaries < <(find dist -type f \( -name onrise -o -name onrise.exe \) | sort)
+          test "${#binaries[@]}" -eq 6
+          for os in darwin linux windows; do
+            for arch in amd64 arm64; do
+              matches=0
+              for binary in "${binaries[@]}"; do
+                metadata=$(go version -m "$binary")
+                if [[ "$metadata" == *"GOOS=$os"* && "$metadata" == *"GOARCH=$arch"* ]]; then
+                  matches=$((matches + 1))
+                  [[ "$metadata" == *"CGO_ENABLED=0"* ]]
+                  if [[ "$os/$arch" == linux/amd64 ]]; then
+                    test "$("$binary" --version)" = 'onrise 0.0.0-SNAPSHOT'
+                  fi
+                fi
+              done
+              test "$matches" -eq 1
+            done
+          done
+
+  darwin-version:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.6
+          args: build --snapshot --clean
+      - run: |
+          for binary in $(find dist -type f -name onrise); do
+            metadata=$(go version -m "$binary")
+            if [[ "$metadata" == *"GOOS=darwin"* && "$metadata" == *"GOARCH=arm64"* ]]; then
+              test "$("$binary" --version)" = 'onrise 0.0.0-SNAPSHOT'
+              exit 0
+            fi
+          done
+          exit 1

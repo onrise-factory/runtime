@@ -1,0 +1,11 @@
+version: 2
+builds:
+  - id: onrise
+    main: ./cmd/onrise
+    binary: onrise
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    ldflags: ["-X main.version={{ .Version }}"]
+snapshot:
+  version_template: 0.0.0-SNAPSHOT
