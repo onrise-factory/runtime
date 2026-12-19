@@ -285,9 +285,16 @@ func runAttempt(ctx tdbos.Context, input attemptInput) (attemptResult, error) {
 // this workflow where version-differentiated code genuinely executes
 // after approval (review finding: AC3's upgrade test must observe which
 // version's code ran a step after approval, not before it -- see
-// version_v1.go/version_v2.go's postApprovalExtra).
+// version_v1.go/version_v2.go's postApprovalExtra). It writes under
+// env.Home, never env.WorktreeDir: Resume's own rule 3 (this file's own
+// doc) already reset the worktree to its recorded base/result commit
+// before runAttempt ever runs again, and Engine.Resume's godoc guarantees
+// that commit stays the worktree's state -- a step that wrote into the
+// worktree without committing (the regression this replaced) would leave
+// it dirty relative to that recorded commit the moment this step's
+// checkpoint, once written, is never replayed again.
 func postApprovalStep(env *harness.Env) error {
-	return postApprovalExtra(env.WorktreeDir)
+	return postApprovalExtra(env.Home)
 }
 
 // Start begins a new run: see harness.Engine.Start's godoc for the ordering

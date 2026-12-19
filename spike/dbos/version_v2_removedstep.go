@@ -23,7 +23,8 @@ func agentStepExtra(worktreeDir string) error {
 }
 
 // postApprovalExtra matches version_v2.go's: this build's point is the
-// removed comment step, not a different post-approval action.
-func postApprovalExtra(worktreeDir string) error {
-	return os.WriteFile(filepath.Join(worktreeDir, "v2-post-approval.txt"), []byte("v2\n"), 0o600) //nolint:gosec // worktreeDir is a harness-controlled test worktree, never external input
+// removed comment step, not a different post-approval action. Writes
+// under homeDir (env.Home), not the worktree -- see version_v2.go's doc.
+func postApprovalExtra(homeDir string) error {
+	return os.WriteFile(filepath.Join(homeDir, "v2-post-approval.txt"), []byte("v2\n"), 0o600) //nolint:gosec // homeDir is a harness-controlled ONRISE_HOME-shaped directory, never external input
 }

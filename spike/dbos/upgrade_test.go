@@ -264,11 +264,43 @@ func TestUpgrade_PinnedVersion_ExactlyOneComment(t *testing.T) {
 
 	// Post-approval: postApprovalStep never ran under v1 (the kill at K5
 	// happens strictly before Recv returns), so this is the first and
-	// only execution of it for this attempt -- the worktree must show
-	// v2's post-approval marker, directly answering "which version's
-	// code ran a step after approval": v2's.
-	if _, err := os.Stat(filepath.Join(f.worktree, "v2-post-approval.txt")); err != nil {
-		t.Fatalf("worktree missing v2-post-approval.txt (stat err=%v): want v2's post-approval step to have run", err)
+	// only execution of it for this attempt -- env.Home must show v2's
+	// post-approval marker, directly answering "which version's code ran
+	// a step after approval": v2's. The marker lives under home, not the
+	// worktree (review fix, round 2: a worktree write here was never
+	// committed, so it would leave the worktree dirty relative to its
+	// recorded commit -- see the regression check right below).
+	if _, err := os.Stat(filepath.Join(f.home, "v2-post-approval.txt")); err != nil {
+		t.Fatalf("home missing v2-post-approval.txt (stat err=%v): want v2's post-approval step to have run", err)
+	}
+
+	// Regression check (review, round 2): Resume's rule 3 promises the
+	// worktree sits at its recorded base/result commit before runAttempt
+	// ever runs again (harness.Engine.Resume's own godoc). The
+	// post-approval step must not undo that: the worktree's HEAD must
+	// still equal whatever commit is recorded, and nothing in the
+	// worktree may be left uncommitted.
+	base, result, err := harness.LoadCommits(f.home)
+	if err != nil {
+		t.Fatalf("LoadCommits: %v", err)
+	}
+	wantCommit := base
+	if result != "" {
+		wantCommit = result
+	}
+	gotCommit, err := runGit(f.worktree, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD in worktree: %v", err)
+	}
+	if gotCommit != wantCommit {
+		t.Fatalf("worktree HEAD = %s, want the recorded commit %s", gotCommit, wantCommit)
+	}
+	status, err := runGit(f.worktree, "status", "--porcelain")
+	if err != nil {
+		t.Fatalf("git status --porcelain in worktree: %v", err)
+	}
+	if status != "" {
+		t.Fatalf("worktree is dirty after the post-approval step, want clean at the recorded commit:\n%s", status)
 	}
 }
 
