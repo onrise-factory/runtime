@@ -1,0 +1,4 @@
+# Generated recovery-run results: not committed, only the directory itself is.
+*.json
+*.md
+!.gitkeep
