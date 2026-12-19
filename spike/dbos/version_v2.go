@@ -1,0 +1,21 @@
+//go:build dbosstepv2 && !dbosstepremoved
+
+package dbos
+
+import (
+	"os"
+	"path/filepath"
+)
+
+// commentStepEnabled is v2's behavior (AC3): still post the result
+// comment, same as v1.
+const commentStepEnabled = true
+
+// agentStepExtra is v2's agent-step body: the same edit as v1, plus one
+// extra, harmless file touch -- different enough from v1's literal source
+// that DBOS's default hash-of-source ApplicationVersion genuinely differs
+// between the two builds (owner decision 2a's "default version"
+// observation needs that difference to be real, not cosmetic).
+func agentStepExtra(worktreeDir string) error {
+	return os.WriteFile(filepath.Join(worktreeDir, "v2-extra.txt"), []byte("v2\n"), 0o600) //nolint:gosec // worktreeDir is a harness-controlled test worktree, never external input
+}

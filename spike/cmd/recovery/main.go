@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/onrise-factory/runtime/spike/dbos" // registers "dbos" (P0-06)
 	"github.com/onrise-factory/runtime/spike/fakeagent/agentmain"
 	"github.com/onrise-factory/runtime/spike/fakegithub/githubmain"
 	"github.com/onrise-factory/runtime/spike/harness"
