@@ -392,23 +392,18 @@ func TestResetWorktreeTo_AllowsWorktreeProperlyInsideHome(t *testing.T) {
 
 // TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD is the
 // regression for validEnvHome: filepath.Join("", "intent.json") is just
-// "intent.json", relative to the test binary's working directory, not
-// an error -- so recordIntent with an empty env.Home used to silently
-// write intent.json into the package directory. Checks the real working
-// directory (no chdir), since that is where the stray file used to land.
+// "intent.json", relative to the process's working directory, not an
+// error -- so recordIntent/recordCommits with an empty env.Home used to
+// silently write intent.json/commits.json into the package directory.
+// t.Chdir moves this test's own working directory into a fresh
+// t.TempDir() first (never removing anything by a fixed relative path,
+// here or in cleanup, so a real file sitting at one of these names
+// elsewhere can never be mistaken for this test's own leftover and
+// deleted): the assertion is that the directory stays empty, not that
+// particular names are absent from it. t.Chdir is incompatible with
+// t.Parallel, so this test must stay (and must remain) non-parallel.
 func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("os.Getwd: %v", err)
-	}
-	strayIntent := filepath.Join(cwd, "intent.json")
-	strayCommits := filepath.Join(cwd, "commits.json")
-	_ = os.Remove(strayIntent)
-	_ = os.Remove(strayCommits)
-	t.Cleanup(func() {
-		_ = os.Remove(strayIntent)
-		_ = os.Remove(strayCommits)
-	})
+	t.Chdir(t.TempDir())
 
 	env := &harness.Env{Home: ""}
 	if err := recordIntent(env, harness.RunSpec{RunID: "r1", Step: "s1", AttemptID: "a1"}); err == nil {
@@ -417,10 +412,20 @@ func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
 	if err := recordCommits(env, "base", "result"); err == nil {
 		t.Fatal("recordCommits with empty env.Home = nil error, want an error")
 	}
-	if _, statErr := os.Stat(strayIntent); !os.IsNotExist(statErr) {
-		t.Errorf("recordIntent wrote %s into the working directory", strayIntent)
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
 	}
-	if _, statErr := os.Stat(strayCommits); !os.IsNotExist(statErr) {
-		t.Errorf("recordCommits wrote %s into the working directory", strayCommits)
+	entries, err := os.ReadDir(cwd)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", cwd, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("recordIntent/recordCommits left %d entries in the working directory, want none: %v", len(entries), names)
 	}
 }
