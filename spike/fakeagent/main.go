@@ -1,0 +1,108 @@
+// Command fakeagent stands in for a real agent CLI during recovery-harness
+// runs. Invoked with -worktree, it edits one file, starts exactly one
+// child (itself, in child mode), sleeps, and exits with that child's exit
+// code. Invoked without -worktree (child mode), it just sleeps for -sleep
+// and exits with -exit's value.
+//
+// The file edit and the child spawn happen before any structured JSONL
+// line is written, and every JSONL write after that is best-effort
+// (errors are logged to stderr, not treated as fatal): a real SIGKILL of
+// whatever started this process closes this process's stdout pipe out
+// from under it, and this agent's real work -- the edit, the child it
+// starts -- must not depend on that pipe staying open, or on winning a
+// race against how fast the kill lands.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout))
+}
+
+func run(args []string, stdout io.Writer) int {
+	fs := flag.NewFlagSet("fakeagent", flag.ContinueOnError)
+	worktree := fs.String("worktree", "", "worktree directory to edit a file in (agent mode)")
+	sleep := fs.Duration("sleep", 0, "duration to sleep before proceeding")
+	childSleep := fs.Duration("child-sleep", 0, "duration the spawned child sleeps (agent mode)")
+	childExit := fs.Int("child-exit", 0, "exit code the spawned child uses (agent mode)")
+	exitCode := fs.Int("exit", 0, "exit code this process uses (child mode)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *worktree == "" {
+		time.Sleep(*sleep)
+		return *exitCode
+	}
+
+	enc := json.NewEncoder(stdout)
+
+	editedPath, err := editOneFile(*worktree)
+	if err != nil {
+		_, _ = fmt.Fprintf(stdout, "error editing file: %v\n", err)
+		return 1
+	}
+
+	cmd := exec.Command(os.Args[0], //nolint:gosec // self-reexec as its own child with fixed flag names and harness-controlled values, matching cmd/onrise's convention
+		fmt.Sprintf("-sleep=%s", childSleep.String()),
+		fmt.Sprintf("-exit=%d", *childExit),
+	)
+	if err := cmd.Start(); err != nil {
+		return 1
+	}
+
+	logAction(enc, map[string]any{"action": "edit_file", "path": editedPath})
+	logAction(enc, map[string]any{"action": "spawn_child", "pid": cmd.Process.Pid})
+
+	time.Sleep(*sleep)
+	logAction(enc, map[string]any{"action": "sleep", "duration": sleep.String()})
+
+	code := 0
+	if err := cmd.Wait(); err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return 1
+		}
+		code = exitErr.ExitCode()
+	}
+	logAction(enc, map[string]any{"action": "child_exited", "pid": cmd.Process.Pid, "code": code})
+
+	return code
+}
+
+// logAction writes one best-effort structured-log line: a failure (e.g.
+// the reader died, closing this process's stdout pipe) is reported to
+// stderr, not treated as fatal, since by the time this is called the
+// action it describes has already really happened.
+func logAction(enc *json.Encoder, action map[string]any) {
+	if err := enc.Encode(action); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fakeagent: logging %v: %v\n", action["action"], err)
+	}
+}
+
+func editOneFile(worktree string) (string, error) {
+	path := filepath.Join(worktree, "agent-edit.txt")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // worktree is the caller-controlled per-iteration ONRISE_HOME subdirectory, never external input
+	if err != nil {
+		return "", err
+	}
+	line := fmt.Sprintf("edited at %s\n", time.Now().UTC().Format(time.RFC3339Nano))
+	if _, err := f.WriteString(line); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return path, nil
+}

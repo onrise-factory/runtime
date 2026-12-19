@@ -1,0 +1,434 @@
+package harness
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
+)
+
+// recoveredStatuses are the run states I4 treats as recovered: progressing
+// again (running, waiting_approval), or a state the runtime is allowed to
+// stop in (needs_reconcile, blocked, or terminal). "queued" is deliberately
+// excluded: a run stuck queued has not yet progressed or stopped (see
+// docs/MVP/tasks.md "Run states").
+var recoveredStatuses = map[string]bool{
+	"running":          true,
+	"waiting_approval": true,
+	"needs_reconcile":  true,
+	"blocked":          true,
+	"succeeded":        true,
+	"failed":           true,
+	"cancelled":        true,
+}
+
+// markerPattern matches the hidden-marker convention docs/MVP/tasks.md
+// "Reconciling external effects" rule 4 specifies: an HTML comment of the
+// form "<!-- onrise:run/step/attempt -->". Real GitHub has no notion of
+// this; it is purely an application-level convention a poster embeds in
+// the comment text it sends.
+var markerPattern = regexp.MustCompile(`<!--\s*onrise:(\S+?)\s*-->`)
+
+// ExtractMarker returns the hidden marker embedded in body, or "" if body
+// carries none.
+func ExtractMarker(body string) string {
+	m := markerPattern.FindStringSubmatch(body)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// CheckI1 verifies that no marker appears on more than one GitHub comment,
+// and no branch has more than one pull request. The marker is parsed from
+// each comment's body (see ExtractMarker); the fake GitHub server itself
+// stores whatever it is given and does not deduplicate.
+func CheckI1(log *ghlog.Log) (ok bool, detail string) {
+	comments, err := log.Comments()
+	if err != nil {
+		return false, fmt.Sprintf("reading comments: %v", err)
+	}
+	seenMarker := map[string]string{} // marker -> first comment ID
+	for _, c := range comments {
+		m := ExtractMarker(c.Body)
+		if m == "" {
+			continue
+		}
+		if firstID, dup := seenMarker[m]; dup {
+			return false, fmt.Sprintf("marker %q appears on more than one comment: %s and %s", m, firstID, c.ID)
+		}
+		seenMarker[m] = c.ID
+	}
+
+	prs, err := log.PullRequests()
+	if err != nil {
+		return false, fmt.Sprintf("reading pull requests: %v", err)
+	}
+	seenBranch := map[string]string{} // branch -> first PR ID
+	for _, pr := range prs {
+		if pr.Branch == "" {
+			continue
+		}
+		if firstID, dup := seenBranch[pr.Branch]; dup {
+			return false, fmt.Sprintf("branch %q has more than one pull request: %s and %s", pr.Branch, firstID, pr.ID)
+		}
+		seenBranch[pr.Branch] = pr.ID
+	}
+
+	return true, ""
+}
+
+// CheckI2 verifies that the worktree at worktreeDir is clean (no
+// uncommitted changes) and at its recorded base commit or its recorded
+// result commit, or that needsReconcile is true (the run is
+// needs_reconcile, in which case any worktree state is allowed).
+func CheckI2(worktreeDir, baseCommit, resultCommit string, needsReconcile bool) (ok bool, detail string) {
+	if needsReconcile {
+		return true, ""
+	}
+
+	statusCmd := exec.Command("git", "-C", worktreeDir, "status", "--porcelain") //nolint:gosec // worktreeDir is a harness-controlled path, never external input
+	statusOut, err := statusCmd.Output()
+	if err != nil {
+		return false, fmt.Sprintf("reading git status of %s: %v", worktreeDir, err)
+	}
+	if strings.TrimSpace(string(statusOut)) != "" {
+		return false, fmt.Sprintf("worktree %s is not clean: %s", worktreeDir, strings.TrimSpace(string(statusOut)))
+	}
+
+	headCmd := exec.Command("git", "-C", worktreeDir, "rev-parse", "HEAD") //nolint:gosec // worktreeDir is a harness-controlled path, never external input
+	headOut, err := headCmd.Output()
+	if err != nil {
+		return false, fmt.Sprintf("reading HEAD of %s: %v", worktreeDir, err)
+	}
+	actual := strings.TrimSpace(string(headOut))
+
+	if actual == baseCommit || actual == resultCommit {
+		return true, ""
+	}
+	return false, fmt.Sprintf("worktree %s is at %s, want base commit %s or result commit %s", worktreeDir, actual, baseCommit, resultCommit)
+}
+
+// CountedApproval is one gate+attempt+approver an Engine has actually
+// applied (counted), as opposed to merely received.
+type CountedApproval struct {
+	Gate     string `json:"gate"`
+	Attempt  string `json:"attempt"`
+	Approver string `json:"approver"`
+}
+
+// CountedApprovalsPath returns the path, under home (an iteration's
+// Env.Home), to the file every Engine implementation must append one
+// CountedApproval line to, via RecordApprovalCounted, each time it
+// actually counts an approval decision. This is part of the Engine
+// contract (see Engine.Approve's godoc), engine-neutral so CheckI3 holds
+// regardless of which Engine produced the state: it is deliberately not
+// the fake GitHub transport log, since a decision can be delivered to an
+// engine more than once (e.g. a retried call) without that alone
+// violating I3 -- what matters is how many times the engine counted it.
+func CountedApprovalsPath(home string) string {
+	return filepath.Join(home, "counted_approvals.jsonl")
+}
+
+func countedApprovalKey(gate, attempt, approver string) string {
+	return gate + "/" + attempt + "/" + approver
+}
+
+// RecordApprovalCounted appends d's gate, attempt and approver to home's
+// counted-approvals file (CountedApprovalsPath). An Engine calls this
+// exactly once per decision it actually applies.
+func RecordApprovalCounted(home string, d ApprovalDecision) error {
+	path := CountedApprovalsPath(home)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := json.Marshal(CountedApproval{Gate: d.Gate, Attempt: d.Attempt, Approver: d.Approver})
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+// ApprovalCounted reports whether gate+attempt+approver already has a
+// recorded count under home.
+func ApprovalCounted(home, gate, attempt, approver string) (bool, error) {
+	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	want := countedApprovalKey(gate, attempt, approver)
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec CountedApproval
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return false, err
+		}
+		if countedApprovalKey(rec.Gate, rec.Attempt, rec.Approver) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CheckI3 verifies that no approver was counted more than once for the
+// same gate and attempt, reading home's engine-neutral counted-approvals
+// record (CountedApprovalsPath). I3 only forbids counting more than once:
+// a missing or empty record -- no approval was ever counted for this
+// iteration -- is not itself a violation, even if a decision was
+// delivered; an engine that never counts a delivered decision has a
+// liveness problem outside I3's rule, not a safety one.
+func CheckI3(home string) (ok bool, detail string) {
+	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("reading %s: %v", CountedApprovalsPath(home), err)
+	}
+
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec CountedApproval
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return false, fmt.Sprintf("parsing %s: %v", CountedApprovalsPath(home), err)
+		}
+		key := countedApprovalKey(rec.Gate, rec.Attempt, rec.Approver)
+		if seen[key] {
+			return false, fmt.Sprintf("approver %q counted more than once for gate %q attempt %q", rec.Approver, rec.Gate, rec.Attempt)
+		}
+		seen[key] = true
+	}
+	return true, ""
+}
+
+// I4Timeout is the real 30-second recovery window docs/MVP/tasks.md
+// requires; callers outside tests pass this to CheckI4.
+const I4Timeout = 30 * time.Second
+
+// i4PollInterval bounds how often CheckI4 re-polls while waiting for
+// recovery.
+const i4PollInterval = 5 * time.Millisecond
+
+// CheckI4 polls poll (typically a run's current status) until it reports a
+// recovered status (see recoveredStatuses) or timeout elapses, whichever
+// comes first. It does not report success before an actual observation
+// shows recovery: a status that is merely within the grace window but not
+// yet recovered keeps polling rather than passing early.
+func CheckI4(poll func() (status string, err error), timeout time.Duration) (ok bool, detail string) {
+	deadline := time.Now().Add(timeout)
+	var lastStatus string
+	for {
+		status, err := poll()
+		if err != nil {
+			return false, fmt.Sprintf("reading status: %v", err)
+		}
+		lastStatus = status
+		if recoveredStatuses[status] {
+			return true, ""
+		}
+		if time.Now().After(deadline) {
+			return false, fmt.Sprintf("status %q had not recovered within %s", lastStatus, timeout)
+		}
+		time.Sleep(i4PollInterval)
+	}
+}
+
+type procEntry struct {
+	PID  int    `json:"pid"`
+	Role string `json:"role"`
+}
+
+// maxProcsFileBytes bounds how much of a procs.json file CheckI5 will read,
+// so a corrupt or unexpectedly huge file is rejected instead of read
+// unbounded into memory.
+const maxProcsFileBytes = 1 << 20 // 1 MiB
+
+// CheckI5 verifies that no process named in the procs.json file at
+// procsPath is still alive. A missing file is not a violation: it means no
+// process was ever recorded as started for this iteration, which is
+// vacuously compliant, not a failure to clean one up.
+func CheckI5(procsPath string) (ok bool, detail string) {
+	f, err := os.Open(procsPath) //nolint:gosec // procsPath is a harness-controlled path under ONRISE_HOME, never external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("opening %s: %v", procsPath, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	// A single open plus a bounded reader, rather than a separate Stat
+	// followed by an unrestricted ReadFile, so the bound holds even
+	// against a file still being written concurrently.
+	data, err := io.ReadAll(io.LimitReader(f, maxProcsFileBytes+1))
+	if err != nil {
+		return false, fmt.Sprintf("reading %s: %v", procsPath, err)
+	}
+	if len(data) > maxProcsFileBytes {
+		return false, fmt.Sprintf("%s is over the %d byte limit", procsPath, int64(maxProcsFileBytes))
+	}
+	var entries []procEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return false, fmt.Sprintf("parsing %s: %v", procsPath, err)
+	}
+
+	for _, e := range entries {
+		if e.Role == "agent" {
+			// e.PID is a process-group leader's PID (see
+			// spike/harness/stub's killGroup): the leader can have
+			// already exited while a child it spawned, sharing the same
+			// group, is still running, so the group -- not just this one
+			// PID -- is what must be checked.
+			if ProcessGroupAlive(e.PID) {
+				return false, fmt.Sprintf("process group %d from an earlier attempt is still alive", e.PID)
+			}
+			continue
+		}
+		if ProcessAlive(e.PID) {
+			return false, fmt.Sprintf("process %d from an earlier attempt is still alive", e.PID)
+		}
+	}
+	return true, ""
+}
+
+// ProcessGroupAlive reports whether any genuinely running (not merely
+// zombie) process remains in the process group whose ID is pgid.
+// docs/MVP/tasks.md "Reconciling external effects" rule 2 ("kill the
+// whole process tree, don't rely on PIDs alone") applies just as much to
+// checking as it does to killing: a group's original leader can have
+// exited on its own (e.g. when its stdout pipe broke) while a child it
+// spawned, which inherits the same group unless it calls setpgid itself,
+// is still running. This cannot be answered with a single
+// kill(-pgid, 0): a process signal-killed moments ago is briefly a
+// zombie, visible to kill(2) as "existing" right up until its parent (or
+// the kernel's subreaper) reaps it, which would make a just-finished,
+// successful cleanup look like a leak. Enumerating every process's own
+// group membership and state, as this does, is the only way to tell the
+// two apart.
+func ProcessGroupAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	if alive, ok := processGroupAliveViaProc(pgid); ok {
+		return alive
+	}
+	return processGroupAliveViaPS(pgid)
+}
+
+// processGroupAliveViaProc answers ProcessGroupAlive by reading every
+// /proc/<pid>/stat line (Linux only; ok is false elsewhere, or if /proc
+// cannot be listed at all, so the caller falls back to ps).
+func processGroupAliveViaProc(pgid int) (alive, ok bool) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false, false
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)) //nolint:gosec // pid comes from reading /proc's own directory listing
+		if err != nil {
+			continue
+		}
+		state, gotPgrp, parsed := parseProcStat(data)
+		if parsed && gotPgrp == pgid && state != 'Z' {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// processGroupAliveViaPS answers ProcessGroupAlive on platforms without
+// /proc (e.g. macOS) by shelling out to the standard `ps` utility,
+// present by default on macOS and other Unixes, so this stays
+// stdlib-only: no new go.mod dependency.
+func processGroupAliveViaPS(pgid int) bool {
+	out, err := exec.Command("ps", "-axo", "pgid=,state=").Output() //nolint:gosec // fixed arguments, no external input
+	if err != nil {
+		return false
+	}
+	want := strconv.Itoa(pgid)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != want {
+			continue
+		}
+		if !strings.HasPrefix(fields[1], "Z") {
+			return true
+		}
+	}
+	return false
+}
+
+// ProcessAlive reports whether pid names a process that is genuinely still
+// running — as opposed to gone entirely, or a zombie awaiting reap by its
+// parent, which this treats as already terminated: a zombie consumes no
+// resources and can take no further action, so it is not "alive" in the
+// sense I5 cares about.
+func ProcessAlive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	return !isZombie(pid)
+}
+
+// isZombie reports whether pid is a zombie process. On Linux it reads
+// /proc/<pid>/stat; elsewhere it shells out to the standard `ps` utility
+// (present on macOS and other Unixes by default, so this stays
+// stdlib-only: no new go.mod dependency).
+func isZombie(pid int) bool {
+	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil { //nolint:gosec // pid is a harness-controlled integer, and this path only exists on Linux's /proc
+		state, _, ok := parseProcStat(data)
+		return ok && state == 'Z'
+	}
+
+	out, err := exec.Command("ps", "-o", "state=", "-p", fmt.Sprintf("%d", pid)).Output() //nolint:gosec // pid is a harness-controlled integer, not external input
+	if err != nil {
+		return false
+	}
+	state := strings.TrimSpace(string(out))
+	return strings.HasPrefix(state, "Z")
+}
+
+// parseProcStat parses the state character (field 3) and the process
+// group ID (field 5) of a /proc/<pid>/stat line, accounting for the
+// executable-name field possibly containing spaces inside parentheses.
+func parseProcStat(stat []byte) (state byte, pgrp int, ok bool) {
+	s := string(stat)
+	close := strings.LastIndex(s, ")")
+	if close < 0 || close+2 > len(s) {
+		return 0, 0, false
+	}
+	rest := strings.TrimSpace(s[close+1:])
+	fields := strings.Fields(rest)
+	if len(fields) < 3 || len(fields[0]) == 0 {
+		return 0, 0, false
+	}
+	pgrp, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, false
+	}
+	return fields[0][0], pgrp, true
+}
