@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAnnouncer_Announce_WritesOneJSONLine(t *testing.T) {
@@ -54,6 +55,61 @@ func TestAnnouncer_Status_WritesOneJSONLine(t *testing.T) {
 	want := `{"status":"running"}` + "\n"
 	if string(got) != want {
 		t.Errorf("line = %q, want %q", string(got), want)
+	}
+}
+
+func TestAnnounce_WithAck_BlocksUntilAcked(t *testing.T) {
+	annR, annW := io.Pipe()
+	ackR, ackW := io.Pipe()
+	defer func() { _ = annR.Close(); _ = ackW.Close() }()
+
+	a := NewAnnouncerWithAck(annW, ackR)
+	done := make(chan error, 1)
+	go func() { done <- a.Announce(KillPoint("K1")) }()
+
+	kr := NewKillReader(annR)
+	if _, _, err := kr.Next(); err != nil {
+		t.Fatalf("reading the announcement: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("Announce returned before being acked (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if _, err := ackW.Write([]byte{0}); err != nil {
+		t.Fatalf("writing ack: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Announce: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Announce did not return after being acked")
+	}
+}
+
+func TestAnnounce_NoAck_DoesNotBlock(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	a := NewAnnouncer(w) // no ack channel: must behave exactly as before
+	done := make(chan error, 1)
+	go func() { done <- a.Announce(KillPoint("K1")) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Announce: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Announce blocked with no ack channel configured")
 	}
 }
 
