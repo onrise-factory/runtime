@@ -100,4 +100,10 @@ var Entries = []Entry{
 	{Group: "run-detail", Name: "Alert/warning", Render: func() templ.Component {
 		return components.Alert(components.AlertProps{Severity: "warning", Message: "Disk usage is high."})
 	}},
+	{Group: "run-detail", Name: "CostBar/quarter", Render: func() templ.Component {
+		return components.CostBar(components.CostBarProps{Label: "Run cost", Value: 25, Max: 100})
+	}},
+	{Group: "run-detail", Name: "CostBar/full", Render: func() templ.Component {
+		return components.CostBar(components.CostBarProps{Label: "Run cost", Value: 100, Max: 100})
+	}},
 }

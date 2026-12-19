@@ -108,6 +108,23 @@
 	background: #fde68a;
 }
 
+.font-mono {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* CostBar (AC2): the <meter>'s own value/max attributes drive its fill;
+ * only width/height are sized here, never a style= attribute. */
+.cost-bar {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+}
+
+.cost-bar meter {
+	width: 160px;
+	height: 0.625rem;
+}
+
 /* AppShell layout: sidebar beside a topbar + main content column. */
 .shell {
 	display: flex;
