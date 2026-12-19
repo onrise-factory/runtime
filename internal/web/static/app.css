@@ -207,3 +207,46 @@ html.dark .icon-moon {
 [data-density="compact"] .data-table tbody td {
 	height: 28px;
 }
+
+/*
+ * Truncation and full-value reveal (AC2): a cell's text is clipped to one
+ * line with an ellipsis at rest. Hovering the cell with the mouse, or
+ * moving keyboard focus into it, turns its .cell-text span into an
+ * absolutely positioned, opaque overlay so the full value renders without
+ * reflowing the row — the row's and cell's declared height never change,
+ * only the overlay's own box, which sits outside normal flow.
+ *
+ * The overlay is anchored to the row, not the cell: a row spans the full
+ * table width, so its left edge sits near the table's own left edge
+ * regardless of which column is revealed, keeping a wide overlay inside
+ * the viewport even for a cell in a narrow middle or trailing column.
+ */
+.data-table tbody tr {
+	position: relative;
+}
+
+.data-table .cell-text {
+	display: block;
+	max-width: 320px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.data-table td:hover .cell-text,
+.data-table td:focus .cell-text {
+	position: absolute;
+	top: 0;
+	left: 0;
+	z-index: 10;
+	width: max-content;
+	max-width: min(40rem, calc(100vw - 2rem));
+	white-space: normal;
+	overflow-wrap: anywhere;
+	overflow: visible;
+	background-color: var(--popover, var(--background));
+	color: var(--popover-foreground, var(--foreground));
+	padding: 0.25rem 0.5rem;
+	box-shadow: var(--shadow-md, 0 4px 12px rgb(0 0 0 / 0.15));
+	border-radius: 0.25rem;
+}
