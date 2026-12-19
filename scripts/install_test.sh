@@ -34,7 +34,7 @@ make_release() {
   chmod +x "$work/package/onrise"
   name="onrise_${tag#v}_${os}_${arch}.tar.gz"
   tar -czf "$dir/$name" -C "$work/package" onrise
-  (cd "$dir" && sha256sum "$name" > checksums.txt)
+  (cd "$dir" && sha256sum onrise_*.tar.gz > checksums.txt)
 }
 assert_contains() { case $1 in *"$2"*) :;; *) printf 'expected <%s> in <%s>\n' "$2" "$1" >&2; exit 1;; esac; }
 test_pinned_install_and_platform_mapping() {
@@ -64,6 +64,35 @@ test_unsupported_platform() {
   echo 'PASS test_unsupported_platform'
 }
 test_main_is_last_line() { test "$(tail -n 1 "$root/install.sh")" = 'main "$@"'; echo 'PASS test_main_is_last_line'; }
+test_tampered_checksum_leaves_no_install() {
+  make_release v1.2.3 linux amd64 tampered
+  printf '%064d  %s\n' 0 onrise_1.2.3_linux_amd64.tar.gz > "$work/www/releases/download/v1.2.3/checksums.txt"
+  mkdir -p "$work/tmp"
+  if TEST_OS=Linux TEST_ARCH=x86_64 TMPDIR="$work/tmp" ONRISE_VERSION=v1.2.3 ONRISE_INSTALL_DIR="$work/mismatch" sh "$root/install.sh" > "$work/out" 2> "$work/err"; then
+    echo 'tampered archive installed' >&2; exit 1
+  fi
+  test "$(cat "$work/err")" = 'onrise installer: checksum mismatch: onrise_1.2.3_linux_amd64.tar.gz'
+  test ! -e "$work/mismatch"
+  test -z "$(ls -A "$work/tmp")"
+  test ! -s "$work/out"
+  echo 'PASS test_tampered_checksum_leaves_no_install'
+}
+test_install_dir_and_path_hint() {
+  make_release v1.2.3 linux amd64 first
+  printf 'profile\n' > "$HOME/.profile"
+  TEST_OS=Linux TEST_ARCH=x86_64 ONRISE_VERSION=v1.2.3 ONRISE_INSTALL_DIR="$work/newbin" sh "$root/install.sh" > "$work/out" 2> "$work/err"
+  test "$(sed -n '2p' "$work/out")" = "export PATH=\"$work/newbin:\$PATH\""
+  test "$(cat "$HOME/.profile")" = profile
+  test ! -e "$HOME/.bashrc" && test ! -e "$HOME/.zshrc"
+  test ! -s "$work/err"
+  echo 'PASS test_install_dir_and_path_hint'
+}
+test_upgrade_replaces_binary() {
+  make_release v2.0.0 linux amd64 second
+  TEST_OS=Linux TEST_ARCH=x86_64 ONRISE_VERSION=v2.0.0 ONRISE_INSTALL_DIR="$work/newbin" sh "$root/install.sh" > "$work/out" 2> "$work/err"
+  test "$("$work/newbin/onrise")" = second
+  echo 'PASS test_upgrade_replaces_binary'
+}
 for pair in 'linux amd64' 'linux arm64' 'darwin amd64' 'darwin arm64'; do
   # shellcheck disable=SC2086
   set -- $pair
@@ -72,3 +101,6 @@ done
 test_pinned_install_and_platform_mapping
 test_unsupported_platform
 test_main_is_last_line
+test_tampered_checksum_leaves_no_install
+test_install_dir_and_path_hint
+test_upgrade_replaces_binary
