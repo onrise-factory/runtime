@@ -16,6 +16,19 @@ const SIG_REPO = 'cla-signatures';
 const SIG_PATH = 'signatures/v1.0/cla.json';
 const SIG_BRANCH = 'main';
 const STATUS_CONTEXT = 'cla';
+const LOCK_REF = 'heads/cla-lock';
+
+// Read fresh on every call (not hoisted to a module-level const) only so
+// tests can exercise contention/timeout without waiting the full real
+// durations; the workflow never sets these env vars, so production always
+// uses the defaults below.
+function lockTiming() {
+  return {
+    staleMs: Number(process.env.CLA_LOCK_STALE_MS) || 120000,
+    maxWaitMs: Number(process.env.CLA_LOCK_MAX_WAIT_MS) || 90000,
+    retryDelayMs: Number(process.env.CLA_LOCK_RETRY_DELAY_MS) || 3000,
+  };
+}
 
 function claUrl(owner, repo) {
   return `https://github.com/${owner}/${repo}/blob/main/CLA.md`;
@@ -60,9 +73,6 @@ function makeSigApi(sigOctokit) {
           try {
             await sigOctokit.rest.repos.getBranch({ owner: SIG_OWNER, repo: SIG_REPO, branch: SIG_BRANCH });
           } catch (branchErr) {
-            // Deliberately not 404: a 404 here (e.g. the repo itself is
-            // inaccessible to this PAT) must not be mistaken by
-            // cla.loadSignatures for "the signatures file is simply absent".
             const wrapped = new Error('CLA signatures store is unreachable');
             wrapped.status = 502;
             wrapped.cause = branchErr;
@@ -93,8 +103,72 @@ function makeSigApi(sigOctokit) {
   };
 }
 
+// cla-lock: a mutex implemented as a git ref in the signatures repo, created
+// via the git refs API — creation fails 422 if the ref already exists, which
+// is how contention is detected. The lock ref points at a commit (parented
+// on the signatures branch tip, same tree, no file changes) whose message
+// carries the acquired-at timestamp and run id, so a held lock's age and
+// owner can be read back without a companion file.
+function makeLockApi(sigOctokit) {
+  return {
+    async createLock(message) {
+      const { data: branchRef } = await sigOctokit.rest.git.getRef({
+        owner: SIG_OWNER,
+        repo: SIG_REPO,
+        ref: `heads/${SIG_BRANCH}`,
+      });
+      const branchSha = branchRef.object.sha;
+      const { data: branchCommit } = await sigOctokit.rest.git.getCommit({
+        owner: SIG_OWNER,
+        repo: SIG_REPO,
+        commit_sha: branchSha,
+      });
+      const { data: commit } = await sigOctokit.rest.git.createCommit({
+        owner: SIG_OWNER,
+        repo: SIG_REPO,
+        message,
+        tree: branchCommit.tree.sha,
+        parents: [branchSha],
+      });
+      await sigOctokit.rest.git.createRef({
+        owner: SIG_OWNER,
+        repo: SIG_REPO,
+        ref: `refs/${LOCK_REF}`,
+        sha: commit.sha,
+      });
+      return commit.sha;
+    },
+    async readLock() {
+      let ref;
+      try {
+        ({ data: ref } = await sigOctokit.rest.git.getRef({ owner: SIG_OWNER, repo: SIG_REPO, ref: LOCK_REF }));
+      } catch (err) {
+        if (err && err.status === 404) return undefined;
+        throw err;
+      }
+      const { data: commit } = await sigOctokit.rest.git.getCommit({
+        owner: SIG_OWNER,
+        repo: SIG_REPO,
+        commit_sha: ref.object.sha,
+      });
+      const parsed = cla.parseLockMessage(commit.message);
+      return { sha: ref.object.sha, acquiredAt: parsed && parsed.acquiredAt, runId: parsed && parsed.runId };
+    },
+    async deleteLock() {
+      await sigOctokit.rest.git.deleteRef({ owner: SIG_OWNER, repo: SIG_REPO, ref: LOCK_REF });
+    },
+    sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    },
+  };
+}
+
 async function listAllComments(github, owner, repo, issue_number) {
   return github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+}
+
+async function listOpenPRs(github, owner, repo) {
+  return github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
 }
 
 // Idempotent and race-safe like appendSignature: if no marker comment exists
@@ -137,64 +211,91 @@ async function setStatus(github, owner, repo, sha, state, description) {
   });
 }
 
-async function resolvePullRequest(github, context) {
-  const { owner, repo } = context.repo;
+function triggeringPRNumber(context) {
   if (context.eventName === 'pull_request_target') {
-    return context.payload.pull_request;
+    return context.payload.pull_request && context.payload.pull_request.number;
   }
   // issue_comment: only PR comments carry github.event.issue.pull_request.
-  if (!context.payload.issue || !context.payload.issue.pull_request) return undefined;
-  const { data: pr } = await github.rest.pulls.get({
-    owner,
-    repo,
-    pull_number: context.payload.issue.number,
-  });
+  if (context.payload.issue && context.payload.issue.pull_request) {
+    return context.payload.issue.number;
+  }
+  return undefined;
+}
+
+// Always the live PR (pulls.get), never the event's own snapshot — the
+// snapshot is used only as signing evidence (resolveSignatureFromEvent
+// below). Publishing against a live fetch is what keeps a delayed or
+// out-of-order event from ever targeting a SHA the PR has since moved off
+// (reviewer item 7).
+async function resolvePullRequest(github, context) {
+  const { owner, repo } = context.repo;
+  const number = triggeringPRNumber(context);
+  if (number === undefined) return undefined;
+  const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
   return pr;
 }
 
-function isAuthorOk(user, records) {
-  return cla.isAllowlisted(user.login) || Boolean(cla.findSignature(records, user.id));
-}
+// Checkbox signing stays event-based: only a real "opened with the box
+// already checked" or "edited unchecked -> checked" transition made by the
+// PR's own author counts. A state check of the box's current position alone
+// cannot prove who ticked it. The PR body/previous body come from the
+// event's own snapshot (that transition is exactly what the event payload
+// records); the author id comes from the live-fetched PR.
+function checkboxSignatureFromEvent(context, pr, owner, repo) {
+  if (context.eventName !== 'pull_request_target') return undefined;
+  const sender = context.payload.sender;
+  const changes = context.payload.changes;
+  const action = context.payload.action;
+  const eventPr = context.payload.pull_request;
+  const prBody = eventPr && eventPr.body;
+  const previousBody =
+    changes && changes.body && typeof changes.body.from === 'string' ? changes.body.from : undefined;
 
-// The `cla` status context sits on a commit SHA, and more than one open PR
-// can share a SHA exactly (e.g. two branches pointing at the same commit).
-// Enumerate every open PR in the repo and keep only those whose head.sha is
-// exactly this SHA — not "associated with" it by ancestry, which would also
-// catch PRs that merely descend from or include this commit.
-async function openPRsSharingSha(github, owner, repo, sha) {
-  const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
-  return prs.filter((p) => p.head && p.head.sha === sha);
-}
-
-// Computes the CLA decision for one commit SHA: whether every open PR whose
-// head is exactly this SHA has a signed (or allowlisted) author. Always does
-// a fresh signatures-store read and a fresh open-PR enumeration — this is
-// what makes it safe to use as the computeDecision callback for
-// cla.decideThenPublish's reconcile loop, and what lets a later call in that
-// loop pick up a sibling PR opened after an earlier call's enumeration.
-//
-// forcePR, when given, is folded into the enumerated PR list by number if
-// the listing does not (yet) include it — e.g. right after "opened", the
-// pulls.list API may not be consistent yet. Without this, an empty or
-// incomplete listing could make an unsigned author's own PR look signed by
-// default just because the listing omitted it.
-async function decideForSha(github, sigApi, owner, repo, sha, forcePR) {
-  const freshRecords = await cla.loadSignatures(sigApi);
-  let shaPRs = await openPRsSharingSha(github, owner, repo, sha);
-  if (forcePR && !shaPRs.some((p) => p.number === forcePR.number)) {
-    shaPRs = [...shaPRs, { number: forcePR.number, user: forcePR.user, head: forcePR.head }];
+  if (
+    !sender ||
+    !cla.evaluateCheckboxSignature({ action, prAuthorId: pr.user.id, senderId: sender.id, prBody, previousBody })
+  ) {
+    return undefined;
   }
-  const unsatisfied = shaPRs.filter((p) => !isAuthorOk(p.user, freshRecords));
-  const shaSigned = unsatisfied.length === 0;
-  return {
-    sha,
-    shaSigned,
-    state: shaSigned ? 'success' : 'failure',
-    description: shaSigned ? 'CLA signed' : 'CLA not signed — see comment for how to sign',
-    unsatisfiedNumbers: unsatisfied.map((p) => p.number).sort((a, b) => a - b),
-    prs: shaPRs,
-    freshRecords,
-  };
+  return cla.buildSignatureRecord({
+    login: pr.user.login,
+    id: pr.user.id,
+    method: 'checkbox',
+    repo: `${owner}/${repo}`,
+    pullRequest: pr.number,
+    signedAt: new Date().toISOString(),
+    evidence:
+      action === 'edited'
+        ? { body: prBody, url: pr.html_url, previous_body: previousBody }
+        : { body: prBody, url: pr.html_url },
+  });
+}
+
+// Comment signing trusts only this event's own authenticated payload — see
+// cla.evaluateCommentSignature for why the historical-comment scan was
+// removed entirely.
+function commentSignatureFromEvent(context, pr, owner, repo) {
+  if (context.eventName !== 'issue_comment' || context.payload.action !== 'created') return undefined;
+  const comment = context.payload.comment;
+  if (!comment) return undefined;
+  if (
+    !cla.evaluateCommentSignature({
+      commentUserId: comment.user && comment.user.id,
+      commentBody: comment.body,
+      authorId: pr.user.id,
+    })
+  ) {
+    return undefined;
+  }
+  return cla.buildSignatureRecord({
+    login: pr.user.login,
+    id: pr.user.id,
+    method: 'comment',
+    repo: `${owner}/${repo}`,
+    pullRequest: pr.number,
+    signedAt: new Date().toISOString(),
+    evidence: { body: comment.body, url: comment.html_url },
+  });
 }
 
 // Applies one decision's bot-comment rule to a single PR: if the SHA is not
@@ -202,9 +303,9 @@ async function decideForSha(github, sigApi, owner, repo, sha, forcePR) {
 // they already have, which other PR is still blocking; if it is signed,
 // update an existing marker comment to the plain confirmation (never create
 // one just to say "signed" to a PR nobody has asked about).
-async function publishCommentForPR(github, owner, repo, pr, decision) {
+async function publishCommentForPR(github, owner, repo, pr, decision, records) {
   if (!decision.shaSigned) {
-    const authorSigned = isAuthorOk(pr.user, decision.freshRecords);
+    const authorSigned = cla.isAuthorOk(pr.user, records);
     const blockingPRs = decision.unsatisfiedNumbers.filter((n) => n !== pr.number);
     await upsertComment(
       github,
@@ -223,36 +324,21 @@ async function publishCommentForPR(github, owner, repo, pr, decision) {
   }
 }
 
-// The single publish step every decision (the main PR's own head SHA, or a
-// previous head SHA being reconciled) goes through: set the commit status,
-// then apply the comment rule to every PR the caller wants commented on.
-async function publishDecision(github, owner, repo, decision, commentPRs) {
+async function publishDecision(github, owner, repo, decision, commentPRs, records) {
   await setStatus(github, owner, repo, decision.sha, decision.state, decision.description);
   for (const pr of commentPRs) {
-    await publishCommentForPR(github, owner, repo, pr, decision);
+    await publishCommentForPR(github, owner, repo, pr, decision, records);
   }
 }
 
-function isRealSha(sha) {
-  return typeof sha === 'string' && sha.length > 0 && !/^0+$/.test(sha);
-}
-
-async function run({ github, context, core, getOctokit }) {
-  const pat = process.env.CLA_SIGNATURES_PAT;
-  const { owner, repo } = context.repo;
-
-  const pr = await resolvePullRequest(github, context);
-  if (!pr) return; // not a PR comment; nothing to do
-
-  if (!pat) {
-    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check misconfigured: signatures credential missing');
-    core.setFailed('CLA_SIGNATURES_PAT is not set');
-    return;
-  }
-
-  const sigOctokit = getOctokit(pat);
-  const sigApi = makeSigApi(sigOctokit);
-
+// Everything that reads the signatures store, decides, and publishes runs
+// here, inside the cla-lock mutex (see run() below). Because the lock
+// serializes every run that could write a signature or publish a status,
+// the single fresh reads taken here (signatures store, then open-PR list)
+// are always complete relative to every other run touching the same SHA —
+// there is no reconcile loop, and no window for a stale decision to be the
+// last write (reviewer item 6).
+async function runLocked({ github, context, core, owner, repo, pr, sigApi }) {
   let records;
   try {
     records = await cla.loadSignatures(sigApi);
@@ -262,148 +348,95 @@ async function run({ github, context, core, getOctokit }) {
     return;
   }
 
-  let authorSigned = isAuthorOk(pr.user, records);
-  let writeFailed = false;
-
-  // Checkbox signing stays event-based: only a real "opened with the box
-  // already checked" or "edited unchecked -> checked" transition made by the
-  // PR's own author counts. A state check of the box's current position alone
-  // cannot prove who ticked it, so this cannot be folded into the fresh-state
-  // checks below.
-  if (!authorSigned && context.eventName === 'pull_request_target') {
-    const sender = context.payload.sender;
-    const changes = context.payload.changes;
-    const action = context.payload.action;
-    const previousBody =
-      changes && changes.body && typeof changes.body.from === 'string' ? changes.body.from : undefined;
-
-    if (
-      sender &&
-      cla.evaluateCheckboxSignature({
-        action,
-        prAuthorId: pr.user.id,
-        senderId: sender.id,
-        prBody: pr.body,
-        previousBody,
-      })
-    ) {
-      const newRecord = cla.buildSignatureRecord({
-        login: pr.user.login,
-        id: pr.user.id,
-        method: 'checkbox',
-        repo: `${owner}/${repo}`,
-        pullRequest: pr.number,
-        signedAt: new Date().toISOString(),
-        evidence:
-          action === 'edited'
-            ? { body: pr.body, url: pr.html_url, previous_body: previousBody }
-            : { body: pr.body, url: pr.html_url },
-      });
+  let signerId;
+  if (!cla.isAuthorOk(pr.user, records)) {
+    const newRecord =
+      checkboxSignatureFromEvent(context, pr, owner, repo) || commentSignatureFromEvent(context, pr, owner, repo);
+    if (newRecord) {
       try {
         await cla.appendSignature(sigApi, newRecord);
-        authorSigned = true;
+        records = [...records, newRecord];
+        signerId = newRecord.id;
       } catch (err) {
-        writeFailed = true;
+        await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not record the signature');
+        core.setFailed('Unable to write CLA signature');
+        return;
       }
     }
   }
 
-  // Comment signing is state-based: on every run, if the author is still not
-  // signed, rescan every comment on the PR (not just the one from this
-  // event) for one the author themselves posted matching the sentence. This
-  // recovers a signature whose own triggering run was dropped or raced away
-  // — e.g. GitHub discarding a queued run in favor of a newer one — instead
-  // of depending on that one run having actually executed.
-  if (!authorSigned && !writeFailed) {
-    let comments;
-    try {
-      comments = await listAllComments(github, owner, repo, pr.number);
-    } catch (err) {
-      // Unlike the status-publication reads below, this failure is not
-      // retried by a reconcile loop — it happens before any decision is
-      // published. Treating it as "no comments" would risk publishing a
-      // failure status for an author who in fact already signed by comment.
-      // Fail closed instead.
-      await setStatus(github, owner, repo, pr.head.sha, 'error', "CLA check could not list this pull request's comments");
-      core.setFailed('Unable to list pull request comments for the CLA signature scan');
-      return;
-    }
-    const signingComment = cla.findSigningComment(comments, pr.user.id);
-    if (signingComment) {
-      const newRecord = cla.buildSignatureRecord({
-        login: pr.user.login,
-        id: pr.user.id,
-        method: 'comment',
-        repo: `${owner}/${repo}`,
-        pullRequest: pr.number,
-        signedAt: new Date().toISOString(),
-        evidence: { body: signingComment.body, url: signingComment.html_url },
-      });
-      try {
-        await cla.appendSignature(sigApi, newRecord);
-        authorSigned = true;
-      } catch (err) {
-        writeFailed = true;
-      }
-    }
-  }
-
-  if (writeFailed) {
-    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not record the signature');
-    core.setFailed('Unable to write CLA signature');
-    return;
-  }
-
-  // Decide, publish and reconcile for this PR's current head SHA. Every
-  // publication from here on goes through cla.decideThenPublish, so a run
-  // that computed its first decision from a since-superseded snapshot
-  // republishes once its own post-publish fresh re-read catches up (see the
-  // proof sketch on decideThenPublish itself).
+  let openPRs;
   try {
-    await cla.decideThenPublish(
-      () => decideForSha(github, sigApi, owner, repo, pr.head.sha, pr),
-      (decision) => publishDecision(github, owner, repo, decision, [pr]),
-      {
-        onNonConvergence: () => {
-          core.warning(
-            `CLA status for ${owner}/${repo}#${pr.number} (${pr.head.sha}) did not converge after retries; published the latest decision`
-          );
-        },
-      }
-    );
+    openPRs = await listOpenPRs(github, owner, repo);
   } catch (err) {
-    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not finish evaluating this pull request');
-    core.setFailed(`Unable to decide CLA status: ${err && err.message}`);
+    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not list open pull requests');
+    core.setFailed(`Unable to list open pull requests: ${err && err.message}`);
+    return;
+  }
+  openPRs = cla.ensureInOpenPRs(openPRs, pr);
+
+  const before =
+    context.eventName === 'pull_request_target' && context.payload.action === 'synchronize'
+      ? context.payload.before
+      : undefined;
+
+  const targets = cla.buildTargetShas({ headSha: pr.head.sha, beforeSha: before, signerId, openPRs });
+
+  let publishFailed = false;
+  for (const sha of targets) {
+    const decision = cla.decideForSha(sha, openPRs, records);
+    if (!decision) continue; // no open PR has this SHA as its own head: publish nothing
+    try {
+      await publishDecision(github, owner, repo, decision, decision.prs, records);
+    } catch (err) {
+      publishFailed = true;
+      core.warning(`Unable to publish CLA status for ${sha}: ${err && err.message}`);
+      try {
+        await setStatus(github, owner, repo, sha, 'error', 'CLA check could not finish publishing this status');
+      } catch (statusErr) {
+        core.warning(`Unable to publish error status for ${sha}: ${statusErr && statusErr.message}`);
+      }
+    }
+  }
+  if (publishFailed) {
+    core.setFailed('Unable to publish one or more CLA statuses');
+  }
+}
+
+async function run({ github, context, core, getOctokit }) {
+  const pat = process.env.CLA_SIGNATURES_PAT;
+  const { owner, repo } = context.repo;
+
+  const pr = await resolvePullRequest(github, context);
+  if (!pr) return; // not a PR event; nothing to do
+
+  if (!pat) {
+    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check misconfigured: signatures credential missing');
+    core.setFailed('CLA_SIGNATURES_PAT is not set');
     return;
   }
 
-  // On a synchronize push, the PR's head SHA moves on, but the SHA it just
-  // left behind may still be shared by sibling PRs that haven't pushed of
-  // their own accord. No event of theirs ever re-decides that old SHA, so a
-  // signer whose own PR already moved off it could otherwise be stuck red
-  // forever. Redo the decision for the previous head SHA too, for whichever
-  // open PRs still have it as their own head.
-  if (context.eventName === 'pull_request_target' && context.payload.action === 'synchronize') {
-    const before = context.payload.before;
-    if (isRealSha(before) && before !== pr.head.sha) {
-      try {
-        await cla.decideThenPublish(
-          () => decideForSha(github, sigApi, owner, repo, before),
-          (decision) => publishDecision(github, owner, repo, decision, decision.prs),
-          {
-            onNonConvergence: () => {
-              core.warning(
-                `CLA status for ${owner}/${repo} previous head ${before} did not converge after retries; published the latest decision`
-              );
-            },
-          }
-        );
-      } catch (err) {
-        // The main decision for the PR's current head already published
-        // successfully above; this secondary reconcile for a SHA the
-        // triggering PR no longer even points at is best-effort.
-        core.warning(`Unable to reconcile CLA status for previous head ${before}: ${err && err.message}`);
-      }
+  const sigOctokit = getOctokit(pat);
+  const sigApi = makeSigApi(sigOctokit);
+  const lockApi = makeLockApi(sigOctokit);
+  const runId = `${process.env.GITHUB_RUN_ID || 'local'}-${process.env.GITHUB_RUN_ATTEMPT || '1'}`;
+
+  let lock;
+  try {
+    lock = await cla.acquireLock(lockApi, { runId, ...lockTiming() });
+  } catch (err) {
+    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check busy, comment recheck');
+    core.setFailed(`Unable to acquire CLA lock: ${err && err.message}`);
+    return;
+  }
+
+  try {
+    await runLocked({ github, context, core, owner, repo, pr, sigApi });
+  } finally {
+    try {
+      await cla.releaseLock(lockApi);
+    } catch (err) {
+      core.warning(`Unable to release CLA lock (run id ${lock.runId}): ${err && err.message}`);
     }
   }
 }

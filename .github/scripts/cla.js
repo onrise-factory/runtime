@@ -5,6 +5,7 @@ const CLA_VERSION = '1.0';
 const ALLOWLIST = new Set(['tkhieu', 'dependabot[bot]', 'renovate[bot]', 'github-actions[bot]']);
 const COMMENT_MARKER = '<!-- cla-bot:status -->';
 const BOT_LOGIN = 'github-actions[bot]';
+const LOCK_MESSAGE_PREFIX = 'cla-lock:';
 
 const CHECKBOX_RE = new RegExp(
   `^[ \\t]*-[ \\t]*\\[[xX]\\][ \\t]*${SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t]*$`,
@@ -28,6 +29,14 @@ function findSignature(records, userId) {
   return records.find((r) => r && Number(r.id) === Number(userId));
 }
 
+function isAuthorOk(user, records) {
+  return isAllowlisted(user.login) || Boolean(findSignature(records, user.id));
+}
+
+function isRealSha(sha) {
+  return typeof sha === 'string' && sha.length > 0 && !/^0+$/.test(sha);
+}
+
 // Only two event shapes count as a checkbox signature by the PR's own author:
 //   - action "opened": the author opened the PR with the box already checked.
 //   - action "edited": the author made a real unchecked -> checked transition
@@ -46,28 +55,20 @@ function evaluateCheckboxSignature({ action, prAuthorId, senderId, prBody, previ
   return false;
 }
 
-// Comment signing is state-based, not event-based: this scans every comment
-// on the PR (not just the one from the triggering event) for one posted by
-// the author themselves. Matching by numeric id, not login, also protects
-// against a login being reused/renamed between the comment and this check.
-//
-// Only trust a comment that has never been edited: require created_at ===
-// updated_at. Without this, a maintainer with comment-edit rights could
-// rewrite an unrelated old comment by the author into the signing sentence
-// after the fact, forging a signature the author never made. A comment the
-// author posts fresh always has created_at === updated_at at that moment, so
-// direct signing from the issue_comment "created" event's own payload is
-// unaffected by this rule.
-function findSigningComment(comments, authorId) {
-  if (!Array.isArray(comments)) return undefined;
-  return comments.find(
-    (c) =>
-      c &&
-      c.user &&
-      Number(c.user.id) === Number(authorId) &&
-      isSentenceComment(c.body) &&
-      c.created_at === c.updated_at
-  );
+// Comment signing trusts ONLY the authenticated issue_comment "created" event
+// payload: the commenter's numeric id must equal the PR's own (live-fetched)
+// author id, and the comment body must be an exact (trimmed, case-insensitive)
+// match for the signing sentence. There is no scan of other comments on the
+// PR — with no concurrency group every event runs its own job, and
+// acquireLock/releaseLock serialize all of them against the signatures store,
+// so a dropped or superseded run no longer needs a recovery scan to catch up.
+// A historical scan was also the forgery surface closed here: a maintainer
+// with comment-edit rights could otherwise rewrite an old comment by the
+// author into the signing sentence after the fact.
+function evaluateCommentSignature({ commentUserId, commentBody, authorId }) {
+  if (authorId === undefined || commentUserId === undefined) return false;
+  if (Number(commentUserId) !== Number(authorId)) return false;
+  return isSentenceComment(commentBody);
 }
 
 function buildSignatureRecord({ login, id, method, repo, pullRequest, signedAt, evidence }) {
@@ -111,7 +112,7 @@ function buildCommentBody({ signed, claUrl, blockingPRs = [] }) {
     '1. **Checkbox**: tick `- [ ] I have read the CLA Document and I hereby sign the CLA` in this pull request\'s description (you must be the one who ticks it).',
     '2. **Comment**: post the exact sentence `I have read the CLA Document and I hereby sign the CLA` as a comment on this pull request.',
     '',
-    'Already signed but this check is still red? Comment `recheck` to force a fresh check without re-signing.',
+    'If the check missed your signature, post the sentence again or comment `recheck` to force a fresh check without re-signing.',
     '',
     COMMENT_MARKER,
   ].join('\n');
@@ -184,60 +185,143 @@ async function appendSignature(sigApi, record, { maxRetries = 3 } = {}) {
   }
 }
 
-// Publish-then-reconcile: the single helper every status publication in
-// cla-run.js goes through (item 1 of the 261219-9 review round). It decides,
-// publishes, then immediately recomputes the decision — computeDecision must
-// do a fresh signatures-store read and a fresh open-PR enumeration on every
-// call, no caching — and republishes if the fresh recompute disagrees with
-// what was just published. Bounded to maxIterations total publishes; past
-// that it stops looping, but still leaves its latest decision published and
-// reports the mismatch through onNonConvergence instead of retrying forever.
+// Computes the CLA decision for one commit SHA from an already-fetched,
+// already-fresh snapshot: the full open-PR list and the signatures records.
+// Pure and synchronous — no I/O, no per-call re-reads — because the caller
+// (cla-run.js, inside the cla-lock mutex) takes exactly one fresh read of
+// each before fanning this out across every target SHA in a single run.
+// With the lock serializing every run that writes a signature or decides a
+// status, that one read is always complete relative to every other run
+// touching this SHA, so there is no reconcile loop here and no window for a
+// stale decision to be the last write (reviewer item 6).
 //
-// computeDecision's return value only needs {state, description, sha,
-// unsatisfiedNumbers} for the convergence check below; any other fields
-// (e.g. the fresh records/PR list a caller's publish() needs to build a
-// comment) are carried through untouched and ignored for comparison.
-//
-// Proof sketch (why the final published state is never a stale failure):
-// signatures are append-only — appendSignature never removes a record — so
-// the only wrong final state this could leave behind is a *failure*
-// published after some signer's write already made the true state success.
-// Split on when that write lands relative to this call's post-publish fresh
-// re-read:
-//   - before the re-read: the re-read observes the new record, this call's
-//     own next iteration recomputes success and republishes it, overwriting
-//     its own earlier failure.
-//   - after the re-read: the signer's own run, by this same rule, computes
-//     its decision from a store read that already includes its own
-//     just-written record, and publishes success itself.
-// Either way — by this run or by the signer's own run — a success state is
-// always the last write; no interleaving leaves a stale failure as the final
-// published state.
-async function decideThenPublish(computeDecision, publish, { maxIterations = 3, onNonConvergence } = {}) {
-  let decision = await computeDecision();
-  await publish(decision);
-  for (let i = 1; i < maxIterations; i += 1) {
-    const next = await computeDecision();
-    if (decisionsEqual(next, decision)) return decision;
-    decision = next;
-    await publish(decision);
-  }
-  const check = await computeDecision();
-  if (!decisionsEqual(check, decision) && typeof onNonConvergence === 'function') {
-    onNonConvergence(decision, check);
-  }
-  return decision;
+// Returns undefined when no open PR has this SHA as its own head — the
+// caller must publish nothing in that case, not a decision for an empty set.
+function decideForSha(sha, openPRs, records) {
+  const shaPRs = openPRs.filter((p) => p.head && p.head.sha === sha);
+  if (shaPRs.length === 0) return undefined;
+  const unsatisfied = shaPRs.filter((p) => !isAuthorOk(p.user, records));
+  const shaSigned = unsatisfied.length === 0;
+  return {
+    sha,
+    shaSigned,
+    state: shaSigned ? 'success' : 'failure',
+    description: shaSigned ? 'CLA signed' : 'CLA not signed — see comment for how to sign',
+    unsatisfiedNumbers: unsatisfied.map((p) => p.number).sort((a, b) => a - b),
+    prs: shaPRs,
+  };
 }
 
-function decisionsEqual(a, b) {
-  const key = (d) =>
-    JSON.stringify({
-      state: d.state,
-      description: d.description,
-      sha: d.sha,
-      unsatisfiedNumbers: d.unsatisfiedNumbers,
-    });
-  return key(a) === key(b);
+// Every open PR's live head SHA for a given signer id — used so that a NEW
+// signature republishes every one of the signer's own open PRs, not just the
+// one that triggered this run (reviewer item 7: a delayed/out-of-order event
+// for one PR must not leave a sibling PR's current head stuck red).
+function signerSiblingShas(openPRs, signerId) {
+  const shas = new Set();
+  for (const p of openPRs) {
+    if (p.user && Number(p.user.id) === Number(signerId) && p.head && p.head.sha) {
+      shas.add(p.head.sha);
+    }
+  }
+  return shas;
+}
+
+// The full set of commit SHAs this run must (re)decide and publish:
+//   - the triggering PR's own live head SHA, always;
+//   - on a synchronize event, the SHA the PR just moved off (github.event
+//     .before), so a sibling PR still sitting on it gets unstuck;
+//   - if this run just recorded a NEW signature, every one of that signer's
+//     own open PRs' live head SHAs (signerSiblingShas) — covering the case
+//     where the signing event fired for one PR but the signer has others.
+// All three sources are live data (the current open-PR list), never an event
+// snapshot, so a delayed/out-of-order event can never cause a publish to a
+// SHA that PR has already moved off.
+function buildTargetShas({ headSha, beforeSha, signerId, openPRs }) {
+  const shas = new Set([headSha]);
+  if (isRealSha(beforeSha) && beforeSha !== headSha) shas.add(beforeSha);
+  if (signerId !== undefined) {
+    for (const sha of signerSiblingShas(openPRs, signerId)) shas.add(sha);
+  }
+  return [...shas];
+}
+
+// Guarantees the triggering PR itself is present in the open-PR listing used
+// for decisions, even if the pulls.list API has not caught up yet (e.g. just
+// after "opened"). `pr` here must already be the live-fetched PR, never an
+// event snapshot — otherwise this would reinsert a stale head SHA for a PR
+// whose head has since moved (the exact bug in reviewer item 7's forcePR).
+function ensureInOpenPRs(openPRs, pr) {
+  if (openPRs.some((p) => p.number === pr.number)) return openPRs;
+  return [...openPRs, pr];
+}
+
+// --- cla-lock: a git ref (refs/heads/cla-lock) in the signatures repo used
+// as a mutex. `lockApi` is injected I/O (createLock/readLock/deleteLock/
+// sleep); this module only orchestrates the acquire/steal/retry decisions,
+// so it is testable without any network.
+
+function buildLockMessage({ acquiredAt, runId }) {
+  return `${LOCK_MESSAGE_PREFIX} acquired-at=${acquiredAt} run-id=${runId}`;
+}
+
+function parseLockMessage(message) {
+  if (typeof message !== 'string') return undefined;
+  const m = message.match(/^cla-lock:\s*acquired-at=(\S+)\s+run-id=(\S+)/);
+  if (!m) return undefined;
+  return { acquiredAt: m[1], runId: m[2] };
+}
+
+function isLockStale(acquiredAt, now, staleMs = 120000) {
+  const t = Date.parse(acquiredAt);
+  if (Number.isNaN(t)) return true; // unparseable timestamp: never block forever on it
+  return now - t > staleMs;
+}
+
+// Acquires the cla-lock ref, retrying with backoff while another run holds
+// it, stealing it immediately (no backoff) once it is older than `staleMs`,
+// and giving up once `maxWaitMs` has elapsed since this call started. The
+// caller must always release the lock (cla.releaseLock) in a finally block,
+// including when the locked work throws.
+async function acquireLock(lockApi, { runId, staleMs = 120000, maxWaitMs = 90000, retryDelayMs = 3000 } = {}) {
+  const deadline = Date.now() + maxWaitMs;
+  for (;;) {
+    const acquiredAt = new Date().toISOString();
+    try {
+      const sha = await lockApi.createLock(buildLockMessage({ acquiredAt, runId }));
+      return { sha, acquiredAt, runId };
+    } catch (err) {
+      if (!(err && err.status === 422)) throw err; // anything but "ref exists" is a hard failure
+    }
+
+    const existing = await lockApi.readLock();
+    if (existing && !isLockStale(existing.acquiredAt, Date.now(), staleMs)) {
+      if (Date.now() >= deadline) {
+        const timeoutErr = new Error('CLA lock busy: timed out waiting to acquire the signatures lock');
+        timeoutErr.code = 'CLA_LOCK_TIMEOUT';
+        throw timeoutErr;
+      }
+      await lockApi.sleep(retryDelayMs);
+      continue;
+    }
+    if (existing) {
+      try {
+        await lockApi.deleteLock();
+      } catch (delErr) {
+        // Another run may have already stolen/released it in this same gap.
+        if (!(delErr && delErr.status === 404)) throw delErr;
+      }
+    }
+    // Either the lock was stale and we just deleted it, or it had already
+    // vanished between our 422 and this read (a race with another run's own
+    // release/steal) — retry createLock immediately either way, no sleep.
+  }
+}
+
+function releaseLock(lockApi) {
+  return lockApi.deleteLock().catch((err) => {
+    if (err && err.status === 404) return; // already gone: the goal is already met
+    throw err;
+  });
 }
 
 module.exports = {
@@ -250,13 +334,23 @@ module.exports = {
   hasCheckedBox,
   isSentenceComment,
   findSignature,
+  isAuthorOk,
+  isRealSha,
   evaluateCheckboxSignature,
-  findSigningComment,
+  evaluateCommentSignature,
   buildSignatureRecord,
   buildCommentBody,
   findMarkerComment,
   findMarkerComments,
   loadSignatures,
   appendSignature,
-  decideThenPublish,
+  decideForSha,
+  signerSiblingShas,
+  buildTargetShas,
+  ensureInOpenPRs,
+  buildLockMessage,
+  parseLockMessage,
+  isLockStale,
+  acquireLock,
+  releaseLock,
 };
