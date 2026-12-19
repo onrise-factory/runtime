@@ -26,9 +26,16 @@ func finalize(env *harness.Env, run harness.RunSpec) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	body := fmt.Sprintf("finalize v1: fixed summary, no worktree inspection <!-- onrise:%s -->", finalizeMarker(run))
-	if err := postCommentHTTP(env.GitHubAddr, run.AttemptID+"-finalize", body); err != nil {
+	m := finalizeMarker(run)
+	already, err := markerAlreadyPostedHTTP(env.GitHubAddr, m)
+	if err != nil {
 		return err
+	}
+	if !already {
+		body := fmt.Sprintf("finalize v1: fixed summary, no worktree inspection <!-- onrise:%s -->", m)
+		if err := postCommentHTTP(env.GitHubAddr, run.AttemptID+"-finalize", body); err != nil {
+			return err
+		}
 	}
 	return withImmediateTx(db, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE attempts SET finalized_by = 'v1' WHERE attempt_id = ?`, run.AttemptID)

@@ -422,3 +422,76 @@ func TestEngine_Approve_KilledAtK6_ResumeCompletesPostApprovalStepOnce(t *testin
 		t.Errorf("fin-marker comments = %d, want exactly 1 (no duplicate finalize comment across the kill+resume)", finCount)
 	}
 }
+
+// TestEngine_PostApprovalFinalizeComment_KilledBeforeCommit_ResumeDoesNotDuplicate
+// is the regression test for review-fix round 2's issue 2: finalize
+// posts its comment (and records finalized_by) before runPostApprovalStep
+// commits finalize_ran, so a real crash in that window left finalize_ran
+// at 0; a later Resume would then re-run finalize and post a second
+// comment (violating I1). Uses testKillPointPostApprovalCommentPosted, a
+// test-only announcement (not one of the harness's public K1-K7 points)
+// to land a real SIGKILL exactly there.
+func TestEngine_PostApprovalFinalizeComment_KilledBeforeCommit_ResumeDoesNotDuplicate(t *testing.T) {
+	bin := buildRecoveryBinaryWithTag(t, "sqlitesm_finalize_v1")
+
+	home := t.TempDir()
+	worktree := filepath.Join(home, "worktree")
+	if err := os.MkdirAll(worktree, 0o750); err != nil {
+		t.Fatalf("mkdir worktree: %v", err)
+	}
+	githubAddr, logPath := startFakeGitHubWithLog(t)
+
+	f := childFlags{
+		engine: "sqlitesm", home: home, worktree: worktree,
+		githubAddr: githubAddr, agentBinary: testAgentBinary,
+		runID: "run-fin-crash", step: "K6", attemptID: "attempt-fin-crash",
+	}
+
+	startF := f
+	startF.action = "start"
+	runUpgradeChildToCompletion(t, bin, startF)
+
+	approveF := f
+	approveF.action = "approve"
+	approveF.gate, approveF.approver, approveF.approved = "g1", "alice", true
+	runUpgradeChildKilledAt(t, bin, approveF, testKillPointPostApprovalCommentPosted)
+
+	// Before resuming: finalize's own write (the comment and
+	// finalized_by) must already be durably done, but finalize_ran must
+	// not yet be committed -- otherwise this isn't exercising the crash
+	// window issue 2 is about.
+	pre := queryAttemptState(t, home, f.attemptID)
+	if pre.finalizedBy != "v1" {
+		t.Fatalf("finalized_by = %q before Resume, want %q (finalize's own write must land before the kill)", pre.finalizedBy, "v1")
+	}
+	if pre.finalizeRan != 0 {
+		t.Fatalf("finalize_ran = %d before Resume, want 0 (the kill should land before it is committed)", pre.finalizeRan)
+	}
+
+	resumeF := f
+	resumeF.action = "resume"
+	runUpgradeChildToCompletion(t, bin, resumeF)
+
+	post := queryAttemptState(t, home, f.attemptID)
+	if post.finalizeRan != 1 {
+		t.Errorf("finalize_ran = %d after Resume, want 1", post.finalizeRan)
+	}
+	if post.status != "completed" {
+		t.Errorf("status = %q after Resume, want %q", post.status, "completed")
+	}
+
+	log, err := ghlog.Open(logPath)
+	if err != nil {
+		t.Fatalf("ghlog.Open: %v", err)
+	}
+	defer func() { _ = log.Close() }()
+	comments, err := log.Comments()
+	if err != nil {
+		t.Fatalf("Comments: %v", err)
+	}
+	finMarker := "fin:" + f.runID + "/" + f.step + "/" + f.attemptID
+	finCount, _ := countMarkers(comments, finMarker)
+	if finCount != 1 {
+		t.Errorf("fin-marker comments = %d, want exactly 1 (no duplicate finalize comment across the crash+resume)", finCount)
+	}
+}

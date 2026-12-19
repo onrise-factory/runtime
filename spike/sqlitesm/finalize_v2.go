@@ -31,9 +31,16 @@ func finalize(env *harness.Env, run harness.RunSpec) error {
 		return err
 	}
 
-	body := fmt.Sprintf("finalize v2: edited file is %d bytes <!-- onrise:%s -->", size, finalizeMarker(run))
-	if err := postCommentHTTP(env.GitHubAddr, run.AttemptID+"-finalize", body); err != nil {
+	m := finalizeMarker(run)
+	already, err := markerAlreadyPostedHTTP(env.GitHubAddr, m)
+	if err != nil {
 		return err
+	}
+	if !already {
+		body := fmt.Sprintf("finalize v2: edited file is %d bytes <!-- onrise:%s -->", size, m)
+		if err := postCommentHTTP(env.GitHubAddr, run.AttemptID+"-finalize", body); err != nil {
+			return err
+		}
 	}
 	return withImmediateTx(db, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE attempts SET finalized_by = 'v2' WHERE attempt_id = ?`, run.AttemptID)
