@@ -81,6 +81,28 @@ func TestLog_AppendComment_WithMarker_RoundTrips(t *testing.T) {
 	}
 }
 
+func TestLog_AppendPullRequest_WithBranch_RoundTrips(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gh.log.jsonl")
+	log, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = log.Close() }()
+
+	want := PullRequestRecord{ID: "pr1", Title: "t", Body: "b", Branch: "feat/x"}
+	if err := log.Append("pull_request", want); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	prs, err := log.PullRequests()
+	if err != nil {
+		t.Fatalf("PullRequests: %v", err)
+	}
+	if len(prs) != 1 || prs[0].Branch != "feat/x" {
+		t.Errorf("prs = %+v, want branch=feat/x", prs)
+	}
+}
+
 func TestLog_Approvals_And_PullRequests_RoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gh.log.jsonl")
 	log, err := Open(path)

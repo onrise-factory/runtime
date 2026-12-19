@@ -28,10 +28,13 @@ type ApprovalRecord struct {
 }
 
 // PullRequestRecord is one pull request the fake GitHub server received.
+// Branch, if set, is the branch it was opened from, so a branch that
+// accumulates more than one pull request can be detected.
 type PullRequestRecord struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Body  string `json:"body"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	Branch string `json:"branch,omitempty"`
 }
 
 // entry is the on-disk envelope: one per line, tagging the record's kind so
