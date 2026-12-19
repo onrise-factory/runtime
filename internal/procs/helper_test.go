@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -13,6 +14,10 @@ import (
 )
 
 const helperModeEnv = "GO_PROCS_TEST_HELPER"
+
+// targetPgidEnv names the target process group for the "join-other-group"
+// helper mode.
+const targetPgidEnv = "GO_PROCS_TEST_TARGET_PGID"
 
 // TestMain intercepts helper-process invocations before the normal test
 // suite runs: when helperModeEnv is set, this binary is the re-exec'd child
@@ -63,6 +68,27 @@ func startReadyHelper(t *testing.T, mode string) (*Handle, string) {
 	return h, strings.TrimSpace(line)
 }
 
+// startReadyHelperJoiningGroup starts a "join-other-group" helper that
+// moves itself into targetPgid, blocking until it reports ready (meaning
+// the Setpgid call already completed).
+func startReadyHelperJoiningGroup(t *testing.T, targetPgid int) *Handle {
+	t.Helper()
+	cmd := helperCommand("join-other-group")
+	cmd.Env = append(cmd.Env, targetPgidEnv+"="+strconv.Itoa(targetPgid))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	h, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		t.Fatalf("waiting for helper ready signal: %v", err)
+	}
+	return h
+}
+
 func runHelperMode(mode string) int {
 	switch mode {
 	case "sleep-ignore-term":
@@ -74,6 +100,8 @@ func runHelperMode(mode string) int {
 		return spawnDescendantAndSleep(nil)
 	case "setsid-detach":
 		return spawnDescendantAndSleep(&syscall.SysProcAttr{Setsid: true})
+	case "join-other-group":
+		return joinGroupAndSleep()
 	default:
 		fmt.Fprintf(os.Stderr, "procs test helper: unknown mode %q\n", mode)
 		return 1
@@ -103,6 +131,28 @@ func spawnDescendantAndSleep(attr *syscall.SysProcAttr) int {
 	}
 
 	_, _ = fmt.Fprintf(os.Stdout, "ready %d\n", descendant.Process.Pid)
+	time.Sleep(time.Hour)
+	return 0
+}
+
+// joinGroupAndSleep joins the process group named by targetPgidEnv (a
+// group that must already exist in this process's session), so a test can
+// construct a live process whose current process group no longer equals
+// its own PID. It only runs for TestStopIdentity_RefusesPIDNoLongerLeadingItsGroup.
+func joinGroupAndSleep() int {
+	signal.Ignore(syscall.SIGTERM)
+
+	targetPgid, err := strconv.Atoi(os.Getenv(targetPgidEnv))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "parsing %s: %v\n", targetPgidEnv, err)
+		return 1
+	}
+	if err := syscall.Setpgid(0, targetPgid); err != nil {
+		fmt.Fprintf(os.Stderr, "Setpgid: %v\n", err)
+		return 1
+	}
+
+	_, _ = fmt.Fprintln(os.Stdout, "ready")
 	time.Sleep(time.Hour)
 	return 0
 }

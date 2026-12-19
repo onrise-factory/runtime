@@ -167,6 +167,72 @@ func TestStopIdentity_RefusesOwnProcessGroup(t *testing.T) {
 	}
 }
 
+func TestStopIdentity_RefusesRecordWithGroupIDNotEqualToPID(t *testing.T) {
+	target, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, target)
+	other, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, other)
+
+	// A record this package never produces itself: GroupID points at a
+	// different, real, live group than the one its own PID leads.
+	forged := Identity{
+		PID:       target.Identity().PID,
+		StartTime: target.Identity().StartTime,
+		GroupID:   other.Identity().GroupID,
+	}
+
+	// Bounded, not context.Background(): demonstrating this against the
+	// unfixed code actually signals the other group, and nothing reaps it
+	// concurrently here, so an unbounded context would hang this test on
+	// the resulting zombie (as pollGroupEmptyNoDeadline waits only on
+	// ctx.Done()) instead of simply failing the assertion below.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := StopIdentity(ctx, forged, StopOptions{Grace: 50 * time.Millisecond}); !errors.Is(err, ErrStaleIdentity) {
+		t.Fatalf("StopIdentity with GroupID != PID: err = %v, want ErrStaleIdentity", err)
+	}
+	if processGone(other.Identity().PID) {
+		t.Fatalf("the other group was signalled despite the record naming a different PID")
+	}
+	if processGone(target.Identity().PID) {
+		t.Fatalf("the target process was signalled despite the group mismatch")
+	}
+}
+
+func TestStopIdentity_RefusesPIDNoLongerLeadingItsGroup(t *testing.T) {
+	other, _ := startReadyHelper(t, "sleep-ignore-term")
+	target := startReadyHelperJoiningGroup(t, other.Identity().GroupID)
+
+	// Cleanups run LIFO: target's own group id is stale once it joins
+	// other's group, so signalling it alone would miss target entirely.
+	// Register target's cleanup first so other's (registered second, so
+	// it runs first) kills the whole real group — target included —
+	// before target's cleanup tries to reap it.
+	ensureHandleCleanup(t, target)
+	ensureHandleCleanup(t, other)
+
+	// Internally consistent (GroupID == PID, as this package always
+	// records at Start), but the process has since moved into another
+	// group: StopIdentity must re-check the live group, not just trust
+	// the record.
+	stale := Identity{
+		PID:       target.Identity().PID,
+		StartTime: target.Identity().StartTime,
+		GroupID:   target.Identity().PID,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := StopIdentity(ctx, stale, StopOptions{Grace: 50 * time.Millisecond}); !errors.Is(err, ErrStaleIdentity) {
+		t.Fatalf("StopIdentity with PID no longer leading its group: err = %v, want ErrStaleIdentity", err)
+	}
+	if processGone(other.Identity().PID) {
+		t.Fatalf("the group target joined was signalled despite the leadership mismatch")
+	}
+}
+
 func fakeLookup(table map[int]Identity) ProcessLookup {
 	return func(pid int) (Identity, error) {
 		id, ok := table[pid]

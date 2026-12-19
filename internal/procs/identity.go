@@ -95,11 +95,22 @@ func FindStale(ids []Identity, lookup ProcessLookup) ([]Identity, error) {
 
 // StopIdentity signals the group named by id (found via FindStale, e.g.
 // after a restart with no live Handle) the same way Handle.Stop does. It
-// re-checks, via DefaultLookup, that id's process is still alive with a
-// matching start time immediately before signalling anything, closing the
-// window between an earlier FindStale call and this one: it returns
-// ErrStaleIdentity, without signalling, if that check fails.
+// first refuses a group id that is never safe to signal (ErrUnsafeGroup:
+// see validateGroupID), independent of whether id's process is even still
+// alive. It then re-checks, via DefaultLookup, that id's process is still
+// alive, with a matching start time, and still leads that same group,
+// immediately before signalling anything: this closes the window between
+// an earlier FindStale call and this one, and catches a process that has
+// since changed its own group — this package only ever starts a process
+// as the leader of its own group, so a live process no longer leading the
+// recorded group is as much a mismatch as a reused PID. It returns
+// ErrStaleIdentity, without signalling, if any of the liveness checks
+// fails.
 func StopIdentity(ctx context.Context, id Identity, opts StopOptions) error {
+	if err := validateGroupID(id.GroupID); err != nil {
+		return err
+	}
+
 	live, err := DefaultLookup(id.PID)
 	if errors.Is(err, ErrProcessNotFound) {
 		return ErrStaleIdentity
@@ -108,6 +119,9 @@ func StopIdentity(ctx context.Context, id Identity, opts StopOptions) error {
 		return err
 	}
 	if live.StartTime != id.StartTime {
+		return ErrStaleIdentity
+	}
+	if live.GroupID != id.GroupID {
 		return ErrStaleIdentity
 	}
 	return stopGroup(ctx, id.GroupID, opts)
