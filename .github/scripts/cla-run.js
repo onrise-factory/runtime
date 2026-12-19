@@ -4,9 +4,12 @@
 // workflow's inline github-script `script:` via a relative require (resolved
 // against the job's cwd, which actions/checkout sets to GITHUB_WORKSPACE).
 // `github`, `context`, `core` and `getOctokit` are github-script's injected
-// globals, passed in explicitly rather than referenced ambiently, so this
-// module stays requirable from plain Node (tests) and from the action.
-// Loaded only from the base repo's default branch — never from the PR head.
+// globals, passed in explicitly so this module also loads from plain Node in
+// tests. Loaded only from the base repo's default branch, never the PR head.
+//
+// Each run is a full reconcile from live state (see cla.js). The triggering
+// event never decides consent or success; it can only name extra SHAs to
+// look at and SHAs to mark `error` if the run cannot finish.
 
 const path = require('node:path');
 const cla = require(path.join(__dirname, 'cla.js'));
@@ -15,68 +18,32 @@ const SIG_OWNER = 'onrise-factory';
 const SIG_REPO = 'cla-signatures';
 const SIG_PATH = 'signatures/v1.0/cla.json';
 const SIG_BRANCH = 'main';
-const STATUS_CONTEXT = 'cla';
-const LOCK_REF = 'heads/cla-lock';
-
-// Read fresh on every call (not hoisted to a module-level const) only so
-// tests can exercise contention/timeout without waiting the full real
-// durations; the workflow never sets these env vars, so production always
-// uses the defaults below.
-function lockTiming() {
-  return {
-    staleMs: Number(process.env.CLA_LOCK_STALE_MS) || 120000,
-    maxWaitMs: Number(process.env.CLA_LOCK_MAX_WAIT_MS) || 90000,
-    retryDelayMs: Number(process.env.CLA_LOCK_RETRY_DELAY_MS) || 3000,
-  };
-}
+const STATUS_CREATOR = 'github-actions[bot]';
 
 function claUrl(owner, repo) {
   return `https://github.com/${owner}/${repo}/blob/main/CLA.md`;
 }
 
-// The store has held two shapes in the wild: a bare array (the format a
-// different tool, CLA Assistant Lite, wrote before this workflow existed)
-// and the documented { signedContributors: [...] } object. Accept both on
-// read; always write the documented object shape.
-function parseSignaturesFile(content) {
-  let parsed;
-  try {
-    parsed = JSON.parse(content);
-  } catch (err) {
-    const wrapped = new Error('CLA signatures file contains invalid JSON');
-    wrapped.cause = err;
-    throw wrapped;
-  }
-  if (Array.isArray(parsed)) return parsed;
-  if (parsed && Array.isArray(parsed.signedContributors)) return parsed.signedContributors;
-  throw new Error('CLA signatures file has an unrecognized shape (expected an array or {signedContributors: []})');
-}
+// --- signatures store --------------------------------------------------------
 
 function makeSigApi(sigOctokit) {
   return {
     async getFile() {
       let res;
       try {
-        res = await sigOctokit.rest.repos.getContent({
-          owner: SIG_OWNER,
-          repo: SIG_REPO,
-          path: SIG_PATH,
-          ref: SIG_BRANCH,
-        });
+        res = await sigOctokit.rest.repos.getContent({ owner: SIG_OWNER, repo: SIG_REPO, path: SIG_PATH, ref: SIG_BRANCH });
       } catch (err) {
         if (err && err.status === 404) {
-          // A 404 here means either "the file doesn't exist yet" (fine, start
-          // from an empty list) or "the whole store is unreachable" (bad PAT,
-          // repo renamed/deleted — must fail closed). Tell them apart by
-          // confirming the repo/branch itself is reachable before treating
-          // this as file-absent.
+          // 404 means either "file not created yet" (an empty store) or "store
+          // unreachable" (bad credential, repo moved), which must fail closed.
+          // Tell them apart by checking the branch itself is reachable.
           try {
             await sigOctokit.rest.repos.getBranch({ owner: SIG_OWNER, repo: SIG_REPO, branch: SIG_BRANCH });
           } catch (branchErr) {
-            const wrapped = new Error('CLA signatures store is unreachable');
-            wrapped.status = 502;
-            wrapped.cause = branchErr;
-            throw wrapped;
+            const unreachable = new Error('CLA signatures store is unreachable');
+            unreachable.status = 502;
+            unreachable.cause = branchErr;
+            throw unreachable;
           }
           const absent = new Error('CLA signatures file not found');
           absent.status = 404;
@@ -84,361 +51,388 @@ function makeSigApi(sigOctokit) {
         }
         throw err;
       }
-      const content = Buffer.from(res.data.content, res.data.encoding).toString('utf8');
-      return { sha: res.data.sha, records: parseSignaturesFile(content) };
+      const data = res && res.data;
+      if (!data || typeof data.content !== 'string' || data.encoding !== 'base64' || !data.sha) {
+        throw new Error('CLA signatures file could not be read as base64 content');
+      }
+      const content = Buffer.from(data.content, 'base64').toString('utf8');
+      return { sha: data.sha, records: cla.parseSignaturesFile(content) };
     },
-    async putFile({ records, sha }) {
-      const body = JSON.stringify({ signedContributors: records }, null, 2) + '\n';
-      const content = Buffer.from(body, 'utf8').toString('base64');
-      return sigOctokit.rest.repos.createOrUpdateFileContents({
+    async putFile({ records, sha, added }) {
+      const logins = (added || []).map((r) => r.login).join(', ');
+      await sigOctokit.rest.repos.createOrUpdateFileContents({
         owner: SIG_OWNER,
         repo: SIG_REPO,
         path: SIG_PATH,
         branch: SIG_BRANCH,
-        message: `cla: record signature for ${records[records.length - 1].login}`,
-        content,
+        message: `cla: record signature for ${logins}`,
+        content: Buffer.from(cla.serializeSignatures(records), 'utf8').toString('base64'),
         sha,
       });
     },
   };
 }
 
-// cla-lock: a mutex implemented as a git ref in the signatures repo, created
-// via the git refs API — creation fails 422 if the ref already exists, which
-// is how contention is detected. The lock ref points at a commit (parented
-// on the signatures branch tip, same tree, no file changes) whose message
-// carries the acquired-at timestamp and run id, so a held lock's age and
-// owner can be read back without a companion file.
-function makeLockApi(sigOctokit) {
-  return {
-    async createLock(message) {
-      const { data: branchRef } = await sigOctokit.rest.git.getRef({
-        owner: SIG_OWNER,
-        repo: SIG_REPO,
-        ref: `heads/${SIG_BRANCH}`,
-      });
-      const branchSha = branchRef.object.sha;
-      const { data: branchCommit } = await sigOctokit.rest.git.getCommit({
-        owner: SIG_OWNER,
-        repo: SIG_REPO,
-        commit_sha: branchSha,
-      });
-      const { data: commit } = await sigOctokit.rest.git.createCommit({
-        owner: SIG_OWNER,
-        repo: SIG_REPO,
-        message,
-        tree: branchCommit.tree.sha,
-        parents: [branchSha],
-      });
-      await sigOctokit.rest.git.createRef({
-        owner: SIG_OWNER,
-        repo: SIG_REPO,
-        ref: `refs/${LOCK_REF}`,
-        sha: commit.sha,
-      });
-      return commit.sha;
-    },
-    async readLock() {
-      let ref;
-      try {
-        ({ data: ref } = await sigOctokit.rest.git.getRef({ owner: SIG_OWNER, repo: SIG_REPO, ref: LOCK_REF }));
-      } catch (err) {
-        if (err && err.status === 404) return undefined;
-        throw err;
+// --- live pull request state (GraphQL) ---------------------------------------
+
+// GraphQL rejects a document that defines a fragment it does not use, so
+// each query appends only the fragments it needs.
+const ACTOR_FRAGMENT = `
+fragment ClaActor on Actor { __typename login ... on User { databaseId } ... on Bot { databaseId } }
+`;
+const COMMENT_FRAGMENT = `
+fragment ClaComment on IssueComment { databaseId url body lastEditedAt viewerDidAuthor author { ...ClaActor } }
+`;
+
+// One query returns, per open PR, its live head SHA together with its author,
+// body, body edit history and first page of comments, so a PR's head and the
+// evidence read with it always come from the same response.
+const OPEN_PRS_QUERY = `
+query ClaOpenPullRequests($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 50, after: $after, orderBy: { field: CREATED_AT, direction: ASC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        url
+        headRefOid
+        body
+        lastEditedAt
+        author { ...ClaActor }
+        editor { ...ClaActor }
+        userContentEdits(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { editor { ...ClaActor } } }
+        comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { ...ClaComment } }
       }
-      const { data: commit } = await sigOctokit.rest.git.getCommit({
-        owner: SIG_OWNER,
-        repo: SIG_REPO,
-        commit_sha: ref.object.sha,
-      });
-      const parsed = cla.parseLockMessage(commit.message);
-      return { sha: ref.object.sha, acquiredAt: parsed && parsed.acquiredAt, runId: parsed && parsed.runId };
-    },
-    async deleteLock() {
-      await sigOctokit.rest.git.deleteRef({ owner: SIG_OWNER, repo: SIG_REPO, ref: LOCK_REF });
-    },
-    sleep(ms) {
-      return new Promise((resolve) => setTimeout(resolve, ms));
-    },
+    }
+  }
+}
+${ACTOR_FRAGMENT}${COMMENT_FRAGMENT}`;
+
+const PR_COMMENTS_QUERY = `
+query ClaPullRequestComments($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ...ClaComment } }
+    }
+  }
+}
+${ACTOR_FRAGMENT}${COMMENT_FRAGMENT}`;
+
+const PR_EDITS_QUERY = `
+query ClaPullRequestEdits($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      userContentEdits(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { editor { ...ClaActor } } }
+    }
+  }
+}
+${ACTOR_FRAGMENT}`;
+
+function shapeError(what) {
+  return new Error(`unexpected GraphQL response shape: ${what}`);
+}
+
+function normalizeComment(node) {
+  if (!node) return undefined;
+  return {
+    id: node.databaseId,
+    url: node.url,
+    body: node.body,
+    lastEditedAt: node.lastEditedAt,
+    viewerDidAuthor: node.viewerDidAuthor,
+    author: node.author,
   };
 }
 
-async function listAllComments(github, owner, repo, issue_number) {
-  return github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
-}
-
-async function listOpenPRs(github, owner, repo) {
-  return github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
-}
-
-// Idempotent and race-safe like appendSignature: if no marker comment exists
-// yet, create one, then re-list — a concurrent run may have created its own
-// marker comment in the gap between our check and our create. Whatever the
-// final count, keep only the oldest (lowest id) and delete every duplicate,
-// then update the oldest with the current body.
-async function upsertComment(github, owner, repo, issue_number, body) {
-  let comments = await listAllComments(github, owner, repo, issue_number);
-  let markers = cla.findMarkerComments(comments);
-  if (markers.length === 0) {
-    await github.rest.issues.createComment({ owner, repo, issue_number, body });
-    comments = await listAllComments(github, owner, repo, issue_number);
-    markers = cla.findMarkerComments(comments);
+function normalizePullRequest(node) {
+  if (!node || typeof node.number !== 'number' || typeof node.headRefOid !== 'string') {
+    throw shapeError('pull request node');
   }
-  const [oldest, ...duplicates] = markers;
-  for (const dup of duplicates) {
-    try {
-      await github.rest.issues.deleteComment({ owner, repo, comment_id: dup.id });
-    } catch (err) {
-      // A concurrent run may have deleted this same duplicate in the gap
-      // between our listing and this delete. That outcome — the duplicate
-      // gone — is exactly what we wanted, so a 404 here is success, not a
-      // failure to propagate.
-      if (!(err && err.status === 404)) throw err;
+  const edits = node.userContentEdits;
+  const comments = node.comments;
+  if (!edits || !edits.pageInfo || !Array.isArray(edits.nodes) || !comments || !comments.pageInfo || !Array.isArray(comments.nodes)) {
+    throw shapeError('pull request connections');
+  }
+  return {
+    number: node.number,
+    url: node.url,
+    headSha: node.headRefOid,
+    body: node.body,
+    lastEditedAt: node.lastEditedAt,
+    author: cla.normalizeActor(node.author),
+    lastEditor: node.editor,
+    bodyEdits: {
+      totalCount: edits.totalCount,
+      editors: edits.nodes.map((n) => (n ? n.editor : null)),
+      complete: !edits.pageInfo.hasNextPage,
+      cursor: edits.pageInfo.endCursor,
+    },
+    comments: comments.nodes.map(normalizeComment).filter(Boolean),
+    commentsComplete: !comments.pageInfo.hasNextPage,
+    commentsCursor: comments.pageInfo.endCursor,
+    commentsError: false,
+    evidenceError: false,
+  };
+}
+
+async function listOpenPullRequests(github, owner, repo) {
+  const prs = [];
+  let after = null;
+  for (;;) {
+    const data = await github.graphql(OPEN_PRS_QUERY, { owner, name: repo, after });
+    const conn = data && data.repository && data.repository.pullRequests;
+    if (!conn || !conn.pageInfo || !Array.isArray(conn.nodes)) throw shapeError('repository.pullRequests');
+    for (const node of conn.nodes) prs.push(normalizePullRequest(node));
+    if (!conn.pageInfo.hasNextPage) break;
+    after = conn.pageInfo.endCursor;
+  }
+  return prs;
+}
+
+async function fetchRemainingComments(github, owner, repo, pr) {
+  let after = pr.commentsCursor;
+  while (!pr.commentsComplete) {
+    const data = await github.graphql(PR_COMMENTS_QUERY, { owner, name: repo, number: pr.number, after });
+    const conn = data && data.repository && data.repository.pullRequest && data.repository.pullRequest.comments;
+    if (!conn || !conn.pageInfo || !Array.isArray(conn.nodes)) throw shapeError('pullRequest.comments');
+    pr.comments.push(...conn.nodes.map(normalizeComment).filter(Boolean));
+    pr.commentsComplete = !conn.pageInfo.hasNextPage;
+    after = conn.pageInfo.endCursor;
+  }
+}
+
+async function fetchRemainingEdits(github, owner, repo, pr) {
+  let after = pr.bodyEdits.cursor;
+  const editors = pr.bodyEdits.editors.slice();
+  for (;;) {
+    const data = await github.graphql(PR_EDITS_QUERY, { owner, name: repo, number: pr.number, after });
+    const conn = data && data.repository && data.repository.pullRequest && data.repository.pullRequest.userContentEdits;
+    if (!conn || !conn.pageInfo || !Array.isArray(conn.nodes)) throw shapeError('pullRequest.userContentEdits');
+    editors.push(...conn.nodes.map((n) => (n ? n.editor : null)));
+    if (!conn.pageInfo.hasNextPage) {
+      pr.bodyEdits = { totalCount: conn.totalCount, editors, complete: true, cursor: conn.pageInfo.endCursor };
+      return;
+    }
+    after = conn.pageInfo.endCursor;
+  }
+}
+
+// Reads whatever the first listing page did not include: every remaining
+// comment page (signing comments, and the bot's own marker comment), and for
+// authors who still need evidence, the rest of the body edit history. A
+// failed read marks that PR's evidence as unreadable, which fails its SHA
+// closed with an error.
+async function completeEvidence(github, owner, repo, openPRs, records, core) {
+  for (const pr of openPRs) {
+    const needsEvidence = pr.author.isUser && !cla.isAuthorSigned(pr.author, records);
+    if (!pr.commentsComplete) {
+      try {
+        await fetchRemainingComments(github, owner, repo, pr);
+      } catch (err) {
+        pr.commentsError = true;
+        if (needsEvidence) pr.evidenceError = true;
+        core.warning(`Unable to read all comments of #${pr.number}: ${err && err.message}`);
+      }
+    }
+    if (needsEvidence && !pr.bodyEdits.complete) {
+      try {
+        await fetchRemainingEdits(github, owner, repo, pr);
+      } catch (err) {
+        pr.evidenceError = true;
+        core.warning(`Unable to read the description history of #${pr.number}: ${err && err.message}`);
+      }
     }
   }
-  await github.rest.issues.updateComment({ owner, repo, comment_id: oldest.id, body });
 }
 
-async function setStatus(github, owner, repo, sha, state, description) {
+// --- publishing ----------------------------------------------------------------
+
+// Skips the write when the latest `cla` status on the SHA already says the
+// same thing (GitHub caps a SHA at 1000 statuses per context, and every run
+// revisits every open head). A failed read only means it writes anyway.
+async function publishStatus(github, owner, repo, sha, state, description) {
+  let current;
+  try {
+    const { data } = await github.rest.repos.listCommitStatusesForRef({ owner, repo, ref: sha, per_page: 100 });
+    current = Array.isArray(data) ? data.find((s) => s && s.context === cla.STATUS_CONTEXT) : undefined;
+  } catch (err) {
+    current = undefined;
+  }
+  if (
+    current &&
+    current.state === state &&
+    current.description === description &&
+    current.creator &&
+    current.creator.login === STATUS_CREATOR
+  ) {
+    return false;
+  }
   await github.rest.repos.createCommitStatus({
     owner,
     repo,
     sha,
     state,
-    context: STATUS_CONTEXT,
+    context: cla.STATUS_CONTEXT,
     description,
     target_url: claUrl(owner, repo),
   });
+  return true;
 }
 
-function triggeringPRNumber(context) {
-  if (context.eventName === 'pull_request_target') {
-    return context.payload.pull_request && context.payload.pull_request.number;
+async function publishErrors(github, owner, repo, shas, description, core) {
+  for (const sha of shas) {
+    try {
+      await publishStatus(github, owner, repo, sha, 'error', description);
+    } catch (err) {
+      core.warning(`Unable to publish error status for ${sha}: ${err && err.message}`);
+    }
   }
-  // issue_comment: only PR comments carry github.event.issue.pull_request.
-  if (context.payload.issue && context.payload.issue.pull_request) {
-    return context.payload.issue.number;
-  }
-  return undefined;
 }
 
-// Always the live PR (pulls.get), never the event's own snapshot — the
-// snapshot is used only as signing evidence (resolveSignatureFromEvent
-// below). Publishing against a live fetch is what keeps a delayed or
-// out-of-order event from ever targeting a SHA the PR has since moved off
-// (reviewer item 7).
-async function resolvePullRequest(github, context) {
+async function syncComment(github, owner, repo, pr, want) {
+  const [oldest, ...duplicates] = cla.findMarkerComments(pr.comments);
+  if (!oldest) {
+    if (want.create) await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body: want.body });
+    return;
+  }
+  for (const dup of duplicates) {
+    try {
+      await github.rest.issues.deleteComment({ owner, repo, comment_id: dup.id });
+    } catch (err) {
+      if (!(err && err.status === 404)) throw err;
+    }
+  }
+  if (oldest.body !== want.body) {
+    await github.rest.issues.updateComment({ owner, repo, comment_id: oldest.id, body: want.body });
+  }
+}
+
+// --- event ---------------------------------------------------------------------
+
+// What the triggering event may contribute. Never consent and never success:
+//   errorShas: SHAs to mark `error` if the run cannot finish (the event's head);
+//   extraShas: SHAs to re-decide besides the live heads (before / left SHA);
+//   member:    the PR at the event's head, counted there if the live list
+//              does not show it yet (can only make that SHA stricter).
+function eventInfo(context) {
+  const none = { errorShas: [], extraShas: [], member: undefined };
+  if (context.eventName !== 'pull_request_target') return none;
+  const payload = context.payload || {};
+  const pr = payload.pull_request;
+  const head = pr && pr.head && pr.head.sha;
+  if (!pr || !cla.isRealSha(head)) return none;
+  const extraShas = [];
+  if (payload.action === 'synchronize' && cla.isRealSha(payload.before)) extraShas.push(payload.before);
+  if (payload.action === 'closed') extraShas.push(head);
+  const member =
+    payload.action === 'closed' ? undefined : { number: pr.number, headSha: head, author: cla.normalizeActor(pr.user) };
+  return { errorShas: [head], extraShas, member };
+}
+
+// --- run -----------------------------------------------------------------------
+
+async function run({ github, context, core, getOctokit, options = {} }) {
   const { owner, repo } = context.repo;
-  const number = triggeringPRNumber(context);
-  if (number === undefined) return undefined;
-  const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
-  return pr;
-}
+  const now = options.now || Date.now;
+  const event = eventInfo(context);
+  const knownShas = new Set(event.errorShas);
+  const failClosed = async (description, message) => {
+    await publishErrors(github, owner, repo, [...knownShas], description, core);
+    core.setFailed(message);
+  };
 
-// Checkbox signing stays event-based: only a real "opened with the box
-// already checked" or "edited unchecked -> checked" transition made by the
-// PR's own author counts. A state check of the box's current position alone
-// cannot prove who ticked it. The PR body/previous body come from the
-// event's own snapshot (that transition is exactly what the event payload
-// records); the author id comes from the live-fetched PR.
-function checkboxSignatureFromEvent(context, pr, owner, repo) {
-  if (context.eventName !== 'pull_request_target') return undefined;
-  const sender = context.payload.sender;
-  const changes = context.payload.changes;
-  const action = context.payload.action;
-  const eventPr = context.payload.pull_request;
-  const prBody = eventPr && eventPr.body;
-  const previousBody =
-    changes && changes.body && typeof changes.body.from === 'string' ? changes.body.from : undefined;
-
-  if (
-    !sender ||
-    !cla.evaluateCheckboxSignature({ action, prAuthorId: pr.user.id, senderId: sender.id, prBody, previousBody })
-  ) {
-    return undefined;
-  }
-  return cla.buildSignatureRecord({
-    login: pr.user.login,
-    id: pr.user.id,
-    method: 'checkbox',
-    repo: `${owner}/${repo}`,
-    pullRequest: pr.number,
-    signedAt: new Date().toISOString(),
-    evidence:
-      action === 'edited'
-        ? { body: prBody, url: pr.html_url, previous_body: previousBody }
-        : { body: prBody, url: pr.html_url },
-  });
-}
-
-// Comment signing trusts only this event's own authenticated payload — see
-// cla.evaluateCommentSignature for why the historical-comment scan was
-// removed entirely.
-function commentSignatureFromEvent(context, pr, owner, repo) {
-  if (context.eventName !== 'issue_comment' || context.payload.action !== 'created') return undefined;
-  const comment = context.payload.comment;
-  if (!comment) return undefined;
-  if (
-    !cla.evaluateCommentSignature({
-      commentUserId: comment.user && comment.user.id,
-      commentBody: comment.body,
-      authorId: pr.user.id,
-    })
-  ) {
-    return undefined;
-  }
-  return cla.buildSignatureRecord({
-    login: pr.user.login,
-    id: pr.user.id,
-    method: 'comment',
-    repo: `${owner}/${repo}`,
-    pullRequest: pr.number,
-    signedAt: new Date().toISOString(),
-    evidence: { body: comment.body, url: comment.html_url },
-  });
-}
-
-// Applies one decision's bot-comment rule to a single PR: if the SHA is not
-// fully signed, explain (to this PR's author) either how to sign or, if
-// they already have, which other PR is still blocking; if it is signed,
-// update an existing marker comment to the plain confirmation (never create
-// one just to say "signed" to a PR nobody has asked about).
-async function publishCommentForPR(github, owner, repo, pr, decision, records) {
-  if (!decision.shaSigned) {
-    const authorSigned = cla.isAuthorOk(pr.user, records);
-    const blockingPRs = decision.unsatisfiedNumbers.filter((n) => n !== pr.number);
-    await upsertComment(
-      github,
-      owner,
-      repo,
-      pr.number,
-      authorSigned
-        ? cla.buildCommentBody({ signed: true, claUrl: claUrl(owner, repo), blockingPRs })
-        : cla.buildCommentBody({ signed: false, claUrl: claUrl(owner, repo) })
-    );
-    return;
-  }
-  const comments = await listAllComments(github, owner, repo, pr.number);
-  if (cla.findMarkerComment(comments)) {
-    await upsertComment(github, owner, repo, pr.number, cla.buildCommentBody({ signed: true, claUrl: claUrl(owner, repo) }));
-  }
-}
-
-async function publishDecision(github, owner, repo, decision, commentPRs, records) {
-  await setStatus(github, owner, repo, decision.sha, decision.state, decision.description);
-  for (const pr of commentPRs) {
-    await publishCommentForPR(github, owner, repo, pr, decision, records);
-  }
-}
-
-// Everything that reads the signatures store, decides, and publishes runs
-// here, inside the cla-lock mutex (see run() below). Because the lock
-// serializes every run that could write a signature or publish a status,
-// the single fresh reads taken here (signatures store, then open-PR list)
-// are always complete relative to every other run touching the same SHA —
-// there is no reconcile loop, and no window for a stale decision to be the
-// last write (reviewer item 6).
-async function runLocked({ github, context, core, owner, repo, pr, sigApi }) {
-  let records;
   try {
-    records = await cla.loadSignatures(sigApi);
-  } catch (err) {
-    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not reach the signatures store');
-    core.setFailed('Unable to read CLA signatures store');
-    return;
-  }
+    let sigApi;
+    let store;
+    let storeError;
+    try {
+      const pat = process.env.CLA_SIGNATURES_PAT;
+      if (!pat) throw new Error('CLA_SIGNATURES_PAT is not set');
+      sigApi = makeSigApi(getOctokit(pat));
+      store = await cla.readStore(sigApi);
+    } catch (err) {
+      storeError = err;
+    }
 
-  let signerId;
-  if (!cla.isAuthorOk(pr.user, records)) {
-    const newRecord =
-      checkboxSignatureFromEvent(context, pr, owner, repo) || commentSignatureFromEvent(context, pr, owner, repo);
-    if (newRecord) {
+    let openPRs;
+    try {
+      openPRs = await listOpenPullRequests(github, owner, repo);
+    } catch (err) {
+      await failClosed(
+        'CLA check error: could not list open pull requests; comment recheck to retry',
+        `Unable to list open pull requests: ${err && err.message}`
+      );
+      return;
+    }
+    for (const pr of openPRs) if (cla.isRealSha(pr.headSha)) knownShas.add(pr.headSha);
+
+    if (storeError) {
+      await failClosed(
+        'CLA check error: could not read the signatures store; comment recheck to retry',
+        `Unable to read the CLA signatures store: ${storeError && storeError.message}`
+      );
+      return;
+    }
+
+    let records = store.records;
+    await completeEvidence(github, owner, repo, openPRs, records, core);
+
+    let jobFailed = false;
+    const { newRecords, unreadableAuthorIds } = cla.collectNewConsents({
+      openPRs,
+      records,
+      repo: `${owner}/${repo}`,
+      signedAt: new Date(now()).toISOString(),
+    });
+    const unrecordedAuthorIds = new Set();
+    if (newRecords.length > 0) {
       try {
-        await cla.appendSignature(sigApi, newRecord);
-        records = [...records, newRecord];
-        signerId = newRecord.id;
+        ({ records } = await cla.appendSignatures(sigApi, newRecords, { now, ...(options.append || {}) }));
       } catch (err) {
-        await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not record the signature');
-        core.setFailed('Unable to write CLA signature');
-        return;
+        for (const r of newRecords) unrecordedAuthorIds.add(r.id);
+        core.warning(`Unable to record CLA signatures: ${err && err.message}`);
+        jobFailed = true;
       }
     }
-  }
+    if (unreadableAuthorIds.size > 0) jobFailed = true;
 
-  let openPRs;
-  try {
-    openPRs = await listOpenPRs(github, owner, repo);
-  } catch (err) {
-    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check could not list open pull requests');
-    core.setFailed(`Unable to list open pull requests: ${err && err.message}`);
-    return;
-  }
-  openPRs = cla.ensureInOpenPRs(openPRs, pr);
-
-  const before =
-    context.eventName === 'pull_request_target' && context.payload.action === 'synchronize'
-      ? context.payload.before
-      : undefined;
-
-  const targets = cla.buildTargetShas({ headSha: pr.head.sha, beforeSha: before, signerId, openPRs });
-
-  let publishFailed = false;
-  for (const sha of targets) {
-    const decision = cla.decideForSha(sha, openPRs, records);
-    if (!decision) continue; // no open PR has this SHA as its own head: publish nothing
-    try {
-      await publishDecision(github, owner, repo, decision, decision.prs, records);
-    } catch (err) {
-      publishFailed = true;
-      core.warning(`Unable to publish CLA status for ${sha}: ${err && err.message}`);
+    const decisions = cla.decideStatuses({ openPRs, records, event, unreadableAuthorIds, unrecordedAuthorIds });
+    for (const decision of decisions) {
       try {
-        await setStatus(github, owner, repo, sha, 'error', 'CLA check could not finish publishing this status');
-      } catch (statusErr) {
-        core.warning(`Unable to publish error status for ${sha}: ${statusErr && statusErr.message}`);
+        await publishStatus(github, owner, repo, decision.sha, decision.state, decision.description);
+      } catch (err) {
+        jobFailed = true;
+        core.warning(`Unable to publish CLA status for ${decision.sha}: ${err && err.message}`);
+        if (decision.state !== 'error') {
+          await publishErrors(github, owner, repo, [decision.sha], 'CLA check error: could not publish this status', core);
+        }
       }
     }
-  }
-  if (publishFailed) {
-    core.setFailed('Unable to publish one or more CLA statuses');
-  }
-}
 
-async function run({ github, context, core, getOctokit }) {
-  const pat = process.env.CLA_SIGNATURES_PAT;
-  const { owner, repo } = context.repo;
-
-  const pr = await resolvePullRequest(github, context);
-  if (!pr) return; // not a PR event; nothing to do
-
-  if (!pat) {
-    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check misconfigured: signatures credential missing');
-    core.setFailed('CLA_SIGNATURES_PAT is not set');
-    return;
-  }
-
-  const sigOctokit = getOctokit(pat);
-  const sigApi = makeSigApi(sigOctokit);
-  const lockApi = makeLockApi(sigOctokit);
-  const runId = `${process.env.GITHUB_RUN_ID || 'local'}-${process.env.GITHUB_RUN_ATTEMPT || '1'}`;
-
-  let lock;
-  try {
-    lock = await cla.acquireLock(lockApi, { runId, ...lockTiming() });
-  } catch (err) {
-    await setStatus(github, owner, repo, pr.head.sha, 'error', 'CLA check busy, comment recheck');
-    core.setFailed(`Unable to acquire CLA lock: ${err && err.message}`);
-    return;
-  }
-
-  try {
-    await runLocked({ github, context, core, owner, repo, pr, sigApi });
-  } finally {
-    try {
-      await cla.releaseLock(lockApi);
-    } catch (err) {
-      core.warning(`Unable to release CLA lock (run id ${lock.runId}): ${err && err.message}`);
+    // The bot comment is advice only; the status above is what gates merging.
+    const byNumber = new Map(openPRs.map((p) => [p.number, p]));
+    for (const decision of decisions) {
+      for (const member of decision.members) {
+        const pr = member.live ? byNumber.get(member.number) : undefined;
+        if (!pr || pr.commentsError || pr.headSha !== decision.sha) continue;
+        const want = cla.desiredComment(pr, decision, records, claUrl(owner, repo));
+        if (!want) continue;
+        try {
+          await syncComment(github, owner, repo, pr, want);
+        } catch (err) {
+          core.warning(`Unable to update the CLA comment on #${pr.number}: ${err && err.message}`);
+        }
+      }
     }
+
+    if (jobFailed) core.setFailed('The CLA reconcile could not establish every status; see the warnings above');
+  } catch (err) {
+    await failClosed(
+      'CLA check error: unexpected failure; comment recheck to retry',
+      `CLA reconcile failed: ${err && err.stack ? err.stack : err}`
+    );
   }
 }
 
 module.exports = run;
+module.exports.eventInfo = eventInfo;

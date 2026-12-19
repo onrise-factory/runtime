@@ -2,1591 +2,1183 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const cla = require('./cla.js');
+const run = require('./cla-run.js');
 
-// --- allowlist ---
+const SENTENCE = cla.SENTENCE;
+const CHECKED = `- [x] ${SENTENCE}`;
+const UNCHECKED = `- [ ] ${SENTENCE}`;
 
-test('allowlisted login is signed without checking records', () => {
-  assert.equal(cla.isAllowlisted('tkhieu'), true);
-  assert.equal(cla.isAllowlisted('dependabot[bot]'), true);
-  assert.equal(cla.isAllowlisted('renovate[bot]'), true);
-  assert.equal(cla.isAllowlisted('github-actions[bot]'), true);
+// =====================================================================
+// Pure helpers
+// =====================================================================
+
+test('allowlist covers exactly the configured logins', () => {
+  for (const login of ['tkhieu', 'dependabot[bot]', 'renovate[bot]', 'github-actions[bot]']) {
+    assert.equal(cla.isAllowlisted(login), true, login);
+  }
+  for (const login of ['someone-else', '', undefined, 'renovate']) assert.equal(cla.isAllowlisted(login), false);
 });
 
-test('non-allowlisted login is not treated as pre-signed', () => {
-  assert.equal(cla.isAllowlisted('someone-else'), false);
-  assert.equal(cla.isAllowlisted(''), false);
-  assert.equal(cla.isAllowlisted(undefined), false);
-});
-
-// --- already-signed lookup ---
-
-test('findSignature matches by numeric user id', () => {
-  const records = [
-    { login: 'alice', id: 111 },
-    { login: 'bob', id: 222 },
-  ];
-  assert.deepEqual(cla.findSignature(records, 222), { login: 'bob', id: 222 });
+test('findSignature matches by numeric id and tolerates string ids', () => {
+  const records = [{ login: 'alice', id: 111 }, { login: 'bob', id: 222 }];
   assert.deepEqual(cla.findSignature(records, '222'), { login: 'bob', id: 222 });
-});
-
-test('findSignature returns undefined when id is absent or records are empty/invalid', () => {
-  assert.equal(cla.findSignature([], 1), undefined);
-  assert.equal(cla.findSignature([{ login: 'a', id: 1 }], 2), undefined);
+  assert.equal(cla.findSignature(records, 3), undefined);
   assert.equal(cla.findSignature(undefined, 1), undefined);
-  assert.equal(cla.findSignature(null, 1), undefined);
+  assert.equal(cla.findSignature([{ login: 'x' }], undefined), undefined);
 });
 
-// --- isAuthorOk: allowlist or signed record, nothing else ---
-
-test('isAuthorOk is true for an allowlisted login even with no records', () => {
-  assert.equal(cla.isAuthorOk({ login: 'tkhieu', id: 1 }, []), true);
-});
-
-test('isAuthorOk is true for a non-allowlisted user with a matching signature record', () => {
-  assert.equal(cla.isAuthorOk({ login: 'alice', id: 42 }, [{ login: 'alice', id: 42 }]), true);
-});
-
-test('isAuthorOk is false for a non-allowlisted, unsigned user', () => {
-  assert.equal(cla.isAuthorOk({ login: 'bob', id: 43 }, []), false);
-});
-
-// --- isRealSha ---
-
-test('isRealSha rejects the all-zero placeholder SHA and accepts a real one', () => {
-  assert.equal(cla.isRealSha('0000000000000000000000000000000000000000'), false);
+test('isRealSha accepts hex object ids and rejects the all-zero placeholder and junk', () => {
+  assert.equal(cla.isRealSha('a'.repeat(40)), true);
+  assert.equal(cla.isRealSha('0'.repeat(40)), false);
   assert.equal(cla.isRealSha(''), false);
   assert.equal(cla.isRealSha(undefined), false);
-  assert.equal(cla.isRealSha('abc123'), true);
+  assert.equal(cla.isRealSha('not-a-sha'), false);
 });
 
-// --- checkbox detection in PR body ---
-
-test('hasCheckedBox requires the exact sentence with [x] or [X]', () => {
-  assert.equal(
-    cla.hasCheckedBox('- [x] I have read the CLA Document and I hereby sign the CLA'),
-    true
-  );
-  assert.equal(
-    cla.hasCheckedBox('- [X] I have read the CLA Document and I hereby sign the CLA'),
-    true
-  );
-  assert.equal(
-    cla.hasCheckedBox('Some text\n\n- [x] I have read the CLA Document and I hereby sign the CLA\n\nmore'),
-    true
-  );
-});
-
-test('hasCheckedBox matches case-insensitively on the sentence text', () => {
-  assert.equal(
-    cla.hasCheckedBox('- [x] i have read the cla document and i hereby sign the cla'),
-    true
-  );
-});
-
-test('hasCheckedBox rejects an unchecked box', () => {
-  assert.equal(
-    cla.hasCheckedBox('- [ ] I have read the CLA Document and I hereby sign the CLA'),
-    false
-  );
-});
-
-test('hasCheckedBox rejects wrong checkbox markers', () => {
-  assert.equal(
-    cla.hasCheckedBox('- [y] I have read the CLA Document and I hereby sign the CLA'),
-    false
-  );
-  assert.equal(
-    cla.hasCheckedBox('[x] I have read the CLA Document and I hereby sign the CLA'),
-    false
-  );
-});
-
-test('hasCheckedBox rejects a checked box with different wording', () => {
+test('hasCheckedBox requires a ticked box in front of the exact sentence', () => {
+  assert.equal(cla.hasCheckedBox(CHECKED), true);
+  assert.equal(cla.hasCheckedBox(`- [X] ${SENTENCE}`), true);
+  assert.equal(cla.hasCheckedBox(`intro\n\n${CHECKED}\n\nmore`), true);
+  assert.equal(cla.hasCheckedBox(UNCHECKED), false);
+  assert.equal(cla.hasCheckedBox(`[x] ${SENTENCE}`), false);
   assert.equal(cla.hasCheckedBox('- [x] I agree to the terms'), false);
-});
-
-test('hasCheckedBox handles missing/non-string body', () => {
   assert.equal(cla.hasCheckedBox(undefined), false);
-  assert.equal(cla.hasCheckedBox(null), false);
-  assert.equal(cla.hasCheckedBox(''), false);
 });
 
-// --- comment sentence match ---
-
-test('isSentenceComment matches the exact sentence, trimmed, case-insensitive', () => {
-  assert.equal(
-    cla.isSentenceComment('I have read the CLA Document and I hereby sign the CLA'),
-    true
-  );
-  assert.equal(
-    cla.isSentenceComment('  i have read the cla document and i hereby sign the cla  '),
-    true
-  );
-});
-
-test('isSentenceComment rejects partial or extra text', () => {
-  assert.equal(
-    cla.isSentenceComment('I have read the CLA Document and I hereby sign the CLA, thanks!'),
-    false
-  );
+test('isSentenceComment matches only the whole sentence (trimmed, case-insensitive)', () => {
+  assert.equal(cla.isSentenceComment(`  ${SENTENCE.toLowerCase()}  `), true);
+  assert.equal(cla.isSentenceComment(`${SENTENCE}, thanks!`), false);
+  assert.equal(cla.isSentenceComment(`\`${SENTENCE}\``), false);
   assert.equal(cla.isSentenceComment('recheck'), false);
-  assert.equal(cla.isSentenceComment(undefined), false);
 });
 
-// --- checkbox signing event rule: actor must be the PR author (by numeric id) ---
+test('normalizeActor only treats a User with a numeric id as able to sign', () => {
+  assert.deepEqual(cla.normalizeActor({ __typename: 'User', login: 'a', databaseId: 5 }), { login: 'a', id: 5, isUser: true });
+  assert.deepEqual(cla.normalizeActor({ type: 'User', login: 'a', id: 5 }), { login: 'a', id: 5, isUser: true });
+  assert.equal(cla.normalizeActor({ __typename: 'Bot', login: 'renovate', databaseId: 9 }).isUser, false);
+  assert.equal(cla.normalizeActor({ __typename: 'Mannequin', login: 'm' }).isUser, false);
+  assert.equal(cla.normalizeActor(null).isUser, false);
+});
 
-const CHECKED = '- [x] I have read the CLA Document and I hereby sign the CLA';
-const UNCHECKED = '- [ ] I have read the CLA Document and I hereby sign the CLA';
-
-test('evaluateCheckboxSignature: action "opened" succeeds when sender is the author (by id) and box is checked', () => {
+test('bodyWrittenOnlyByAuthor: unedited body, or full history written only by the author', () => {
+  const author = { login: 'bob', id: 2, isUser: true };
+  const bob = { __typename: 'User', login: 'bob', databaseId: 2 };
+  const maint = { __typename: 'User', login: 'maint', databaseId: 9 };
+  const base = { author, lastEditedAt: null, lastEditor: null, bodyEdits: { totalCount: 0, editors: [], complete: true } };
+  assert.equal(cla.bodyWrittenOnlyByAuthor(base), true);
+  const edited = { ...base, lastEditedAt: 't', lastEditor: bob, bodyEdits: { totalCount: 2, editors: [bob, bob], complete: true } };
+  assert.equal(cla.bodyWrittenOnlyByAuthor(edited), true);
   assert.equal(
-    cla.evaluateCheckboxSignature({ action: 'opened', prAuthorId: 42, senderId: 42, prBody: CHECKED }),
-    true
+    cla.bodyWrittenOnlyByAuthor({ ...edited, bodyEdits: { totalCount: 3, editors: [bob, maint, bob], complete: true } }),
+    false,
+    'a maintainer anywhere in the history disqualifies the body'
+  );
+  assert.equal(cla.bodyWrittenOnlyByAuthor({ ...edited, lastEditor: maint }), false);
+  assert.equal(cla.bodyWrittenOnlyByAuthor({ ...edited, bodyEdits: { ...edited.bodyEdits, complete: false } }), false);
+  assert.equal(
+    cla.bodyWrittenOnlyByAuthor({ ...edited, bodyEdits: { totalCount: 2, editors: [bob, null], complete: true } }),
+    false,
+    'a deleted or invisible editor fails closed'
+  );
+  assert.equal(
+    cla.bodyWrittenOnlyByAuthor({ ...edited, bodyEdits: { totalCount: 0, editors: [], complete: true } }),
+    false,
+    'edited but no visible history fails closed'
+  );
+  assert.equal(
+    cla.bodyWrittenOnlyByAuthor({ ...base, bodyEdits: { totalCount: 1, editors: [bob], complete: true } }),
+    false,
+    'history without lastEditedAt is inconsistent and fails closed'
   );
 });
 
-test('evaluateCheckboxSignature: action "opened" compares numeric ids, not logins, and tolerates string ids', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({ action: 'opened', prAuthorId: 42, senderId: '42', prBody: CHECKED }),
-    true
-  );
+test('isSigningComment needs the author account, the exact sentence and no edit ever', () => {
+  const author = { login: 'bob', id: 2, isUser: true };
+  const bob = { __typename: 'User', login: 'bob', databaseId: 2 };
+  const ok = { author: bob, body: SENTENCE, lastEditedAt: null };
+  assert.equal(cla.isSigningComment(ok, author), true);
+  assert.equal(cla.isSigningComment({ ...ok, lastEditedAt: '2026-12-19T00:00:00Z' }, author), false);
+  assert.equal(cla.isSigningComment({ ...ok, author: { __typename: 'User', login: 'bob', databaseId: 3 } }, author), false);
+  assert.equal(cla.isSigningComment({ ...ok, author: { __typename: 'Bot', login: 'bob', databaseId: 2 } }, author), false);
+  assert.equal(cla.isSigningComment({ ...ok, body: `${SENTENCE}!` }, author), false);
 });
 
-test('evaluateCheckboxSignature fails when a maintainer (different id) ticks the box on open', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({ action: 'opened', prAuthorId: 42, senderId: 99, prBody: CHECKED }),
-    false
-  );
-});
-
-test('evaluateCheckboxSignature: action "opened" fails when the box is unchecked', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({ action: 'opened', prAuthorId: 42, senderId: 42, prBody: UNCHECKED }),
-    false
-  );
-});
-
-test('evaluateCheckboxSignature: action "edited" succeeds on a real unchecked -> checked transition by the author', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({
-      action: 'edited',
-      prAuthorId: 42,
-      senderId: 42,
-      prBody: CHECKED,
-      previousBody: UNCHECKED,
-    }),
-    true
-  );
-});
-
-test('evaluateCheckboxSignature: action "edited" fails when a maintainer (not the author) makes the transition', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({
-      action: 'edited',
-      prAuthorId: 42,
-      senderId: 99,
-      prBody: CHECKED,
-      previousBody: UNCHECKED,
-    }),
-    false
-  );
-});
-
-test('evaluateCheckboxSignature: action "edited" fails when the body did not change (no changes.body.from)', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({
-      action: 'edited',
-      prAuthorId: 42,
-      senderId: 42,
-      prBody: CHECKED,
-      previousBody: undefined,
-    }),
-    false
-  );
-});
-
-test('evaluateCheckboxSignature: action "edited" fails when the box was already checked before this edit', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({
-      action: 'edited',
-      prAuthorId: 42,
-      senderId: 42,
-      prBody: CHECKED,
-      previousBody: CHECKED,
-    }),
-    false
-  );
-});
-
-test('evaluateCheckboxSignature rejects actions other than opened/edited (synchronize, reopened), even with the box checked and sender == author', () => {
-  assert.equal(
-    cla.evaluateCheckboxSignature({ action: 'synchronize', prAuthorId: 42, senderId: 42, prBody: CHECKED }),
-    false
-  );
-  assert.equal(
-    cla.evaluateCheckboxSignature({ action: 'reopened', prAuthorId: 42, senderId: 42, prBody: CHECKED }),
-    false
-  );
-});
-
-// --- comment signing: trusts ONLY the authenticated issue_comment payload ---
-
-test('evaluateCommentSignature succeeds when the commenter id matches the author id and the body is the exact sentence', () => {
-  assert.equal(
-    cla.evaluateCommentSignature({ commentUserId: 42, commentBody: cla.SENTENCE, authorId: 42 }),
-    true
-  );
-});
-
-test('evaluateCommentSignature tolerates string ids and trims/case-folds the body', () => {
-  assert.equal(
-    cla.evaluateCommentSignature({ commentUserId: '42', commentBody: `  ${cla.SENTENCE.toLowerCase()}  `, authorId: 42 }),
-    true
-  );
-});
-
-test('evaluateCommentSignature fails when the commenter is not the PR author, even with the exact sentence', () => {
-  assert.equal(
-    cla.evaluateCommentSignature({ commentUserId: 99, commentBody: cla.SENTENCE, authorId: 42 }),
-    false
-  );
-});
-
-test('evaluateCommentSignature fails when the body does not match', () => {
-  assert.equal(cla.evaluateCommentSignature({ commentUserId: 42, commentBody: 'recheck', authorId: 42 }), false);
-  assert.equal(cla.evaluateCommentSignature({ commentUserId: 42, commentBody: undefined, authorId: 42 }), false);
-});
-
-// --- signature record shape ---
-
-test('buildSignatureRecord captures login, id, method, version, repo, PR, timestamp and evidence', () => {
-  const record = cla.buildSignatureRecord({
-    login: 'alice',
-    id: 42,
-    method: 'checkbox',
-    repo: 'onrise-factory/runtime',
-    pullRequest: 7,
-    signedAt: '2026-12-19T00:00:00.000Z',
-    evidence: { body: '- [x] ...', url: 'https://github.com/x/y/pull/7' },
-  });
-  assert.deepEqual(record, {
-    login: 'alice',
-    id: 42,
-    method: 'checkbox',
-    cla_version: '1.0',
-    repo: 'onrise-factory/runtime',
-    pull_request: 7,
-    signed_at: '2026-12-19T00:00:00.000Z',
-    evidence: { body: '- [x] ...', url: 'https://github.com/x/y/pull/7' },
-  });
-});
-
-test('buildSignatureRecord accepts method "comment"', () => {
-  const record = cla.buildSignatureRecord({
-    login: 'bob',
-    id: 1,
-    method: 'comment',
-    repo: 'onrise-factory/runtime',
-    pullRequest: 3,
-    signedAt: '2026-12-19T00:00:00.000Z',
-    evidence: { body: 'I have read the CLA Document and I hereby sign the CLA', url: 'u' },
-  });
-  assert.equal(record.method, 'comment');
-});
-
-// --- bot comment body / marker ---
-
-test('buildCommentBody for unsigned explains both signing methods and carries the hidden marker', () => {
-  const body = cla.buildCommentBody({ signed: false, claUrl: 'https://x/CLA.md' });
-  assert.match(body, new RegExp(cla.COMMENT_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.match(body, /checkbox/i);
-  assert.match(body, /comment/i);
-  assert.match(body, /https:\/\/x\/CLA\.md/);
-  assert.match(body, /recheck/i);
-});
-
-test('buildCommentBody for signed is a short confirmation and carries the same marker', () => {
-  const body = cla.buildCommentBody({ signed: true, claUrl: 'https://x/CLA.md' });
-  assert.match(body, new RegExp(cla.COMMENT_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.match(body, /signed/i);
-});
-
-test('findMarkerComment finds the bot comment by hidden marker, authored by the bot identity', () => {
-  const comments = [
-    { id: 1, user: { login: 'someone-else' }, body: 'unrelated comment' },
-    { id: 2, user: { login: cla.BOT_LOGIN }, body: `hello\n${cla.COMMENT_MARKER}\nmore text` },
-  ];
-  assert.equal(cla.findMarkerComment(comments), comments[1]);
-});
-
-test('findMarkerComment returns undefined when no comment carries the marker', () => {
-  assert.equal(cla.findMarkerComment([{ id: 1, user: { login: cla.BOT_LOGIN }, body: 'nothing here' }]), undefined);
-  assert.equal(cla.findMarkerComment([]), undefined);
-});
-
-test('findMarkerComment ignores a marker-shaped comment from a user who is not the bot identity', () => {
-  const comments = [{ id: 1, user: { login: 'someone-else' }, body: `spoofed\n${cla.COMMENT_MARKER}` }];
-  assert.equal(cla.findMarkerComment(comments), undefined);
-});
-
-test('findMarkerComments returns every bot marker comment, oldest (lowest id) first', () => {
-  const comments = [
-    { id: 20, user: { login: cla.BOT_LOGIN }, body: `newer\n${cla.COMMENT_MARKER}` },
-    { id: 5, user: { login: cla.BOT_LOGIN }, body: `oldest\n${cla.COMMENT_MARKER}` },
-    { id: 10, user: { login: 'someone-else' }, body: `not the bot\n${cla.COMMENT_MARKER}` },
-  ];
-  const result = cla.findMarkerComments(comments);
-  assert.deepEqual(result.map((c) => c.id), [5, 20]);
-});
-
-test('findMarkerComments returns an empty array when there is no marker comment', () => {
-  assert.deepEqual(cla.findMarkerComments([]), []);
-});
-
-// --- buildCommentBody: signed but blocked by another open PR sharing the head SHA ---
-
-test('buildCommentBody names the blocking PR when the author is signed but another PR shares the head SHA unsigned', () => {
-  const body = cla.buildCommentBody({ signed: true, claUrl: 'https://x/CLA.md', blockingPRs: [50] });
-  assert.match(body, /#50/);
-  assert.doesNotMatch(body, /tick/i);
-  assert.match(body, new RegExp(cla.COMMENT_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-});
-
-test('buildCommentBody with no blockingPRs keeps the plain signed confirmation', () => {
-  const body = cla.buildCommentBody({ signed: true, claUrl: 'https://x/CLA.md' });
-  assert.doesNotMatch(body, /#/);
-});
-
-// --- append-signature retry/create logic (I/O injected, no network) ---
-
-test('appendSignature creates the file when it does not yet exist (404)', async () => {
-  const calls = { get: 0, put: 0 };
-  const sigApi = {
-    async getFile() {
-      calls.get += 1;
-      const err = new Error('Not Found');
-      err.status = 404;
-      throw err;
-    },
-    async putFile({ records }) {
-      calls.put += 1;
-      assert.deepEqual(records, [{ login: 'alice', id: 1 }]);
-      return { success: true };
-    },
-  };
-  const result = await cla.appendSignature(sigApi, { login: 'alice', id: 1 });
-  assert.equal(result.success, true);
-  assert.equal(calls.get, 1);
-  assert.equal(calls.put, 1);
-});
-
-test('appendSignature appends to existing records and retries once on a sha conflict (409)', async () => {
-  let getCalls = 0;
-  let putCalls = 0;
-  const sigApi = {
-    async getFile() {
-      getCalls += 1;
-      return { sha: `sha-${getCalls}`, records: [{ login: 'existing', id: 9 }] };
-    },
-    async putFile({ records, sha }) {
-      putCalls += 1;
-      if (putCalls === 1) {
-        assert.equal(sha, 'sha-1');
-        const err = new Error('Conflict');
-        err.status = 409;
-        throw err;
-      }
-      assert.equal(sha, 'sha-2');
-      assert.deepEqual(records, [
-        { login: 'existing', id: 9 },
-        { login: 'alice', id: 1 },
-      ]);
-      return { success: true };
-    },
-  };
-  const result = await cla.appendSignature(sigApi, { login: 'alice', id: 1 });
-  assert.equal(result.success, true);
-  assert.equal(getCalls, 2);
-  assert.equal(putCalls, 2);
-});
-
-test('appendSignature gives up after exhausting retries on repeated conflicts', async () => {
-  const sigApi = {
-    async getFile() {
-      return { sha: 'sha', records: [] };
-    },
-    async putFile() {
-      const err = new Error('Conflict');
-      err.status = 409;
-      throw err;
-    },
-  };
-  await assert.rejects(() => cla.appendSignature(sigApi, { login: 'alice', id: 1 }, { maxRetries: 2 }));
-});
-
-test('appendSignature stops without writing when the same id already exists on the first read (duplicate race)', async () => {
-  const calls = { get: 0, put: 0 };
-  const sigApi = {
-    async getFile() {
-      calls.get += 1;
-      return { sha: 'sha-1', records: [{ login: 'alice', id: 1 }] };
-    },
-    async putFile() {
-      calls.put += 1;
-      throw new Error('must not be called');
-    },
-  };
-  const result = await cla.appendSignature(sigApi, { login: 'alice', id: 1 });
-  assert.equal(result.alreadySigned, true);
-  assert.equal(calls.get, 1);
-  assert.equal(calls.put, 0);
-});
-
-test('appendSignature stops without writing when a concurrent writer lands the same id between the 409 and the retry', async () => {
-  let getCalls = 0;
-  let putCalls = 0;
-  const sigApi = {
-    async getFile() {
-      getCalls += 1;
-      if (getCalls === 1) {
-        return { sha: 'sha-1', records: [] };
-      }
-      return { sha: 'sha-2', records: [{ login: 'alice', id: 1 }] };
-    },
-    async putFile() {
-      putCalls += 1;
-      const err = new Error('Conflict');
-      err.status = 409;
-      throw err;
-    },
-  };
-  const result = await cla.appendSignature(sigApi, { login: 'alice', id: 1 });
-  assert.equal(result.alreadySigned, true);
-  assert.equal(getCalls, 2);
-  assert.equal(putCalls, 1);
-});
-
-// --- fail-closed on unreachable/invalid signatures store ---
-
-test('loadSignatures maps an auth failure to a fail-closed error', async () => {
-  const sigApi = {
-    async getFile() {
-      const err = new Error('Bad credentials');
-      err.status = 401;
-      throw err;
-    },
-  };
-  await assert.rejects(() => cla.loadSignatures(sigApi), /signatures/i);
-});
-
-test('loadSignatures returns an empty list when the file does not exist yet', async () => {
-  const sigApi = {
-    async getFile() {
-      const err = new Error('Not Found');
-      err.status = 404;
-      throw err;
-    },
-  };
-  const records = await cla.loadSignatures(sigApi);
-  assert.deepEqual(records, []);
-});
-
-test('loadSignatures returns the parsed records when the file exists', async () => {
-  const sigApi = {
-    async getFile() {
-      return { sha: 'sha', records: [{ login: 'alice', id: 1 }] };
-    },
-  };
-  const records = await cla.loadSignatures(sigApi);
-  assert.deepEqual(records, [{ login: 'alice', id: 1 }]);
-});
-
-// --- decideForSha: pure, from an already-fresh snapshot ---
-
-test('decideForSha returns undefined when no open PR has this SHA as its own head', () => {
-  assert.equal(cla.decideForSha('missing-sha', [{ number: 1, user: { login: 'a' }, head: { sha: 'other' } }], []), undefined);
-  assert.equal(cla.decideForSha('missing-sha', [], []), undefined);
-});
-
-test('decideForSha succeeds when every PR sharing the SHA is allowlisted or signed', () => {
+test('decideStatuses: success only when every PR at the SHA has a signed or allowlisted author', () => {
+  const sha = 'a'.repeat(40);
+  const alice = { login: 'alice', id: 1, isUser: true };
+  const bob = { login: 'bob', id: 2, isUser: true };
   const openPRs = [
-    { number: 1, user: { login: 'alice', id: 1 }, head: { sha: 's' } },
-    { number: 2, user: { login: 'tkhieu', id: 2 }, head: { sha: 's' } },
+    { number: 1, headSha: sha, author: alice },
+    { number: 2, headSha: sha, author: bob },
   ];
-  const decision = cla.decideForSha('s', openPRs, [{ login: 'alice', id: 1 }]);
-  assert.equal(decision.state, 'success');
-  assert.equal(decision.shaSigned, true);
-  assert.deepEqual(decision.unsatisfiedNumbers, []);
+  const [d1] = cla.decideStatuses({ openPRs, records: [{ id: 1 }] });
+  assert.equal(d1.state, 'failure');
+  assert.deepEqual(d1.unsignedNumbers, [2]);
+  assert.match(d1.description, /@bob/);
+  const [d2] = cla.decideStatuses({ openPRs, records: [{ id: 1 }, { id: 2 }] });
+  assert.equal(d2.state, 'success');
+  const [d3] = cla.decideStatuses({ openPRs, records: [{ id: 1 }], unreadableAuthorIds: new Set([2]) });
+  assert.equal(d3.state, 'error');
 });
 
-test('decideForSha fails and names every unsatisfied PR, sorted by number', () => {
+test('decideStatuses: an event can add its PR to a SHA (stricter) but never removes anyone', () => {
+  const x = 'a'.repeat(40);
+  const y = 'b'.repeat(40);
+  const alice = { login: 'alice', id: 1, isUser: true };
+  const bob = { login: 'bob', id: 2, isUser: true };
   const openPRs = [
-    { number: 9, user: { login: 'bob', id: 2 }, head: { sha: 's' } },
-    { number: 3, user: { login: 'carol', id: 3 }, head: { sha: 's' } },
+    { number: 1, headSha: x, author: alice },
+    { number: 2, headSha: y, author: bob },
   ];
-  const decision = cla.decideForSha('s', openPRs, []);
-  assert.equal(decision.state, 'failure');
-  assert.deepEqual(decision.unsatisfiedNumbers, [3, 9]);
+  const event = { member: { number: 2, headSha: x, author: bob }, extraShas: [] };
+  const byShaState = Object.fromEntries(cla.decideStatuses({ openPRs, records: [{ id: 1 }], event }).map((d) => [d.sha, d.state]));
+  assert.deepEqual(byShaState, { [x]: 'failure', [y]: 'failure' });
 });
 
-test('decideForSha ignores a PR that merely descends from this commit but has a different current head', () => {
-  const openPRs = [
-    { number: 1, user: { login: 'alice', id: 1 }, head: { sha: 's' } },
-    { number: 2, user: { login: 'unsigned', id: 999 }, head: { sha: 'descendant-sha' } },
-  ];
-  const decision = cla.decideForSha('s', openPRs, [{ login: 'alice', id: 1 }]);
-  assert.equal(decision.state, 'success');
+test('status descriptions stay within the 140-character limit', () => {
+  const sha = 'c'.repeat(40);
+  const openPRs = Array.from({ length: 30 }, (_, i) => ({
+    number: i + 1,
+    headSha: sha,
+    author: { login: `contributor-with-a-long-login-${i}`, id: 1000 + i, isUser: true },
+  }));
+  const [d] = cla.decideStatuses({ openPRs, records: [] });
+  assert.ok(d.description.length <= 140);
 });
 
-// --- signerSiblingShas / buildTargetShas ---
-
-test('signerSiblingShas collects every live head SHA for open PRs authored by the given signer id', () => {
-  const openPRs = [
-    { number: 1, user: { id: 7 }, head: { sha: 'sha-a' } },
-    { number: 2, user: { id: 7 }, head: { sha: 'sha-b' } },
-    { number: 3, user: { id: 8 }, head: { sha: 'sha-c' } },
-  ];
-  assert.deepEqual([...cla.signerSiblingShas(openPRs, 7)].sort(), ['sha-a', 'sha-b']);
-});
-
-test('buildTargetShas always includes the head SHA and dedupes against before/signer SHAs', () => {
-  const openPRs = [{ number: 1, user: { id: 7 }, head: { sha: 'head-sha' } }];
-  assert.deepEqual(cla.buildTargetShas({ headSha: 'head-sha', openPRs }), ['head-sha']);
-});
-
-test('buildTargetShas adds a real, different "before" SHA (synchronize reconcile)', () => {
-  const result = cla.buildTargetShas({ headSha: 'new-sha', beforeSha: 'old-sha', openPRs: [] });
-  assert.deepEqual(result.sort(), ['new-sha', 'old-sha']);
-});
-
-test('buildTargetShas ignores the all-zero placeholder "before" SHA and a before equal to head', () => {
-  assert.deepEqual(
-    cla.buildTargetShas({ headSha: 'h', beforeSha: '0000000000000000000000000000000000000000', openPRs: [] }),
-    ['h']
-  );
-  assert.deepEqual(cla.buildTargetShas({ headSha: 'h', beforeSha: 'h', openPRs: [] }), ['h']);
-});
-
-test('buildTargetShas adds every live head SHA of the signer\'s own open PRs when a signerId is given', () => {
-  const openPRs = [
-    { number: 1, user: { id: 7 }, head: { sha: 'triggering-sha' } },
-    { number: 2, user: { id: 7 }, head: { sha: 'sibling-sha' } },
-    { number: 3, user: { id: 8 }, head: { sha: 'other-sha' } },
-  ];
-  const result = cla.buildTargetShas({ headSha: 'triggering-sha', signerId: 7, openPRs });
-  assert.deepEqual(result.sort(), ['sibling-sha', 'triggering-sha']);
-});
-
-// --- ensureInOpenPRs ---
-
-test('ensureInOpenPRs leaves the list unchanged when the PR is already present', () => {
-  const openPRs = [{ number: 1 }];
-  const result = cla.ensureInOpenPRs(openPRs, { number: 1 });
-  assert.equal(result, openPRs);
-});
-
-test('ensureInOpenPRs appends the live PR when the listing has not caught up yet', () => {
-  const pr = { number: 2, head: { sha: 's' } };
-  const result = cla.ensureInOpenPRs([{ number: 1 }], pr);
-  assert.deepEqual(result, [{ number: 1 }, pr]);
-});
-
-// --- cla-lock: buildLockMessage / parseLockMessage / isLockStale ---
-
-test('buildLockMessage / parseLockMessage round-trip acquired-at and run-id', () => {
-  const msg = cla.buildLockMessage({ acquiredAt: '2026-12-19T00:00:00.000Z', runId: 'abc-1' });
-  assert.deepEqual(cla.parseLockMessage(msg), { acquiredAt: '2026-12-19T00:00:00.000Z', runId: 'abc-1' });
-});
-
-test('parseLockMessage returns undefined for a message that is not a lock message', () => {
-  assert.equal(cla.parseLockMessage('unrelated commit message'), undefined);
-  assert.equal(cla.parseLockMessage(undefined), undefined);
-});
-
-test('isLockStale is false just under the staleness window and true just over it', () => {
-  const fresh = new Date(Date.now() - 119000).toISOString();
-  assert.equal(cla.isLockStale(fresh, Date.now(), 120000), false);
-  const stale = new Date(Date.now() - 121000).toISOString();
-  assert.equal(cla.isLockStale(stale, Date.now(), 120000), true);
-});
-
-test('isLockStale treats an unparseable timestamp as stale, so a malformed lock can never block forever', () => {
-  assert.equal(cla.isLockStale('not-a-date', Date.now(), 120000), true);
-});
-
-// --- cla-lock: acquireLock / releaseLock orchestration (I/O injected) ---
-
-test('acquireLock acquires immediately when no lock is held', async () => {
-  let created = 0;
-  const lockApi = {
-    async createLock() {
-      created += 1;
-      return 'commit-sha-1';
-    },
-    async readLock() {
-      throw new Error('must not be called');
-    },
-    async deleteLock() {
-      throw new Error('must not be called');
-    },
-    async sleep() {
-      throw new Error('must not be called');
-    },
-  };
-  const result = await cla.acquireLock(lockApi, { runId: 'run-1' });
-  assert.equal(created, 1);
-  assert.equal(result.sha, 'commit-sha-1');
-  assert.equal(result.runId, 'run-1');
-});
-
-test('acquireLock retries with backoff while the lock is held and fresh, then succeeds once it is released', async () => {
-  let attempts = 0;
-  let sleeps = 0;
-  const fresh = { acquiredAt: new Date().toISOString(), runId: 'other-run', sha: 'held-sha' };
-  const lockApi = {
-    async createLock() {
-      attempts += 1;
-      if (attempts < 3) {
-        const err = new Error('Reference already exists');
-        err.status = 422;
-        throw err;
-      }
-      return 'commit-sha-ok';
-    },
-    async readLock() {
-      return fresh;
-    },
-    async deleteLock() {
-      throw new Error('must not delete a non-stale lock');
-    },
-    async sleep() {
-      sleeps += 1;
-    },
-  };
-  const result = await cla.acquireLock(lockApi, { runId: 'run-2', maxWaitMs: 90000, retryDelayMs: 1000 });
-  assert.equal(attempts, 3);
-  assert.equal(sleeps, 2);
-  assert.equal(result.sha, 'commit-sha-ok');
-});
-
-test('acquireLock steals a stale lock (older than the staleness window) immediately, without sleeping', async () => {
-  const stale = { acquiredAt: new Date(Date.now() - 200000).toISOString(), runId: 'dead-run', sha: 'stale-sha' };
-  let attempts = 0;
-  let deletes = 0;
-  let sleeps = 0;
-  const lockApi = {
-    async createLock() {
-      attempts += 1;
-      if (attempts === 1) {
-        const err = new Error('exists');
-        err.status = 422;
-        throw err;
-      }
-      return 'commit-sha-stolen';
-    },
-    async readLock() {
-      return stale;
-    },
-    async deleteLock() {
-      deletes += 1;
-    },
-    async sleep() {
-      sleeps += 1;
-    },
-  };
-  const result = await cla.acquireLock(lockApi, { runId: 'run-3', staleMs: 120000 });
-  assert.equal(attempts, 2);
-  assert.equal(deletes, 1);
-  assert.equal(sleeps, 0);
-  assert.equal(result.sha, 'commit-sha-stolen');
-});
-
-test('acquireLock retries immediately (no sleep) when the held lock vanishes between the 422 and the read', async () => {
-  let attempts = 0;
-  const lockApi = {
-    async createLock() {
-      attempts += 1;
-      if (attempts === 1) {
-        const err = new Error('exists');
-        err.status = 422;
-        throw err;
-      }
-      return 'commit-sha-after-race';
-    },
-    async readLock() {
-      return undefined; // raced away: another run already released/stole it
-    },
-    async deleteLock() {
-      throw new Error('must not be called when there is nothing to delete');
-    },
-    async sleep() {
-      throw new Error('must not sleep on this path');
-    },
-  };
-  const result = await cla.acquireLock(lockApi, { runId: 'run-3b' });
-  assert.equal(attempts, 2);
-  assert.equal(result.sha, 'commit-sha-after-race');
-});
-
-test('acquireLock gives up after maxWaitMs of contention and throws', async () => {
-  const fresh = { acquiredAt: new Date().toISOString(), runId: 'other-run', sha: 'held-sha' };
-  const lockApi = {
-    async createLock() {
-      const err = new Error('exists');
-      err.status = 422;
-      throw err;
-    },
-    async readLock() {
-      return fresh;
-    },
-    async deleteLock() {
-      throw new Error('must not be called');
-    },
-    async sleep(ms) {
-      return new Promise((resolve) => setTimeout(resolve, ms));
-    },
-  };
-  await assert.rejects(() => cla.acquireLock(lockApi, { runId: 'run-4', maxWaitMs: 30, retryDelayMs: 10 }), /lock/i);
-});
-
-test('acquireLock propagates a non-422 error from createLock immediately, with no retry (fail closed)', async () => {
-  let attempts = 0;
-  const lockApi = {
-    async createLock() {
-      attempts += 1;
-      const err = new Error('Service Unavailable');
-      err.status = 503;
-      throw err;
-    },
-    async readLock() {
-      throw new Error('must not be called');
-    },
-    async deleteLock() {
-      throw new Error('must not be called');
-    },
-    async sleep() {
-      throw new Error('must not be called');
-    },
-  };
-  await assert.rejects(() => cla.acquireLock(lockApi, { runId: 'run-5' }), /Service Unavailable/);
-  assert.equal(attempts, 1);
-});
-
-test('releaseLock deletes the lock ref and tolerates it already being gone (404)', async () => {
-  let deletes = 0;
-  const lockApi = {
-    async deleteLock() {
-      deletes += 1;
-      const err = new Error('gone');
-      err.status = 404;
-      throw err;
-    },
-  };
-  await cla.releaseLock(lockApi); // must not throw
-  assert.equal(deletes, 1);
-});
-
-test('releaseLock propagates an unexpected delete error', async () => {
-  const lockApi = {
-    async deleteLock() {
-      const err = new Error('boom');
-      err.status = 500;
-      throw err;
-    },
-  };
-  await assert.rejects(() => cla.releaseLock(lockApi), /boom/);
+test('comment bodies carry the marker; only bot-authored marker comments are recognized', () => {
+  for (const kind of ['unsigned', 'signed', 'blocked']) {
+    assert.ok(cla.buildCommentBody({ kind, claUrl: 'u', blockingPRs: [3] }).includes(cla.COMMENT_MARKER));
+  }
+  const body = cla.buildCommentBody({ kind: 'signed', claUrl: 'u' });
+  assert.equal(cla.isMarkerComment({ body, viewerDidAuthor: true, author: null }), true);
+  assert.equal(cla.isMarkerComment({ body, author: { __typename: 'Bot', login: 'github-actions' } }), true);
+  assert.equal(cla.isMarkerComment({ body, author: { __typename: 'User', login: 'github-actions' } }), false);
+  assert.equal(cla.isMarkerComment({ body: 'hi', viewerDidAuthor: true }), false);
+  assert.match(cla.buildCommentBody({ kind: 'blocked', claUrl: 'u', blockingPRs: [3, 4] }), /#3, #4/);
 });
 
 // =====================================================================
-// Integration tests for cla-run.js: run({ github, context, core, getOctokit })
-// against a fake github/context/core/getOctokit, no network. The fake client
-// also models the cla-signatures repo's git refs (for the cla-lock mutex)
-// and models "live" state (pulls.get / pulls.list) separately from whatever
-// event payload a test constructs, so tests can exercise a live head that
-// has moved on from the triggering event's own snapshot.
+// Fake GitHub: live pull request state served over GraphQL the way the
+// real API shapes it, commit statuses, issue comments, and a signatures
+// store that enforces the contents API's sha precondition.
 // =====================================================================
-
-const run = require('./cla-run.js');
 
 const OWNER = 'onrise-factory';
 const REPO = 'runtime';
-const LOCK_REF = 'heads/cla-lock';
+const BOT_ACTOR = { __typename: 'Bot', login: 'github-actions', databaseId: 41898282 };
 
-function encodeStoreContent(value) {
-  return Buffer.from(JSON.stringify(value), 'utf8').toString('base64');
+const USERS = {
+  alice: { login: 'alice', id: 101, type: 'User' },
+  bob: { login: 'bob', id: 102, type: 'User' },
+  carol: { login: 'carol', id: 103, type: 'User' },
+  dave: { login: 'dave', id: 104, type: 'User' },
+  erin: { login: 'erin', id: 105, type: 'User' },
+  frank: { login: 'frank', id: 106, type: 'User' },
+  grace: { login: 'grace', id: 107, type: 'User' },
+  maint: { login: 'maint', id: 900, type: 'User' },
+  tkhieu: { login: 'tkhieu', id: 310085, type: 'User' },
+  'renovate[bot]': { login: 'renovate[bot]', id: 29139614, type: 'Bot' },
+  'other[bot]': { login: 'other[bot]', id: 555, type: 'Bot' },
+};
+
+let shaCounter = 0;
+function newSha() {
+  shaCounter += 1;
+  return shaCounter.toString(16).padStart(40, 'a');
 }
 
-// `storeState.content` is the signatures-store file payload (object or bare
-// array, per the shape under test), or undefined to mean "file does not
-// exist". `storeState.branchReachable` (default true) controls whether the
-// sig repo's branch GET succeeds, which is how cla-run.js tells a merely
-// absent file apart from a wholly unreachable store.
-function makeFakeClient({ storeState = {}, openPRs = [] } = {}) {
-  const branchReachable = storeState.branchReachable !== false;
-  const calls = {
-    getContent: 0,
-    getBranch: 0,
-    createOrUpdateFileContents: 0,
-    createCommitStatus: [],
-    listComments: 0,
-    pullsGet: 0,
-    pullsList: 0,
-    createComment: [],
-    updateComment: [],
-    deleteComment: [],
-    gitGetRef: 0,
-    gitGetCommit: 0,
-    gitCreateCommit: 0,
-    gitCreateRef: 0,
-    gitDeleteRef: 0,
-  };
-  let sha = storeState.sha || 'sha-0';
-  let commitCounter = 0;
-  const pendingCommits = {};
+function httpError(status, message = `HTTP ${status}`) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
 
-  const client = {
-    rest: {
+function toActor(user) {
+  if (!user) return null;
+  if (user.type === 'Bot') return { __typename: 'Bot', login: user.login.replace(/\[bot\]$/, ''), databaseId: user.id };
+  return { __typename: 'User', login: user.login, databaseId: user.id };
+}
+
+class FakeStore {
+  constructor({ records = [], exists = true, reachable = true, shape = 'object' } = {}) {
+    this.exists = exists;
+    this.reachable = reachable;
+    this.records = records.map((r) => ({ ...r }));
+    this.shape = shape;
+    this.version = 1;
+    this.writes = 0;
+    this.failures = {};
+    this.beforePut = undefined;
+    const store = this;
+    this.octokit = {
+      rest: {
+        repos: {
+          async getContent({ owner, repo, path: p, ref }) {
+            assert.deepEqual([owner, repo, p, ref], ['onrise-factory', 'cla-signatures', 'signatures/v1.0/cla.json', 'main']);
+            if (store.failures.get) throw store.failures.get;
+            if (!store.reachable || !store.exists) throw httpError(404, 'Not Found');
+            const value = store.shape === 'array' ? store.records : { signedContributors: store.records };
+            return { data: { content: Buffer.from(JSON.stringify(value)).toString('base64'), encoding: 'base64', sha: store.sha } };
+          },
+          async getBranch() {
+            if (!store.reachable) throw httpError(404, 'Not Found');
+            return { data: {} };
+          },
+          async createOrUpdateFileContents({ content, sha }) {
+            if (store.beforePut) {
+              const hook = store.beforePut;
+              store.beforePut = undefined;
+              hook(store);
+            }
+            if (store.failures.put) throw store.failures.put;
+            if (store.exists && !sha) throw httpError(422, 'sha was not supplied');
+            if (store.exists && sha !== store.sha) throw httpError(409, 'does not match');
+            if (!store.exists && sha) throw httpError(409, 'file does not exist');
+            const parsed = JSON.parse(Buffer.from(content, 'base64').toString('utf8'));
+            store.records = parsed.signedContributors;
+            store.exists = true;
+            store.shape = 'object';
+            store.version += 1;
+            store.writes += 1;
+            return { data: { content: { sha: store.sha } } };
+          },
+        },
+      },
+    };
+  }
+
+  get sha() {
+    return `blob-${this.version}`;
+  }
+
+  // Another writer (another repository's CLA run) landing a record.
+  externalAppend(record) {
+    this.records = [...this.records, record];
+    this.exists = true;
+    this.version += 1;
+  }
+
+  ids() {
+    return this.records.map((r) => Number(r.id));
+  }
+}
+
+class FakeGitHub {
+  constructor({ pageSize = 2, store = new FakeStore() } = {}) {
+    this.pageSize = pageSize;
+    this.store = store;
+    this.prs = new Map();
+    this.nextNumber = 1;
+    this.nextCommentId = 1000;
+    this.clock = Date.parse('2026-12-19T00:00:00Z');
+    this.statuses = new Map();
+    this.statusWrites = 0;
+    this.commentWrites = 0;
+    this.failures = {};
+    this.listingLag = new Map(); // number -> { head } or { hidden: true }: what a lagging list shows
+    this.graphqlCalls = [];
+    const gh = this;
+    this.rest = {
       repos: {
-        async getContent() {
-          calls.getContent += 1;
-          if (storeState.content === undefined) {
-            const err = new Error('Not Found');
-            err.status = 404;
-            throw err;
+        async createCommitStatus({ owner, repo, sha, state, context, description }) {
+          assert.equal(`${owner}/${repo}`, `${OWNER}/${REPO}`);
+          if (gh.failures.createStatus) {
+            const e = gh.failures.createStatus(sha, state);
+            if (e) throw e;
           }
-          return { data: { content: encodeStoreContent(storeState.content), encoding: 'base64', sha } };
+          assert.ok(['success', 'failure', 'error', 'pending'].includes(state));
+          assert.ok(description.length <= 140);
+          if (!gh.statuses.has(sha)) gh.statuses.set(sha, []);
+          gh.statuses.get(sha).unshift({ state, description, context, creator: { login: 'github-actions[bot]' } });
+          gh.statusWrites += 1;
         },
-        async getBranch() {
-          calls.getBranch += 1;
-          if (!branchReachable) {
-            const err = new Error('Not Found');
-            err.status = 404;
-            throw err;
-          }
-          return { data: {} };
-        },
-        async createOrUpdateFileContents({ content, sha: baseSha }) {
-          calls.createOrUpdateFileContents += 1;
-          const decoded = JSON.parse(Buffer.from(content, 'base64').toString('utf8'));
-          storeState.content = decoded;
-          sha = `sha-${calls.createOrUpdateFileContents}`;
-          return { data: { content: { sha } } };
-        },
-        async createCommitStatus(args) {
-          calls.createCommitStatus.push(args);
+        async listCommitStatusesForRef({ ref }) {
+          return { data: (gh.statuses.get(ref) || []).slice(0, 100) };
         },
       },
       issues: {
-        async listComments({ page = 1, per_page = 100 } = {}) {
-          calls.listComments += 1;
-          const all = client._comments || [];
-          const start = (page - 1) * per_page;
-          return { data: all.slice(start, start + per_page) };
+        async createComment({ issue_number, body }) {
+          gh.commentWrites += 1;
+          gh.prs.get(issue_number).comments.push({ id: gh.nextCommentId++, author: 'bot', body, lastEditedAt: null });
         },
-        async createComment(args) {
-          calls.createComment.push(args);
-          const nextId = Math.max(0, ...(client._comments || []).map((c) => c.id)) + 1;
-          client._comments = [...(client._comments || []), { id: nextId, user: { login: 'github-actions[bot]' }, body: args.body }];
+        async updateComment({ comment_id, body }) {
+          gh.commentWrites += 1;
+          const c = gh.findComment(comment_id);
+          c.body = body;
+          c.lastEditedAt = gh.tick();
         },
-        async updateComment(args) {
-          calls.updateComment.push(args);
-          client._comments = (client._comments || []).map((c) =>
-            c.id === args.comment_id ? { ...c, body: args.body } : c
-          );
-        },
-        async deleteComment(args) {
-          calls.deleteComment.push(args);
-          client._comments = (client._comments || []).filter((c) => c.id !== args.comment_id);
+        async deleteComment({ comment_id }) {
+          gh.commentWrites += 1;
+          for (const pr of gh.prs.values()) pr.comments = pr.comments.filter((c) => c.id !== comment_id);
         },
       },
-      pulls: {
-        async get() {
-          calls.pullsGet += 1;
-          return { data: client._pr };
-        },
-        async list({ page = 1, per_page = 100 } = {}) {
-          calls.pullsList += 1;
-          const all = client._openPRs || openPRs;
-          const start = (page - 1) * per_page;
-          return { data: all.slice(start, start + per_page) };
-        },
-      },
-      git: {
-        async getRef({ ref }) {
-          calls.gitGetRef += 1;
-          if (ref === `heads/main`) return { data: { object: { sha: 'main-sha' } } };
-          if (ref === LOCK_REF) {
-            if (!client._lock) {
-              const err = new Error('Not Found');
-              err.status = 404;
-              throw err;
-            }
-            return { data: { object: { sha: client._lock.sha } } };
-          }
-          const err = new Error('Not Found');
-          err.status = 404;
-          throw err;
-        },
-        async getCommit({ commit_sha }) {
-          calls.gitGetCommit += 1;
-          if (commit_sha === 'main-sha') return { data: { tree: { sha: 'main-tree-sha' } } };
-          if (client._lock && commit_sha === client._lock.sha) {
-            return { data: { message: client._lock.message } };
-          }
-          const err = new Error('Not Found');
-          err.status = 404;
-          throw err;
-        },
-        async createCommit({ message }) {
-          calls.gitCreateCommit += 1;
-          commitCounter += 1;
-          const commitSha = `lock-commit-${commitCounter}`;
-          pendingCommits[commitSha] = message;
-          return { data: { sha: commitSha } };
-        },
-        async createRef({ ref, sha: refSha }) {
-          calls.gitCreateRef += 1;
-          if (ref !== `refs/${LOCK_REF}`) throw new Error(`unexpected ref ${ref}`);
-          if (client._lock) {
-            const err = new Error('Reference already exists');
-            err.status = 422;
-            throw err;
-          }
-          client._lock = { sha: refSha, message: pendingCommits[refSha] };
-          return { data: { ref, object: { sha: refSha } } };
-        },
-        async deleteRef({ ref }) {
-          calls.gitDeleteRef += 1;
-          if (ref !== LOCK_REF) throw new Error(`unexpected ref ${ref}`);
-          if (!client._lock) {
-            const err = new Error('Not Found');
-            err.status = 404;
-            throw err;
-          }
-          client._lock = undefined;
-        },
-      },
+    };
+  }
+
+  tick() {
+    this.clock += 1000;
+    return new Date(this.clock).toISOString();
+  }
+
+  // --- live-state mutations a test drives ---
+
+  openPR(login, { head = newSha(), body = UNCHECKED } = {}) {
+    const number = this.nextNumber++;
+    this.prs.set(number, {
+      number,
+      author: USERS[login],
+      head,
+      body,
+      open: true,
+      edits: [],
+      lastEditedAt: null,
+      lastEditor: null,
+      comments: [],
+    });
+    return number;
+  }
+
+  push(number, head = newSha()) {
+    const pr = this.prs.get(number);
+    const before = pr.head;
+    pr.head = head;
+    return before;
+  }
+
+  editBody(number, login, body) {
+    const pr = this.prs.get(number);
+    if (pr.edits.length === 0) pr.edits.push({ editor: pr.author }); // the original text, credited to the author
+    pr.edits.push({ editor: USERS[login] });
+    pr.body = body;
+    pr.lastEditedAt = this.tick();
+    pr.lastEditor = USERS[login];
+  }
+
+  comment(number, login, body) {
+    const id = this.nextCommentId++;
+    this.prs.get(number).comments.push({ id, author: USERS[login], body, lastEditedAt: null });
+    return id;
+  }
+
+  editComment(id, body) {
+    const c = this.findComment(id);
+    c.body = body;
+    c.lastEditedAt = this.tick();
+  }
+
+  findComment(id) {
+    for (const pr of this.prs.values()) {
+      const c = pr.comments.find((x) => x.id === id);
+      if (c) return c;
+    }
+    throw new Error(`no comment ${id}`);
+  }
+
+  close(number) {
+    this.prs.get(number).open = false;
+  }
+
+  reopen(number) {
+    this.prs.get(number).open = true;
+  }
+
+  // --- observations ---
+
+  statusOf(sha) {
+    const list = (this.statuses.get(sha) || []).filter((s) => s.context === 'cla');
+    return list[0];
+  }
+
+  openPRs() {
+    return [...this.prs.values()].filter((p) => p.open).sort((a, b) => a.number - b.number);
+  }
+
+  markers(number) {
+    return this.prs.get(number).comments.filter((c) => c.author === 'bot' && c.body.includes(cla.COMMENT_MARKER));
+  }
+
+  // --- GraphQL, shaped like the real API ---
+
+  page(list, after) {
+    const start = after ? Number(after) : 0;
+    const nodes = list.slice(start, start + this.pageSize);
+    return { nodes, pageInfo: { hasNextPage: start + nodes.length < list.length, endCursor: String(start + nodes.length) } };
+  }
+
+  commentNode(c) {
+    const fromBot = c.author === 'bot';
+    return {
+      databaseId: c.id,
+      url: `https://github.com/${OWNER}/${REPO}/pull/x#issuecomment-${c.id}`,
+      body: c.body,
+      lastEditedAt: c.lastEditedAt,
+      viewerDidAuthor: fromBot,
+      author: fromBot ? BOT_ACTOR : toActor(c.author),
+    };
+  }
+
+  commentsConn(pr, after) {
+    const { nodes, pageInfo } = this.page(pr.comments, after);
+    return { pageInfo, nodes: nodes.map((c) => this.commentNode(c)) };
+  }
+
+  editsConn(pr, after) {
+    const newestFirst = pr.edits.slice().reverse();
+    const { nodes, pageInfo } = this.page(newestFirst, after);
+    return { totalCount: newestFirst.length, pageInfo, nodes: nodes.map((e) => ({ editor: toActor(e.editor) })) };
+  }
+
+  prNode(pr) {
+    const lag = this.listingLag.get(pr.number);
+    return {
+      number: pr.number,
+      url: `https://github.com/${OWNER}/${REPO}/pull/${pr.number}`,
+      headRefOid: lag && lag.head ? lag.head : pr.head,
+      body: pr.body,
+      lastEditedAt: pr.lastEditedAt,
+      author: toActor(pr.author),
+      editor: toActor(pr.lastEditor),
+      userContentEdits: this.editsConn(pr, null),
+      comments: this.commentsConn(pr, null),
+    };
+  }
+
+  async graphql(query, vars) {
+    const op = /query\s+(\w+)/.exec(query)[1];
+    this.graphqlCalls.push(op);
+    const failure = this.failures[op];
+    if (failure) {
+      const err = typeof failure === 'function' ? failure(vars) : failure;
+      if (err) throw err;
+    }
+    assert.equal(vars.owner, OWNER);
+    assert.equal(vars.name, REPO);
+    if (op === 'ClaOpenPullRequests') {
+      const listed = this.openPRs().filter((p) => !(this.listingLag.get(p.number) || {}).hidden);
+      const { nodes, pageInfo } = this.page(listed, vars.after);
+      return { repository: { pullRequests: { pageInfo, nodes: nodes.map((p) => this.prNode(p)) } } };
+    }
+    const pr = this.prs.get(vars.number);
+    if (op === 'ClaPullRequestComments') return { repository: { pullRequest: { comments: this.commentsConn(pr, vars.after) } } };
+    if (op === 'ClaPullRequestEdits') return { repository: { pullRequest: { userContentEdits: this.editsConn(pr, vars.after) } } };
+    throw new Error(`unknown operation ${op}`);
+  }
+}
+
+// --- event contexts, built from the world as the webhook would carry them ---
+
+function restUser(user) {
+  return { login: user.login, id: user.id, type: user.type };
+}
+
+function prEvent(gh, action, number, extra = {}) {
+  const pr = gh.prs.get(number);
+  return {
+    eventName: 'pull_request_target',
+    repo: { owner: OWNER, repo: REPO },
+    payload: {
+      action,
+      number,
+      pull_request: { number, head: { sha: extra.head || pr.head }, user: restUser(pr.author), body: pr.body },
+      before: extra.before,
     },
-    async paginate(fn, params) {
-      let page = 1;
-      const perPage = (params && params.per_page) || 100;
-      let all = [];
-      for (;;) {
-        const { data } = await fn({ ...params, page, per_page: perPage });
-        all = all.concat(data);
-        if (data.length < perPage) break;
-        page += 1;
-      }
-      return all;
-    },
-    _comments: [],
-    _pr: undefined,
-    _openPRs: openPRs,
-    _lock: undefined,
-    _calls: calls,
-    _storeState: storeState,
   };
-  return client;
+}
+
+function commentEvent(number, action = 'created') {
+  return {
+    eventName: 'issue_comment',
+    repo: { owner: OWNER, repo: REPO },
+    payload: { action, issue: { number, pull_request: {} }, comment: { body: 'recheck' } },
+  };
 }
 
 function makeCore() {
   const failed = [];
   const warnings = [];
-  return { setFailed: (msg) => failed.push(msg), warning: (msg) => warnings.push(msg), _failed: failed, _warnings: warnings };
+  return { setFailed: (m) => failed.push(m), warning: (m) => warnings.push(m), failed, warnings };
 }
 
-const BASE_REPO_CTX = { owner: OWNER, repo: REPO };
+process.env.CLA_SIGNATURES_PAT = 'test-credential';
 
-// Builds a pull_request_target context. `pr` is the event's own snapshot
-// (what the webhook carried); the fake client's `client._pr` is the separate
-// "live" PR that pulls.get returns, and defaults to the same object unless a
-// test sets it differently (to model a live head that has since moved).
-function prTargetContext({ action, pr, sender, changes, before }) {
-  return {
-    eventName: 'pull_request_target',
-    repo: BASE_REPO_CTX,
-    payload: { action, pull_request: pr, sender, changes, before },
-  };
+async function reconcile(gh, context = commentEvent(1)) {
+  const core = makeCore();
+  await run({
+    github: gh,
+    context,
+    core,
+    getOctokit: () => gh.store.octokit,
+    options: { now: () => gh.clock, append: { sleep: async () => {}, retryDelayMs: 0 } },
+  });
+  return core;
 }
 
-function issueCommentContext({ prNumber, comment }) {
+const signed = (login) => ({ login, id: USERS[login].id });
+
+// =====================================================================
+// The fake store enforces the sha precondition
+// =====================================================================
+
+test('fake store rejects a write against a stale sha (409) and a missing sha (422)', async () => {
+  const store = new FakeStore({ records: [signed('alice')] });
+  const api = store.octokit.rest.repos;
+  const { data } = await api.getContent({ owner: 'onrise-factory', repo: 'cla-signatures', path: 'signatures/v1.0/cla.json', ref: 'main' });
+  store.externalAppend(signed('bob'));
+  const content = Buffer.from(JSON.stringify({ signedContributors: [] })).toString('base64');
+  await assert.rejects(api.createOrUpdateFileContents({ content, sha: data.sha }), (e) => e.status === 409);
+  await assert.rejects(api.createOrUpdateFileContents({ content }), (e) => e.status === 422);
+  assert.deepEqual(store.ids(), [101, 102]);
+});
+
+// =====================================================================
+// Compare-and-swap appends
+// =====================================================================
+
+function sigApiFor(store) {
+  // The same contents API calls cla-run.js makes, minus the GitHub plumbing.
   return {
-    eventName: 'issue_comment',
-    repo: BASE_REPO_CTX,
-    payload: {
-      action: 'created',
-      issue: { number: prNumber, pull_request: { url: `https://api.github.com/.../pulls/${prNumber}` } },
-      comment,
+    async getFile() {
+      if (!store.exists) throw httpError(404);
+      return { sha: store.sha, records: store.records.map((r) => ({ ...r })) };
+    },
+    async putFile({ records, sha }) {
+      const content = Buffer.from(cla.serializeSignatures(records)).toString('base64');
+      await store.octokit.rest.repos.createOrUpdateFileContents({ content, sha });
     },
   };
 }
 
-test('run: allowlisted author sets success without touching the store write path', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 1, state: 'open', user: { login: 'tkhieu', id: 1 }, head: { sha: 'sha-pr-1' } }],
-  });
-  client._pr = { number: 1, user: { login: 'tkhieu', id: 1 }, body: 'no checkbox here', head: { sha: 'sha-pr-1' }, html_url: 'https://github.com/x/y/pull/1' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'tkhieu', id: 1 } });
-  process.env.CLA_SIGNATURES_PAT = 'test-pat';
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus.length, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
-  assert.deepEqual(core._failed, []);
-  assert.equal(client._lock, undefined); // released
+const noWait = { sleep: async () => {}, retryDelayMs: 0 };
+
+test('appendSignatures retries after a conflicting write and keeps both writers\' records', async () => {
+  const store = new FakeStore({ records: [signed('alice')] });
+  store.beforePut = (s) => s.externalAppend(signed('carol'));
+  const result = await cla.appendSignatures(sigApiFor(store), [signed('bob')], noWait);
+  assert.deepEqual(store.ids(), [101, 103, 102]);
+  assert.deepEqual(result.records.map((r) => r.id), [101, 103, 102]);
+  assert.equal(store.writes, 1);
 });
 
-test('run: already-signed author (object-shape store) sets success without a new append', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [{ login: 'alice', id: 42, method: 'comment' }] } },
-    openPRs: [{ number: 2, state: 'open', user: { login: 'alice', id: 42 }, head: { sha: 'sha-pr-2' } }],
-  });
-  client._pr = { number: 2, user: { login: 'alice', id: 42 }, body: 'irrelevant', head: { sha: 'sha-pr-2' }, html_url: 'https://github.com/x/y/pull/2' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'alice', id: 42 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+test('appendSignatures does not duplicate an id another writer landed meanwhile', async () => {
+  const store = new FakeStore({ records: [] });
+  store.beforePut = (s) => s.externalAppend(signed('bob'));
+  const result = await cla.appendSignatures(sigApiFor(store), [signed('bob'), signed('bob')], noWait);
+  assert.deepEqual(store.ids(), [102]);
+  assert.deepEqual(result.appended, []);
+  assert.equal(store.writes, 0);
 });
 
-test('run: checkbox signature on "opened" appends a record and sets success', async () => {
-  const client = makeFakeClient({
-    storeState: { content: [] }, // bare-array shape
-    openPRs: [{ number: 3, state: 'open', user: { login: 'bob', id: 7 }, head: { sha: 'sha-pr-3' } }],
-  });
-  client._pr = { number: 3, user: { login: 'bob', id: 7 }, body: CHECKED, head: { sha: 'sha-pr-3' }, html_url: 'https://github.com/x/y/pull/3' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'bob', id: 7 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 1);
-  assert.ok(Array.isArray(client._storeState.content.signedContributors));
-  assert.equal(client._storeState.content.signedContributors.length, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
-  assert.equal(core._failed.length, 0);
+test('appendSignatures creates the file when it does not exist yet', async () => {
+  const store = new FakeStore({ exists: false, records: [] });
+  await cla.appendSignatures(sigApiFor(store), [signed('bob')], noWait);
+  assert.deepEqual(store.ids(), [102]);
 });
 
-test('run: checkbox signature on a real "edited" transition appends a record and sets success', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 4, state: 'open', user: { login: 'carol', id: 8 }, head: { sha: 'sha-pr-4' } }],
-  });
-  client._pr = { number: 4, user: { login: 'carol', id: 8 }, body: CHECKED, head: { sha: 'sha-pr-4' }, html_url: 'https://github.com/x/y/pull/4' };
-  const core = makeCore();
-  const context = prTargetContext({
-    action: 'edited',
-    pr: client._pr,
-    sender: { login: 'carol', id: 8 },
-    changes: { body: { from: UNCHECKED } },
-  });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+test('appendSignatures gives up after a bounded number of conflicts', async () => {
+  const store = new FakeStore({ records: [] });
+  const api = sigApiFor(store);
+  let puts = 0;
+  const conflicting = { getFile: api.getFile, putFile: async (args) => { puts += 1; store.externalAppend({ login: `x${puts}`, id: 5000 + puts }); return api.putFile(args); } };
+  await assert.rejects(cla.appendSignatures(conflicting, [signed('bob')], { ...noWait, maxAttempts: 4 }), /kept changing/);
+  assert.equal(puts, 4);
+  assert.ok(!store.ids().includes(102));
 });
 
-test('run: a maintainer ticking the box is rejected — failure status, no signature written', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 5, state: 'open', user: { login: 'dave', id: 9 }, head: { sha: 'sha-pr-5' } }],
-  });
-  client._pr = { number: 5, user: { login: 'dave', id: 9 }, body: CHECKED, head: { sha: 'sha-pr-5' }, html_url: 'https://github.com/x/y/pull/5' };
-  const core = makeCore();
-  const context = prTargetContext({
-    action: 'edited',
-    pr: client._pr,
-    sender: { login: 'maintainer', id: 999 }, // not the PR author
-    changes: { body: { from: UNCHECKED } },
-  });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
-  assert.equal(client._calls.createComment.length, 1);
-  assert.match(client._calls.createComment[0].body, /checkbox/i);
+test('appendSignatures stops retrying at its deadline', async () => {
+  const store = new FakeStore({ records: [] });
+  const api = sigApiFor(store);
+  let t = 0;
+  let puts = 0;
+  const conflicting = { getFile: api.getFile, putFile: async (args) => { puts += 1; store.externalAppend({ login: 'x', id: 7000 + puts }); return api.putFile(args); } };
+  await assert.rejects(
+    cla.appendSignatures(conflicting, [signed('bob')], { maxAttempts: 100, deadlineMs: 5000, retryDelayMs: 1000, now: () => t, sleep: async (ms) => { t += ms; } }),
+    /kept changing/
+  );
+  assert.ok(puts <= 6, `stopped after ${puts} attempts`);
 });
 
-test('run: a later unrelated event by the real author does not retroactively accept a maintainer-set checkbox', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 6, state: 'open', user: { login: 'dave', id: 9 }, head: { sha: 'sha-pr-6' } }],
-  });
-  client._pr = { number: 6, user: { login: 'dave', id: 9 }, body: CHECKED, head: { sha: 'sha-pr-6' }, html_url: 'https://github.com/x/y/pull/6' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'dave', id: 9 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
+test('appendSignatures propagates a non-conflict write error without retrying', async () => {
+  const store = new FakeStore({ records: [] });
+  store.failures.put = httpError(500);
+  await assert.rejects(cla.appendSignatures(sigApiFor(store), [signed('bob')], noWait), (e) => e.status === 500);
 });
 
-test('run: comment signature from the PR author (authenticated event payload) appends a record and sets success', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 7, state: 'open', user: { login: 'erin', id: 10 }, head: { sha: 'sha-pr-7' } }],
-  });
-  client._pr = { number: 7, user: { login: 'erin', id: 10 }, body: 'no checkbox', head: { sha: 'sha-pr-7' }, html_url: 'https://github.com/x/y/pull/7' };
-  const core = makeCore();
-  const context = issueCommentContext({
-    prNumber: 7,
-    comment: { user: { login: 'erin', id: 10 }, body: cla.SENTENCE, html_url: 'https://github.com/x/y/pull/7#issuecomment-1' },
-  });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+// =====================================================================
+// Reconcile against the fake: signing paths
+// =====================================================================
+
+test('checkbox ticked at open by the author records a signature and passes', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
+  assert.deepEqual(gh.store.ids(), [102]);
+  assert.equal(gh.store.records[0].method, 'checkbox');
 });
 
-// --- item C: comment signing uses ONLY the authenticated payload, never a scan ---
-
-test('run: a signing-shaped comment left on the PR by someone else is never picked up for the real author', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 30, state: 'open', user: { login: 'victor', id: 40 }, head: { sha: 'sha-pr-30' } }],
-  });
-  client._pr = { number: 30, user: { login: 'victor', id: 40 }, body: 'no checkbox', head: { sha: 'sha-pr-30' }, html_url: 'https://github.com/x/y/pull/30' };
-  // An impostor's comment matches the sentence, but is not the authenticated
-  // commenter on this event, and must never be scanned for.
-  client._comments = [{ id: 1, user: { login: 'impostor', id: 41 }, body: cla.SENTENCE }];
-  const core = makeCore();
-  const context = issueCommentContext({
-    prNumber: 30,
-    comment: { user: { login: 'victor', id: 40 }, body: 'recheck', html_url: 'https://github.com/x/y/pull/30#issuecomment-2' },
-  });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
+test('checkbox ticked later by the author (body edited only by them) passes', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob');
+  await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'failure');
+  gh.editBody(n, 'bob', CHECKED);
+  await reconcile(gh, prEvent(gh, 'edited', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
 });
 
-test('run: an edited (no longer fresh) comment by the real author is never scanned — only this event\'s own payload counts', async () => {
-  // No scan exists anymore, so a synchronize push must not pick up an old
-  // comment sitting on the PR, edited or not. The run that actually signs is
-  // the issue_comment "created" event itself, not any later event.
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 31, state: 'open', user: { login: 'wendy', id: 42 }, head: { sha: 'sha-pr-31' } }],
-  });
-  client._pr = { number: 31, user: { login: 'wendy', id: 42 }, body: 'no checkbox', head: { sha: 'sha-pr-31' }, html_url: 'https://github.com/x/y/pull/31' };
-  client._comments = [
-    { id: 1, user: { login: 'wendy', id: 42 }, body: cla.SENTENCE, created_at: 't0', updated_at: 't1' },
-  ];
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'wendy', id: 42 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
+test('a maintainer ticking the box is rejected', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob');
+  gh.editBody(n, 'maint', CHECKED);
+  const core = await reconcile(gh, prEvent(gh, 'edited', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'failure');
+  assert.deepEqual(gh.store.ids(), []);
+  assert.deepEqual(core.failed, []);
 });
 
-test('run: store file absent (404 + reachable branch) is treated as empty, not an error', async () => {
-  const client = makeFakeClient({
-    storeState: { content: undefined, branchReachable: true },
-    openPRs: [{ number: 8, state: 'open', user: { login: 'frank', id: 11 }, head: { sha: 'sha-pr-8' } }],
-  });
-  client._pr = { number: 8, user: { login: 'frank', id: 11 }, body: CHECKED, head: { sha: 'sha-pr-8' }, html_url: 'https://github.com/x/y/pull/8' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'frank', id: 11 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.getBranch, 2);
-  assert.equal(client._calls.createOrUpdateFileContents, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
-  assert.deepEqual(core._failed, []);
+test('a body the author ticked stops counting once a maintainer has edited it, unless already recorded', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  gh.editBody(n, 'maint', `${CHECKED}\n\nfixed a typo`); // the run for "opened" never happened
+  await reconcile(gh, prEvent(gh, 'edited', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'failure');
+  assert.deepEqual(gh.store.ids(), []);
+
+  gh.comment(n, 'bob', SENTENCE); // the author can still sign by comment
+  await reconcile(gh, commentEvent(n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
 });
 
-test('run: store unreachable (404 + unreachable branch) fails closed with an error status', async () => {
-  const client = makeFakeClient({ storeState: { content: undefined, branchReachable: false } });
-  client._pr = { number: 9, user: { login: 'grace', id: 12 }, body: CHECKED, head: { sha: 'sha-pr-9' }, html_url: 'https://github.com/x/y/pull/9' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'grace', id: 12 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus.length, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'error');
-  assert.equal(core._failed.length, 1);
-  assert.equal(client._lock, undefined); // still released despite the failure
+test('a recorded checkbox signature is permanent even if the body is later edited by someone else', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  await reconcile(gh, prEvent(gh, 'opened', n));
+  gh.editBody(n, 'maint', UNCHECKED);
+  await reconcile(gh, prEvent(gh, 'edited', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
 });
 
-test('run: an unsigned sibling PR sharing the same head SHA fails the status even when this PR is signed', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [
-      { number: 10, state: 'open', user: { login: 'henry', id: 13 }, head: { sha: 'shared-sha' } },
-      { number: 50, state: 'open', user: { login: 'other-author', id: 777 }, head: { sha: 'shared-sha' } },
-    ],
-  });
-  client._pr = { number: 10, user: { login: 'henry', id: 13 }, body: CHECKED, head: { sha: 'shared-sha' }, html_url: 'https://github.com/x/y/pull/10' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'henry', id: 13 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createOrUpdateFileContents, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
-  assert.equal(client._calls.createComment.length, 1);
-  assert.match(client._calls.createComment[0].body, /#50/);
+test('a signing comment by the author passes; by anyone else, or by a bot, it does not', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob');
+  gh.comment(n, 'maint', SENTENCE);
+  gh.comment(n, 'carol', SENTENCE);
+  gh.comment(n, 'other[bot]', SENTENCE);
+  await reconcile(gh, commentEvent(n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'failure');
+  gh.comment(n, 'bob', SENTENCE);
+  await reconcile(gh, commentEvent(n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
+  assert.deepEqual(gh.store.ids(), [102]);
+  assert.equal(gh.store.records[0].method, 'comment');
 });
 
-test('run: a sibling PR sharing the same head SHA whose author is allowlisted or already signed lets the status succeed', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [{ login: 'other-author', id: 777 }] } },
-    openPRs: [
-      { number: 11, state: 'open', user: { login: 'iris', id: 14 }, head: { sha: 'shared-sha-2' } },
-      { number: 51, state: 'open', user: { login: 'other-author', id: 777 }, head: { sha: 'shared-sha-2' } },
-    ],
-  });
-  client._pr = { number: 11, user: { login: 'iris', id: 14 }, body: CHECKED, head: { sha: 'shared-sha-2' }, html_url: 'https://github.com/x/y/pull/11' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'iris', id: 14 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+test('an edited comment never counts: neither the author editing their own, nor a maintainer rewriting it', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob');
+  const own = gh.comment(n, 'bob', 'looks good');
+  gh.editComment(own, SENTENCE);
+  const rewritten = gh.comment(n, 'bob', 'thanks for the review');
+  gh.editComment(rewritten, SENTENCE); // a maintainer with edit rights forging consent
+  const sentenceThenEdited = gh.comment(n, 'bob', SENTENCE);
+  gh.editComment(sentenceThenEdited, SENTENCE); // edited, even if to the same text, before any run saw it
+  await reconcile(gh, commentEvent(n, 'edited'));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'failure');
+  assert.deepEqual(gh.store.ids(), []);
 });
 
-test('run: an ancestor PR that merely descends from this commit, but does not have it as its own head, is ignored', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [
-      { number: 12, state: 'open', user: { login: 'jan', id: 15 }, head: { sha: 'shared-sha-3' } },
-      { number: 52, state: 'open', user: { login: 'other-author', id: 778 }, head: { sha: 'descendant-sha' } },
-    ],
-  });
-  client._pr = { number: 12, user: { login: 'jan', id: 15 }, body: CHECKED, head: { sha: 'shared-sha-3' }, html_url: 'https://github.com/x/y/pull/12' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'jan', id: 15 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+test('a comment signature recorded before the comment was edited stays recorded', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob');
+  const id = gh.comment(n, 'bob', SENTENCE);
+  await reconcile(gh, commentEvent(n));
+  gh.editComment(id, 'never mind');
+  await reconcile(gh, commentEvent(n, 'edited'));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
 });
 
-test('run: paginates through more than 100 open PRs to find every one sharing the head SHA', async () => {
-  const openPRs = [];
-  for (let i = 1; i <= 101; i += 1) {
-    openPRs.push({ number: i, state: 'open', user: { login: `user${i}`, id: 1000 + i }, head: { sha: `sha-${i}` } });
+test('allowlisted authors pass without a store write; other bots fail', async () => {
+  const gh = new FakeGitHub();
+  const a = gh.openPR('tkhieu');
+  const r = gh.openPR('renovate[bot]');
+  const o = gh.openPR('other[bot]');
+  await reconcile(gh);
+  assert.equal(gh.statusOf(gh.prs.get(a).head).state, 'success');
+  assert.equal(gh.statusOf(gh.prs.get(r).head).state, 'success');
+  assert.equal(gh.statusOf(gh.prs.get(o).head).state, 'failure');
+  assert.equal(gh.store.writes, 0);
+});
+
+test('a store written as a bare array (older format) is read, and rewritten in the object shape', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [{ name: 'alice', id: 101 }], shape: 'array' }) });
+  const a = gh.openPR('alice');
+  const b = gh.openPR('bob', { body: CHECKED });
+  await reconcile(gh);
+  assert.equal(gh.statusOf(gh.prs.get(a).head).state, 'success');
+  assert.equal(gh.statusOf(gh.prs.get(b).head).state, 'success');
+  assert.deepEqual(gh.store.ids(), [101, 102]);
+});
+
+test('pagination: finds a signing comment and PRs beyond the first page', async () => {
+  const gh = new FakeGitHub({ pageSize: 2 });
+  const numbers = ['alice', 'carol', 'dave', 'bob'].map((u) => gh.openPR(u));
+  const last = numbers[3];
+  for (let i = 0; i < 5; i += 1) gh.comment(last, 'maint', `review note ${i}`);
+  gh.editBody(last, 'bob', 'description v2');
+  gh.editBody(last, 'bob', 'description v3');
+  gh.comment(last, 'bob', SENTENCE);
+  await reconcile(gh);
+  assert.equal(gh.statusOf(gh.prs.get(last).head).state, 'success');
+  for (const n of numbers.slice(0, 3)) assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'failure');
+  assert.ok(gh.graphqlCalls.includes('ClaPullRequestComments'));
+});
+
+test('pagination: a maintainer edit deep in a long description history still disqualifies the checkbox', async () => {
+  const gh = new FakeGitHub({ pageSize: 2 });
+  const n = gh.openPR('bob');
+  gh.editBody(n, 'maint', 'v2');
+  for (let i = 0; i < 4; i += 1) gh.editBody(n, 'bob', `v${3 + i}`);
+  gh.editBody(n, 'bob', CHECKED);
+  await reconcile(gh);
+  assert.ok(gh.graphqlCalls.includes('ClaPullRequestEdits'));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'failure');
+});
+
+// =====================================================================
+// Shared head SHAs
+// =====================================================================
+
+test('reviewer case: unsigned B moves onto signed A\'s SHA; that SHA turns red', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const b = gh.openPR('bob');
+  const x = gh.prs.get(a).head;
+  await reconcile(gh, prEvent(gh, 'opened', b));
+  assert.equal(gh.statusOf(x).state, 'success');
+  const y = gh.push(b, x);
+  await reconcile(gh, prEvent(gh, 'synchronize', b, { before: y }));
+  assert.equal(gh.statusOf(x).state, 'failure');
+  assert.match(gh.statusOf(x).description, /@bob/);
+});
+
+test('reviewer case with a lagging list: the list still shows B at Y, the event says X; X still turns red', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const b = gh.openPR('bob');
+  const x = gh.prs.get(a).head;
+  await reconcile(gh);
+  const y = gh.push(b, x);
+  gh.listingLag.set(b, { head: y });
+  await reconcile(gh, prEvent(gh, 'synchronize', b, { before: y }));
+  assert.equal(gh.statusOf(x).state, 'failure');
+});
+
+test('a sibling missing from a lagging list cannot turn the event PR\'s SHA green', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const b = gh.openPR('bob', { head: gh.prs.get(a).head });
+  gh.listingLag.set(b, { hidden: true });
+  await reconcile(gh, prEvent(gh, 'opened', b));
+  assert.equal(gh.statusOf(gh.prs.get(a).head).state, 'failure');
+});
+
+test('when B leaves the shared SHA, the SHA it moved off turns green again', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const x = gh.prs.get(a).head;
+  const b = gh.openPR('bob', { head: x });
+  await reconcile(gh, prEvent(gh, 'opened', b));
+  assert.equal(gh.statusOf(x).state, 'failure');
+  gh.push(b);
+  await reconcile(gh, prEvent(gh, 'synchronize', b, { before: x }));
+  assert.equal(gh.statusOf(x).state, 'success');
+  assert.equal(gh.statusOf(gh.prs.get(b).head).state, 'failure');
+});
+
+test('closing the unsigned PR on a shared SHA turns the SHA green for the remaining PR', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const x = gh.prs.get(a).head;
+  const b = gh.openPR('bob', { head: x });
+  await reconcile(gh);
+  assert.equal(gh.statusOf(x).state, 'failure');
+  gh.close(b);
+  await reconcile(gh, prEvent(gh, 'closed', b));
+  assert.equal(gh.statusOf(x).state, 'success');
+});
+
+test('one signature turns every PR of that author green, including PRs it was not posted on', async () => {
+  const gh = new FakeGitHub();
+  const p1 = gh.openPR('bob');
+  const p2 = gh.openPR('bob');
+  await reconcile(gh);
+  gh.comment(p1, 'bob', SENTENCE);
+  await reconcile(gh, commentEvent(p1));
+  assert.equal(gh.statusOf(gh.prs.get(p1).head).state, 'success');
+  assert.equal(gh.statusOf(gh.prs.get(p2).head).state, 'success');
+});
+
+// =====================================================================
+// Bot comment
+// =====================================================================
+
+test('bot comment: explains how to sign, then switches to signed; duplicates and impostor markers are handled', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob');
+  await reconcile(gh);
+  assert.equal(gh.markers(n).length, 1);
+  assert.match(gh.markers(n)[0].body, /Sign it in one of two ways/);
+  gh.comment(n, 'carol', `fake ${cla.COMMENT_MARKER}`);
+  gh.prs.get(n).comments.push({ id: 99999, author: 'bot', body: gh.markers(n)[0].body, lastEditedAt: null }); // a racing duplicate
+  gh.comment(n, 'bob', SENTENCE);
+  await reconcile(gh, commentEvent(n));
+  const markers = gh.markers(n);
+  assert.equal(markers.length, 1);
+  assert.match(markers[0].body, /CLA is signed/);
+  assert.ok(gh.prs.get(n).comments.some((c) => c.author === USERS.carol), 'never touches a user\'s comment');
+});
+
+test('bot comment: a signed author blocked by an unsigned sibling is told which PR blocks them', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const b = gh.openPR('bob', { head: gh.prs.get(a).head });
+  await reconcile(gh);
+  assert.match(gh.markers(a)[0].body, new RegExp(`#${b}`));
+  assert.match(gh.markers(b)[0].body, /Sign it in one of two ways/);
+});
+
+test('an unchanged world produces no new statuses and no comment writes', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  gh.openPR('alice');
+  gh.openPR('bob');
+  await reconcile(gh);
+  const statusWrites = gh.statusWrites;
+  const commentWrites = gh.commentWrites;
+  await reconcile(gh);
+  await reconcile(gh);
+  assert.equal(gh.statusWrites, statusWrites);
+  assert.equal(gh.commentWrites, commentWrites);
+});
+
+// =====================================================================
+// Fail closed
+// =====================================================================
+
+function assertNoSuccess(gh) {
+  for (const [sha, list] of gh.statuses) {
+    assert.notEqual(list[0].state, 'success', `${sha} must not be success`);
   }
-  openPRs.push({ number: 13, state: 'open', user: { login: 'kay', id: 16 }, head: { sha: 'shared-sha-4' } });
-  openPRs.push({ number: 200, state: 'open', user: { login: 'other-author', id: 779 }, head: { sha: 'shared-sha-4' } });
+}
 
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } }, openPRs });
-  client._pr = { number: 13, user: { login: 'kay', id: 16 }, body: CHECKED, head: { sha: 'shared-sha-4' }, html_url: 'https://github.com/x/y/pull/13' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'kay', id: 16 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.ok(client._calls.pullsList > 1, 'expected pulls.list to be paginated across multiple pages');
-  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
-  assert.match(client._calls.createComment[0].body, /#200/);
+test('fail closed: the very first read (signatures store) failing marks the event SHA and every live head error', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const b = gh.openPR('bob');
+  gh.store.failures.get = httpError(500);
+  const core = await reconcile(gh, prEvent(gh, 'synchronize', b));
+  assert.equal(gh.statusOf(gh.prs.get(a).head).state, 'error');
+  assert.equal(gh.statusOf(gh.prs.get(b).head).state, 'error');
+  assert.match(gh.statusOf(gh.prs.get(b).head).description, /signatures store/);
+  assert.equal(core.failed.length, 1);
 });
 
-test('run: a duplicate marker comment from a race is cleaned up, keeping and updating only the oldest', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 14, state: 'open', user: { login: 'leo', id: 17 }, head: { sha: 'sha-pr-14' } }],
-  });
-  client._pr = { number: 14, user: { login: 'leo', id: 17 }, body: 'no checkbox', head: { sha: 'sha-pr-14' }, html_url: 'https://github.com/x/y/pull/14' };
-  client._comments = [
-    { id: 100, user: { login: 'github-actions[bot]' }, body: `old\n${cla.COMMENT_MARKER}` },
-    { id: 101, user: { login: 'github-actions[bot]' }, body: `newer\n${cla.COMMENT_MARKER}` },
-  ];
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'leo', id: 17 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.deepEqual(client._calls.deleteComment, [{ owner: OWNER, repo: REPO, comment_id: 101 }]);
-  assert.equal(client._calls.updateComment.length, 1);
-  assert.equal(client._calls.updateComment[0].comment_id, 100);
-  assert.equal(client._comments.length, 1);
-  assert.equal(client._comments[0].id, 100);
+test('fail closed: an unreachable store (404 on the file and on the branch) is an error, not an empty store', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ reachable: false }) });
+  const n = gh.openPR('bob', { body: CHECKED });
+  const core = await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'error');
+  assert.equal(core.failed.length, 1);
 });
 
-// --- live-list catch-up: the triggering PR is always in the decision ---
-
-test('run: an empty open-PR listing never defaults an unsigned author to success (ensureInOpenPRs catches it up)', async () => {
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } }, openPRs: [] });
-  client._pr = { number: 20, user: { login: 'olive', id: 21 }, body: 'no checkbox', head: { sha: 'sha-pr-20' }, html_url: 'https://github.com/x/y/pull/20' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'olive', id: 21 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
+test('a missing store file on a reachable branch reads as an empty store', async () => {
+  const gh = new FakeGitHub({ store: new FakeStore({ exists: false }) });
+  const n = gh.openPR('bob', { body: CHECKED });
+  await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
+  assert.deepEqual(gh.store.ids(), [102]);
 });
 
-// --- item 2c equivalent: synchronize also reconciles the previous head SHA ---
-
-test('run: synchronize also publishes for the previous head SHA, unsticking a signed sibling left behind', async () => {
-  const client = makeFakeClient({
-    storeState: {
-      content: {
-        signedContributors: [
-          { login: 'quinn', id: 23, method: 'comment' },
-          { login: 'river', id: 24, method: 'comment' },
-        ],
-      },
-    },
-    openPRs: [
-      { number: 22, state: 'open', user: { login: 'river', id: 24 }, head: { sha: 'new-head-sha' } },
-      { number: 61, state: 'open', user: { login: 'quinn', id: 23 }, head: { sha: 'old-shared-sha' } },
-    ],
-  });
-  client._pr = { number: 22, user: { login: 'river', id: 24 }, body: 'no checkbox', head: { sha: 'new-head-sha' }, html_url: 'https://github.com/x/y/pull/22' };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'river', id: 24 }, before: 'old-shared-sha' });
-  await run({ github: client, context, core, getOctokit: () => client });
-  const oldShaStatus = client._calls.createCommitStatus.find((c) => c.sha === 'old-shared-sha');
-  assert.ok(oldShaStatus, 'expected a status publication for the previous head SHA');
-  assert.equal(oldShaStatus.state, 'success');
-});
-
-test('run: synchronize with a null-ish "before" SHA does not attempt to reconcile a previous head', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [{ login: 'sam', id: 25, method: 'comment' }] } },
-    openPRs: [{ number: 23, state: 'open', user: { login: 'sam', id: 25 }, head: { sha: 'sha-pr-23' } }],
-  });
-  client._pr = { number: 23, user: { login: 'sam', id: 25 }, body: 'no checkbox', head: { sha: 'sha-pr-23' }, html_url: 'https://github.com/x/y/pull/23' };
-  const core = makeCore();
-  const context = prTargetContext({
-    action: 'synchronize',
-    pr: client._pr,
-    sender: { login: 'sam', id: 25 },
-    before: '0000000000000000000000000000000000000000',
-  });
-  await run({ github: client, context, core, getOctokit: () => client });
-  const shas = new Set(client._calls.createCommitStatus.map((c) => c.sha));
-  assert.deepEqual([...shas], ['sha-pr-23']);
-});
-
-test('run: a 404 deleting a duplicate marker comment (already removed by a concurrent run) is not an error', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 24, state: 'open', user: { login: 'tina', id: 26 }, head: { sha: 'sha-pr-24' } }],
-  });
-  client._pr = { number: 24, user: { login: 'tina', id: 26 }, body: 'no checkbox', head: { sha: 'sha-pr-24' }, html_url: 'https://github.com/x/y/pull/24' };
-  client._comments = [
-    { id: 200, user: { login: 'github-actions[bot]' }, body: `old\n${cla.COMMENT_MARKER}` },
-    { id: 201, user: { login: 'github-actions[bot]' }, body: `newer\n${cla.COMMENT_MARKER}` },
-  ];
-  client.rest.issues.deleteComment = async (args) => {
-    client._calls.deleteComment.push(args);
-    const err = new Error('Not Found');
-    err.status = 404;
-    throw err;
-  };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'tina', id: 26 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.deleteComment.length, 1);
-  assert.equal(core._failed.length, 0);
-  assert.equal(client._calls.createCommitStatus[client._calls.createCommitStatus.length - 1].state, 'failure');
-});
-
-test('run: a failure listing open pull requests fails closed, not open', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 25, state: 'open', user: { login: 'uma', id: 27 }, head: { sha: 'sha-pr-25' } }],
-  });
-  client._pr = { number: 25, user: { login: 'uma', id: 27 }, body: 'no checkbox', head: { sha: 'sha-pr-25' }, html_url: 'https://github.com/x/y/pull/25' };
-  client.rest.pulls.list = async () => {
-    const err = new Error('Service Unavailable');
-    err.status = 503;
-    throw err;
-  };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'uma', id: 27 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.createCommitStatus.length, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'error');
-  assert.equal(core._failed.length, 1);
-  assert.equal(client._lock, undefined); // released even on this failure
-});
-
-// =====================================================================
-// Reviewer-sequence tests (261219-9 round 4): blockers 6, 7 and 8.
-// =====================================================================
-
-// --- blocker 6: X signs, Y signs, Z opens unsigned on the same shared SHA —
-// final status must be failure, never a stale success left by an earlier,
-// now-incomplete run's publish ("last writer wins" on a mutable PR set).
-
-test('run: reviewer sequence — X signs, then Y signs, then Z opens unsigned on the same shared SHA — final status is failure', async () => {
-  const sharedSha = 'shared-sha-xyz';
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } }, openPRs: [] });
-
-  // X signs by comment on PR #100 (only PR on this SHA at this point).
-  client._openPRs = [{ number: 100, state: 'open', user: { login: 'x', id: 201 }, head: { sha: sharedSha } }];
-  client._pr = { number: 100, user: { login: 'x', id: 201 }, body: 'none', head: { sha: sharedSha }, html_url: 'https://g/100' };
-  await run({
-    github: client,
-    context: issueCommentContext({ prNumber: 100, comment: { user: { login: 'x', id: 201 }, body: cla.SENTENCE, html_url: 'https://g/100#c1' } }),
-    core: makeCore(),
-    getOctokit: () => client,
-  });
-  assert.equal(client._calls.createCommitStatus.slice(-1)[0].state, 'success');
-
-  // Y signs by comment on PR #101, which shares the SAME head SHA as X's PR.
-  client._openPRs = [
-    { number: 100, state: 'open', user: { login: 'x', id: 201 }, head: { sha: sharedSha } },
-    { number: 101, state: 'open', user: { login: 'y', id: 202 }, head: { sha: sharedSha } },
-  ];
-  client._pr = { number: 101, user: { login: 'y', id: 202 }, body: 'none', head: { sha: sharedSha }, html_url: 'https://g/101' };
-  await run({
-    github: client,
-    context: issueCommentContext({ prNumber: 101, comment: { user: { login: 'y', id: 202 }, body: cla.SENTENCE, html_url: 'https://g/101#c1' } }),
-    core: makeCore(),
-    getOctokit: () => client,
-  });
-  assert.equal(client._calls.createCommitStatus.slice(-1)[0].state, 'success'); // X and Y both signed now
-
-  // Z opens PR #102 on the same shared SHA, unsigned. This run's own fresh
-  // (lock-held) read of the open-PR list includes Z, so the status for the
-  // shared SHA must flip to failure — not be left at the prior success.
-  client._openPRs = [
-    { number: 100, state: 'open', user: { login: 'x', id: 201 }, head: { sha: sharedSha } },
-    { number: 101, state: 'open', user: { login: 'y', id: 202 }, head: { sha: sharedSha } },
-    { number: 102, state: 'open', user: { login: 'z', id: 203 }, head: { sha: sharedSha } },
-  ];
-  client._pr = { number: 102, user: { login: 'z', id: 203 }, body: 'no checkbox', head: { sha: sharedSha }, html_url: 'https://g/102' };
-  const core = makeCore();
-  await run({
-    github: client,
-    context: prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'z', id: 203 } }),
-    core,
-    getOctokit: () => client,
-  });
-  const finalStatus = client._calls.createCommitStatus.filter((c) => c.sha === sharedSha).slice(-1)[0];
-  assert.equal(finalStatus.state, 'failure');
-  assert.deepEqual(finalStatus.description.includes('not signed'), true);
-});
-
-// --- blocker 7: a delayed/out-of-order event for one PR must publish to the
-// live head, and a new signature must republish every sibling PR of the
-// signer, including one whose head has moved since the triggering event.
-
-test('run: reviewer sequence — a stale pull_request_target event still publishes to the PR\'s current live head, not the event\'s own snapshot SHA', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [{ login: 'alice', id: 50, method: 'comment' }] } },
-    openPRs: [{ number: 200, state: 'open', user: { login: 'alice', id: 50 }, head: { sha: 'current-head-sha' } }],
-  });
-  // The live PR has already moved to current-head-sha by the time this
-  // delayed event is processed, but the event's own snapshot still carries
-  // the old head SHA it was queued with.
-  client._pr = { number: 200, user: { login: 'alice', id: 50 }, body: 'no checkbox', head: { sha: 'current-head-sha' }, html_url: 'https://g/200' };
-  const staleEventSnapshot = { number: 200, user: { login: 'alice', id: 50 }, body: 'no checkbox', head: { sha: 'stale-event-sha' }, html_url: 'https://g/200' };
-  const core = makeCore();
-  await run({
-    github: client,
-    context: prTargetContext({ action: 'synchronize', pr: staleEventSnapshot, sender: { login: 'alice', id: 50 } }),
-    core,
-    getOctokit: () => client,
-  });
-  const statusShas = client._calls.createCommitStatus.map((c) => c.sha);
-  assert.ok(statusShas.includes('current-head-sha'));
-  assert.ok(!statusShas.includes('stale-event-sha'));
-  assert.equal(client._calls.createCommitStatus.find((c) => c.sha === 'current-head-sha').state, 'success');
-});
-
-test('run: reviewer sequence — a delayed checkbox signing event also republishes the signer\'s other open PR at its live head', async () => {
-  // Alice has two open PRs. A delayed "edited" (checkbox) event for PR #300
-  // fires after the fact; by now she also has PR #301 open on a different
-  // SHA that has never been decided for her signature. The new signature
-  // must republish both PRs' live heads, not just the triggering one.
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [
-      { number: 300, state: 'open', user: { login: 'alice', id: 60 }, head: { sha: 'alice-pr-300-sha' } },
-      { number: 301, state: 'open', user: { login: 'alice', id: 60 }, head: { sha: 'alice-pr-301-sha' } },
-    ],
-  });
-  client._pr = { number: 300, user: { login: 'alice', id: 60 }, body: CHECKED, head: { sha: 'alice-pr-300-sha' }, html_url: 'https://g/300' };
-  const core = makeCore();
-  await run({
-    github: client,
-    context: prTargetContext({
-      action: 'edited',
-      pr: client._pr,
-      sender: { login: 'alice', id: 60 },
-      changes: { body: { from: UNCHECKED } },
-    }),
-    core,
-    getOctokit: () => client,
-  });
-  const statuses = Object.fromEntries(client._calls.createCommitStatus.map((c) => [c.sha, c.state]));
-  assert.equal(statuses['alice-pr-300-sha'], 'success');
-  assert.equal(statuses['alice-pr-301-sha'], 'success');
-});
-
-// --- empty PR set publishes nothing (e.g. a "before" SHA no open PR has as its head) ---
-
-test('run: a target SHA with no open PR sharing it as its own head gets no status published', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [{ login: 'nina', id: 70, method: 'comment' }] } },
-    openPRs: [{ number: 400, state: 'open', user: { login: 'nina', id: 70 }, head: { sha: 'new-head' } }],
-  });
-  client._pr = { number: 400, user: { login: 'nina', id: 70 }, body: 'no checkbox', head: { sha: 'new-head' }, html_url: 'https://g/400' };
-  const core = makeCore();
-  // The "before" SHA no longer belongs to any open PR (e.g. it was the sole
-  // PR on that commit and it has since moved on) — nothing to publish there.
-  await run({
-    github: client,
-    context: prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'nina', id: 70 }, before: 'orphaned-sha' }),
-    core,
-    getOctokit: () => client,
-  });
-  const shas = client._calls.createCommitStatus.map((c) => c.sha);
-  assert.deepEqual(shas, ['new-head']);
-});
-
-// =====================================================================
-// cla-lock integration: contention, busy error, and release-on-throw.
-// =====================================================================
-
-test('run: a lock already held by another run (not stale) is treated as busy — error status, job fails, no store write', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 500, state: 'open', user: { login: 'oscar', id: 80 }, head: { sha: 'sha-pr-500' } }],
-  });
-  client._pr = { number: 500, user: { login: 'oscar', id: 80 }, body: CHECKED, head: { sha: 'sha-pr-500' }, html_url: 'https://g/500' };
-  // Simulate another run already holding a fresh lock.
-  client._lock = { sha: 'other-commit-sha', message: cla.buildLockMessage({ acquiredAt: new Date().toISOString(), runId: 'other-run' }) };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'oscar', id: 80 } });
-  // Keep this test fast: a short max wait so it gives up quickly, without
-  // ever touching production timing (the workflow never sets these vars).
-  process.env.CLA_LOCK_MAX_WAIT_MS = '30';
-  process.env.CLA_LOCK_RETRY_DELAY_MS = '10';
+test('fail closed: a missing store credential, or a credential client that throws, is an error on the event SHA', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  const saved = process.env.CLA_SIGNATURES_PAT;
+  delete process.env.CLA_SIGNATURES_PAT;
   try {
-    await run({ github: client, context, core, getOctokit: () => client });
+    const core = await reconcile(gh, prEvent(gh, 'opened', n));
+    assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'error');
+    assert.equal(core.failed.length, 1);
   } finally {
-    delete process.env.CLA_LOCK_MAX_WAIT_MS;
-    delete process.env.CLA_LOCK_RETRY_DELAY_MS;
+    process.env.CLA_SIGNATURES_PAT = saved;
   }
-  assert.equal(client._calls.createOrUpdateFileContents, 0);
-  assert.equal(client._calls.createCommitStatus.length, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'error');
-  assert.match(client._calls.createCommitStatus[0].description, /busy/i);
-  assert.equal(core._failed.length, 1);
+  const gh2 = new FakeGitHub();
+  const m = gh2.openPR('bob', { body: CHECKED });
+  const core2 = makeCore();
+  await run({ github: gh2, context: prEvent(gh2, 'opened', m), core: core2, getOctokit: () => { throw new Error('bad token'); } });
+  assert.equal(gh2.statusOf(gh2.prs.get(m).head).state, 'error');
 });
 
-test('run: a stale lock from a crashed run is stolen and the run proceeds normally', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 501, state: 'open', user: { login: 'paula', id: 81 }, head: { sha: 'sha-pr-501' } }],
-  });
-  client._pr = { number: 501, user: { login: 'paula', id: 81 }, body: CHECKED, head: { sha: 'sha-pr-501' }, html_url: 'https://g/501' };
-  client._lock = {
-    sha: 'dead-commit-sha',
-    message: cla.buildLockMessage({ acquiredAt: new Date(Date.now() - 200000).toISOString(), runId: 'crashed-run' }),
-  };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'opened', pr: client._pr, sender: { login: 'paula', id: 81 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._calls.gitDeleteRef >= 1, true); // stolen, then released
-  assert.equal(client._calls.createOrUpdateFileContents, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'success');
-  assert.equal(client._lock, undefined);
+test('fail closed: listing open PRs failing marks the pull_request_target event SHA error', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  gh.failures.ClaOpenPullRequests = httpError(502);
+  const core = await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'error');
+  assert.match(gh.statusOf(gh.prs.get(n).head).description, /list open pull requests/);
+  assert.equal(core.failed.length, 1);
 });
 
-test('run: the lock is still released when the locked work throws unexpectedly', async () => {
-  const client = makeFakeClient({
-    storeState: { content: { signedContributors: [] } },
-    openPRs: [{ number: 502, state: 'open', user: { login: 'quincy', id: 82 }, head: { sha: 'sha-pr-502' } }],
-  });
-  client._pr = { number: 502, user: { login: 'quincy', id: 82 }, body: 'no checkbox', head: { sha: 'sha-pr-502' }, html_url: 'https://g/502' };
-  client.rest.pulls.list = async () => {
-    throw new Error('unexpected failure inside the lock');
+test('fail closed: listing failing on a comment event (no trustworthy SHA) publishes nothing and fails the job', async () => {
+  const gh = new FakeGitHub();
+  gh.openPR('bob', { body: CHECKED });
+  gh.failures.ClaOpenPullRequests = new Error('GraphQL: something went wrong');
+  const core = await reconcile(gh, commentEvent(1));
+  assert.equal(gh.statuses.size, 0);
+  assert.equal(core.failed.length, 1);
+});
+
+test('fail closed: a malformed GraphQL response is an error, not an empty list', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  gh.graphql = async () => ({ repository: null });
+  const core = await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'error');
+  assert.equal(core.failed.length, 1);
+});
+
+test('fail closed: unreadable comment pages for an unsigned author make only that author\'s SHA error', async () => {
+  const gh = new FakeGitHub({ pageSize: 2, store: new FakeStore({ records: [signed('alice')] }) });
+  const a = gh.openPR('alice');
+  const b = gh.openPR('bob');
+  for (let i = 0; i < 3; i += 1) gh.comment(b, 'maint', `note ${i}`);
+  gh.failures.ClaPullRequestComments = (vars) => (vars.number === b ? httpError(500) : undefined);
+  const core = await reconcile(gh, commentEvent(b));
+  assert.equal(gh.statusOf(gh.prs.get(b).head).state, 'error');
+  assert.equal(gh.statusOf(gh.prs.get(a).head).state, 'success');
+  assert.equal(core.failed.length, 1);
+});
+
+test('fail closed: an unreadable description history never yields checkbox consent', async () => {
+  const gh = new FakeGitHub({ pageSize: 2 });
+  const n = gh.openPR('bob');
+  for (let i = 0; i < 3; i += 1) gh.editBody(n, 'bob', `v${i}`);
+  gh.editBody(n, 'bob', CHECKED);
+  gh.failures.ClaPullRequestEdits = httpError(500);
+  await reconcile(gh, prEvent(gh, 'edited', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'error');
+  assert.deepEqual(gh.store.ids(), []);
+});
+
+test('fail closed: a signature that cannot be recorded is an error, never success', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  gh.store.failures.put = httpError(500);
+  const core = await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'error');
+  assert.match(gh.statusOf(gh.prs.get(n).head).description, /record a signature/);
+  assert.equal(core.failed.length, 1);
+  delete gh.store.failures.put;
+  await reconcile(gh, commentEvent(n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'success');
+});
+
+test('fail closed: a status write failing is followed by an error status attempt and a failed job', async () => {
+  const gh = new FakeGitHub();
+  const n = gh.openPR('bob', { body: CHECKED });
+  gh.failures.createStatus = (sha, state) => (state === 'success' ? httpError(500) : undefined);
+  const core = await reconcile(gh, prEvent(gh, 'opened', n));
+  assert.equal(gh.statusOf(gh.prs.get(n).head).state, 'error');
+  assert.equal(core.failed.length, 1);
+  assertNoSuccess(gh);
+});
+
+test('eventInfo: the payload only names SHAs and a stricter membership, never consent', () => {
+  const head = 'd'.repeat(40);
+  const before = 'e'.repeat(40);
+  const base = { eventName: 'pull_request_target', payload: { pull_request: { number: 4, head: { sha: head }, user: { login: 'bob', id: 102, type: 'User' } } } };
+  const sync = run.eventInfo({ ...base, payload: { ...base.payload, action: 'synchronize', before } });
+  assert.deepEqual(sync.errorShas, [head]);
+  assert.deepEqual(sync.extraShas, [before]);
+  assert.deepEqual(sync.member, { number: 4, headSha: head, author: { login: 'bob', id: 102, isUser: true } });
+  const closed = run.eventInfo({ ...base, payload: { ...base.payload, action: 'closed' } });
+  assert.deepEqual(closed.extraShas, [head]);
+  assert.equal(closed.member, undefined);
+  assert.deepEqual(run.eventInfo({ eventName: 'issue_comment', payload: {} }), { errorShas: [], extraShas: [], member: undefined });
+  assert.deepEqual(Object.keys(sync).sort(), ['errorShas', 'extraShas', 'member']);
+});
+
+// =====================================================================
+// Convergence: random live-state histories with runs dropped arbitrarily.
+// After the final run, every live head's status must match an oracle
+// computed straight from the live state and the store.
+// =====================================================================
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-  const core = makeCore();
-  const context = prTargetContext({ action: 'synchronize', pr: client._pr, sender: { login: 'quincy', id: 82 } });
-  await run({ github: client, context, core, getOctokit: () => client });
-  assert.equal(client._lock, undefined); // released despite the thrown error
-  assert.equal(core._failed.length, 1);
-  assert.equal(client._calls.createCommitStatus[0].state, 'error');
+}
+
+// Independent statement of the consent rules, over the fake's own model.
+function liveEvidence(gh) {
+  const ids = new Set();
+  for (const pr of gh.openPRs()) {
+    const author = pr.author;
+    if (author.type !== 'User' || cla.isAllowlisted(author.login)) continue; // allowlisted authors are never recorded
+    const bodyOk =
+      /^\s*-\s*\[[xX]\]\s*I have read the CLA Document and I hereby sign the CLA\s*$/im.test(pr.body) &&
+      pr.edits.every((e) => e.editor === author);
+    const commentOk = pr.comments.some(
+      (c) => c.author === author && c.lastEditedAt === null && c.body.trim().toLowerCase() === SENTENCE.toLowerCase()
+    );
+    if (bodyOk || commentOk) ids.add(author.id);
+  }
+  return ids;
+}
+
+function oracle(gh) {
+  const storeIds = new Set(gh.store.ids());
+  const bySha = new Map();
+  for (const pr of gh.openPRs()) {
+    if (!bySha.has(pr.head)) bySha.set(pr.head, []);
+    bySha.get(pr.head).push(pr);
+  }
+  const expected = new Map();
+  for (const [sha, prs] of bySha) {
+    const ok = prs.every((p) => cla.isAllowlisted(p.author.login) || storeIds.has(p.author.id));
+    expected.set(sha, ok ? 'success' : 'failure');
+  }
+  return expected;
+}
+
+const AUTHORS = ['alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'grace', 'tkhieu', 'renovate[bot]'];
+
+function randomStep(gh, rnd) {
+  const pick = (list) => list[Math.floor(rnd() * list.length)];
+  const open = gh.openPRs();
+  const all = [...gh.prs.values()];
+  const kind = open.length === 0 ? 'open' : pick(['open', 'open', 'push', 'push-shared', 'sign', 'chatter', 'chatter', 'impostor', 'edit-comment', 'edit-comment', 'edit-comment', 'tick', 'maint-edit', 'untick', 'close', 'reopen', 'recheck']);
+  if (kind === 'open') {
+    const head = open.length > 0 && rnd() < 0.4 ? pick(open).head : newSha();
+    const n = gh.openPR(pick(AUTHORS), { head, body: rnd() < 0.2 ? CHECKED : UNCHECKED });
+    return prEvent(gh, 'opened', n);
+  }
+  const pr = pick(open);
+  switch (kind) {
+    case 'push':
+    case 'push-shared': {
+      const target = kind === 'push-shared' ? pick(open).head : newSha();
+      const before = gh.push(pr.number, target);
+      return prEvent(gh, 'synchronize', pr.number, { before });
+    }
+    case 'sign':
+      gh.comment(pr.number, pr.author.login, SENTENCE);
+      return commentEvent(pr.number);
+    case 'chatter':
+      gh.comment(pr.number, rnd() < 0.7 ? pr.author.login : 'maint', 'thanks, will update');
+      return commentEvent(pr.number);
+    case 'impostor':
+      gh.comment(pr.number, 'maint', SENTENCE);
+      return commentEvent(pr.number);
+    case 'edit-comment': {
+      const c = pick(pr.comments.filter((x) => x.author !== 'bot').concat([undefined]));
+      if (!c) return commentEvent(pr.number);
+      gh.editComment(c.id, rnd() < 0.5 ? SENTENCE : 'changed my mind');
+      return commentEvent(pr.number, 'edited');
+    }
+    case 'tick':
+      gh.editBody(pr.number, pr.author.login, CHECKED);
+      return prEvent(gh, 'edited', pr.number);
+    case 'maint-edit':
+      gh.editBody(pr.number, 'maint', rnd() < 0.5 ? CHECKED : `${pr.body}\n\nedited by a maintainer`);
+      return prEvent(gh, 'edited', pr.number);
+    case 'untick':
+      gh.editBody(pr.number, pr.author.login, UNCHECKED);
+      return prEvent(gh, 'edited', pr.number);
+    case 'close':
+      gh.close(pr.number);
+      return prEvent(gh, 'closed', pr.number);
+    case 'reopen': {
+      const closed = all.filter((p) => !p.open);
+      if (closed.length === 0) return commentEvent(pr.number);
+      const r = pick(closed);
+      gh.reopen(r.number);
+      return prEvent(gh, 'reopened', r.number);
+    }
+    default:
+      gh.comment(pr.number, pick(['maint', 'carol']), 'recheck');
+      return commentEvent(pr.number);
+  }
+}
+
+test('convergence: after random histories with dropped and failing runs, the final run matches the oracle', async () => {
+  let comparedStatuses = 0;
+  for (let seed = 1; seed <= 200; seed += 1) {
+    const rnd = mulberry32(seed);
+    const initial = rnd() < 0.5 ? [signed('alice')] : [];
+    const gh = new FakeGitHub({ pageSize: 2, store: new FakeStore({ records: initial }) });
+    // Exactly the authors that some run which got as far as reading evidence
+    // saw with live durable consent: those, and only those, must be recorded.
+    const observed = new Set(initial.map((r) => r.id));
+    const observe = () => {
+      for (const id of liveEvidence(gh)) observed.add(id);
+    };
+    let lastEvent = commentEvent(1);
+    const steps = 5 + Math.floor(rnd() * 25);
+    for (let i = 0; i < steps; i += 1) {
+      lastEvent = randomStep(gh, rnd);
+      const roll = rnd();
+      if (roll < 0.35) {
+        observe(); // this run happens
+        await reconcile(gh, lastEvent);
+      } else if (roll < 0.45) {
+        gh.failures.ClaOpenPullRequests = httpError(502); // this run happens but fails before reading evidence
+        await reconcile(gh, lastEvent);
+        delete gh.failures.ClaOpenPullRequests;
+      } else if (roll < 0.5) {
+        observe(); // this run races another repository's writer on the store
+        gh.store.beforePut = (s) => s.externalAppend({ login: 'elsewhere', id: 8000 + i });
+        await reconcile(gh, lastEvent);
+        gh.store.beforePut = undefined;
+      } // otherwise: the run was cancelled while pending
+    }
+    observe(); // the run that survives in the concurrency group
+    await reconcile(gh, lastEvent);
+
+    const ctx = `seed ${seed}`;
+    const recorded = gh.store.ids().filter((id) => id < 8000);
+    assert.equal(new Set(gh.store.ids()).size, gh.store.ids().length, `${ctx}: no duplicate signatures`);
+    assert.deepEqual(new Set(recorded), observed, `${ctx}: recorded signatures are exactly the observed consents`);
+    for (const [sha, state] of oracle(gh)) {
+      const status = gh.statusOf(sha);
+      assert.ok(status, `${ctx}: ${sha} has a status`);
+      assert.equal(status.state, state, `${ctx}: ${sha}`);
+      comparedStatuses += 1;
+    }
+  }
+  assert.ok(comparedStatuses > 300, `compared ${comparedStatuses} statuses`);
+});
+
+// =====================================================================
+// Workflow wiring
+// =====================================================================
+
+test('workflow: serialized by one concurrency group, job name differs from the status context', () => {
+  const yml = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'cla.yml'), 'utf8');
+  assert.match(yml, /concurrency:\s*\n\s+group: cla-\$\{\{ github\.repository \}\}\s*\n\s+cancel-in-progress: false/);
+  assert.match(yml, /\n {2}reconcile:\n/);
+  assert.doesNotMatch(yml, /\n {2}cla:\n/);
+  assert.match(yml, /types: \[opened, reopened, synchronize, edited, closed\]/);
+  assert.match(yml, /issue_comment:\s*\n\s+types: \[created, edited\]/);
+  assert.doesNotMatch(yml, /\n\s+if:/, 'no job filter: every run in the group must be a full reconcile');
+  const runner = fs.readFileSync(path.join(__dirname, 'cla-run.js'), 'utf8') + fs.readFileSync(path.join(__dirname, 'cla.js'), 'utf8');
+  assert.doesNotMatch(runner, /cla-lock|acquireLock|releaseLock|createRef|deleteRef/);
 });

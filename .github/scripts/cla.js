@@ -1,16 +1,29 @@
 'use strict';
 
+// Pure CLA logic: no network I/O. cla-run.js does the GitHub calls and feeds
+// the results in here.
+//
+// Model: every workflow run is a full, idempotent reconcile. It reads the
+// signatures store, lists every open pull request live, derives consent only
+// from durable evidence on GitHub (never from the triggering event's
+// payload), appends newly consenting authors to the store, and then decides
+// the `cla` status for every distinct live head SHA from scratch. Runs are
+// serialized by a GitHub Actions concurrency group, and because each run
+// recomputes everything from live state, a run that GitHub cancels while
+// pending loses nothing: the run that replaced it starts later and sees at
+// least as much.
+
 const SENTENCE = 'I have read the CLA Document and I hereby sign the CLA';
 const CLA_VERSION = '1.0';
 const ALLOWLIST = new Set(['tkhieu', 'dependabot[bot]', 'renovate[bot]', 'github-actions[bot]']);
 const COMMENT_MARKER = '<!-- cla-bot:status -->';
-const BOT_LOGIN = 'github-actions[bot]';
-const LOCK_MESSAGE_PREFIX = 'cla-lock:';
+// GraphQL reports the Actions bot as login "github-actions"; REST adds "[bot]".
+const BOT_LOGINS = new Set(['github-actions', 'github-actions[bot]']);
+const STATUS_CONTEXT = 'cla';
+const MAX_DESCRIPTION = 140;
 
-const CHECKBOX_RE = new RegExp(
-  `^[ \\t]*-[ \\t]*\\[[xX]\\][ \\t]*${SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t]*$`,
-  'im'
-);
+const ESCAPED_SENTENCE = SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const CHECKBOX_RE = new RegExp(`^[ \\t]*-[ \\t]*\\[[xX]\\][ \\t]*${ESCAPED_SENTENCE}[ \\t]*$`, 'im');
 
 function isAllowlisted(login) {
   return typeof login === 'string' && ALLOWLIST.has(login);
@@ -25,56 +38,100 @@ function isSentenceComment(body) {
 }
 
 function findSignature(records, userId) {
-  if (!Array.isArray(records)) return undefined;
-  return records.find((r) => r && Number(r.id) === Number(userId));
-}
-
-function isAuthorOk(user, records) {
-  return isAllowlisted(user.login) || Boolean(findSignature(records, user.id));
+  if (!Array.isArray(records) || userId === undefined || userId === null) return undefined;
+  return records.find((r) => r && r.id !== undefined && r.id !== null && Number(r.id) === Number(userId));
 }
 
 function isRealSha(sha) {
-  return typeof sha === 'string' && sha.length > 0 && !/^0+$/.test(sha);
+  return typeof sha === 'string' && /^[0-9a-f]{7,64}$/i.test(sha) && !/^0+$/.test(sha);
 }
 
-// Only two event shapes count as a checkbox signature by the PR's own author:
-//   - action "opened": the author opened the PR with the box already checked.
-//   - action "edited": the author made a real unchecked -> checked transition
-//     (changes.body.from did not have the box checked; the new body does).
-// Any other action (synchronize, reopened, an edit that didn't touch the body)
-// returns false, even if the box happens to be checked right now — otherwise a
-// maintainer could tick the box (rejected, since they are not the author) and
-// have it silently accepted on the author's next unrelated push or edit.
-function evaluateCheckboxSignature({ action, prAuthorId, senderId, prBody, previousBody }) {
-  if (prAuthorId === undefined || senderId === undefined) return false;
-  if (Number(senderId) !== Number(prAuthorId)) return false;
-  if (action === 'opened') return hasCheckedBox(prBody);
-  if (action === 'edited') {
-    return typeof previousBody === 'string' && !hasCheckedBox(previousBody) && hasCheckedBox(prBody);
+// --- actors -----------------------------------------------------------------
+
+// Normalizes a GraphQL Actor ({__typename, login, databaseId}) or a REST user
+// ({type, login, id}) into { login, id, isUser }. Only a real User account
+// can sign; bots, mannequins, deleted ("ghost") accounts and unknown shapes
+// never can, and come back with isUser false.
+function normalizeActor(actor) {
+  if (!actor || typeof actor !== 'object') return { login: undefined, id: undefined, isUser: false };
+  const type = actor.__typename || actor.type;
+  const rawId = actor.databaseId !== undefined ? actor.databaseId : actor.id;
+  const id =
+    typeof rawId === 'number' || (typeof rawId === 'string' && /^\d+$/.test(rawId)) ? Number(rawId) : undefined;
+  // GraphQL gives a bot's login without the "[bot]" suffix REST uses (and the
+  // allowlist is written in); normalize to the REST form.
+  let login = actor.login;
+  if (type === 'Bot' && typeof login === 'string' && !login.endsWith('[bot]')) login = `${login}[bot]`;
+  return { login, id, isUser: type === 'User' && id !== undefined };
+}
+
+function sameUser(actor, author) {
+  const a = normalizeActor(actor);
+  return a.isUser && Boolean(author) && author.isUser && a.id === author.id;
+}
+
+function isAuthorSigned(author, records) {
+  if (!author) return false;
+  return isAllowlisted(author.login) || (author.id !== undefined && Boolean(findSignature(records, author.id)));
+}
+
+// --- durable consent evidence -------------------------------------------------
+
+// The pull request body counts as the author's own checkbox signature only if
+// the author is the only account that ever wrote it. GitHub keeps the edit
+// history of a body (PullRequest.userContentEdits; once a body is edited the
+// history also holds the original text, credited to the author), so:
+//   - never edited (lastEditedAt null): there must be no history at all;
+//   - edited: the full history must have been read, and every entry's
+//     editor, and the last editor, must be the author.
+// Anything else (a maintainer ever edited it, a deleted editor, a history
+// the token cannot see or that was not fully read) does not count.
+function bodyWrittenOnlyByAuthor(pr) {
+  const author = pr.author;
+  if (!author || !author.isUser) return false;
+  const edits = pr.bodyEdits;
+  if (!edits || !edits.complete || !Array.isArray(edits.editors)) return false;
+  if (pr.lastEditedAt === null || pr.lastEditedAt === undefined) {
+    return edits.totalCount === 0 && edits.editors.length === 0;
   }
-  return false;
+  if (edits.totalCount === 0 || edits.editors.length !== edits.totalCount) return false;
+  if (!sameUser(pr.lastEditor, author)) return false;
+  return edits.editors.every((editor) => sameUser(editor, author));
 }
 
-// Comment signing trusts ONLY the authenticated issue_comment "created" event
-// payload: the commenter's numeric id must equal the PR's own (live-fetched)
-// author id, and the comment body must be an exact (trimmed, case-insensitive)
-// match for the signing sentence. There is no scan of other comments on the
-// PR — with no concurrency group every event runs its own job, and
-// acquireLock/releaseLock serialize all of them against the signatures store,
-// so a dropped or superseded run no longer needs a recovery scan to catch up.
-// A historical scan was also the forgery surface closed here: a maintainer
-// with comment-edit rights could otherwise rewrite an old comment by the
-// author into the signing sentence after the fact.
-function evaluateCommentSignature({ commentUserId, commentBody, authorId }) {
-  if (authorId === undefined || commentUserId === undefined) return false;
-  if (Number(commentUserId) !== Number(authorId)) return false;
-  return isSentenceComment(commentBody);
+function checkboxConsent(pr) {
+  return hasCheckedBox(pr.body) && bodyWrittenOnlyByAuthor(pr);
 }
 
-function buildSignatureRecord({ login, id, method, repo, pullRequest, signedAt, evidence }) {
+// A comment is the author's signature only if the author's own account wrote
+// it, its whole body is the sentence, and it has never been edited by anyone
+// (IssueComment.lastEditedAt is null). An edited comment never counts, even
+// if the author edited it themselves: post a new one instead.
+function isSigningComment(comment, author) {
+  if (!comment || !author || !author.isUser) return false;
+  if (!sameUser(comment.author, author)) return false;
+  if (comment.lastEditedAt !== null && comment.lastEditedAt !== undefined) return false;
+  return isSentenceComment(comment.body);
+}
+
+// Returns { method, evidence } for the first durable signature found on this
+// pull request for its own author, or undefined.
+function findConsent(pr) {
+  if (!pr.author || !pr.author.isUser) return undefined;
+  if (checkboxConsent(pr)) {
+    return { method: 'checkbox', evidence: { url: pr.url, body: pr.body } };
+  }
+  const comment = (pr.comments || []).find((c) => isSigningComment(c, pr.author));
+  if (comment) {
+    return { method: 'comment', evidence: { url: comment.url, comment_id: comment.id, body: comment.body } };
+  }
+  return undefined;
+}
+
+function buildSignatureRecord({ author, method, repo, pullRequest, signedAt, evidence }) {
   return {
-    login,
-    id,
+    login: author.login,
+    id: author.id,
     method,
     cla_version: CLA_VERSION,
     repo,
@@ -84,244 +141,279 @@ function buildSignatureRecord({ login, id, method, repo, pullRequest, signedAt, 
   };
 }
 
-function buildCommentBody({ signed, claUrl, blockingPRs = [] }) {
-  if (signed && blockingPRs.length > 0) {
+// Walks every open pull request whose author is not already signed and
+// collects one new signature record per author id that has durable consent
+// on any of their open pull requests. Also reports author ids whose evidence
+// could not be read completely (and who showed no consent elsewhere), so
+// their SHAs can fail closed with an error rather than a plain failure.
+function collectNewConsents({ openPRs, records, repo, signedAt }) {
+  const newRecords = [];
+  const consented = new Set();
+  const unreadable = new Set();
+  for (const pr of openPRs) {
+    const author = pr.author;
+    if (!author || !author.isUser || isAuthorSigned(author, records)) continue;
+    if (consented.has(author.id)) continue;
+    // Partially read evidence still proves consent when it contains a
+    // signature (a signing comment that was read is real, and checkbox
+    // consent already requires a complete edit history); it just cannot
+    // prove the absence of one.
+    const consent = findConsent(pr);
+    if (consent) {
+      consented.add(author.id);
+      newRecords.push(
+        buildSignatureRecord({
+          author,
+          method: consent.method,
+          repo,
+          pullRequest: pr.number,
+          signedAt,
+          evidence: consent.evidence,
+        })
+      );
+    } else if (pr.evidenceError) {
+      unreadable.add(author.id);
+    }
+  }
+  for (const id of consented) unreadable.delete(id);
+  return { newRecords, unreadableAuthorIds: unreadable };
+}
+
+// --- signatures store (compare-and-swap appends) -----------------------------
+
+// The store has held two shapes: a bare array, and the documented
+// { signedContributors: [...] } object. Both are accepted on read; writes
+// always use the object shape.
+function parseSignaturesFile(content) {
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch (err) {
+    const wrapped = new Error('CLA signatures file contains invalid JSON');
+    wrapped.cause = err;
+    throw wrapped;
+  }
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && Array.isArray(parsed.signedContributors)) return parsed.signedContributors;
+  throw new Error('CLA signatures file has an unrecognized shape');
+}
+
+function serializeSignatures(records) {
+  return JSON.stringify({ signedContributors: records }, null, 2) + '\n';
+}
+
+// sigApi.getFile() -> { sha, records }, or throws; status 404 means the file
+// does not exist yet (sigApi has already confirmed the store itself is
+// reachable), which reads as an empty store.
+async function readStore(sigApi) {
+  try {
+    return await sigApi.getFile();
+  } catch (err) {
+    if (err && err.status === 404) return { sha: undefined, records: [] };
+    throw err;
+  }
+}
+
+function isWriteConflict(err) {
+  // Contents API: 409 when the supplied sha is not the file's current blob
+  // sha; 422 when the file appeared meanwhile and no sha was supplied.
+  return Boolean(err) && (err.status === 409 || err.status === 422);
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Appends every record whose id is not yet in the store, using the contents
+// API's sha precondition: each attempt re-reads the file, drops records some
+// other writer already landed, and writes against the sha it read. A conflict
+// means someone wrote in between, so it retries, bounded by an attempt count
+// and a wall-clock deadline. Returns the store's records after the write (or
+// as read, when nothing was left to add).
+async function appendSignatures(sigApi, newRecords, opts = {}) {
+  const { maxAttempts = 5, deadlineMs = 30000, retryDelayMs = 1000, sleep = defaultSleep, now = Date.now } = opts;
+  const deadline = now() + deadlineMs;
+  for (let attempt = 1; ; attempt += 1) {
+    const { sha, records } = await readStore(sigApi);
+    const seen = new Set();
+    const toAdd = [];
+    for (const record of newRecords) {
+      const key = Number(record.id);
+      if (seen.has(key) || findSignature(records, record.id)) continue;
+      seen.add(key);
+      toAdd.push(record);
+    }
+    if (toAdd.length === 0) return { records, appended: [] };
+    const next = [...records, ...toAdd];
+    try {
+      await sigApi.putFile({ records: next, sha, added: toAdd });
+      return { records: next, appended: toAdd };
+    } catch (err) {
+      if (!isWriteConflict(err)) throw err;
+      if (attempt >= maxAttempts || now() + retryDelayMs > deadline) {
+        const exhausted = new Error('CLA signatures store kept changing; gave up recording signatures');
+        exhausted.cause = err;
+        throw exhausted;
+      }
+      await sleep(retryDelayMs);
+    }
+  }
+}
+
+// --- statuses ---------------------------------------------------------------
+
+function truncate(text, max = MAX_DESCRIPTION) {
+  return text.length <= max ? text : text.slice(0, max - 1) + '\u2026';
+}
+
+// Which SHAs this run decides: every live head SHA, always. A
+// pull_request_target event can only add SHAs to look at: on synchronize the
+// SHA the PR moved off (`before`), on closed the SHA the PR left. Such a SHA
+// is decided from the live list like any other; if no open PR is on it any
+// more, there is nothing to decide and nothing is published for it.
+function targetShas(openPRs, event) {
+  const shas = new Set();
+  for (const pr of openPRs) if (isRealSha(pr.headSha)) shas.add(pr.headSha);
+  for (const sha of (event && event.extraShas) || []) if (isRealSha(sha)) shas.add(sha);
+  return [...shas];
+}
+
+// Decides the status of every target SHA over ALL open pull requests whose
+// live head is that SHA: success only when every such PR's author is signed
+// (store or allowlist); error when some author's outcome could not be
+// established (evidence unreadable, signature not recorded); otherwise
+// failure.
+//
+// event.member (pull_request_target, not on closed) is the triggering PR as
+// the event saw it. If the live list does not show that PR at that head
+// (list lag right after a push or open), it is counted on that SHA as well.
+// That only adds a constraint: a payload can make a status stricter, never
+// turn one into success.
+function decideStatuses({ openPRs, records, event, unreadableAuthorIds = new Set(), unrecordedAuthorIds = new Set() }) {
+  const bySha = new Map();
+  const add = (sha, member) => {
+    if (!bySha.has(sha)) bySha.set(sha, []);
+    const list = bySha.get(sha);
+    if (!list.some((m) => m.number === member.number)) list.push(member);
+  };
+  for (const pr of openPRs) {
+    if (isRealSha(pr.headSha)) add(pr.headSha, { number: pr.number, author: pr.author, live: true });
+  }
+  const member = event && event.member;
+  if (member && isRealSha(member.headSha)) {
+    const listed = openPRs.find((p) => p.number === member.number);
+    if (!listed || listed.headSha !== member.headSha) {
+      add(member.headSha, { number: member.number, author: member.author, live: false });
+    }
+  }
+
+  const decisions = [];
+  for (const sha of targetShas(openPRs, event)) {
+    const members = (bySha.get(sha) || []).slice().sort((a, b) => a.number - b.number);
+    if (members.length === 0) continue;
+    const unsigned = [];
+    const unknown = [];
+    let unrecorded = false;
+    for (const m of members) {
+      const author = m.author || { isUser: false };
+      if (isAuthorSigned(author, records)) continue;
+      if (author.id !== undefined && unrecordedAuthorIds.has(author.id)) {
+        unrecorded = true;
+        unknown.push(m);
+      } else if (author.id !== undefined && unreadableAuthorIds.has(author.id)) {
+        unknown.push(m);
+      } else {
+        unsigned.push(m);
+      }
+    }
+    let state;
+    let description;
+    if (unknown.length > 0) {
+      state = 'error';
+      description = unrecorded
+        ? 'CLA check error: could not record a signature; comment recheck to retry'
+        : 'CLA check error: could not read signing evidence; comment recheck to retry';
+    } else if (unsigned.length > 0) {
+      state = 'failure';
+      const names = [...new Set(unsigned.map((m) => (m.author && m.author.login ? `@${m.author.login}` : 'a deleted account')))];
+      description = `CLA not signed by ${names.join(', ')}`;
+    } else {
+      state = 'success';
+      description = 'CLA signed by every pull request author at this commit';
+    }
+    decisions.push({
+      sha,
+      state,
+      description: truncate(description),
+      members,
+      unsignedNumbers: unsigned.map((m) => m.number),
+    });
+  }
+  return decisions;
+}
+
+// --- bot comment --------------------------------------------------------------
+
+function buildCommentBody({ kind, claUrl, blockingPRs = [] }) {
+  if (kind === 'blocked') {
     const plural = blockingPRs.length > 1;
     const prList = blockingPRs.map((n) => `#${n}`).join(', ');
     return [
-      `Thanks — you've signed the CLA. The \`cla\` check on this commit is still red because ` +
-        `${plural ? 'other open pull requests share' : 'another open pull request shares'} ` +
-        `this exact commit (${prList}), and ${plural ? 'their authors have' : 'its author has'} not signed yet.`,
+      'Thanks, you have signed the CLA. The `cla` check on this commit is still red because ' +
+        `${plural ? 'other open pull requests point' : 'another open pull request points'} at this exact commit (${prList}) ` +
+        `and ${plural ? 'their authors have' : 'its author has'} not signed yet.`,
       '',
-      `That's on ${plural ? 'those pull requests\u2019' : 'that pull request\u2019s'} own author to sign — nothing more is needed here.`,
+      `Only the author of ${plural ? 'those pull requests' : 'that pull request'} can fix this, by signing there. Nothing more is needed from you.`,
       '',
       COMMENT_MARKER,
     ].join('\n');
   }
-  if (signed) {
-    return [
-      'Thanks — the CLA is signed for this pull request. ✅',
-      '',
-      COMMENT_MARKER,
-    ].join('\n');
+  if (kind === 'signed') {
+    return ['Thanks, the CLA is signed for this pull request. \u2705', '', COMMENT_MARKER].join('\n');
   }
   return [
-    'You need to sign the [ONRISE Factory CLA](' + claUrl + ') before this pull request can merge.',
+    `You need to sign the [ONRISE Factory CLA](${claUrl}) before this pull request can merge. Sign it in one of two ways:`,
     '',
-    'Sign it either way:',
-    '1. **Checkbox**: tick `- [ ] I have read the CLA Document and I hereby sign the CLA` in this pull request\'s description (you must be the one who ticks it).',
-    '2. **Comment**: post the exact sentence `I have read the CLA Document and I hereby sign the CLA` as a comment on this pull request.',
+    `1. **Checkbox**: tick \`- [ ] ${SENTENCE}\` in this pull request's description. This only counts while nobody but you has ever edited the description.`,
+    `2. **Comment**: post a new comment on this pull request that is exactly \`${SENTENCE}\`. Do not edit it afterwards: an edited comment does not count.`,
     '',
-    'If the check missed your signature, post the sentence again or comment `recheck` to force a fresh check without re-signing.',
+    'The check updates by itself after either one. Comment `recheck` to make it re-evaluate without signing again.',
     '',
     COMMENT_MARKER,
   ].join('\n');
 }
 
-// Only trust the marker on a comment the workflow's own bot identity posted —
-// never update or key off a marker-shaped comment from another account.
+// Only a comment this workflow's own bot identity wrote counts as the marker
+// comment; a marker-shaped comment from anyone else is ignored.
+function isMarkerComment(comment) {
+  if (!comment || typeof comment.body !== 'string' || !comment.body.includes(COMMENT_MARKER)) return false;
+  if (comment.viewerDidAuthor === true) return true;
+  const a = comment.author;
+  return Boolean(a) && (a.__typename === 'Bot' || a.type === 'Bot') && BOT_LOGINS.has(a.login);
+}
+
 function findMarkerComments(comments) {
   if (!Array.isArray(comments)) return [];
-  return comments
-    .filter(
-      (c) =>
-        c &&
-        c.user &&
-        c.user.login === BOT_LOGIN &&
-        typeof c.body === 'string' &&
-        c.body.includes(COMMENT_MARKER)
-    )
-    .sort((a, b) => Number(a.id) - Number(b.id));
+  return comments.filter(isMarkerComment).sort((a, b) => Number(a.id) - Number(b.id));
 }
 
-function findMarkerComment(comments) {
-  return findMarkerComments(comments)[0];
-}
-
-async function loadSignatures(sigApi) {
-  try {
-    const { records } = await sigApi.getFile();
-    return records;
-  } catch (err) {
-    if (err && err.status === 404) return [];
-    const wrapped = new Error(`unable to read signatures: ${err && err.message}`);
-    wrapped.cause = err;
-    throw wrapped;
+// What the bot comment on one live PR should say, given its SHA's decision.
+// Returns { body, create } or undefined (leave the comment alone):
+//   - failure, this PR's author unsigned: how to sign (create if missing);
+//   - failure, this PR's author signed: name the blocking PRs (create);
+//   - success: switch an existing comment to "signed", never create one;
+//   - error: leave whatever is there.
+function desiredComment(pr, decision, records, claUrl) {
+  if (decision.state === 'success') return { body: buildCommentBody({ kind: 'signed', claUrl }), create: false };
+  if (decision.state !== 'failure') return undefined;
+  if (decision.unsignedNumbers.includes(pr.number)) {
+    return { body: buildCommentBody({ kind: 'unsigned', claUrl }), create: true };
   }
-}
-
-async function appendSignature(sigApi, record, { maxRetries = 3 } = {}) {
-  let attempt = 0;
-  for (;;) {
-    attempt += 1;
-    let sha;
-    let records;
-    try {
-      const existing = await sigApi.getFile();
-      sha = existing.sha;
-      records = existing.records;
-    } catch (err) {
-      if (err && err.status === 404) {
-        sha = undefined;
-        records = [];
-      } else {
-        throw err;
-      }
-    }
-    // Re-checked on every attempt, including each 409 retry: another writer
-    // (a concurrent run, or the same author's id landing via a different
-    // signing path) may have already appended this id since we last read.
-    // Stop without writing rather than appending a duplicate.
-    if (findSignature(records, record.id)) {
-      return { alreadySigned: true, records };
-    }
-    const next = [...records, record];
-    try {
-      return await sigApi.putFile({ records: next, sha });
-    } catch (err) {
-      const conflict = err && (err.status === 409 || err.status === 422);
-      if (!conflict || attempt >= maxRetries) throw err;
-    }
+  const blockingPRs = decision.unsignedNumbers.filter((n) => n !== pr.number);
+  if (isAuthorSigned(pr.author, records) && blockingPRs.length > 0) {
+    return { body: buildCommentBody({ kind: 'blocked', claUrl, blockingPRs }), create: true };
   }
-}
-
-// Computes the CLA decision for one commit SHA from an already-fetched,
-// already-fresh snapshot: the full open-PR list and the signatures records.
-// Pure and synchronous — no I/O, no per-call re-reads — because the caller
-// (cla-run.js, inside the cla-lock mutex) takes exactly one fresh read of
-// each before fanning this out across every target SHA in a single run.
-// With the lock serializing every run that writes a signature or decides a
-// status, that one read is always complete relative to every other run
-// touching this SHA, so there is no reconcile loop here and no window for a
-// stale decision to be the last write (reviewer item 6).
-//
-// Returns undefined when no open PR has this SHA as its own head — the
-// caller must publish nothing in that case, not a decision for an empty set.
-function decideForSha(sha, openPRs, records) {
-  const shaPRs = openPRs.filter((p) => p.head && p.head.sha === sha);
-  if (shaPRs.length === 0) return undefined;
-  const unsatisfied = shaPRs.filter((p) => !isAuthorOk(p.user, records));
-  const shaSigned = unsatisfied.length === 0;
-  return {
-    sha,
-    shaSigned,
-    state: shaSigned ? 'success' : 'failure',
-    description: shaSigned ? 'CLA signed' : 'CLA not signed — see comment for how to sign',
-    unsatisfiedNumbers: unsatisfied.map((p) => p.number).sort((a, b) => a - b),
-    prs: shaPRs,
-  };
-}
-
-// Every open PR's live head SHA for a given signer id — used so that a NEW
-// signature republishes every one of the signer's own open PRs, not just the
-// one that triggered this run (reviewer item 7: a delayed/out-of-order event
-// for one PR must not leave a sibling PR's current head stuck red).
-function signerSiblingShas(openPRs, signerId) {
-  const shas = new Set();
-  for (const p of openPRs) {
-    if (p.user && Number(p.user.id) === Number(signerId) && p.head && p.head.sha) {
-      shas.add(p.head.sha);
-    }
-  }
-  return shas;
-}
-
-// The full set of commit SHAs this run must (re)decide and publish:
-//   - the triggering PR's own live head SHA, always;
-//   - on a synchronize event, the SHA the PR just moved off (github.event
-//     .before), so a sibling PR still sitting on it gets unstuck;
-//   - if this run just recorded a NEW signature, every one of that signer's
-//     own open PRs' live head SHAs (signerSiblingShas) — covering the case
-//     where the signing event fired for one PR but the signer has others.
-// All three sources are live data (the current open-PR list), never an event
-// snapshot, so a delayed/out-of-order event can never cause a publish to a
-// SHA that PR has already moved off.
-function buildTargetShas({ headSha, beforeSha, signerId, openPRs }) {
-  const shas = new Set([headSha]);
-  if (isRealSha(beforeSha) && beforeSha !== headSha) shas.add(beforeSha);
-  if (signerId !== undefined) {
-    for (const sha of signerSiblingShas(openPRs, signerId)) shas.add(sha);
-  }
-  return [...shas];
-}
-
-// Guarantees the triggering PR itself is present in the open-PR listing used
-// for decisions, even if the pulls.list API has not caught up yet (e.g. just
-// after "opened"). `pr` here must already be the live-fetched PR, never an
-// event snapshot — otherwise this would reinsert a stale head SHA for a PR
-// whose head has since moved (the exact bug in reviewer item 7's forcePR).
-function ensureInOpenPRs(openPRs, pr) {
-  if (openPRs.some((p) => p.number === pr.number)) return openPRs;
-  return [...openPRs, pr];
-}
-
-// --- cla-lock: a git ref (refs/heads/cla-lock) in the signatures repo used
-// as a mutex. `lockApi` is injected I/O (createLock/readLock/deleteLock/
-// sleep); this module only orchestrates the acquire/steal/retry decisions,
-// so it is testable without any network.
-
-function buildLockMessage({ acquiredAt, runId }) {
-  return `${LOCK_MESSAGE_PREFIX} acquired-at=${acquiredAt} run-id=${runId}`;
-}
-
-function parseLockMessage(message) {
-  if (typeof message !== 'string') return undefined;
-  const m = message.match(/^cla-lock:\s*acquired-at=(\S+)\s+run-id=(\S+)/);
-  if (!m) return undefined;
-  return { acquiredAt: m[1], runId: m[2] };
-}
-
-function isLockStale(acquiredAt, now, staleMs = 120000) {
-  const t = Date.parse(acquiredAt);
-  if (Number.isNaN(t)) return true; // unparseable timestamp: never block forever on it
-  return now - t > staleMs;
-}
-
-// Acquires the cla-lock ref, retrying with backoff while another run holds
-// it, stealing it immediately (no backoff) once it is older than `staleMs`,
-// and giving up once `maxWaitMs` has elapsed since this call started. The
-// caller must always release the lock (cla.releaseLock) in a finally block,
-// including when the locked work throws.
-async function acquireLock(lockApi, { runId, staleMs = 120000, maxWaitMs = 90000, retryDelayMs = 3000 } = {}) {
-  const deadline = Date.now() + maxWaitMs;
-  for (;;) {
-    const acquiredAt = new Date().toISOString();
-    try {
-      const sha = await lockApi.createLock(buildLockMessage({ acquiredAt, runId }));
-      return { sha, acquiredAt, runId };
-    } catch (err) {
-      if (!(err && err.status === 422)) throw err; // anything but "ref exists" is a hard failure
-    }
-
-    const existing = await lockApi.readLock();
-    if (existing && !isLockStale(existing.acquiredAt, Date.now(), staleMs)) {
-      if (Date.now() >= deadline) {
-        const timeoutErr = new Error('CLA lock busy: timed out waiting to acquire the signatures lock');
-        timeoutErr.code = 'CLA_LOCK_TIMEOUT';
-        throw timeoutErr;
-      }
-      await lockApi.sleep(retryDelayMs);
-      continue;
-    }
-    if (existing) {
-      try {
-        await lockApi.deleteLock();
-      } catch (delErr) {
-        // Another run may have already stolen/released it in this same gap.
-        if (!(delErr && delErr.status === 404)) throw delErr;
-      }
-    }
-    // Either the lock was stale and we just deleted it, or it had already
-    // vanished between our 422 and this read (a race with another run's own
-    // release/steal) — retry createLock immediately either way, no sleep.
-  }
-}
-
-function releaseLock(lockApi) {
-  return lockApi.deleteLock().catch((err) => {
-    if (err && err.status === 404) return; // already gone: the goal is already met
-    throw err;
-  });
+  return undefined;
 }
 
 module.exports = {
@@ -329,28 +421,28 @@ module.exports = {
   CLA_VERSION,
   ALLOWLIST,
   COMMENT_MARKER,
-  BOT_LOGIN,
+  STATUS_CONTEXT,
   isAllowlisted,
   hasCheckedBox,
   isSentenceComment,
   findSignature,
-  isAuthorOk,
   isRealSha,
-  evaluateCheckboxSignature,
-  evaluateCommentSignature,
+  normalizeActor,
+  isAuthorSigned,
+  bodyWrittenOnlyByAuthor,
+  checkboxConsent,
+  isSigningComment,
+  findConsent,
   buildSignatureRecord,
+  collectNewConsents,
+  parseSignaturesFile,
+  serializeSignatures,
+  readStore,
+  appendSignatures,
+  targetShas,
+  decideStatuses,
   buildCommentBody,
-  findMarkerComment,
+  isMarkerComment,
   findMarkerComments,
-  loadSignatures,
-  appendSignature,
-  decideForSha,
-  signerSiblingShas,
-  buildTargetShas,
-  ensureInOpenPRs,
-  buildLockMessage,
-  parseLockMessage,
-  isLockStale,
-  acquireLock,
-  releaseLock,
+  desiredComment,
 };

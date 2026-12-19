@@ -2,9 +2,23 @@ name: CLA
 
 on:
   pull_request_target:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, reopened, synchronize, edited, closed]
   issue_comment:
-    types: [created]
+    types: [created, edited]
+
+# Every run is a full reconcile of every open pull request from live state
+# (see .github/scripts/cla.js), so runs only need to be serialized, never
+# merged: GitHub keeps at most one running and one pending run in this group
+# and cancels the older pending run when a newer one queues. The newest run
+# always survives and starts after every change that queued a run, so the
+# statuses it leaves are correct even when intermediate runs are cancelled.
+#
+# There is deliberately no job-level `if:` filter: a run that entered this
+# group but skipped its job could replace a pending reconcile and then do
+# nothing. Any PR or comment event therefore runs a full reconcile.
+concurrency:
+  group: cla-${{ github.repository }}
+  cancel-in-progress: false
 
 permissions:
   statuses: write
@@ -12,38 +26,25 @@ permissions:
   contents: read
 
 jobs:
-  cla:
-    # For issue_comment, only run for PR comments that are (or contain) the
-    # signing sentence or the manual-recheck keyword "recheck" — not every
-    # comment on a PR. cla.js's own isSentenceComment/findSigningComment do
-    # the exact, authoritative match; contains() here is a coarse,
-    # case-insensitive pre-filter only, so it stays intentionally permissive
-    # (e.g. it also runs for "please recheck this") rather than needing a
-    # trim/exact-equality expression the Actions expression language lacks.
-    if: >-
-      github.event_name == 'pull_request_target' ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request != null &&
-        (
-          contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA') ||
-          contains(github.event.comment.body, 'recheck')
-        )
-      )
+  # The job is named "reconcile", not "cla": a run cancelled while pending
+  # leaves a cancelled check run named after the job. The branch ruleset must
+  # require the "cla" commit status this job publishes, not this check run.
+  reconcile:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      # Base repo's default branch only — never the PR head, so PR-controlled code never runs here.
+      # Base repo's default branch only, never the PR head, so PR-controlled code never runs here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           CLA_SIGNATURES_PAT: ${{ secrets.CLA_SIGNATURES_PAT }}
         with:
-          # github-script v9 has no script-path input, and requiring
-          # '@actions/github' from this script does not resolve (it is not a
-          # dependency of this repo). Require the runner by relative path —
-          # resolved against the job's cwd, i.e. GITHUB_WORKSPACE — and pass
-          # it the injected github/context/core/getOctokit globals.
+          # github-script has no script-path input; require the runner by a
+          # path relative to the job's cwd (GITHUB_WORKSPACE) and pass it the
+          # injected github/context/core/getOctokit globals.
           script: |
             const run = require('./.github/scripts/cla-run.js');
             await run({ github, context, core, getOctokit });
