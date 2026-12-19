@@ -2,7 +2,11 @@
 
 ## Contributor License Agreement
 
-Before a pull request can merge, you must sign the CLA via CLA Assistant: https://gist.github.com/tkhieu/8cac8d3ecd1a21d55872debbf2f0577f. This is enforced by the `license/cla` check on every pull request.
+Read the [ONRISE Factory CLA v1.0](CLA.md). To sign, post this exact comment on your pull request:
+
+> I have read the CLA Document and I hereby sign the CLA
+
+The `cla` check verifies signatures before merge. Each signature is stored with the CLA version you signed.
 
 ## Commits
 
