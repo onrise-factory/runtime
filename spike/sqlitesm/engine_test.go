@@ -24,7 +24,7 @@ func TestMain(m *testing.M) {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	testAgentBinary, err = harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakeagent", dir)
+	testAgentBinary, err = harness.BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakeagent/cmd/fakeagent", dir)
 	if err != nil {
 		panic(err)
 	}
@@ -40,7 +40,7 @@ func TestMain(m *testing.M) {
 func startFakeGitHubWithLog(t *testing.T) (addr, logPath string) {
 	t.Helper()
 	dir := t.TempDir()
-	bin, err := harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakegithub", dir)
+	bin, err := harness.BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakegithub/cmd/fakegithub", dir)
 	if err != nil {
 		t.Fatalf("building fakegithub: %v", err)
 	}

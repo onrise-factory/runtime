@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
+	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
