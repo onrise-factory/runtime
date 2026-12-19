@@ -55,10 +55,10 @@ func startUpgradeChild(t *testing.T, binary string, f childFlags) *harness.Annou
 	return ap
 }
 
-// runUpgradeChildKilledAtK5 starts binary, acks every announcement except
-// K5, and sends it a real SIGKILL -- not a race, a rendezvous -- the
-// instant it announces K5, while it is still blocked there.
-func runUpgradeChildKilledAtK5(t *testing.T, binary string, f childFlags) {
+// runUpgradeChildKilledAt starts binary, acks every announcement except
+// target, and sends it a real SIGKILL -- not a race, a rendezvous -- the
+// instant it announces target, while it is still blocked there.
+func runUpgradeChildKilledAt(t *testing.T, binary string, f childFlags, target string) {
 	t.Helper()
 	ap := startUpgradeChild(t, binary, f)
 	killed := false
@@ -73,9 +73,9 @@ func runUpgradeChildKilledAtK5(t *testing.T, binary string, f childFlags) {
 		if ev.KillPoint == "" {
 			continue
 		}
-		if ev.KillPoint == "K5" {
+		if ev.KillPoint == target {
 			if err := ap.Kill(); err != nil {
-				t.Fatalf("sending SIGKILL at K5 (action %s): %v", f.action, err)
+				t.Fatalf("sending SIGKILL at %s (action %s): %v", target, f.action, err)
 			}
 			killed = true
 			break
@@ -86,7 +86,7 @@ func runUpgradeChildKilledAtK5(t *testing.T, binary string, f childFlags) {
 	}
 	_ = ap.Wait() // the kill makes this an expected non-nil error; nothing to assert on.
 	if !killed {
-		t.Fatalf("child (action %s) exited before ever announcing K5", f.action)
+		t.Fatalf("child (action %s) exited before ever announcing %s", f.action, target)
 	}
 }
 
@@ -115,21 +115,21 @@ func runUpgradeChildToCompletion(t *testing.T, binary string, f childFlags) {
 	}
 }
 
-// buildTaggedRecoveryBinary builds spike/cmd/recovery with
-// -tags=sqlitesm_finalize and stepLabel overridden to label at link time
-// -- a real, separately compiled binary, mirroring design.md's "v1" and
-// "v2-same-feature" builds.
-func buildTaggedRecoveryBinary(t *testing.T, label string) string {
+// buildRecoveryBinaryWithTag builds spike/cmd/recovery with -tags=tag --
+// a real, separately compiled binary. Used with "sqlitesm_finalize_v1"
+// and "sqlitesm_finalize_v2", each selecting a genuinely different
+// finalize function body (finalize_v1.go / finalize_v2.go), not the same
+// code with a linker-set string swapped.
+func buildRecoveryBinaryWithTag(t *testing.T, tag string) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "recovery")
-	cmd := exec.Command("go", "build", //nolint:gosec // fixed flags; label is a test-controlled string, never external input
-		"-tags=sqlitesm_finalize",
-		"-ldflags=-X github.com/onrise-factory/runtime/spike/sqlitesm.stepLabel="+label,
+	cmd := exec.Command("go", "build", //nolint:gosec // fixed flags; tag is a test-controlled string, never external input
+		"-tags="+tag,
 		"-o", bin,
 		"github.com/onrise-factory/runtime/spike/cmd/recovery",
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build (stepLabel=%s): %v: %s", label, err, out)
+		t.Fatalf("go build (tags=%s): %v: %s", tag, err, out)
 	}
 	return bin
 }
@@ -144,29 +144,43 @@ func countMarkers(comments []ghlog.CommentRecord, want string) (count int, lastB
 	return count, lastBody
 }
 
-func queryFinalizedBy(t *testing.T, home, attemptID string) string {
+// attemptState is attempts' own post-approval bookkeeping: status (the
+// terminal value is "completed"), whether the post-approval step ran at
+// all (finalizeRan, regardless of whether it did real work), and which
+// build's code ran it, if any (finalizedBy, "" for the no-op).
+type attemptState struct {
+	status      string
+	finalizeRan int
+	finalizedBy string
+}
+
+func queryAttemptState(t *testing.T, home, attemptID string) attemptState {
 	t.Helper()
 	db, err := openDB(home)
 	if err != nil {
 		t.Fatalf("openDB: %v", err)
 	}
 	defer func() { _ = db.Close() }()
-	var finalizedBy string
-	if err := db.QueryRow(`SELECT finalized_by FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&finalizedBy); err != nil {
-		t.Fatalf("querying finalized_by: %v", err)
+	var s attemptState
+	if err := db.QueryRow(`SELECT status, finalize_ran, finalized_by FROM attempts WHERE attempt_id = ?`, attemptID).
+		Scan(&s.status, &s.finalizeRan, &s.finalizedBy); err != nil {
+		t.Fatalf("querying attempt state: %v", err)
 	}
-	return finalizedBy
+	return s
 }
 
 // TestEngine_Upgrade_ChangedStepBody_FinalizeRunsUnderV2 is AC2(a): kill
-// at K5 under "v1" (has the real finalize step, stepLabel=v1), rebuild
-// with a changed step body under "v2-same-feature" (same finalize
-// feature, stepLabel=v2), restart, approve -- the finalize step must run
-// exactly once, and it must be v2's compiled code that ran it, never v1's
-// (which was killed before Approve was ever called).
+// at K5 under "v1" (finalize_v1.go: a fixed, content-independent
+// comment), rebuild with a genuinely different step body under "v2"
+// (finalize_v2.go: reads the worktree's edited file and embeds its real
+// byte size), restart, approve -- the finalize step must run exactly
+// once, and it must be v2's compiled code that ran it, never v1's (which
+// was killed before Approve was ever called). The assertion on the
+// embedded byte count is itself the proof: v1's code never reads the
+// file at all, so that value can only appear if v2's body actually ran.
 func TestEngine_Upgrade_ChangedStepBody_FinalizeRunsUnderV2(t *testing.T) {
-	v1 := buildTaggedRecoveryBinary(t, "v1")
-	v2 := buildTaggedRecoveryBinary(t, "v2")
+	v1 := buildRecoveryBinaryWithTag(t, "sqlitesm_finalize_v1")
+	v2 := buildRecoveryBinaryWithTag(t, "sqlitesm_finalize_v2")
 
 	home := t.TempDir()
 	worktree := filepath.Join(home, "worktree")
@@ -183,7 +197,7 @@ func TestEngine_Upgrade_ChangedStepBody_FinalizeRunsUnderV2(t *testing.T) {
 
 	startF := f
 	startF.action = "start"
-	runUpgradeChildKilledAtK5(t, v1, startF)
+	runUpgradeChildKilledAt(t, v1, startF, "K5")
 
 	resumeF := f
 	resumeF.action = "resume"
@@ -193,6 +207,11 @@ func TestEngine_Upgrade_ChangedStepBody_FinalizeRunsUnderV2(t *testing.T) {
 	approveF.action = "approve"
 	approveF.gate, approveF.approver, approveF.approved = "g1", "alice", true
 	runUpgradeChildToCompletion(t, v2, approveF)
+
+	wantSize, err := editedFileSizeForTest(worktree)
+	if err != nil {
+		t.Fatalf("stat edited file: %v", err)
+	}
 
 	log, err := ghlog.Open(logPath)
 	if err != nil {
@@ -215,23 +234,49 @@ func TestEngine_Upgrade_ChangedStepBody_FinalizeRunsUnderV2(t *testing.T) {
 	if finCount != 1 {
 		t.Errorf("fin-marker comments = %d, want 1 (finalize ran exactly once)", finCount)
 	}
-	if !strings.Contains(finBody, `stepLabel="v2"`) {
-		t.Errorf("finalize comment body = %q, want it to state stepLabel=\"v2\"", finBody)
+	wantBody := fmt.Sprintf("finalize v2: edited file is %d bytes", wantSize)
+	if !strings.Contains(finBody, wantBody) {
+		t.Errorf("finalize comment body = %q, want it to contain %q (only v2's body reads the file to compute this)", finBody, wantBody)
 	}
 
-	if got := queryFinalizedBy(t, home, f.attemptID); got != "v2" {
-		t.Errorf("finalized_by = %q, want %q (v2-same-feature's compiled finalize code ran, never v1's)", got, "v2")
+	state := queryAttemptState(t, home, f.attemptID)
+	if state.finalizedBy != "v2" {
+		t.Errorf("finalized_by = %q, want %q (v2's compiled finalize code ran, never v1's)", state.finalizedBy, "v2")
 	}
+	if state.finalizeRan != 1 {
+		t.Errorf("finalize_ran = %d, want 1", state.finalizeRan)
+	}
+	if state.status != "completed" {
+		t.Errorf("status = %q, want %q", state.status, "completed")
+	}
+}
+
+// editedFileSizeForTest mirrors finalize_v2.go's own editedFileSize (not
+// importable here: that file is build-tag-gated, and this test runs
+// untagged), so the test can independently compute the same value
+// finalize_v2's comment body embeds.
+func editedFileSizeForTest(worktree string) (int64, error) {
+	info, err := os.Stat(filepath.Join(worktree, "agent-edit.txt"))
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
 }
 
 // TestEngine_Upgrade_RemovedStep_RecordsDefinedOutcome is AC2(b): the
 // same kill-at-K5/rebuild/restart/approve sequence, but the rebuild
-// ("v2-removed") lacks finalize_fixture.go entirely (the plain default
-// build), so its Approve call's finalize is the no-op in finalize.go --
-// a defined, non-crashing, recorded absence of the removed step, not
-// necessarily a successful finalize.
+// ("v2-removed") lacks either finalize_v1.go or finalize_v2.go entirely
+// (the plain default build), so its Approve call's finalize is the no-op
+// in finalize.go. The outcome must still be explicit and distinguishable
+// from "the post-approval step hasn't run yet": status reaches the
+// terminal "completed" and finalize_ran=1 either way (runPostApprovalStep
+// records that the step ran, even when what ran did nothing), while
+// finalized_by stays "" and no fin:-marked comment is posted -- a defined,
+// non-crashing, recorded absence of the removed step, not a successful
+// finalize and not silent ambiguity with "not run yet" (which would be
+// status="approved", finalize_ran=0).
 func TestEngine_Upgrade_RemovedStep_RecordsDefinedOutcome(t *testing.T) {
-	v1 := buildTaggedRecoveryBinary(t, "v1")
+	v1 := buildRecoveryBinaryWithTag(t, "sqlitesm_finalize_v1")
 	v2Removed, err := harness.BuildBinary("github.com/onrise-factory/runtime/spike/cmd/recovery", t.TempDir())
 	if err != nil {
 		t.Fatalf("building v2-removed: %v", err)
@@ -252,7 +297,7 @@ func TestEngine_Upgrade_RemovedStep_RecordsDefinedOutcome(t *testing.T) {
 
 	startF := f
 	startF.action = "start"
-	runUpgradeChildKilledAtK5(t, v1, startF)
+	runUpgradeChildKilledAt(t, v1, startF, "K5")
 
 	resumeF := f
 	resumeF.action = "resume"
@@ -263,8 +308,15 @@ func TestEngine_Upgrade_RemovedStep_RecordsDefinedOutcome(t *testing.T) {
 	approveF.gate, approveF.approver, approveF.approved = "g1", "alice", true
 	runUpgradeChildToCompletion(t, v2Removed, approveF) // must not crash
 
-	if got := queryFinalizedBy(t, home, f.attemptID); got != "" {
-		t.Errorf("finalized_by = %q, want empty (finalize never ran under either build)", got)
+	state := queryAttemptState(t, home, f.attemptID)
+	if state.finalizedBy != "" {
+		t.Errorf("finalized_by = %q, want empty (finalize never ran under either build)", state.finalizedBy)
+	}
+	if state.finalizeRan != 1 {
+		t.Errorf("finalize_ran = %d, want 1 (the post-approval step ran -- as a no-op -- not left ambiguous with \"not run yet\")", state.finalizeRan)
+	}
+	if state.status != "completed" {
+		t.Errorf("status = %q, want %q (an explicit terminal outcome, recording the removed step's absence)", state.status, "completed")
 	}
 
 	log, err := ghlog.Open(logPath)
@@ -287,5 +339,86 @@ func TestEngine_Upgrade_RemovedStep_RecordsDefinedOutcome(t *testing.T) {
 	finCount, _ := countMarkers(comments, finMarker)
 	if finCount != 0 {
 		t.Errorf("fin-marker comments = %d, want 0 (the removed step never ran)", finCount)
+	}
+}
+
+// TestEngine_Approve_KilledAtK6_ResumeCompletesPostApprovalStepOnce is
+// the regression test for issue 1: the harness contract (spike/harness's
+// Engine.Approve doc) defines K6 as after the decision is stored and
+// before the run resumes -- so a real SIGKILL at K6 must land after the
+// decision is durably persisted and counted, but strictly before the
+// post-approval step (finalize) has run. A later Resume must complete
+// that step exactly once: no duplicate finalize comment, and
+// finalized_by/finalize_ran/status must end up exactly as an
+// uninterrupted Approve would have left them.
+func TestEngine_Approve_KilledAtK6_ResumeCompletesPostApprovalStepOnce(t *testing.T) {
+	bin := buildRecoveryBinaryWithTag(t, "sqlitesm_finalize_v1")
+
+	home := t.TempDir()
+	worktree := filepath.Join(home, "worktree")
+	if err := os.MkdirAll(worktree, 0o750); err != nil {
+		t.Fatalf("mkdir worktree: %v", err)
+	}
+	githubAddr, logPath := startFakeGitHubWithLog(t)
+
+	f := childFlags{
+		engine: "sqlitesm", home: home, worktree: worktree,
+		githubAddr: githubAddr, agentBinary: testAgentBinary,
+		runID: "run-k6", step: "K6", attemptID: "attempt-k6",
+	}
+
+	startF := f
+	startF.action = "start"
+	runUpgradeChildToCompletion(t, bin, startF) // reaches waiting_approval
+
+	approveF := f
+	approveF.action = "approve"
+	approveF.gate, approveF.approver, approveF.approved = "g1", "alice", true
+	runUpgradeChildKilledAt(t, bin, approveF, "K6")
+
+	// Before resuming: the decision must already be durably stored and
+	// counted (that's what K6 being announced at all means), but the
+	// post-approval step must not have run yet -- otherwise this test
+	// is not exercising the K6 window issue 1 is about.
+	preResume := queryAttemptState(t, home, f.attemptID)
+	if preResume.finalizeRan != 0 {
+		t.Fatalf("finalize_ran = %d before Resume, want 0 (the kill at K6 should land before the post-approval step runs)", preResume.finalizeRan)
+	}
+	counted, err := harness.ApprovalCounted(home, "g1", f.attemptID, "alice")
+	if err != nil {
+		t.Fatalf("ApprovalCounted: %v", err)
+	}
+	if !counted {
+		t.Fatalf("ApprovalCounted = false before Resume, want true (the decision must be stored and counted before K6 is announced)")
+	}
+
+	resumeF := f
+	resumeF.action = "resume"
+	runUpgradeChildToCompletion(t, bin, resumeF)
+
+	state := queryAttemptState(t, home, f.attemptID)
+	if state.finalizeRan != 1 {
+		t.Errorf("finalize_ran = %d after Resume, want 1", state.finalizeRan)
+	}
+	if state.finalizedBy != "v1" {
+		t.Errorf("finalized_by = %q after Resume, want %q", state.finalizedBy, "v1")
+	}
+	if state.status != "completed" {
+		t.Errorf("status = %q after Resume, want %q", state.status, "completed")
+	}
+
+	log, err := ghlog.Open(logPath)
+	if err != nil {
+		t.Fatalf("ghlog.Open: %v", err)
+	}
+	defer func() { _ = log.Close() }()
+	comments, err := log.Comments()
+	if err != nil {
+		t.Fatalf("Comments: %v", err)
+	}
+	finMarker := "fin:" + f.runID + "/" + f.step + "/" + f.attemptID
+	finCount, _ := countMarkers(comments, finMarker)
+	if finCount != 1 {
+		t.Errorf("fin-marker comments = %d, want exactly 1 (no duplicate finalize comment across the kill+resume)", finCount)
 	}
 }
