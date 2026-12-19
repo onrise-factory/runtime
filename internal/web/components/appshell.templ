@@ -11,48 +11,34 @@ type AppShellProps struct {
 	Content          string
 }
 
-// AppShell renders the full page document: the htmx-config meta tag, the
-// blocking theme-boot script (prevents a light/dark flash), the sidebar,
-// and a topbar carrying the theme and density toggles.
+// AppShell renders the page body's shell: the htmx-config meta tag, the
+// sidebar, and a topbar carrying the theme and density toggles. Like every
+// other component here, it is a fragment — the enclosing page (the
+// gallery's own Page, or a real app page in a later part) supplies the
+// surrounding document, <head> and blocking theme-boot script.
 templ AppShell(props AppShellProps) {
-	<!DOCTYPE html>
-	<html lang="en">
-		<head>
-			<meta charset="UTF-8"/>
-			<meta name="viewport" content="width=device-width, initial-scale=1"/>
-			<script src="/static/app.js"></script>
-			<link rel="stylesheet" href="/static/vendor/basecoat/basecoat-mira.cdn.min.css"/>
-			<link rel="stylesheet" href="/static/app.css"/>
-			<title>{ props.Title }</title>
-			<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'/>
-		</head>
-		<body>
-			<div class="shell">
-				@Sidebar(props.NavItems, props.NavSection, props.SidebarCollapsed)
-				<div class="shell-main">
-					<header class="topbar">
-						<button type="button" class="theme-toggle" data-action="toggle-theme" aria-label="Toggle theme">
-							<svg class="icon icon-sun" aria-hidden="true">
-								<use href={ iconHref("sun") }></use>
-							</svg>
-							<svg class="icon icon-moon" aria-hidden="true">
-								<use href={ iconHref("moon") }></use>
-							</svg>
-						</button>
-						<button type="button" class="density-toggle" data-action="toggle-density" aria-label="Toggle density">
-							<svg class="icon" aria-hidden="true">
-								<use href={ iconHref("layers") }></use>
-							</svg>
-						</button>
-					</header>
-					<main>
-						{ props.Content }
-					</main>
-				</div>
-			</div>
-			<script src="/static/vendor/htmx/htmx.min.js"></script>
-			<script src="/static/vendor/basecoat/js/basecoat.min.js"></script>
-			<script src="/static/vendor/basecoat/js/sidebar.min.js"></script>
-		</body>
-	</html>
+	<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'/>
+	<div class="shell">
+		@Sidebar(props.NavItems, props.NavSection, props.SidebarCollapsed)
+		<div class="shell-main">
+			<header class="topbar">
+				<button type="button" class="theme-toggle" data-action="toggle-theme" aria-label="Toggle theme">
+					<svg class="icon icon-sun" aria-hidden="true">
+						<use href={ iconHref("sun") }></use>
+					</svg>
+					<svg class="icon icon-moon" aria-hidden="true">
+						<use href={ iconHref("moon") }></use>
+					</svg>
+				</button>
+				<button type="button" class="density-toggle" data-action="toggle-density" aria-label="Toggle density">
+					<svg class="icon" aria-hidden="true">
+						<use href={ iconHref("layers") }></use>
+					</svg>
+				</button>
+			</header>
+			<main>
+				{ props.Content }
+			</main>
+		</div>
+	</div>
 }
