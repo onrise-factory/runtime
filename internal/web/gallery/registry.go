@@ -94,4 +94,10 @@ var Entries = []Entry{
 	{Group: "status", Name: "StatusBadge/mystery_state", Render: func() templ.Component {
 		return components.StatusBadge("mystery_state")
 	}},
+	{Group: "run-detail", Name: "Alert/info", Render: func() templ.Component {
+		return components.Alert(components.AlertProps{Severity: "info", Message: "Deployment succeeded."})
+	}},
+	{Group: "run-detail", Name: "Alert/warning", Render: func() templ.Component {
+		return components.Alert(components.AlertProps{Severity: "warning", Message: "Disk usage is high."})
+	}},
 }

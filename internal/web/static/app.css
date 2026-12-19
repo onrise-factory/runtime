@@ -88,6 +88,26 @@
 	background: #b91c1c;
 }
 
+/*
+ * Alert (AC1): "warning" reuses the waiting_approval attention colour
+ * already established for StatusBadge above; anything else (including
+ * "info") keeps the neutral base.
+ */
+.alert {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	padding: 0.625rem 0.875rem;
+	border-radius: 0.375rem;
+	color: #3f3f46;
+	background: #e4e4e7;
+}
+
+.alert[data-severity="warning"] {
+	color: #78350f;
+	background: #fde68a;
+}
+
 /* AppShell layout: sidebar beside a topbar + main content column. */
 .shell {
 	display: flex;
