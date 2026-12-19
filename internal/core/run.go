@@ -1,6 +1,9 @@
 package core
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // RunState is one of the eight states a Run can be in.
 type RunState string
@@ -95,4 +98,25 @@ func Transition(from, to RunState) (RunState, error) {
 		return "", &InvalidTransitionError{From: from, To: to}
 	}
 	return to, nil
+}
+
+// Factory is a loaded software-factory.yaml: its name and the ordered
+// stages it runs.
+type Factory struct {
+	Name   string
+	Stages []Stage
+}
+
+// Stage is one named group of steps within a Factory.
+type Stage struct {
+	Name  string
+	Steps []Step
+}
+
+// Run is one execution of a Factory against one issue.
+type Run struct {
+	ID        string
+	Factory   string
+	State     RunState
+	CreatedAt time.Time
 }
