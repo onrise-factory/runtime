@@ -125,3 +125,20 @@ html.dark .icon-sun {
 html.dark .icon-moon {
 	display: inline;
 }
+
+/* EmptyState / ErrorState: centred icon, title and message placeholder. */
+.empty-state,
+.error-state {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 0.5rem;
+	padding: 3rem 1.5rem;
+	text-align: center;
+}
+
+.empty-state .icon,
+.error-state .icon {
+	width: 2rem;
+	height: 2rem;
+}

@@ -94,4 +94,13 @@ var Entries = []Entry{
 	{Group: "status", Name: "StatusBadge/mystery_state", Render: func() templ.Component {
 		return components.StatusBadge("mystery_state")
 	}},
+	{Group: "data", Name: "EmptyState/no-runs-yet", Render: func() templ.Component {
+		return components.EmptyState("list-checks", "No runs yet", "Runs you start will show up here.")
+	}},
+	{Group: "data", Name: "EmptyState/page-failed-to-load", Render: func() templ.Component {
+		return components.EmptyState("triangle-alert", "Page failed to load", "Something went wrong while loading this page. Try refreshing.")
+	}},
+	{Group: "data", Name: "ErrorState/github-unreachable", Render: func() templ.Component {
+		return components.ErrorState("triangle-alert", "GitHub unreachable", "We could not reach GitHub. Check your connection and try again.")
+	}},
 }
