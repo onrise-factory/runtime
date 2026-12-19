@@ -103,4 +103,37 @@ var Entries = []Entry{
 	{Group: "data", Name: "ErrorState/github-unreachable", Render: func() templ.Component {
 		return components.ErrorState("triangle-alert", "GitHub unreachable", "We could not reach GitHub. Check your connection and try again.")
 	}},
+	{Group: "data", Name: "FilterBar/empty", Render: func() templ.Component {
+		return components.FilterBar(filterBarSelects(""), "")
+	}},
+	{Group: "data", Name: "FilterBar/with-values", Render: func() templ.Component {
+		return components.FilterBar(filterBarSelects("running"), "retry issue")
+	}},
+}
+
+// filterBarSelects returns the FilterBar/empty and FilterBar/with-values
+// fixtures' State/Factory selects, with State's Selected set to
+// stateSelected.
+func filterBarSelects(stateSelected string) []components.FilterSelect {
+	return []components.FilterSelect{
+		{
+			Name:  "state",
+			Label: "State",
+			Options: []components.FilterOption{
+				{Value: "", Label: "All states"},
+				{Value: "running", Label: "Running"},
+				{Value: "failed", Label: "Failed"},
+			},
+			Selected: stateSelected,
+		},
+		{
+			Name:  "factory",
+			Label: "Factory",
+			Options: []components.FilterOption{
+				{Value: "", Label: "All factories"},
+				{Value: "onrise", Label: "ONRISE"},
+			},
+			Selected: "",
+		},
+	}
 }

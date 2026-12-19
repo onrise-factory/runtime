@@ -142,3 +142,18 @@ html.dark .icon-moon {
 	width: 2rem;
 	height: 2rem;
 }
+
+/* FilterBar: a row of labelled filter fields. */
+.toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: end;
+	gap: 1rem;
+}
+
+.toolbar-field {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	font-size: 0.8125rem;
+}
