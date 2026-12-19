@@ -19,7 +19,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
@@ -27,10 +26,10 @@ func intentPath(env *harness.Env) string   { return filepath.Join(env.Home, "int
 func decisionPath(env *harness.Env) string { return filepath.Join(env.Home, "decision.json") }
 func procsPath(env *harness.Env) string    { return filepath.Join(env.Home, "procs.json") }
 func commitsPath(env *harness.Env) string  { return filepath.Join(env.Home, "commits.json") }
-func countedPath(env *harness.Env) string  { return filepath.Join(env.Home, "counted_approvals.jsonl") }
+func postedPath(env *harness.Env) string   { return filepath.Join(env.Home, "posted.json") }
 
 func marker(run harness.RunSpec) string {
-	return run.RunID + "/" + run.AttemptID
+	return run.RunID + "/" + run.Step + "/" + run.AttemptID
 }
 
 // --- intent (K1) ---
@@ -50,8 +49,13 @@ type commitPair struct {
 	Result string `json:"result"`
 }
 
-func recordCommits(env *harness.Env, c commitPair) error {
-	b, err := json.Marshal(c)
+// recordCommits writes base and result (result may be "" if not yet
+// known) to commits.json, so a kill right after either becomes known is
+// recoverable on its own: recordCommits is called once right after the
+// base commit exists (before K1) and again once the result commit exists
+// (after K3).
+func recordCommits(env *harness.Env, base, result string) error {
+	b, err := json.Marshal(commitPair{Base: base, Result: result})
 	if err != nil {
 		return err
 	}
@@ -60,6 +64,7 @@ func recordCommits(env *harness.Env, c commitPair) error {
 
 // LoadCommits returns the base/result commits an engine recorded for env,
 // for tests and the (future) orchestrator to feed into harness.CheckI2.
+// Result is "" if only the base commit has been recorded so far.
 func LoadCommits(env *harness.Env) (base, result string, err error) {
 	data, err := os.ReadFile(commitsPath(env)) //nolint:gosec // env.Home is a harness-controlled per-iteration directory, never external input
 	if err != nil {
@@ -70,6 +75,28 @@ func LoadCommits(env *harness.Env) (base, result string, err error) {
 		return "", "", err
 	}
 	return c.Base, c.Result, nil
+}
+
+// --- posted flag (K4/I1) ---
+
+// isPosted reports whether this attempt's result comment was already
+// durably confirmed posted -- recorded right after announcing K4, so a
+// kill exactly at K4 (GitHub accepted the comment, but before the runtime
+// recorded that) leaves this absent, which is the one window where the
+// marker-check-before-posting behavior actually matters on resume.
+func isPosted(env *harness.Env) (bool, error) {
+	_, err := os.Stat(postedPath(env))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func markPosted(env *harness.Env) error {
+	return os.WriteFile(postedPath(env), []byte("{}"), 0o600)
 }
 
 // --- git worktree helpers (I2) ---
@@ -110,6 +137,18 @@ func commitWorktree(dir, msg string) (commit string, err error) {
 		return "", err
 	}
 	return runGit(dir, "rev-parse", "HEAD")
+}
+
+// resetWorktreeTo discards anything uncommitted and anything committed
+// past commit, returning dir to exactly that commit -- rule 3 of
+// docs/MVP/tasks.md "Reconciling external effects": "Return the worktree
+// to a known state."
+func resetWorktreeTo(dir, commit string) error {
+	if _, err := runGit(dir, "reset", "--hard", commit); err != nil {
+		return err
+	}
+	_, err := runGit(dir, "clean", "-fd")
+	return err
 }
 
 // --- fake GitHub HTTP client (I1) ---
@@ -161,7 +200,7 @@ func markerAlreadyPostedHTTP(addr, m string) (bool, error) {
 	return false, nil
 }
 
-// --- approval decision persistence (K6/I3) ---
+// --- approval decision persistence (K6) ---
 
 func persistDecision(env *harness.Env, d harness.ApprovalDecision) error {
 	b, err := json.Marshal(d)
@@ -184,49 +223,6 @@ func loadDecision(env *harness.Env) (harness.ApprovalDecision, bool, error) {
 		return harness.ApprovalDecision{}, false, err
 	}
 	return d, true, nil
-}
-
-// appendCountedApproval records that the engine has counted d: the
-// observable-after-a-kill record harness.CheckI3 reads, distinct from the
-// fake GitHub delivery log (a decision can be delivered more than once
-// without that alone being a violation).
-func appendCountedApproval(env *harness.Env, d harness.ApprovalDecision) error {
-	f, err := os.OpenFile(countedPath(env), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // env.Home is a harness-controlled per-iteration directory, never external input
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	rec := ghlog.ApprovalRecord{Gate: d.Gate, Attempt: d.Attempt, Approver: d.Approver, Approved: d.Approved}
-	b, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(append(b, '\n'))
-	return err
-}
-
-func isApprovalCounted(env *harness.Env, d harness.ApprovalDecision) (bool, error) {
-	data, err := os.ReadFile(countedPath(env)) //nolint:gosec // env.Home is a harness-controlled per-iteration directory, never external input
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	want := d.Gate + "/" + d.Attempt + "/" + d.Approver
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if line == "" {
-			continue
-		}
-		var rec ghlog.ApprovalRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return false, err
-		}
-		if rec.Gate+"/"+rec.Attempt+"/"+rec.Approver == want {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // --- leftover process tracking (I5) ---
@@ -264,9 +260,10 @@ func readProcs(env *harness.Env) ([]procEntry, error) {
 // negative PID targets the group), treating "no such process" as success.
 // Because the agent is started with Setpgid (see agent.go), pgid equals
 // the agent's own PID, so this one syscall stops the agent and every
-// process it spawned — including after a restart, since procs.json
-// persists the PID in Env.Home rather than relying on an in-process
-// handle that a fresh process would not have.
+// process it spawned -- including one that forks after the signal is
+// sent, and including after a restart, since procs.json persists the PID
+// in Env.Home rather than relying on an in-process handle that a fresh
+// process would not have.
 func killGroup(pgid int) error {
 	if pgid <= 0 {
 		return nil
@@ -280,7 +277,9 @@ func killGroup(pgid int) error {
 
 // cleanupLeftoverProcesses kills anything still alive from procs.json. It
 // is idempotent and safe to call whether or not anything is actually
-// running (e.g. a prior Cancel or a natural exit already cleaned up).
+// running (e.g. the agent's own group was already stopped once its edit
+// was captured, the ordinary case; this is only the fallback for a
+// process an earlier, interrupted attempt left running).
 func cleanupLeftoverProcesses(env *harness.Env) error {
 	entries, err := readProcs(env)
 	if err != nil {

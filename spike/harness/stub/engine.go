@@ -3,65 +3,72 @@ package stub
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
 func init() {
 	harness.Register("stub", func() harness.Engine {
-		return &engine{checkMarkerBeforePosting: true, checkApprovalBeforeCounting: true, cleanupOnCancel: true}
+		return &engine{checkMarkerBeforePosting: true, checkApprovalBeforeCounting: true, cleanupLeftovers: true}
 	})
 	harness.Register("stub-missing-marker", func() harness.Engine {
-		return &engine{checkMarkerBeforePosting: false, checkApprovalBeforeCounting: true, cleanupOnCancel: true}
+		return &engine{checkMarkerBeforePosting: false, checkApprovalBeforeCounting: true, cleanupLeftovers: true}
 	})
 	harness.Register("stub-double-approval", func() harness.Engine {
-		return &engine{checkMarkerBeforePosting: true, checkApprovalBeforeCounting: false, cleanupOnCancel: true}
+		return &engine{checkMarkerBeforePosting: true, checkApprovalBeforeCounting: false, cleanupLeftovers: true}
 	})
 	harness.Register("stub-leaked-child", func() harness.Engine {
-		return &engine{checkMarkerBeforePosting: true, checkApprovalBeforeCounting: true, cleanupOnCancel: false}
+		return &engine{checkMarkerBeforePosting: true, checkApprovalBeforeCounting: true, cleanupLeftovers: false}
 	})
 }
 
 // engine is the one Engine type every stub name registers, differing only
 // in which of three known behaviors it gets right:
 //
-//   - checkMarkerBeforePosting: "stub" (true) checks the marker before
-//     posting a comment, so it never posts the same result twice;
-//     "stub-missing-marker" (false) always posts, intended to fail I1.
+//   - checkMarkerBeforePosting: "stub" (true) checks GitHub for the
+//     marker before posting a comment it has no local record of having
+//     posted; "stub-missing-marker" (false) always posts in that case,
+//     intended to fail I1 -- but only at K4, the one window where the
+//     comment is already on GitHub but the local "posted" record isn't
+//     written yet (see postComment).
 //   - checkApprovalBeforeCounting: "stub" (true) checks whether a decision
 //     was already counted before counting it; "stub-double-approval"
 //     (false) always counts, intended to fail I3.
-//   - cleanupOnCancel: "stub" (true) stops every process it started when
-//     cancelled; "stub-leaked-child" (false) does not, intended to fail
-//     I5.
+//   - cleanupLeftovers: "stub" (true) stops any process left running by
+//     an earlier, interrupted attempt, on Resume and on Cancel;
+//     "stub-leaked-child" (false) does not, intended to fail I5. This
+//     only matters between K2 (the agent just started) and the point its
+//     edit is captured, where the agent's group is stopped unconditionally
+//     as ordinary lifecycle cleanup, not as this fallback.
 type engine struct {
 	checkMarkerBeforePosting    bool
 	checkApprovalBeforeCounting bool
-	cleanupOnCancel             bool
+	cleanupLeftovers            bool
 }
 
-// Start records intent (K1), runs the agent against a real git worktree —
-// committing the agent's edit at the point the worktree actually changed
-// (K3) — and then posts the result comment, deferring to postComment for
-// the marker-check behavior that distinguishes "stub" from
+// Start records the worktree's base commit before K1 (docs/MVP/tasks.md
+// "Reconciling external effects" rule 1), runs the agent and captures its
+// edit, then posts the result comment, deferring to postComment for the
+// marker-check behavior that distinguishes "stub" from
 // "stub-missing-marker".
 func (e *engine) Start(_ context.Context, env *harness.Env, run harness.RunSpec) error {
+	baseCommit, err := initWorktreeRepo(env.WorktreeDir)
+	if err != nil {
+		return err
+	}
 	if err := recordIntent(env, run); err != nil {
+		return err
+	}
+	if err := recordCommits(env, baseCommit, ""); err != nil {
 		return err
 	}
 	if err := announce(env, "K1"); err != nil {
 		return err
 	}
 
-	baseCommit, err := initWorktreeRepo(env.WorktreeDir)
-	if err != nil {
-		return err
-	}
-	resultCommit := baseCommit
-
 	if env.AgentBinary != "" {
-		resultCommit, err = e.runAgent(env, baseCommit)
-		if err != nil {
+		if _, err := e.runAgent(env, baseCommit); err != nil {
 			return err
 		}
 	} else {
@@ -71,24 +78,26 @@ func (e *engine) Start(_ context.Context, env *harness.Env, run harness.RunSpec)
 		if err := announce(env, "K3"); err != nil {
 			return err
 		}
-	}
-
-	if err := recordCommits(env, commitPair{Base: baseCommit, Result: resultCommit}); err != nil {
-		return err
+		if err := recordCommits(env, baseCommit, baseCommit); err != nil {
+			return err
+		}
 	}
 
 	return e.postComment(env, run)
 }
 
-// runAgent starts the fakeagent child, announcing K2 as soon as it is
-// running (not after it has made any progress), commits its edit and
-// announces K3 the moment that commit lands, then records the agent's and
-// its child's PIDs under Env.Home (procs.json) so a later Resume or Cancel
-// — even in a brand new process with no live handle — can find and kill
-// them (see cleanupLeftoverProcesses).
+// runAgent starts the fakeagent child, persisting its PID before
+// announcing K2 (so a kill right at that announcement still leaves
+// something for a later cleanup to find), waits for its edit and commits
+// it, then stops the agent's whole process group -- its job is done, and
+// this is ordinary lifecycle cleanup, not the cleanupLeftovers fallback --
+// before announcing K3 and recording the result commit.
 func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit string, err error) {
 	cmd, scanner, err := startAgent(env)
 	if err != nil {
+		return "", err
+	}
+	if err := writeProcs(env, []procEntry{{PID: cmd.Process.Pid, Role: "agent"}}); err != nil {
 		return "", err
 	}
 	if err := announce(env, "K2"); err != nil {
@@ -100,9 +109,6 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 	}
 	resultCommit, err = commitWorktree(env.WorktreeDir, "result")
 	if err != nil {
-		return "", err
-	}
-	if err := announce(env, "K3"); err != nil {
 		return "", err
 	}
 
@@ -117,34 +123,53 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 		return "", err
 	}
 
+	if err := killGroup(cmd.Process.Pid); err != nil {
+		return "", err
+	}
 	go drainAndReap(cmd, scanner)
+
+	if err := announce(env, "K3"); err != nil {
+		return "", err
+	}
+	if err := recordCommits(env, baseCommit, resultCommit); err != nil {
+		return "", err
+	}
 	return resultCommit, nil
 }
 
-// postComment posts the result comment for run, embedding its marker in
-// the body (I1), skipping the post only when checkMarkerBeforePosting is
-// set and the marker is already present.
+// postComment posts the result comment for run exactly once, ever. If
+// this attempt already has a local record of having posted (isPosted), it
+// does nothing further: that record is written right after announcing
+// K4, so its absence means either nothing has been posted yet, or GitHub
+// accepted the post but a kill landed before the runtime recorded it --
+// the one window ("at K4") where checkMarkerBeforePosting's GitHub lookup
+// is what tells "stub" apart from "stub-missing-marker".
 func (e *engine) postComment(env *harness.Env, run harness.RunSpec) error {
-	m := marker(run)
-	if e.checkMarkerBeforePosting {
-		posted, err := markerAlreadyPostedHTTP(env.GitHubAddr, m)
-		if err != nil {
+	posted, err := isPosted(env)
+	if err != nil {
+		return err
+	}
+	if !posted {
+		m := marker(run)
+		alreadyOnGitHub := false
+		if e.checkMarkerBeforePosting {
+			alreadyOnGitHub, err = markerAlreadyPostedHTTP(env.GitHubAddr, m)
+			if err != nil {
+				return err
+			}
+		}
+		if !alreadyOnGitHub {
+			body := fmt.Sprintf("result for %s <!-- onrise:%s -->", run.AttemptID, m)
+			if err := postCommentHTTP(env.GitHubAddr, run.AttemptID, body); err != nil {
+				return err
+			}
+		}
+		if err := announce(env, "K4"); err != nil {
 			return err
 		}
-		if posted {
-			return e.announceAfterPost(env)
+		if err := markPosted(env); err != nil {
+			return err
 		}
-	}
-	body := fmt.Sprintf("result for %s <!-- marker:%s -->", run.AttemptID, m)
-	if err := postCommentHTTP(env.GitHubAddr, run.AttemptID, body); err != nil {
-		return err
-	}
-	return e.announceAfterPost(env)
-}
-
-func (e *engine) announceAfterPost(env *harness.Env) error {
-	if err := announce(env, "K4"); err != nil {
-		return err
 	}
 	if err := announce(env, "K5"); err != nil {
 		return err
@@ -152,31 +177,59 @@ func (e *engine) announceAfterPost(env *harness.Env) error {
 	return status(env, "waiting_approval")
 }
 
-// Resume re-does the idempotent parts of a run that a restart may have
-// interrupted mid-way: posting the result comment if it never landed,
-// cleaning up any process left running by a kill between K2 and K3/K5
-// (regardless of which gate the run was at), and applying any approval
-// decision that was persisted but never counted.
+// Resume reconciles the worktree and process state an interruption may
+// have left behind, then re-does whatever idempotent work Start did not
+// finish: posting the result comment if it never durably landed, and
+// applying any approval decision that was persisted but never counted.
 func (e *engine) Resume(_ context.Context, env *harness.Env, run harness.RunSpec) error {
-	if err := e.postComment(env, run); err != nil {
+	if e.cleanupLeftovers {
+		if err := cleanupLeftoverProcesses(env); err != nil {
+			return err
+		}
+	}
+	if err := e.reconcileWorktree(env); err != nil {
 		return err
 	}
-	if err := cleanupLeftoverProcesses(env); err != nil {
+	if err := e.postComment(env, run); err != nil {
 		return err
 	}
 	return e.applyApproval(env)
 }
 
+// reconcileWorktree returns the worktree to its recorded result commit if
+// one was saved, or its recorded base commit otherwise, discarding
+// anything else -- docs/MVP/tasks.md "Reconciling external effects" rule
+// 3. A missing commits.json means Start never got far enough to record
+// even the base commit, which cannot happen (it is recorded before K1,
+// the first kill point), so there is nothing to reconcile.
+func (e *engine) reconcileWorktree(env *harness.Env) error {
+	base, result, err := LoadCommits(env)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	target := base
+	if result != "" {
+		target = result
+	}
+	return resetWorktreeTo(env.WorktreeDir, target)
+}
+
 // applyApproval counts the persisted decision, if any, deferring to
 // checkApprovalBeforeCounting for the double-counting behavior that
-// distinguishes "stub" from "stub-double-approval".
+// distinguishes "stub" from "stub-double-approval". Both Approve (the
+// first time a decision is seen) and Resume (recovering from a kill
+// anywhere around K6) call this through the same check, so "stub" never
+// double-counts regardless of which one a kill interrupted.
 func (e *engine) applyApproval(env *harness.Env) error {
 	decision, ok, err := loadDecision(env)
 	if err != nil || !ok {
 		return err
 	}
 	if e.checkApprovalBeforeCounting {
-		counted, err := isApprovalCounted(env, decision)
+		counted, err := harness.ApprovalCounted(env.Home, decision.Gate, decision.Attempt, decision.Approver)
 		if err != nil {
 			return err
 		}
@@ -184,29 +237,37 @@ func (e *engine) applyApproval(env *harness.Env) error {
 			return nil
 		}
 	}
-	return appendCountedApproval(env, decision)
+	return harness.RecordApprovalCounted(env.Home, decision)
 }
 
-// Approve only persists the decision and announces K6 (after it is
-// stored, before the run resumes, per docs/MVP/tasks.md); counting is
-// deferred entirely to the next Resume, which is what lets a kill exactly
-// at K6 be simulated by stopping here and calling Resume separately.
+// Approve persists the decision and applies it -- counting it exactly
+// once, per applyApproval's check -- before announcing K6 (after the
+// decision is stored, before the run resumes, per docs/MVP/tasks.md).
+// Counting here, rather than deferring it to Resume, is what makes a kill
+// exactly at K6 meaningful to simulate: a fresh Engine instance, later
+// handed the same decision again through Resume, must see it already
+// counted and skip it -- which "stub-double-approval" fails to do.
 func (e *engine) Approve(_ context.Context, env *harness.Env, decision harness.ApprovalDecision) error {
 	if err := persistDecision(env, decision); err != nil {
+		return err
+	}
+	if err := e.applyApproval(env); err != nil {
 		return err
 	}
 	return announce(env, "K6")
 }
 
-// Cancel announces K7 first (cancellation is in progress, not finished —
-// per docs/MVP/tasks.md), then stops every process the run started unless
-// cleanupOnCancel is false, the behavior that distinguishes "stub" from
-// "stub-leaked-child".
+// Cancel announces K7 first (cancellation is in progress, not finished --
+// per docs/MVP/tasks.md), then falls back to cleanupLeftoverProcesses for
+// anything an earlier, interrupted Start left running (the agent's own
+// group is ordinarily already stopped by the time Start returns, so this
+// usually has nothing to do), unless cleanupLeftovers is false, the
+// behavior that distinguishes "stub" from "stub-leaked-child".
 func (e *engine) Cancel(_ context.Context, env *harness.Env, _ harness.RunSpec) error {
 	if err := announce(env, "K7"); err != nil {
 		return err
 	}
-	if !e.cleanupOnCancel {
+	if !e.cleanupLeftovers {
 		return nil
 	}
 	return cleanupLeftoverProcesses(env)
