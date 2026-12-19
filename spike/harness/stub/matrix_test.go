@@ -12,9 +12,12 @@ import (
 )
 
 // startHelperProcess re-execs this test binary as TestHelperProcess (see
-// helper_process_test.go), configured by env, with its fd-3 pipe wired up
-// through harness.StartAnnouncingProcess so the caller can watch its
-// kill-point announcements and, if it chooses, send it a real SIGKILL.
+// helper_process_test.go), configured by env, with its fd-3 and fd-4
+// pipes wired up through harness.StartAnnouncingProcess: the helper's
+// harness.Announcer blocks on fd 4 after every kill-point announcement,
+// so the caller watching fd 3 can Ack it past every point that is not
+// the one under test, then send it a real SIGKILL at the one that is,
+// while it is still blocked there -- a rendezvous, not a race.
 func startHelperProcess(t *testing.T, action string, env map[string]string) (*harness.AnnouncingProcess, *bytes.Buffer) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$", "--") //nolint:gosec // re-execing this test binary itself, the standard Go helper-process pattern
@@ -33,12 +36,16 @@ func startHelperProcess(t *testing.T, action string, env map[string]string) (*ha
 }
 
 // runHelperKilledAt starts a helper process performing action, reads its
-// kill-point announcements through the real harness.KillReader, and sends
-// it a real SIGKILL the instant it announces target -- nothing more,
-// nothing less, matching exactly what a SIGKILL of a real runtime does:
-// this never touches any process the helper itself may have started (the
-// fake agent), only the helper. No sleep decides when to kill; only the
-// announcement itself does.
+// kill-point announcements through the real harness.KillReader, Acks
+// every one that is not target so the helper's rendezvousing Announce
+// call returns and it keeps going, and sends it a real SIGKILL the
+// instant it announces target, while the helper is still blocked inside
+// that same Announce call waiting for an answer -- nothing more, nothing
+// less, matching exactly what a SIGKILL of a real runtime does: this
+// never touches any process the helper itself may have started (the fake
+// agent), only the helper. No sleep, and no race against what the helper
+// does next, decides where the kill lands; the helper cannot proceed past
+// announcing target until this says so.
 func runHelperKilledAt(t *testing.T, action, target string, env map[string]string) {
 	t.Helper()
 	ap, stderr := startHelperProcess(t, action, env)
@@ -52,12 +59,18 @@ func runHelperKilledAt(t *testing.T, action, target string, env map[string]strin
 		if !ok {
 			break
 		}
+		if ev.KillPoint == "" {
+			continue // a Status event: nothing rendezvous-blocked on it.
+		}
 		if ev.KillPoint == target {
 			if err := ap.Kill(); err != nil {
 				t.Fatalf("sending SIGKILL to helper process (action %q, target %s): %v", action, target, err)
 			}
 			killed = true
 			break
+		}
+		if err := ap.Ack(); err != nil {
+			t.Fatalf("acking helper process (action %q) past %s: %v", action, ev.KillPoint, err)
 		}
 	}
 	_ = ap.Wait() // the kill makes this an expected non-nil error; nothing to assert on
@@ -67,20 +80,28 @@ func runHelperKilledAt(t *testing.T, action, target string, env map[string]strin
 	}
 }
 
-// runHelperToCompletion starts a helper process performing action and
-// lets it run uninterrupted to a normal, successful exit -- used to drive
-// a run to a state (e.g. waiting_approval, for K6/K7) before a second,
-// killed helper process exercises the actual kill point under test.
+// runHelperToCompletion starts a helper process performing action, Acks
+// every kill-point announcement so its rendezvousing Announce calls keep
+// returning, and lets it run uninterrupted to a normal, successful exit
+// -- used to drive a run to a state (e.g. waiting_approval, for K6/K7)
+// before a second, killed helper process exercises the actual kill point
+// under test.
 func runHelperToCompletion(t *testing.T, action string, env map[string]string) {
 	t.Helper()
 	ap, stderr := startHelperProcess(t, action, env)
 	for {
-		_, ok, err := ap.Events.Next()
+		ev, ok, err := ap.Events.Next()
 		if err != nil {
 			t.Fatalf("reading helper announcements (action %q): %v", action, err)
 		}
 		if !ok {
 			break
+		}
+		if ev.KillPoint == "" {
+			continue
+		}
+		if err := ap.Ack(); err != nil {
+			t.Fatalf("acking helper process (action %q) past %s: %v", action, ev.KillPoint, err)
 		}
 	}
 	if err := ap.Wait(); err != nil {
@@ -128,7 +149,7 @@ func TestRecoveryMatrix_KillAtEveryPointThenFreshResume(t *testing.T) {
 			cell := matrixCell{engineName, kp}
 			t.Run(engineName+"/"+kp, func(t *testing.T) {
 				wantFail := violations[cell]
-				results[cell] = runMatrixCellWithRetries(t, engineName, kp, wantFail)
+				results[cell] = runMatrixCell(t, engineName, kp)
 				for _, inv := range []string{"I1", "I2", "I3", "I5"} {
 					ok := results[cell][inv]
 					if inv == wantFail {
@@ -153,53 +174,6 @@ func orNone(s string) string {
 		return "nothing"
 	}
 	return s
-}
-
-// runMatrixCellWithRetries runs runMatrixCell up to a bounded number of
-// times, returning as soon as a run's result matches the cell's expected
-// outcome (wantViolation, or "" for a cell that must pass everything). A
-// real SIGKILL's delivery is not instantaneous: the gap between an
-// announcement reaching the test's fd-3 pipe and the signal actually
-// landing on the target process is a genuine race against whatever the
-// target does next, and for the narrowest kill-point windows -- K4's gap
-// between a comment landing on GitHub and the runtime recording that it
-// did -- the target can occasionally finish that next step first,
-// closing the window before the kill arrives. That is the same
-// scheduler jitter a real operator's kill -9 would face, not a flaw in
-// this test's kill mechanism, so retrying until the race is actually won
-// is the honest way to test a narrow, real timing window: every attempt
-// still runs the engine's real invariant checks fresh, and a hard error
-// (as opposed to a merely-unmatched result) still fails the subtest
-// immediately via t.Fatalf inside runMatrixCell, with no retry.
-func runMatrixCellWithRetries(t *testing.T, engineName, killPoint, wantViolation string) map[string]bool {
-	t.Helper()
-	const attempts = 8
-	var last map[string]bool
-	for i := 0; i < attempts; i++ {
-		last = runMatrixCell(t, engineName, killPoint)
-		if matchesExpected(last, wantViolation) {
-			return last
-		}
-		t.Logf("%s/%s attempt %d/%d: kill landed outside the expected window (I1=%v I2=%v I3=%v I5=%v); retrying",
-			engineName, killPoint, i+1, attempts, last["I1"], last["I2"], last["I3"], last["I5"])
-	}
-	return last
-}
-
-// matchesExpected reports whether got is exactly the outcome a cell
-// expecting wantViolation (or no violation at all, for "") should show.
-func matchesExpected(got map[string]bool, wantViolation string) bool {
-	for _, inv := range []string{"I1", "I2", "I3", "I5"} {
-		ok := got[inv]
-		if inv == wantViolation {
-			if ok {
-				return false
-			}
-		} else if !ok {
-			return false
-		}
-	}
-	return true
 }
 
 // runMatrixCell drives engineName through killPoint via a real, separate,

@@ -43,7 +43,8 @@ func TestHelperProcess(t *testing.T) {
 	}
 
 	fd3 := os.NewFile(3, "fd3")
-	ann := harness.NewAnnouncer(fd3)
+	fd4 := os.NewFile(4, "fd4")
+	ann := harness.NewAnnouncerWithAck(fd3, fd4)
 	env := &harness.Env{
 		Home:        os.Getenv(envHome),
 		WorktreeDir: os.Getenv(envWorktree),
@@ -85,6 +86,7 @@ func TestHelperProcess(t *testing.T) {
 	}
 
 	_ = fd3.Close()
+	_ = fd4.Close()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "helper: action %q on engine %q failed: %v\n", //nolint:errcheck // best-effort diagnostic
 			os.Getenv(envAction), os.Getenv(envEngine), err)
