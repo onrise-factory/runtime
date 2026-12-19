@@ -46,9 +46,15 @@ function evaluateCheckboxSignature({ action, prAuthorId, senderId, prBody, previ
   return false;
 }
 
-function evaluateCommentSignature({ prAuthorLogin, commentAuthorLogin, commentBody }) {
-  if (commentAuthorLogin !== prAuthorLogin) return false;
-  return isSentenceComment(commentBody);
+// Comment signing is state-based, not event-based: this scans every comment
+// on the PR (not just the one from the triggering event) for one posted by
+// the author themselves. Matching by numeric id, not login, also protects
+// against a login being reused/renamed between the comment and this check.
+function findSigningComment(comments, authorId) {
+  if (!Array.isArray(comments)) return undefined;
+  return comments.find(
+    (c) => c && c.user && Number(c.user.id) === Number(authorId) && isSentenceComment(c.body)
+  );
 }
 
 function buildSignatureRecord({ login, id, method, repo, pullRequest, signedAt, evidence }) {
@@ -64,7 +70,20 @@ function buildSignatureRecord({ login, id, method, repo, pullRequest, signedAt, 
   };
 }
 
-function buildCommentBody({ signed, claUrl }) {
+function buildCommentBody({ signed, claUrl, blockingPRs = [] }) {
+  if (signed && blockingPRs.length > 0) {
+    const plural = blockingPRs.length > 1;
+    const prList = blockingPRs.map((n) => `#${n}`).join(', ');
+    return [
+      `Thanks — you've signed the CLA. The \`cla\` check on this commit is still red because ` +
+        `${plural ? 'other open pull requests share' : 'another open pull request shares'} ` +
+        `this exact commit (${prList}), and ${plural ? 'their authors have' : 'its author has'} not signed yet.`,
+      '',
+      `That's on ${plural ? 'those pull requests\u2019' : 'that pull request\u2019s'} own author to sign — nothing more is needed here.`,
+      '',
+      COMMENT_MARKER,
+    ].join('\n');
+  }
   if (signed) {
     return [
       'Thanks — the CLA is signed for this pull request. ✅',
@@ -85,16 +104,22 @@ function buildCommentBody({ signed, claUrl }) {
 
 // Only trust the marker on a comment the workflow's own bot identity posted —
 // never update or key off a marker-shaped comment from another account.
+function findMarkerComments(comments) {
+  if (!Array.isArray(comments)) return [];
+  return comments
+    .filter(
+      (c) =>
+        c &&
+        c.user &&
+        c.user.login === BOT_LOGIN &&
+        typeof c.body === 'string' &&
+        c.body.includes(COMMENT_MARKER)
+    )
+    .sort((a, b) => Number(a.id) - Number(b.id));
+}
+
 function findMarkerComment(comments) {
-  if (!Array.isArray(comments)) return undefined;
-  return comments.find(
-    (c) =>
-      c &&
-      c.user &&
-      c.user.login === BOT_LOGIN &&
-      typeof c.body === 'string' &&
-      c.body.includes(COMMENT_MARKER)
-  );
+  return findMarkerComments(comments)[0];
 }
 
 async function loadSignatures(sigApi) {
@@ -127,6 +152,13 @@ async function appendSignature(sigApi, record, { maxRetries = 3 } = {}) {
         throw err;
       }
     }
+    // Re-checked on every attempt, including each 409 retry: another writer
+    // (a concurrent run, or the same author's id landing via a different
+    // signing path) may have already appended this id since we last read.
+    // Stop without writing rather than appending a duplicate.
+    if (findSignature(records, record.id)) {
+      return { alreadySigned: true, records };
+    }
     const next = [...records, record];
     try {
       return await sigApi.putFile({ records: next, sha });
@@ -148,10 +180,11 @@ module.exports = {
   isSentenceComment,
   findSignature,
   evaluateCheckboxSignature,
-  evaluateCommentSignature,
+  findSigningComment,
   buildSignatureRecord,
   buildCommentBody,
   findMarkerComment,
+  findMarkerComments,
   loadSignatures,
   appendSignature,
 };

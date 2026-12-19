@@ -216,28 +216,29 @@ test('evaluateCheckboxSignature rejects actions other than opened/edited (synchr
   );
 });
 
-// --- comment signing event rule: comment author must be the PR author ---
+// --- comment signing is state-based: scan all comments by numeric author id ---
 
-test('evaluateCommentSignature succeeds only when the commenter is the PR author and text matches', () => {
-  assert.equal(
-    cla.evaluateCommentSignature({
-      prAuthorLogin: 'alice',
-      commentAuthorLogin: 'alice',
-      commentBody: 'I have read the CLA Document and I hereby sign the CLA',
-    }),
-    true
-  );
+test('findSigningComment finds a comment by the author (numeric id) matching the sentence', () => {
+  const comments = [
+    { user: { id: 99, login: 'someone-else' }, body: 'unrelated' },
+    { user: { id: 42, login: 'alice' }, body: 'I have read the CLA Document and I hereby sign the CLA' },
+  ];
+  assert.equal(cla.findSigningComment(comments, 42), comments[1]);
 });
 
-test('evaluateCommentSignature fails when someone other than the PR author comments the sentence', () => {
-  assert.equal(
-    cla.evaluateCommentSignature({
-      prAuthorLogin: 'alice',
-      commentAuthorLogin: 'bob',
-      commentBody: 'I have read the CLA Document and I hereby sign the CLA',
-    }),
-    false
-  );
+test('findSigningComment compares numeric ids, not logins — a login collision does not match', () => {
+  const comments = [{ user: { id: 99, login: 'alice' }, body: 'I have read the CLA Document and I hereby sign the CLA' }];
+  assert.equal(cla.findSigningComment(comments, 42), undefined);
+});
+
+test('findSigningComment tolerates string ids and trims/case-folds the body', () => {
+  const comments = [{ user: { id: '42' }, body: '  i have read the cla document and i hereby sign the cla  ' }];
+  assert.equal(cla.findSigningComment(comments, 42), comments[0]);
+});
+
+test('findSigningComment returns undefined when no comment matches', () => {
+  assert.equal(cla.findSigningComment([], 42), undefined);
+  assert.equal(cla.findSigningComment([{ user: { id: 42 }, body: 'not the sentence' }], 42), undefined);
 });
 
 // --- signature record shape ---
@@ -313,6 +314,34 @@ test('findMarkerComment ignores a marker-shaped comment from a user who is not t
   assert.equal(cla.findMarkerComment(comments), undefined);
 });
 
+test('findMarkerComments returns every bot marker comment, oldest (lowest id) first', () => {
+  const comments = [
+    { id: 20, user: { login: cla.BOT_LOGIN }, body: `newer\n${cla.COMMENT_MARKER}` },
+    { id: 5, user: { login: cla.BOT_LOGIN }, body: `oldest\n${cla.COMMENT_MARKER}` },
+    { id: 10, user: { login: 'someone-else' }, body: `not the bot\n${cla.COMMENT_MARKER}` },
+  ];
+  const result = cla.findMarkerComments(comments);
+  assert.deepEqual(result.map((c) => c.id), [5, 20]);
+});
+
+test('findMarkerComments returns an empty array when there is no marker comment', () => {
+  assert.deepEqual(cla.findMarkerComments([]), []);
+});
+
+// --- buildCommentBody: signed but blocked by another open PR sharing the head SHA ---
+
+test('buildCommentBody names the blocking PR when the author is signed but another PR shares the head SHA unsigned', () => {
+  const body = cla.buildCommentBody({ signed: true, claUrl: 'https://x/CLA.md', blockingPRs: [50] });
+  assert.match(body, /#50/);
+  assert.doesNotMatch(body, /tick/i);
+  assert.match(body, new RegExp(cla.COMMENT_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
+
+test('buildCommentBody with no blockingPRs keeps the plain signed confirmation', () => {
+  const body = cla.buildCommentBody({ signed: true, claUrl: 'https://x/CLA.md' });
+  assert.doesNotMatch(body, /#/);
+});
+
 // --- append-signature retry/create logic (I/O injected, no network) ---
 
 test('appendSignature creates the file when it does not yet exist (404)', async () => {
@@ -380,6 +409,52 @@ test('appendSignature gives up after exhausting retries on repeated conflicts', 
   await assert.rejects(() => cla.appendSignature(sigApi, { login: 'alice', id: 1 }, { maxRetries: 2 }));
 });
 
+test('appendSignature stops without writing when the same id already exists on the first read (duplicate race)', async () => {
+  const calls = { get: 0, put: 0 };
+  const sigApi = {
+    async getFile() {
+      calls.get += 1;
+      return { sha: 'sha-1', records: [{ login: 'alice', id: 1 }] };
+    },
+    async putFile() {
+      calls.put += 1;
+      throw new Error('must not be called');
+    },
+  };
+  const result = await cla.appendSignature(sigApi, { login: 'alice', id: 1 });
+  assert.equal(result.alreadySigned, true);
+  assert.equal(calls.get, 1);
+  assert.equal(calls.put, 0);
+});
+
+test('appendSignature stops without writing when a concurrent writer lands the same id between the 409 and the retry', async () => {
+  // Two writers race: this one gets a 409 on its first put, and by the time
+  // it re-reads for the retry, the *other* writer's record for the same id
+  // is already in the file. The retry must detect that and stop, not append
+  // a second record for the same author.
+  let getCalls = 0;
+  let putCalls = 0;
+  const sigApi = {
+    async getFile() {
+      getCalls += 1;
+      if (getCalls === 1) {
+        return { sha: 'sha-1', records: [] };
+      }
+      return { sha: 'sha-2', records: [{ login: 'alice', id: 1 }] };
+    },
+    async putFile() {
+      putCalls += 1;
+      const err = new Error('Conflict');
+      err.status = 409;
+      throw err;
+    },
+  };
+  const result = await cla.appendSignature(sigApi, { login: 'alice', id: 1 });
+  assert.equal(result.alreadySigned, true);
+  assert.equal(getCalls, 2);
+  assert.equal(putCalls, 1);
+});
+
 // --- fail-closed on unreachable/invalid signatures store ---
 
 test('loadSignatures maps an auth failure to a fail-closed error', async () => {
@@ -434,7 +509,7 @@ function encodeStoreContent(value) {
 // exist". `storeState.branchReachable` (default true) controls whether the
 // sig repo's branch GET succeeds, which is how cla-run.js tells a merely
 // absent file apart from a wholly unreachable store.
-function makeFakeClient({ storeState = {}, siblingPRs = [] } = {}) {
+function makeFakeClient({ storeState = {}, openPRs = [] } = {}) {
   const branchReachable = storeState.branchReachable !== false;
   const calls = {
     getContent: 0,
@@ -442,8 +517,10 @@ function makeFakeClient({ storeState = {}, siblingPRs = [] } = {}) {
     createOrUpdateFileContents: 0,
     createCommitStatus: [],
     listComments: 0,
+    pullsList: 0,
     createComment: [],
     updateComment: [],
+    deleteComment: [],
   };
   let sha = storeState.sha || 'sha-0';
 
@@ -478,34 +555,57 @@ function makeFakeClient({ storeState = {}, siblingPRs = [] } = {}) {
         async createCommitStatus(args) {
           calls.createCommitStatus.push(args);
         },
-        async listPullRequestsAssociatedWithCommit() {
-          return { data: siblingPRs };
-        },
       },
       issues: {
-        async listComments() {
+        async listComments({ page = 1, per_page = 100 } = {}) {
           calls.listComments += 1;
-          return { data: client._comments || [] };
+          const all = client._comments || [];
+          const start = (page - 1) * per_page;
+          return { data: all.slice(start, start + per_page) };
         },
         async createComment(args) {
           calls.createComment.push(args);
+          const nextId = Math.max(0, ...(client._comments || []).map((c) => c.id)) + 1;
+          client._comments = [...(client._comments || []), { id: nextId, user: { login: 'github-actions[bot]' }, body: args.body }];
         },
         async updateComment(args) {
           calls.updateComment.push(args);
+          client._comments = (client._comments || []).map((c) =>
+            c.id === args.comment_id ? { ...c, body: args.body } : c
+          );
+        },
+        async deleteComment(args) {
+          calls.deleteComment.push(args);
+          client._comments = (client._comments || []).filter((c) => c.id !== args.comment_id);
         },
       },
       pulls: {
         async get() {
           return { data: client._pr };
         },
+        async list({ page = 1, per_page = 100 } = {}) {
+          calls.pullsList += 1;
+          const all = client._openPRs || openPRs;
+          const start = (page - 1) * per_page;
+          return { data: all.slice(start, start + per_page) };
+        },
       },
     },
     async paginate(fn, params) {
-      const { data } = await fn(params);
-      return data;
+      let page = 1;
+      const perPage = (params && params.per_page) || 100;
+      let all = [];
+      for (;;) {
+        const { data } = await fn({ ...params, page, per_page: perPage });
+        all = all.concat(data);
+        if (data.length < perPage) break;
+        page += 1;
+      }
+      return all;
     },
     _comments: [],
     _pr: undefined,
+    _openPRs: openPRs,
     _calls: calls,
     _storeState: storeState,
   };
@@ -520,7 +620,10 @@ function makeCore() {
 const BASE_REPO_CTX = { owner: OWNER, repo: REPO };
 
 test('run: allowlisted author sets success without touching the store write path', async () => {
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } } });
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 1, state: 'open', user: { login: 'tkhieu', id: 1 }, head: { sha: 'sha-pr-1' } }],
+  });
   const core = makeCore();
   const context = {
     eventName: 'pull_request_target',
@@ -548,6 +651,7 @@ test('run: allowlisted author sets success without touching the store write path
 test('run: already-signed author (object-shape store) sets success without a new append', async () => {
   const client = makeFakeClient({
     storeState: { content: { signedContributors: [{ login: 'alice', id: 42, method: 'comment' }] } },
+    openPRs: [{ number: 2, state: 'open', user: { login: 'alice', id: 42 }, head: { sha: 'sha-pr-2' } }],
   });
   const core = makeCore();
   const context = {
@@ -571,7 +675,10 @@ test('run: already-signed author (object-shape store) sets success without a new
 });
 
 test('run: checkbox signature on "opened" appends a record and sets success', async () => {
-  const client = makeFakeClient({ storeState: { content: [] } }); // bare-array shape
+  const client = makeFakeClient({
+    storeState: { content: [] }, // bare-array shape
+    openPRs: [{ number: 3, state: 'open', user: { login: 'bob', id: 7 }, head: { sha: 'sha-pr-3' } }],
+  });
   const core = makeCore();
   const context = {
     eventName: 'pull_request_target',
@@ -599,7 +706,10 @@ test('run: checkbox signature on "opened" appends a record and sets success', as
 });
 
 test('run: checkbox signature on a real "edited" transition appends a record and sets success', async () => {
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } } });
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 4, state: 'open', user: { login: 'carol', id: 8 }, head: { sha: 'sha-pr-4' } }],
+  });
   const core = makeCore();
   const context = {
     eventName: 'pull_request_target',
@@ -623,7 +733,10 @@ test('run: checkbox signature on a real "edited" transition appends a record and
 });
 
 test('run: a maintainer ticking the box is rejected — failure status, no signature written', async () => {
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } } });
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 5, state: 'open', user: { login: 'dave', id: 9 }, head: { sha: 'sha-pr-5' } }],
+  });
   const core = makeCore();
   const context = {
     eventName: 'pull_request_target',
@@ -652,7 +765,10 @@ test('run: a later unrelated event by the real author does not retroactively acc
   // Box is checked in pr.body (left there by the maintainer's edit above),
   // but this "synchronize" event (e.g. the author pushing a commit) must not
   // read the already-checked box as a fresh signature.
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } } });
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 6, state: 'open', user: { login: 'dave', id: 9 }, head: { sha: 'sha-pr-6' } }],
+  });
   const core = makeCore();
   const context = {
     eventName: 'pull_request_target',
@@ -675,7 +791,10 @@ test('run: a later unrelated event by the real author does not retroactively acc
 });
 
 test('run: comment signature from the PR author appends a record and sets success', async () => {
-  const client = makeFakeClient({ storeState: { content: { signedContributors: [] } } });
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 7, state: 'open', user: { login: 'erin', id: 10 }, head: { sha: 'sha-pr-7' } }],
+  });
   client._pr = {
     number: 7,
     user: { login: 'erin', id: 10 },
@@ -683,6 +802,16 @@ test('run: comment signature from the PR author appends a record and sets succes
     head: { sha: 'sha-pr-7' },
     html_url: 'https://github.com/x/y/pull/7',
   };
+  // The state-based comment scan re-lists every comment rather than trusting
+  // the event payload, so the signing comment must actually be present here.
+  client._comments = [
+    {
+      id: 1,
+      user: { login: 'erin', id: 10 },
+      body: 'I have read the CLA Document and I hereby sign the CLA',
+      html_url: 'https://github.com/x/y/pull/7#issuecomment-1',
+    },
+  ];
   const core = makeCore();
   const context = {
     eventName: 'issue_comment',
@@ -691,7 +820,7 @@ test('run: comment signature from the PR author appends a record and sets succes
       action: 'created',
       issue: { number: 7, pull_request: { url: 'https://api.github.com/.../pulls/7' } },
       comment: {
-        user: { login: 'erin' },
+        user: { login: 'erin', id: 10 },
         body: 'I have read the CLA Document and I hereby sign the CLA',
         html_url: 'https://github.com/x/y/pull/7#issuecomment-1',
       },
@@ -703,7 +832,10 @@ test('run: comment signature from the PR author appends a record and sets succes
 });
 
 test('run: store file absent (404 + reachable branch) is treated as empty, not an error', async () => {
-  const client = makeFakeClient({ storeState: { content: undefined, branchReachable: true } });
+  const client = makeFakeClient({
+    storeState: { content: undefined, branchReachable: true },
+    openPRs: [{ number: 8, state: 'open', user: { login: 'frank', id: 11 }, head: { sha: 'sha-pr-8' } }],
+  });
   const core = makeCore();
   const context = {
     eventName: 'pull_request_target',
@@ -722,7 +854,8 @@ test('run: store file absent (404 + reachable branch) is treated as empty, not a
   };
   await run({ github: client, context, core, getOctokit: () => client });
   // Called once by the initial loadSignatures and again by appendSignature's
-  // own fresh getFile() before writing.
+  // own fresh getFile() before writing. The later fresh post-write read finds
+  // content now present, so it does not need to re-probe the branch.
   assert.equal(client._calls.getBranch, 2);
   assert.equal(client._calls.createOrUpdateFileContents, 1); // signed from an empty store
   assert.equal(client._calls.createCommitStatus[0].state, 'success');
@@ -757,8 +890,10 @@ test('run: store unreachable (404 + unreachable branch) fails closed with an err
 test('run: an unsigned sibling PR sharing the same head SHA fails the status even when this PR is signed', async () => {
   const client = makeFakeClient({
     storeState: { content: { signedContributors: [] } },
-    siblingPRs: [
-      { number: 50, state: 'open', user: { login: 'other-author', id: 777 } }, // not allowlisted, not signed
+    openPRs: [
+      { number: 10, state: 'open', user: { login: 'henry', id: 13 }, head: { sha: 'shared-sha' } },
+      // not allowlisted, not signed
+      { number: 50, state: 'open', user: { login: 'other-author', id: 777 }, head: { sha: 'shared-sha' } },
     ],
   });
   const core = makeCore();
@@ -782,12 +917,19 @@ test('run: an unsigned sibling PR sharing the same head SHA fails the status eve
   assert.equal(client._calls.createOrUpdateFileContents, 1);
   // ...but the shared-SHA status fails because the sibling PR's author has not.
   assert.equal(client._calls.createCommitStatus[0].state, 'failure');
+  // The bot comment names the actual blocking PR instead of giving the
+  // current (already-signed) author sign instructions.
+  assert.equal(client._calls.createComment.length, 1);
+  assert.match(client._calls.createComment[0].body, /#50/);
 });
 
 test('run: a sibling PR sharing the same head SHA whose author is allowlisted or already signed lets the status succeed', async () => {
   const client = makeFakeClient({
     storeState: { content: { signedContributors: [{ login: 'other-author', id: 777 }] } },
-    siblingPRs: [{ number: 51, state: 'open', user: { login: 'other-author', id: 777 } }],
+    openPRs: [
+      { number: 11, state: 'open', user: { login: 'iris', id: 14 }, head: { sha: 'shared-sha-2' } },
+      { number: 51, state: 'open', user: { login: 'other-author', id: 777 }, head: { sha: 'shared-sha-2' } },
+    ],
   });
   const core = makeCore();
   const context = {
@@ -807,4 +949,189 @@ test('run: a sibling PR sharing the same head SHA whose author is allowlisted or
   };
   await run({ github: client, context, core, getOctokit: () => client });
   assert.equal(client._calls.createCommitStatus[0].state, 'success');
+});
+
+test('run: an ancestor PR that merely descends from this commit, but does not have it as its own head, is ignored', async () => {
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [
+      { number: 12, state: 'open', user: { login: 'jan', id: 15 }, head: { sha: 'shared-sha-3' } },
+      // Shares an ancestor commit but its own head is a later, different sha —
+      // must not be treated as "sharing" this SHA.
+      { number: 52, state: 'open', user: { login: 'other-author', id: 778 }, head: { sha: 'descendant-sha' } },
+    ],
+  });
+  const core = makeCore();
+  const context = {
+    eventName: 'pull_request_target',
+    repo: BASE_REPO_CTX,
+    payload: {
+      action: 'opened',
+      pull_request: {
+        number: 12,
+        user: { login: 'jan', id: 15 },
+        body: CHECKED,
+        head: { sha: 'shared-sha-3' },
+        html_url: 'https://github.com/x/y/pull/12',
+      },
+      sender: { login: 'jan', id: 15 },
+    },
+  };
+  await run({ github: client, context, core, getOctokit: () => client });
+  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+});
+
+test('run: paginates through more than 100 open PRs to find every one sharing the head SHA', async () => {
+  // openPRsSharingSha requests per_page: 100, so this must exceed that to
+  // force github.paginate to make more than one real round trip.
+  const openPRs = [];
+  for (let i = 1; i <= 101; i += 1) {
+    openPRs.push({ number: i, state: 'open', user: { login: `user${i}`, id: 1000 + i }, head: { sha: `sha-${i}` } });
+  }
+  openPRs.push({ number: 13, state: 'open', user: { login: 'kay', id: 16 }, head: { sha: 'shared-sha-4' } });
+  // An unsigned PR past the first page, sharing the same head SHA.
+  openPRs.push({ number: 200, state: 'open', user: { login: 'other-author', id: 779 }, head: { sha: 'shared-sha-4' } });
+
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs,
+  });
+  const core = makeCore();
+  const context = {
+    eventName: 'pull_request_target',
+    repo: BASE_REPO_CTX,
+    payload: {
+      action: 'opened',
+      pull_request: {
+        number: 13,
+        user: { login: 'kay', id: 16 },
+        body: CHECKED,
+        head: { sha: 'shared-sha-4' },
+        html_url: 'https://github.com/x/y/pull/13',
+      },
+      sender: { login: 'kay', id: 16 },
+    },
+  };
+  await run({ github: client, context, core, getOctokit: () => client });
+  assert.ok(client._calls.pullsList > 1, 'expected pulls.list to be paginated across multiple pages');
+  assert.equal(client._calls.createCommitStatus[0].state, 'failure');
+  assert.match(client._calls.createComment[0].body, /#200/);
+});
+
+test('run: recovers a signing comment whose own triggering run never happened (e.g. a dropped/superseded queued run)', async () => {
+  // No issue_comment event ever ran for this comment — this run is a later,
+  // unrelated pull_request_target event (a push) — but the comment is on the
+  // PR, so the state-based scan must still pick it up.
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 15, state: 'open', user: { login: 'mia', id: 18 }, head: { sha: 'sha-pr-15' } }],
+  });
+  client._comments = [
+    {
+      id: 1,
+      user: { login: 'mia', id: 18 },
+      body: 'I have read the CLA Document and I hereby sign the CLA',
+      html_url: 'https://github.com/x/y/pull/15#issuecomment-99',
+    },
+  ];
+  const core = makeCore();
+  const context = {
+    eventName: 'pull_request_target',
+    repo: BASE_REPO_CTX,
+    payload: {
+      action: 'synchronize',
+      pull_request: {
+        number: 15,
+        user: { login: 'mia', id: 18 },
+        body: 'no checkbox',
+        head: { sha: 'sha-pr-15' },
+        html_url: 'https://github.com/x/y/pull/15',
+      },
+      sender: { login: 'mia', id: 18 },
+    },
+  };
+  await run({ github: client, context, core, getOctokit: () => client });
+  assert.equal(client._calls.createOrUpdateFileContents, 1);
+  assert.equal(client._storeState.content.signedContributors[0].method, 'comment');
+  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+});
+
+test('run: an older run finishing after a newer one still reports success once the fresh store shows the author signed', async () => {
+  // Simulates the ordering hazard directly: by the time *this* run reads the
+  // store for its final decision, some other, newer run has already written
+  // the author's signature (e.g. the comment-scan recovery above, or a
+  // checkbox run that finished first). This run's own initial snapshot saw
+  // the author as unsigned, but its decision must come from the fresh read.
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 16, state: 'open', user: { login: 'noah', id: 19 }, head: { sha: 'sha-pr-16' } }],
+  });
+  const originalGetContent = client.rest.repos.getContent;
+  let getContentCalls = 0;
+  client.rest.repos.getContent = async (args) => {
+    getContentCalls += 1;
+    if (getContentCalls === 1) {
+      // This run's own first read: author not yet signed.
+      return originalGetContent(args);
+    }
+    // Every read after that: a different, newer run already recorded it.
+    client._storeState.content = { signedContributors: [{ login: 'noah', id: 19, method: 'checkbox' }] };
+    return originalGetContent(args);
+  };
+  const core = makeCore();
+  const context = {
+    eventName: 'pull_request_target',
+    repo: BASE_REPO_CTX,
+    payload: {
+      action: 'synchronize', // no signing event of its own in this run
+      pull_request: {
+        number: 16,
+        user: { login: 'noah', id: 19 },
+        body: 'no checkbox',
+        head: { sha: 'sha-pr-16' },
+        html_url: 'https://github.com/x/y/pull/16',
+      },
+      sender: { login: 'noah', id: 19 },
+    },
+  };
+  await run({ github: client, context, core, getOctokit: () => client });
+  // This run never wrote anything itself...
+  assert.equal(client._calls.createOrUpdateFileContents, 0);
+  // ...but still reports success, because its decision used the fresh read.
+  assert.equal(client._calls.createCommitStatus[0].state, 'success');
+});
+
+test('run: a duplicate marker comment from a race is cleaned up, keeping and updating only the oldest', async () => {
+  // Simulates two runs racing to post the initial bot comment: by the time
+  // this run's upsertComment looks, a second marker comment already exists.
+  const client = makeFakeClient({
+    storeState: { content: { signedContributors: [] } },
+    openPRs: [{ number: 14, state: 'open', user: { login: 'leo', id: 17 }, head: { sha: 'sha-pr-14' } }],
+  });
+  client._comments = [
+    { id: 100, user: { login: 'github-actions[bot]' }, body: `old\n${require('./cla.js').COMMENT_MARKER}` },
+    { id: 101, user: { login: 'github-actions[bot]' }, body: `newer\n${require('./cla.js').COMMENT_MARKER}` },
+  ];
+  const core = makeCore();
+  const context = {
+    eventName: 'pull_request_target',
+    repo: BASE_REPO_CTX,
+    payload: {
+      action: 'synchronize',
+      pull_request: {
+        number: 14,
+        user: { login: 'leo', id: 17 },
+        body: 'no checkbox',
+        head: { sha: 'sha-pr-14' },
+        html_url: 'https://github.com/x/y/pull/14',
+      },
+      sender: { login: 'leo', id: 17 },
+    },
+  };
+  await run({ github: client, context, core, getOctokit: () => client });
+  assert.deepEqual(client._calls.deleteComment, [{ owner: OWNER, repo: REPO, comment_id: 101 }]);
+  assert.equal(client._calls.updateComment.length, 1);
+  assert.equal(client._calls.updateComment[0].comment_id, 100);
+  assert.equal(client._comments.length, 1);
+  assert.equal(client._comments[0].id, 100);
 });

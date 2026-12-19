@@ -94,21 +94,31 @@ function makeSigApi(sigOctokit) {
 }
 
 async function listAllComments(github, owner, repo, issue_number) {
-  return github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+  return github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
 }
 
+// Idempotent and race-safe like appendSignature: if no marker comment exists
+// yet, create one, then re-list — a concurrent run may have created its own
+// marker comment in the gap between our check and our create. Whatever the
+// final count, keep only the oldest (lowest id) and delete every duplicate,
+// then update the oldest with the current body.
 async function upsertComment(github, context, body) {
   const { owner, repo } = context.repo;
   const issue_number = context.payload.pull_request
     ? context.payload.pull_request.number
     : context.payload.issue.number;
-  const comments = await listAllComments(github, owner, repo, issue_number);
-  const existing = cla.findMarkerComment(comments);
-  if (existing) {
-    await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
-  } else {
+  let comments = await listAllComments(github, owner, repo, issue_number);
+  let markers = cla.findMarkerComments(comments);
+  if (markers.length === 0) {
     await github.rest.issues.createComment({ owner, repo, issue_number, body });
+    comments = await listAllComments(github, owner, repo, issue_number);
+    markers = cla.findMarkerComments(comments);
   }
+  const [oldest, ...duplicates] = markers;
+  for (const dup of duplicates) {
+    await github.rest.issues.deleteComment({ owner, repo, comment_id: dup.id });
+  }
+  await github.rest.issues.updateComment({ owner, repo, comment_id: oldest.id, body });
 }
 
 async function setStatus(github, context, sha, state, description) {
@@ -144,15 +154,13 @@ function isAuthorOk(user, records) {
 }
 
 // The `cla` status context sits on a commit SHA, and more than one open PR
-// can share a SHA (e.g. two branches pointing at the same commit). Only the
-// PRs this repo still has open on that SHA matter.
-async function openPRsSharingSha(github, owner, repo, sha, currentPrNumber) {
-  const { data } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
-    owner,
-    repo,
-    commit_sha: sha,
-  });
-  return data.filter((p) => p.state === 'open' && p.number !== currentPrNumber);
+// can share a SHA exactly (e.g. two branches pointing at the same commit).
+// Enumerate every open PR in the repo and keep only those whose head.sha is
+// exactly this SHA — not "associated with" it by ancestry, which would also
+// catch PRs that merely descend from or include this commit.
+async function openPRsSharingSha(github, owner, repo, sha) {
+  const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+  return prs.filter((p) => p.head && p.head.sha === sha);
 }
 
 async function run({ github, context, core, getOctokit }) {
@@ -181,91 +189,122 @@ async function run({ github, context, core, getOctokit }) {
   }
 
   let authorSigned = cla.isAllowlisted(pr.user.login) || Boolean(cla.findSignature(records, pr.user.id));
-  let newRecord;
+  let writeFailed = false;
 
-  if (!authorSigned) {
-    if (context.eventName === 'pull_request_target') {
-      const sender = context.payload.sender;
-      const changes = context.payload.changes;
-      const action = context.payload.action;
-      const previousBody =
-        changes && changes.body && typeof changes.body.from === 'string' ? changes.body.from : undefined;
+  // Checkbox signing stays event-based: only a real "opened with the box
+  // already checked" or "edited unchecked -> checked" transition made by the
+  // PR's own author counts. A state check of the box's current position alone
+  // cannot prove who ticked it, so this cannot be folded into the fresh-state
+  // checks below.
+  if (!authorSigned && context.eventName === 'pull_request_target') {
+    const sender = context.payload.sender;
+    const changes = context.payload.changes;
+    const action = context.payload.action;
+    const previousBody =
+      changes && changes.body && typeof changes.body.from === 'string' ? changes.body.from : undefined;
 
-      if (
-        sender &&
-        cla.evaluateCheckboxSignature({
-          action,
-          prAuthorId: pr.user.id,
-          senderId: sender.id,
-          prBody: pr.body,
-          previousBody,
-        })
-      ) {
-        newRecord = cla.buildSignatureRecord({
-          login: pr.user.login,
-          id: pr.user.id,
-          method: 'checkbox',
-          repo: `${owner}/${repo}`,
-          pullRequest: pr.number,
-          signedAt: new Date().toISOString(),
-          evidence:
-            action === 'edited'
-              ? { body: pr.body, url: pr.html_url, previous_body: previousBody }
-              : { body: pr.body, url: pr.html_url },
-        });
-      }
-    } else if (context.eventName === 'issue_comment') {
-      const comment = context.payload.comment;
-      if (
-        cla.evaluateCommentSignature({
-          prAuthorLogin: pr.user.login,
-          commentAuthorLogin: comment.user.login,
-          commentBody: comment.body,
-        })
-      ) {
-        newRecord = cla.buildSignatureRecord({
-          login: pr.user.login,
-          id: pr.user.id,
-          method: 'comment',
-          repo: `${owner}/${repo}`,
-          pullRequest: pr.number,
-          signedAt: new Date().toISOString(),
-          evidence: { body: comment.body, url: comment.html_url },
-        });
-      }
-    }
-
-    if (newRecord) {
+    if (
+      sender &&
+      cla.evaluateCheckboxSignature({
+        action,
+        prAuthorId: pr.user.id,
+        senderId: sender.id,
+        prBody: pr.body,
+        previousBody,
+      })
+    ) {
+      const newRecord = cla.buildSignatureRecord({
+        login: pr.user.login,
+        id: pr.user.id,
+        method: 'checkbox',
+        repo: `${owner}/${repo}`,
+        pullRequest: pr.number,
+        signedAt: new Date().toISOString(),
+        evidence:
+          action === 'edited'
+            ? { body: pr.body, url: pr.html_url, previous_body: previousBody }
+            : { body: pr.body, url: pr.html_url },
+      });
       try {
         await cla.appendSignature(sigApi, newRecord);
-        records = [...records, newRecord];
         authorSigned = true;
       } catch (err) {
-        await setStatus(github, context, pr.head.sha, 'error', 'CLA check could not record the signature');
-        core.setFailed('Unable to write CLA signature');
-        return;
+        writeFailed = true;
       }
     }
   }
 
-  let shaSigned = authorSigned;
-  if (shaSigned) {
-    let siblings;
+  // Comment signing is state-based: on every run, if the author is still not
+  // signed, rescan every comment on the PR (not just the one from this
+  // event) for one the author themselves posted matching the sentence. This
+  // recovers a signature whose own triggering run was dropped or raced away
+  // — e.g. GitHub discarding a queued run in favor of a newer one — instead
+  // of depending on that one run having actually executed.
+  if (!authorSigned && !writeFailed) {
+    let comments = [];
     try {
-      siblings = await openPRsSharingSha(github, owner, repo, pr.head.sha, pr.number);
+      comments = await listAllComments(github, owner, repo, pr.number);
     } catch (err) {
-      await setStatus(
-        github,
-        context,
-        pr.head.sha,
-        'error',
-        'CLA check could not list pull requests for this commit'
-      );
-      core.setFailed('Unable to list pull requests sharing this commit');
-      return;
+      comments = [];
     }
-    shaSigned = siblings.every((p) => isAuthorOk(p.user, records));
+    const signingComment = cla.findSigningComment(comments, pr.user.id);
+    if (signingComment) {
+      const newRecord = cla.buildSignatureRecord({
+        login: pr.user.login,
+        id: pr.user.id,
+        method: 'comment',
+        repo: `${owner}/${repo}`,
+        pullRequest: pr.number,
+        signedAt: new Date().toISOString(),
+        evidence: { body: signingComment.body, url: signingComment.html_url },
+      });
+      try {
+        await cla.appendSignature(sigApi, newRecord);
+        authorSigned = true;
+      } catch (err) {
+        writeFailed = true;
+      }
+    }
   }
+
+  if (writeFailed) {
+    await setStatus(github, context, pr.head.sha, 'error', 'CLA check could not record the signature');
+    core.setFailed('Unable to write CLA signature');
+    return;
+  }
+
+  // The status this run publishes always comes from a fresh read of the
+  // store, taken after any write just above. That way a run that started
+  // earlier but finishes later than another still reports the true current
+  // state instead of overwriting it with what it saw when it started.
+  let freshRecords;
+  try {
+    freshRecords = await cla.loadSignatures(sigApi);
+  } catch (err) {
+    await setStatus(github, context, pr.head.sha, 'error', 'CLA check could not reach the signatures store');
+    core.setFailed('Unable to read CLA signatures store');
+    return;
+  }
+  authorSigned = cla.isAllowlisted(pr.user.login) || Boolean(cla.findSignature(freshRecords, pr.user.id));
+
+  let shaPRs;
+  try {
+    shaPRs = await openPRsSharingSha(github, owner, repo, pr.head.sha);
+  } catch (err) {
+    await setStatus(
+      github,
+      context,
+      pr.head.sha,
+      'error',
+      'CLA check could not list pull requests for this commit'
+    );
+    core.setFailed('Unable to list pull requests sharing this commit');
+    return;
+  }
+
+  const unsatisfied = shaPRs.filter((p) => !isAuthorOk(p.user, freshRecords));
+  const shaSigned = unsatisfied.length === 0;
+  const otherBlockingNumbers = unsatisfied.filter((p) => p.number !== pr.number).map((p) => p.number);
 
   await setStatus(
     github,
@@ -275,8 +314,14 @@ async function run({ github, context, core, getOctokit }) {
     shaSigned ? 'CLA signed' : 'CLA not signed — see comment for how to sign'
   );
 
-  if (!authorSigned) {
-    await upsertComment(github, context, cla.buildCommentBody({ signed: false, claUrl: claUrl(owner, repo) }));
+  if (!shaSigned) {
+    await upsertComment(
+      github,
+      context,
+      authorSigned
+        ? cla.buildCommentBody({ signed: true, claUrl: claUrl(owner, repo), blockingPRs: otherBlockingNumbers })
+        : cla.buildCommentBody({ signed: false, claUrl: claUrl(owner, repo) })
+    );
   } else {
     const comments = await listAllComments(github, owner, repo, pr.number);
     if (cla.findMarkerComment(comments)) {
