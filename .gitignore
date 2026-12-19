@@ -1,0 +1,8 @@
+/onrise
+*.test
+*.out
+/dist/
+.idea/
+.vscode/
+*.swp
+.DS_Store
