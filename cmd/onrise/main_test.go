@@ -2,10 +2,17 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"testing"
 )
+
+type failingWriter struct{}
+
+func (failingWriter) Write(p []byte) (int, error) {
+	return 0, errors.New("write failed")
+}
 
 func TestRun_Version(t *testing.T) {
 	var stdout, stderr bytes.Buffer
@@ -20,6 +27,16 @@ func TestRun_Version(t *testing.T) {
 	}
 	if stderr.String() != "" {
 		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestRun_VersionWriteFailure(t *testing.T) {
+	var errOut bytes.Buffer
+
+	code := run([]string{"--version"}, failingWriter{}, &errOut)
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
 	}
 }
 
