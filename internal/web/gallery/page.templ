@@ -1,17 +1,17 @@
 package gallery
 
+import "github.com/onrise-factory/runtime/internal/web/components"
+
 // Page is the gallery's own minimal shared page shell. It does not reuse
 // components.AppShell, so a Button or StatusBadge can be rendered without
-// needing a fake run/nav context.
+// needing a fake run/nav context. It does render components.Head, the
+// same head component AppShell pages must use, so the gallery's AppShell
+// entry proves AC7's htmx-config meta is actually effective.
 templ Page(title string, body templ.Component) {
 	<!DOCTYPE html>
 	<html lang="en">
 		<head>
-			<meta charset="UTF-8"/>
-			<script src="/static/app.js"></script>
-			<link rel="stylesheet" href="/static/vendor/basecoat/basecoat-mira.cdn.min.css"/>
-			<link rel="stylesheet" href="/static/app.css"/>
-			<title>{ title }</title>
+			@components.Head(components.HeadProps{Title: title})
 		</head>
 		<body>
 			<h1>{ title }</h1>

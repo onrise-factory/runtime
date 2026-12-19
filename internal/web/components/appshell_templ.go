@@ -20,11 +20,12 @@ type AppShellProps struct {
 	Content          string
 }
 
-// AppShell renders the page body's shell: the htmx-config meta tag, the
-// sidebar, and a topbar carrying the theme and density toggles. Like every
-// other component here, it is a fragment — the enclosing page (the
-// gallery's own Page, or a real app page in a later part) supplies the
-// surrounding document, <head> and blocking theme-boot script.
+// AppShell renders the page body's shell: the sidebar and a topbar
+// carrying the theme and density toggles. Like every other component
+// here, it is a fragment — the enclosing page (the gallery's own Page, or
+// a real app page in a later part) supplies the surrounding document and
+// must render Head inside its own <head>, which is what actually makes
+// the htmx-config settings effective (AC7).
 func AppShell(props AppShellProps) templ.Component {
 	return templruntime.GeneratedTemplate(func(templ_7745c5c3_Input templruntime.GeneratedComponentInput) (templ_7745c5c3_Err error) {
 		templ_7745c5c3_W, ctx := templ_7745c5c3_Input.Writer, templ_7745c5c3_Input.Context
@@ -42,7 +43,7 @@ func AppShell(props AppShellProps) templ.Component {
 		}
 		ctx = templ.InitializeContext(ctx)
 		ctx = templ.ClearChildren(ctx)
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 1, "<meta name=\"htmx-config\" content='{\"allowEval\":false,\"allowScriptTags\":false,\"includeIndicatorStyles\":false}'><div class=\"shell\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 1, "<div class=\"shell\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

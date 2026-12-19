@@ -11,13 +11,13 @@ type AppShellProps struct {
 	Content          string
 }
 
-// AppShell renders the page body's shell: the htmx-config meta tag, the
-// sidebar, and a topbar carrying the theme and density toggles. Like every
-// other component here, it is a fragment — the enclosing page (the
-// gallery's own Page, or a real app page in a later part) supplies the
-// surrounding document, <head> and blocking theme-boot script.
+// AppShell renders the page body's shell: the sidebar and a topbar
+// carrying the theme and density toggles. Like every other component
+// here, it is a fragment — the enclosing page (the gallery's own Page, or
+// a real app page in a later part) supplies the surrounding document and
+// must render Head inside its own <head>, which is what actually makes
+// the htmx-config settings effective (AC7).
 templ AppShell(props AppShellProps) {
-	<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'/>
 	<div class="shell">
 		@Sidebar(props.NavItems, props.NavSection, props.SidebarCollapsed)
 		<div class="shell-main">

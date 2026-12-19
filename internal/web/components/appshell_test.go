@@ -15,15 +15,6 @@ func testAppShellProps() AppShellProps {
 	}
 }
 
-func TestAppShell_HtmxConfigMeta(t *testing.T) {
-	got := render(t, AppShell(testAppShellProps()))
-
-	want := `<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>`
-	if !strings.Contains(got, want) {
-		t.Errorf("AppShell: missing exact htmx-config meta tag, got: %s", got)
-	}
-}
-
 func TestAppShell_SidebarIsFirstAside(t *testing.T) {
 	got := render(t, AppShell(testAppShellProps()))
 

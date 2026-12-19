@@ -1,0 +1,23 @@
+package components
+
+// HeadProps is Head's plain-value configuration: the page title.
+type HeadProps struct {
+	Title string
+}
+
+// Head renders every tag a page using AppShell must carry in its own
+// <head>, in the order that makes each one effective: the blocking
+// theme-boot script first (prevents a light/dark flash), then the
+// stylesheets and title, then the htmx-config meta tag before the
+// vendored htmx script that reads it at startup (AC7) — htmx.config is
+// read once, at load, so the meta must already be in the DOM by then.
+templ Head(props HeadProps) {
+	<meta charset="UTF-8"/>
+	<meta name="viewport" content="width=device-width, initial-scale=1"/>
+	<script src="/static/app.js"></script>
+	<link rel="stylesheet" href="/static/vendor/basecoat/basecoat-mira.cdn.min.css"/>
+	<link rel="stylesheet" href="/static/app.css"/>
+	<title>{ props.Title }</title>
+	<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'/>
+	<script src="/static/vendor/htmx/htmx.min.js"></script>
+}

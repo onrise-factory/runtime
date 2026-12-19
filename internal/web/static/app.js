@@ -3,6 +3,16 @@
 (function () {
 	"use strict";
 
+	// Guards against this script running twice on one page (e.g. a
+	// component gallery that renders both a full page head and, inside
+	// its body, a standalone example of that same head component):
+	// without it, a second run would attach a second click listener to
+	// each toggle, so one click would fire both and cancel out.
+	if (window.__onriseAppJsLoaded) {
+		return;
+	}
+	window.__onriseAppJsLoaded = true;
+
 	var THEME_KEY = "onrise-theme";
 	var DENSITY_KEY = "onrise-density";
 	var SIDEBAR_COLLAPSED_KEY = "onrise-sidebar-collapsed";

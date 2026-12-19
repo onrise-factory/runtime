@@ -41,6 +41,9 @@ var Entries = []Entry{
 			Content:          "Page content goes here.",
 		})
 	}},
+	{Group: "layout", Name: "Head", Render: func() templ.Component {
+		return components.Head(components.HeadProps{Title: "ONRISE"})
+	}},
 	{Group: "layout", Name: "Button", Render: func() templ.Component {
 		return components.Button("Save", "primary")
 	}},
