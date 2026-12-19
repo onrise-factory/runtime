@@ -37,11 +37,31 @@ func finalize(env *harness.Env, run harness.RunSpec) error {
 			return err
 		}
 	}
-	return withImmediateTx(db, func(tx *sql.Tx) error {
+	if err := withImmediateTx(db, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE attempts SET finalized_by = 'v1' WHERE attempt_id = ?`, run.AttemptID)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	return announce(env, testKillPointPostApprovalCommentPosted)
 }
+
+// testKillPointPostApprovalCommentPosted is not one of the harness's
+// public K1-K7 kill points -- spike/harness's killPointOrder and
+// spike/cmd/recovery's validKillPoints never include it, so the
+// 50-iteration sweep never selects it and it never appears in committed
+// results. Defined here (and identically in finalize_v2.go, same
+// per-file duplication finalizeMarker already uses) rather than in
+// engine.go specifically so the announce call is reachable only from a
+// build-tagged file: engine.go's runPostApprovalStep runs on every
+// build, including the default one and the public K1-K7 sweep, and must
+// never announce this. It exists only so upgrade_test.go can SIGKILL a
+// real child process in the narrow window between finalize's own
+// successful work (posting its comment, recording finalized_by) and
+// runPostApprovalStep committing finalize_ran -- exercising the crash
+// this reconciliation rule exists for without adding a new point to the
+// harness's own public contract.
+const testKillPointPostApprovalCommentPosted = "X-test-post-approval-comment-posted"
 
 // finalizeMarker returns the fixed, version-independent marker finalize
 // posts -- the SQLite analogue of P0-06's pinned ApplicationVersion

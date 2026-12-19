@@ -428,9 +428,13 @@ func TestEngine_Approve_KilledAtK6_ResumeCompletesPostApprovalStepOnce(t *testin
 // posts its comment (and records finalized_by) before runPostApprovalStep
 // commits finalize_ran, so a real crash in that window left finalize_ran
 // at 0; a later Resume would then re-run finalize and post a second
-// comment (violating I1). Uses testKillPointPostApprovalCommentPosted, a
-// test-only announcement (not one of the harness's public K1-K7 points)
-// to land a real SIGKILL exactly there.
+// comment (violating I1). Uses the fixed string
+// "X-test-post-approval-comment-posted" -- the test-only announcement
+// finalize_v1.go/finalize_v2.go each define as
+// testKillPointPostApprovalCommentPosted (not one of the harness's
+// public K1-K7 points, and not usable by name from this file: it's
+// defined only in those build-tagged files, which this untagged test
+// file can't import) -- to land a real SIGKILL exactly there.
 func TestEngine_PostApprovalFinalizeComment_KilledBeforeCommit_ResumeDoesNotDuplicate(t *testing.T) {
 	bin := buildRecoveryBinaryWithTag(t, "sqlitesm_finalize_v1")
 
@@ -454,7 +458,7 @@ func TestEngine_PostApprovalFinalizeComment_KilledBeforeCommit_ResumeDoesNotDupl
 	approveF := f
 	approveF.action = "approve"
 	approveF.gate, approveF.approver, approveF.approved = "g1", "alice", true
-	runUpgradeChildKilledAt(t, bin, approveF, testKillPointPostApprovalCommentPosted)
+	runUpgradeChildKilledAt(t, bin, approveF, "X-test-post-approval-comment-posted")
 
 	// Before resuming: finalize's own write (the comment and
 	// finalized_by) must already be durably done, but finalize_ran must

@@ -314,3 +314,68 @@ func TestEngine_Resume_NeverMovesApprovedOrCompletedBackward(t *testing.T) {
 		})
 	}
 }
+
+// TestEngine_DefaultBuild_OnlyAnnouncesPublicKillPoints is the regression
+// test for review-fix round 3: the test-only kill point this package
+// uses to land a real SIGKILL between finalize's comment and
+// runPostApprovalStep's finalize_ran commit (see finalize_v1.go's doc)
+// must never be reachable from the default (untagged) build -- not from
+// a fresh Approve, and not from a Resume after a K6 kill either, since
+// that path also runs runPostApprovalStep. This test builds nothing
+// tagged: it runs entirely against this file's own default `finalize`
+// no-op (finalize.go), so if the announcement were still made
+// unconditionally from engine.go (the bug this guards against), it would
+// show up here even though no finalize_v1/finalize_v2 code is compiled
+// at all.
+func TestEngine_DefaultBuild_OnlyAnnouncesPublicKillPoints(t *testing.T) {
+	publicKillPoints := map[string]bool{
+		"K1": true, "K2": true, "K3": true, "K4": true,
+		"K5": true, "K6": true, "K7": true,
+	}
+
+	env := testEnv(t)
+	var announced []string
+	env.Announce = func(kp harness.KillPoint) error {
+		announced = append(announced, string(kp))
+		return nil
+	}
+
+	run := harness.RunSpec{RunID: "run-public-only", Step: "K6", AttemptID: "attempt-public-only"}
+	e := &engine{}
+
+	if err := e.Start(context.Background(), env, run); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	decision := harness.ApprovalDecision{Gate: "g1", Attempt: run.AttemptID, Approver: "alice", Approved: true}
+	if err := e.Approve(context.Background(), env, decision); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	// Reproduce the K6-kill window directly (the default build's Approve
+	// finishes synchronously, so this state can't otherwise be reached
+	// without a real subprocess kill -- see
+	// TestEngine_Resume_NeverMovesApprovedOrCompletedBackward) and resume
+	// from it, since that is the one path that reaches
+	// runPostApprovalStep a second time.
+	db, err := openDB(env.Home)
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	if err := withImmediateTx(db, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE attempts SET status = 'approved', finalize_ran = 0 WHERE attempt_id = ?`, run.AttemptID)
+		return err
+	}); err != nil {
+		t.Fatalf("seeding status: %v", err)
+	}
+	_ = db.Close()
+
+	if err := e.Resume(context.Background(), env, run); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	for _, kp := range announced {
+		if !publicKillPoints[kp] {
+			t.Errorf("default build announced %q, which is not one of the harness's public K1-K7 kill points (announced: %v)", kp, announced)
+		}
+	}
+}

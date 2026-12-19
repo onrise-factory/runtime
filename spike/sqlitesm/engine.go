@@ -322,18 +322,6 @@ func markApproved(db *sql.DB, attemptID string) error {
 	})
 }
 
-// testKillPointPostApprovalCommentPosted is not one of the harness's
-// public K1-K7 kill points -- spike/harness's killPointOrder and
-// spike/cmd/recovery's validKillPoints never include it, so the
-// 50-iteration sweep never selects it and it never appears in committed
-// results. It exists only so upgrade_test.go can SIGKILL a real child
-// process in the narrow window between finalize's own successful work
-// (posting its comment, recording finalized_by) and runPostApprovalStep
-// committing finalize_ran -- exercising the crash this reconciliation
-// rule exists for without adding a new point to the harness's own
-// public contract.
-const testKillPointPostApprovalCommentPosted = "X-test-post-approval-comment-posted"
-
 // runPostApprovalStep completes the post-approval step for run exactly
 // once, ever: it checks finalize_ran first (idempotency -- this must
 // behave the same whether called fresh from Approve or, after a kill
@@ -346,7 +334,11 @@ const testKillPointPostApprovalCommentPosted = "X-test-post-approval-comment-pos
 // is responsible for not re-posting its own comment on a retry here --
 // each checks GitHub for its marker before posting -- since a crash can
 // land after that comment is posted but before this function's own
-// commit below.
+// commit below. (Each also announces its own test-only kill point in
+// that exact window -- see finalize_v1.go's doc -- never from here: this
+// function runs unconditionally on every build, including the default
+// one and the public K1-K7 sweep, so it must never announce anything
+// outside that fixed set itself.)
 func (e *engine) runPostApprovalStep(db *sql.DB, env *harness.Env, run harness.RunSpec) error {
 	var finalizeRan int
 	if err := db.QueryRow(`SELECT finalize_ran FROM attempts WHERE attempt_id = ?`, run.AttemptID).Scan(&finalizeRan); err != nil {
@@ -356,9 +348,6 @@ func (e *engine) runPostApprovalStep(db *sql.DB, env *harness.Env, run harness.R
 		return nil
 	}
 	if err := finalize(env, run); err != nil {
-		return err
-	}
-	if err := announce(env, testKillPointPostApprovalCommentPosted); err != nil {
 		return err
 	}
 	return withImmediateTx(db, func(tx *sql.Tx) error {

@@ -42,11 +42,18 @@ func finalize(env *harness.Env, run harness.RunSpec) error {
 			return err
 		}
 	}
-	return withImmediateTx(db, func(tx *sql.Tx) error {
+	if err := withImmediateTx(db, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE attempts SET finalized_by = 'v2' WHERE attempt_id = ?`, run.AttemptID)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	return announce(env, testKillPointPostApprovalCommentPosted)
 }
+
+// testKillPointPostApprovalCommentPosted -- see finalize_v1.go's doc for
+// why this is defined per-tagged-file rather than in engine.go.
+const testKillPointPostApprovalCommentPosted = "X-test-post-approval-comment-posted"
 
 // editedFileSize returns the byte size of the fakeagent's edit file
 // (internal/testkit/fakeagent's agent-edit.txt) under worktree -- real
