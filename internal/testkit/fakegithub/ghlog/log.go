@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
+	"strings"
 )
 
 // CommentRecord is one comment the fake GitHub server received. A hidden
@@ -15,9 +16,14 @@ import (
 // `<!-- marker:VALUE -->` convention (see harness.ExtractMarker) — exactly
 // as it would on real GitHub, which knows nothing about markers as a
 // separate field.
+//
+// Repo and Issue are set for comments posted to a repository's issue
+// ("owner/name" and the issue number); they are empty otherwise.
 type CommentRecord struct {
-	ID   string `json:"id"`
-	Body string `json:"body"`
+	ID    string `json:"id"`
+	Body  string `json:"body"`
+	Repo  string `json:"repo,omitempty"`
+	Issue string `json:"issue,omitempty"`
 }
 
 // ApprovalRecord is one approval decision the fake GitHub server received.
@@ -114,6 +120,22 @@ func (l *Log) Comments() ([]CommentRecord, error) {
 		return nil
 	})
 	return out, err
+}
+
+// CommentsWithMarker returns the comments on repo whose body contains
+// marker, in the order they were received. An empty marker matches none.
+func (l *Log) CommentsWithMarker(repo, marker string) ([]CommentRecord, error) {
+	all, err := l.Comments()
+	if err != nil || marker == "" {
+		return nil, err
+	}
+	var out []CommentRecord
+	for _, c := range all {
+		if c.Repo == repo && strings.Contains(c.Body, marker) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
 }
 
 // Approvals returns every ApprovalRecord appended so far, re-reading the

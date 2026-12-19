@@ -12,7 +12,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
@@ -95,6 +97,56 @@ func (s *server) handleComments(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// handleIssueComment stores a comment posted to one issue of a repository,
+// as POST /repos/{owner}/{repo}/issues/{number}/comments does on GitHub.
+func (s *server) handleIssueComment(w http.ResponseWriter, r *http.Request) {
+	p, ok := decodeBody[commentPayload](w, r)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appendAndRespond(w, "comment", ghlog.CommentRecord{
+		ID: p.ID, Body: p.Body, Repo: r.PathValue("owner") + "/" + r.PathValue("repo"), Issue: r.PathValue("number"),
+	})
+}
+
+// handleRepoComments lists a repository's issue comments, as
+// GET /repos/{owner}/{repo}/issues/comments does on GitHub. With a marker
+// query parameter it returns only the comments whose body contains it, so
+// a caller can check whether a hidden marker was already posted.
+func (s *server) handleRepoComments(w http.ResponseWriter, r *http.Request) {
+	repo := r.PathValue("owner") + "/" + r.PathValue("repo")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var comments []ghlog.CommentRecord
+	var err error
+	if marker, ok := r.URL.Query()["marker"]; ok {
+		comments, err = s.log.CommentsWithMarker(repo, strings.Join(marker, ""))
+	} else {
+		comments, err = s.log.Comments()
+		comments = onRepo(comments, repo)
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if comments == nil {
+		comments = []ghlog.CommentRecord{}
+	}
+	writeJSON(w, http.StatusOK, comments)
+}
+
+func onRepo(comments []ghlog.CommentRecord, repo string) []ghlog.CommentRecord {
+	var out []ghlog.CommentRecord
+	for _, c := range comments {
+		if c.Repo == repo {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (s *server) handlePulls(w http.ResponseWriter, r *http.Request) {
@@ -202,15 +254,61 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	defer func() { _ = l.Close() }()
 
+	if err := http.ListenAndServe(*addr, newHandler(l)); err != nil { //nolint:gosec // loopbackOnly above already rejects any non-loopback bind; this is a fake test server with no production exposure
+		_, _ = fmt.Fprintf(stderr, "fakegithub: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func newHandler(l *ghlog.Log) http.Handler {
 	s := &server{log: l}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/comments", s.handleComments)
 	mux.HandleFunc("/pulls", s.handlePulls)
 	mux.HandleFunc("/approvals", s.handleApprovals)
+	mux.HandleFunc("POST /repos/{owner}/{repo}/issues/{number}/comments", s.handleIssueComment)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/comments", s.handleRepoComments)
+	return mux
+}
 
-	if err := http.ListenAndServe(*addr, mux); err != nil { //nolint:gosec // loopbackOnly above already rejects any non-loopback bind; this is a fake test server with no production exposure
-		_, _ = fmt.Fprintf(stderr, "fakegithub: %v\n", err)
-		return 1
+// Server is a fake GitHub server running in the calling process.
+type Server struct {
+	// URL is the server's base URL, for example http://127.0.0.1:41234.
+	URL string
+	// Log is the server's on-disk log, for reading back what it received.
+	Log *ghlog.Log
+
+	srv *http.Server
+}
+
+// Listen starts a fake GitHub server in this process on addr, which must be
+// a loopback address ("127.0.0.1:0" picks a free port), recording to the
+// log at logPath. Stop it with Close.
+func Listen(addr, logPath string) (*Server, error) {
+	if err := loopbackOnly(addr); err != nil {
+		return nil, err
 	}
-	return 0
+	l, err := ghlog.Open(logPath)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		_ = l.Close()
+		return nil, err
+	}
+	srv := &http.Server{Handler: newHandler(l), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return &Server{URL: "http://" + ln.Addr().String(), Log: l, srv: srv}, nil
+}
+
+// Close stops the server, closing its listener and every open connection,
+// then closes its log.
+func (s *Server) Close() error {
+	err := s.srv.Close()
+	if lerr := s.Log.Close(); err == nil {
+		err = lerr
+	}
+	return err
 }
