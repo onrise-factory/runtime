@@ -13,6 +13,12 @@ import (
 // currently exist.
 var ErrProcessNotFound = errors.New("procs: process not found")
 
+// ErrStaleIdentity is returned by StopIdentity when, immediately before
+// signalling, id's process is no longer alive or no longer matches the
+// recorded start time — e.g. its PID has been reused by an unrelated
+// process since FindStale last saw it. Nothing is signalled in that case.
+var ErrStaleIdentity = errors.New("procs: identity no longer matches a live process")
+
 // ProcessLookup reads a live process's current Identity, for injection in
 // tests instead of the real process table.
 type ProcessLookup func(pid int) (Identity, error)
@@ -24,7 +30,7 @@ var DefaultLookup ProcessLookup = defaultLookup
 func defaultLookup(pid int) (Identity, error) {
 	startTime, err := readStartTime(pid)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, errZombieProcess) {
 			return Identity{}, ErrProcessNotFound
 		}
 		return Identity{}, err
@@ -68,7 +74,21 @@ func FindStale(ids []Identity, lookup ProcessLookup) ([]Identity, error) {
 }
 
 // StopIdentity signals the group named by id (found via FindStale, e.g.
-// after a restart with no live Handle) the same way Handle.Stop does.
+// after a restart with no live Handle) the same way Handle.Stop does. It
+// re-checks, via DefaultLookup, that id's process is still alive with a
+// matching start time immediately before signalling anything, closing the
+// window between an earlier FindStale call and this one: it returns
+// ErrStaleIdentity, without signalling, if that check fails.
 func StopIdentity(ctx context.Context, id Identity, opts StopOptions) error {
+	live, err := DefaultLookup(id.PID)
+	if errors.Is(err, ErrProcessNotFound) {
+		return ErrStaleIdentity
+	}
+	if err != nil {
+		return err
+	}
+	if live.StartTime != id.StartTime {
+		return ErrStaleIdentity
+	}
 	return stopGroup(ctx, id.GroupID, opts)
 }

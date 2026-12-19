@@ -11,6 +11,7 @@ package procs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"sync"
@@ -23,6 +24,19 @@ const defaultGrace = 10 * time.Second
 
 // pollInterval is how often stopGroup polls for group emptiness.
 const pollInterval = 20 * time.Millisecond
+
+// ErrUnsafeGroup is returned instead of signalling a group id that is not
+// safe to signal: zero, one, or the caller's own process group. Loaded
+// Identity data (e.g. a zeroed or corrupted record) must never be allowed
+// to turn into a signal aimed at the caller's own process group or at
+// every process on the system.
+var ErrUnsafeGroup = errors.New("procs: refusing to signal an invalid or this process's own group")
+
+// errZombieProcess is returned by a platform readStartTime when the
+// process has already exited but not yet been reaped. defaultLookup
+// treats it the same as "not found": a zombie is not alive and must never
+// be treated as a live match by FindStale.
+var errZombieProcess = errors.New("procs: process is a zombie")
 
 // Identity identifies a process group this package started, in a form that
 // survives a save/reload across a restart without relying on PID alone —
@@ -51,6 +65,9 @@ type Handle struct {
 	waitOnce sync.Once
 	waitErr  error
 	state    *os.ProcessState
+
+	stopOnce sync.Once
+	stopErr  error
 }
 
 // Start starts cmd in a new process group (cmd.SysProcAttr.Setpgid = true)
@@ -69,6 +86,26 @@ func Start(cmd *exec.Cmd) (*Handle, error) {
 	pid := cmd.Process.Pid
 	startTime, err := readStartTime(pid)
 	if err != nil {
+		// The process is already running in its own group; without a
+		// recorded Identity there is no way to track or stop it later, so
+		// clean it up now instead of leaking it. This is an internal
+		// invariant, not the graceful-shutdown path Stop offers callers,
+		// so go straight to SIGKILL rather than waiting out a grace
+		// period for a process we never handed back to the caller.
+		_ = signalGroup(pid, syscall.SIGKILL)
+		// Reap concurrently with the poll below: an un-reaped (zombie)
+		// process still answers kill(-pgid, 0) successfully, so without
+		// this the loop would never see the group as empty.
+		reaped := make(chan struct{})
+		go func() {
+			_, _ = cmd.Process.Wait()
+			close(reaped)
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for !groupIsEmpty(pid) && time.Now().Before(deadline) {
+			time.Sleep(pollInterval)
+		}
+		<-reaped
 		return nil, err
 	}
 
@@ -80,6 +117,12 @@ func Start(cmd *exec.Cmd) (*Handle, error) {
 			GroupID:   pid,
 		},
 	}, nil
+}
+
+// Identity returns the Identity Start recorded for h, suitable for
+// SaveIdentities.
+func (h *Handle) Identity() Identity {
+	return h.identity
 }
 
 // Wait reaps the directly-started process for a Handle that was allowed to
@@ -95,22 +138,61 @@ func (h *Handle) Wait() (*os.ProcessState, error) {
 // Stop signals every process remaining in the handle's group: SIGTERM, then
 // SIGKILL after opts.Grace (default 10s) if any member is still alive. It
 // returns once the group is empty, or ctx is done. Calling Stop more than
-// once is safe. It also reaps the directly-started process (Wait).
+// once is safe: only the first call ever signals anything or spawns the
+// reaper goroutine that reaps the directly-started process; later calls
+// return the first call's cached result.
 func (h *Handle) Stop(ctx context.Context, opts StopOptions) error {
+	h.stopOnce.Do(func() {
+		h.stopErr = h.stopLocked(ctx, opts)
+	})
+	return h.stopErr
+}
+
+func (h *Handle) stopLocked(ctx context.Context, opts StopOptions) error {
 	// Reap the directly-started process as soon as it exits, concurrently
 	// with the group-emptiness poll below: an un-reaped (zombie) process
 	// is still a group member as far as kill(-pgid, 0) is concerned, so
 	// without this the poll would never see the group as empty.
-	go func() { _, _ = h.Wait() }()
+	waitDone := make(chan struct{})
+	go func() {
+		_, _ = h.Wait()
+		close(waitDone)
+	}()
 
-	if err := stopGroup(ctx, h.identity.GroupID, opts); err != nil {
+	err := stopGroup(ctx, h.identity.GroupID, opts)
+	if err != nil {
+		if ctx.Err() != nil {
+			// The context ran out while a group member (e.g. one ignoring
+			// SIGTERM) was still alive: force it down so Stop never
+			// returns leaving the group, or the reaper above, running.
+			_ = signalGroup(h.identity.GroupID, syscall.SIGKILL)
+			<-waitDone
+		}
 		return err
 	}
 
-	_, err := h.Wait()
+	<-waitDone
 	var exitErr *exec.ExitError
-	if err != nil && !errors.As(err, &exitErr) {
+	if h.waitErr != nil && !errors.As(h.waitErr, &exitErr) {
+		return h.waitErr
+	}
+	return nil
+}
+
+// validateGroupID refuses a group id that is not safe to signal: zero,
+// one, or the caller's own process group. kill(-0, sig) and kill(-1, sig)
+// signal far more than one group, and a group id equal to the caller's own
+// process group would make the caller signal itself.
+func validateGroupID(pgid int) error {
+	if pgid <= 1 {
+		return fmt.Errorf("%w: group id %d", ErrUnsafeGroup, pgid)
+	}
+	own, err := ownProcessGroup()
+	if err != nil {
 		return err
+	}
+	if pgid == own {
+		return fmt.Errorf("%w: group id %d is this process's own group", ErrUnsafeGroup, pgid)
 	}
 	return nil
 }
@@ -119,6 +201,10 @@ func (h *Handle) Stop(ctx context.Context, opts StopOptions) error {
 // (polling with signal 0), then SIGKILL if it is still non-empty after
 // grace, and keeps polling until it is empty or ctx is done.
 func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
+	if err := validateGroupID(pgid); err != nil {
+		return err
+	}
+
 	grace := opts.Grace
 	if grace == 0 {
 		grace = defaultGrace

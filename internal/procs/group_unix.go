@@ -19,3 +19,8 @@ func groupIsEmpty(pgid int) bool {
 	err := syscall.Kill(-pgid, 0)
 	return errors.Is(err, syscall.ESRCH)
 }
+
+// ownProcessGroup returns the calling process's own process group id.
+func ownProcessGroup() (int, error) {
+	return syscall.Getpgid(0)
+}

@@ -17,18 +17,52 @@ func TestStart_ReturnsIdentityWithPIDAndGroupIDEqual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer stopHandle(t, h)
+	ensureHandleCleanup(t, h)
 
-	if h.identity.PID <= 0 {
-		t.Fatalf("Identity.PID = %d, want positive", h.identity.PID)
+	id := h.Identity()
+	if id.PID <= 0 {
+		t.Fatalf("Identity.PID = %d, want positive", id.PID)
 	}
-	if h.identity.GroupID != h.identity.PID {
-		t.Fatalf("Identity.GroupID = %d, want %d (equal to PID)", h.identity.GroupID, h.identity.PID)
+	if id.GroupID != id.PID {
+		t.Fatalf("Identity.GroupID = %d, want %d (equal to PID)", id.GroupID, id.PID)
+	}
+
+	if err := h.Stop(context.Background(), StopOptions{Grace: 200 * time.Millisecond}); err != nil {
+		t.Errorf("Stop: %v", err)
+	}
+}
+
+func TestStart_ReadStartTimeFails_KillsAndReapsBeforeReturning(t *testing.T) {
+	orig := readStartTime
+	t.Cleanup(func() { readStartTime = orig })
+
+	boom := errors.New("boom")
+	readStartTime = func(int) (int64, error) { return 0, boom }
+
+	cmd := helperCommand("sleep-ignore-term")
+	h, err := Start(cmd)
+	if h != nil {
+		t.Errorf("Start returned a non-nil handle on readStartTime failure")
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("Start err = %v, want %v", err, boom)
+	}
+
+	// Start() launched the process before the injected readStartTime
+	// failure; it must not be left running just because Start reported an
+	// error.
+	deadline := time.Now().Add(5 * time.Second)
+	for !processGone(cmd.Process.Pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d still alive after Start failed", cmd.Process.Pid)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
 func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing.T) {
 	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -43,13 +77,18 @@ func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing
 	if elapsed < grace {
 		t.Errorf("Stop returned after %s, want >= grace (%s) since SIGTERM is ignored", elapsed, grace)
 	}
-	if !processGone(h.identity.PID) {
-		t.Errorf("process %d still alive after Stop returned", h.identity.PID)
+	if !processGone(h.Identity().PID) {
+		t.Errorf("process %d still alive after Stop returned", h.Identity().PID)
 	}
 }
 
 func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t *testing.T) {
-	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	// AC4 names a GRANDCHILD that ignores SIGTERM, not the direct child:
+	// use spawn-grandchild so the timing bound is measured against the
+	// actual scenario the acceptance criterion describes.
+	h, line := startReadyHelper(t, "spawn-grandchild")
+	ensureHandleCleanup(t, h)
+	grandchildPID := parseDescendantPID(t, line)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -65,11 +104,48 @@ func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t
 	if elapsed > bound {
 		t.Errorf("Stop took %s, want <= %s (grace + 2s)", elapsed, bound)
 	}
+	if !processGone(h.Identity().PID) {
+		t.Errorf("child %d still alive after Stop", h.Identity().PID)
+	}
+	if !processGone(grandchildPID) {
+		t.Errorf("grandchild %d still alive after Stop", grandchildPID)
+	}
+}
+
+func TestStop_ContextCanceledBeforeGraceElapses_StillKillsAndReaps(t *testing.T) {
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	// Grace is intentionally much longer than the context's own deadline,
+	// so stopGroup is still waiting out the SIGTERM grace period when ctx
+	// expires.
+	err := h.Stop(ctx, StopOptions{Grace: 5 * time.Second})
+	if err == nil {
+		t.Fatalf("Stop: want a context error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Stop err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Despite returning a context error, Stop must not leave the process
+	// (or the reaper goroutine waiting on it) running.
+	deadline := time.Now().Add(5 * time.Second)
+	for !processGone(h.Identity().PID) {
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d still alive 5s after Stop returned on context cancellation", h.Identity().PID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestStop_ChildWithGrandchild_NoSurvivors(t *testing.T) {
 	h, line := startReadyHelper(t, "spawn-grandchild")
+	ensureHandleCleanup(t, h)
 	grandchildPID := parseDescendantPID(t, line)
+	t.Cleanup(func() { killAndReap(t, grandchildPID) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -78,8 +154,8 @@ func TestStop_ChildWithGrandchild_NoSurvivors(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 
-	if !processGone(h.identity.PID) {
-		t.Errorf("child %d still alive after Stop", h.identity.PID)
+	if !processGone(h.Identity().PID) {
+		t.Errorf("child %d still alive after Stop", h.Identity().PID)
 	}
 	if !processGone(grandchildPID) {
 		t.Errorf("grandchild %d still alive after Stop", grandchildPID)
@@ -88,6 +164,7 @@ func TestStop_ChildWithGrandchild_NoSurvivors(t *testing.T) {
 
 func TestStop_SetsidDescendant_SurvivesAsDocumentedLimitation(t *testing.T) {
 	h, line := startReadyHelper(t, "setsid-detach")
+	ensureHandleCleanup(t, h)
 	detachedPID := parseDescendantPID(t, line)
 	t.Cleanup(func() { killAndReap(t, detachedPID) })
 
@@ -98,8 +175,8 @@ func TestStop_SetsidDescendant_SurvivesAsDocumentedLimitation(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 
-	if !processGone(h.identity.PID) {
-		t.Errorf("child %d still alive after Stop", h.identity.PID)
+	if !processGone(h.Identity().PID) {
+		t.Errorf("child %d still alive after Stop", h.Identity().PID)
 	}
 	if processGone(detachedPID) {
 		t.Errorf("setsid descendant %d is gone; this is a pinned, documented limitation: it is expected to survive Stop", detachedPID)
@@ -138,13 +215,19 @@ func killAndReap(t *testing.T, pid int) {
 	t.Errorf("process %d still alive after SIGKILL and 5s wait", pid)
 }
 
-func stopHandle(t *testing.T, h *Handle) {
+// ensureHandleCleanup registers a safety-net cleanup for h, independent of
+// whatever the test's own Stop/StopIdentity call does, so a test that
+// fails or panics before or during its own cleanup never leaks a process
+// into the rest of the run. It force-kills the group and reaps the
+// directly-started process via h.Wait (safe to call whether or not Stop
+// already ran): a zombie still answers kill(-pgid, 0) successfully, so
+// killing without reaping would not actually free the process.
+func ensureHandleCleanup(t *testing.T, h *Handle) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := h.Stop(ctx, StopOptions{Grace: 200 * time.Millisecond}); err != nil {
-		t.Errorf("cleanup Stop: %v", err)
-	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-h.Identity().GroupID, syscall.SIGKILL)
+		_, _ = h.Wait()
+	})
 }
 
 func processGone(pid int) bool {

@@ -3,6 +3,9 @@ package procs
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -83,7 +86,8 @@ func TestFindStale_ExcludesDeadPID(t *testing.T) {
 
 func TestStopIdentity_SignalsTheRecordedGroup(t *testing.T) {
 	h, _ := startReadyHelper(t, "sleep-ignore-term")
-	id := h.identity
+	id := h.Identity()
+	t.Cleanup(func() { killAndReap(t, id.PID) })
 
 	// Detach from the Handle: StopIdentity must work from Identity data
 	// alone, as it would after a restart with no live Handle. Reap the
@@ -108,6 +112,58 @@ func TestStopIdentity_SignalsTheRecordedGroup(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("Handle.Wait() did not observe exit within 5s")
+	}
+}
+
+func TestStopIdentity_RefusesMismatchedStartTime_DoesNotSignal(t *testing.T) {
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	stale := h.Identity()
+	stale.StartTime++ // pretend the recorded start time no longer matches
+
+	err := StopIdentity(context.Background(), stale, StopOptions{Grace: 50 * time.Millisecond})
+	if !errors.Is(err, ErrStaleIdentity) {
+		t.Fatalf("StopIdentity with mismatched start time: err = %v, want ErrStaleIdentity", err)
+	}
+	if processGone(h.Identity().PID) {
+		t.Fatalf("process %d was signalled despite a start-time mismatch", h.Identity().PID)
+	}
+}
+
+// TestStopIdentity_RefusesZeroGroupID and TestStopIdentity_RefusesOwnProcessGroup
+// are verification tests, not failing-first regression tests: the bug
+// they guard against is StopIdentity sending a real SIGTERM/SIGKILL to
+// group id 0 or to this test binary's own process group, which would hit
+// the test runner itself. Demonstrating the unfixed behavior would mean
+// actually sending that signal, so the guard (validateGroupID in
+// stopGroup) was implemented first and these tests confirm it blocks the
+// signal rather than reproducing the hazard.
+func TestStopIdentity_RefusesZeroGroupID(t *testing.T) {
+	self, err := DefaultLookup(os.Getpid())
+	if err != nil {
+		t.Fatalf("DefaultLookup(self): %v", err)
+	}
+	self.GroupID = 0
+
+	if err := StopIdentity(context.Background(), self, StopOptions{}); !errors.Is(err, ErrUnsafeGroup) {
+		t.Fatalf("StopIdentity with GroupID=0: err = %v, want ErrUnsafeGroup", err)
+	}
+}
+
+func TestStopIdentity_RefusesOwnProcessGroup(t *testing.T) {
+	self, err := DefaultLookup(os.Getpid())
+	if err != nil {
+		t.Fatalf("DefaultLookup(self): %v", err)
+	}
+	ownPgid, err := syscall.Getpgid(0)
+	if err != nil {
+		t.Fatalf("Getpgid: %v", err)
+	}
+	self.GroupID = ownPgid
+
+	if err := StopIdentity(context.Background(), self, StopOptions{}); !errors.Is(err, ErrUnsafeGroup) {
+		t.Fatalf("StopIdentity with own process group: err = %v, want ErrUnsafeGroup", err)
 	}
 }
 
