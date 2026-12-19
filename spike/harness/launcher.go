@@ -5,6 +5,17 @@ import (
 	"os/exec"
 )
 
+// AnnouncingFDsEnv is set to "1" in a process StartAnnouncingProcess
+// starts, and only there: the one honest signal such a process has, before
+// it wraps file descriptors 3 and 4 as its own, that those fds really are
+// the pipe ends StartAnnouncingProcess wired up -- not whatever fd 3 or 4
+// happen to be in a process that reached the same code path some other
+// way (an in-process test calling run() directly, say), where fd 4 can be
+// the Go runtime's own epoll fd. Wrapping that in an *os.File and letting
+// it become unreachable hands it to the garbage collector's finalizer,
+// which closes it, crashing the netpoller.
+const AnnouncingFDsEnv = "ONRISE_RECOVERY_ANNOUNCING_FDS"
+
 // AnnouncingProcess pairs a started subprocess with a KillReader over the
 // fd-3 pipe it inherited, so a caller can watch its kill-point
 // announcements as they happen and decide when to stop it -- with a real
@@ -45,6 +56,7 @@ func StartAnnouncingProcess(cmd *exec.Cmd) (*AnnouncingProcess, error) {
 		return nil, err
 	}
 	cmd.ExtraFiles = []*os.File{annW, ackR}
+	cmd.Env = append(cmd.Environ(), AnnouncingFDsEnv+"=1")
 	if err := cmd.Start(); err != nil {
 		_ = annR.Close()
 		_ = annW.Close()

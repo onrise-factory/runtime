@@ -458,6 +458,83 @@ func TestProcessAlive_ZombieTreatedAsNotAlive(t *testing.T) {
 	t.Errorf("ProcessAlive(%d) stayed true, want it to report false once the process exits (even as a zombie)", pid)
 }
 
+// --- generic, engine-neutral commits.json (I2) and procs.json (I5) paths ---
+
+func TestLoadCommits_MissingFile_ReturnsNotExist(t *testing.T) {
+	home := t.TempDir()
+	if _, _, err := LoadCommits(home); !os.IsNotExist(err) {
+		t.Errorf("LoadCommits on an empty home: err = %v, want os.IsNotExist", err)
+	}
+}
+
+func TestRecordThenLoadCommits_RoundTrips(t *testing.T) {
+	home := t.TempDir()
+	if err := RecordCommits(home, "base123", "result456"); err != nil {
+		t.Fatalf("RecordCommits: %v", err)
+	}
+	base, result, err := LoadCommits(home)
+	if err != nil {
+		t.Fatalf("LoadCommits: %v", err)
+	}
+	if base != "base123" || result != "result456" {
+		t.Errorf("LoadCommits = (%q, %q), want (%q, %q)", base, result, "base123", "result456")
+	}
+}
+
+func TestProcsPath_IsUnderHome(t *testing.T) {
+	home := t.TempDir()
+	got := ProcsPath(home)
+	want := filepath.Join(home, "procs.json")
+	if got != want {
+		t.Errorf("ProcsPath(%q) = %q, want %q", home, got, want)
+	}
+}
+
+// TestRecordCommits_EmptyHome_ErrorsAndWritesNothingToCWD is the
+// regression for validHome: filepath.Join("", "commits.json") is simply
+// "commits.json", a path relative to whatever the process's working
+// directory happens to be -- not an error -- so RecordCommits("", ...)
+// used to silently write a commits.json file into the package directory
+// instead of failing. t.Chdir moves this test's own working directory
+// into a fresh t.TempDir() first (never removing anything by a fixed
+// relative path, here or in cleanup, so a real file sitting at that
+// path elsewhere can never be mistaken for this test's own leftover and
+// deleted): the assertion is that the directory stays empty, not that
+// one particular name is absent from it. t.Chdir is incompatible with
+// t.Parallel, so this test must stay (and must remain) non-parallel.
+func TestRecordCommits_EmptyHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	if err := RecordCommits("", "base123", "result456"); err == nil {
+		t.Fatal("RecordCommits(\"\", ...) = nil error, want an error rejecting the empty home")
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+	entries, err := os.ReadDir(cwd)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", cwd, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("RecordCommits(\"\", ...) left %d entries in the working directory, want none: %v", len(entries), names)
+	}
+}
+
+// TestValidHome_RejectsRelative covers the other half of validHome: a
+// relative home is just as dangerous as an empty one, since
+// filepath.Join resolves it against the working directory too.
+func TestValidHome_RejectsRelative(t *testing.T) {
+	if err := RecordCommits("relative/path", "base", "result"); err == nil {
+		t.Fatal("RecordCommits(\"relative/path\", ...) = nil error, want an error rejecting the relative home")
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !strings.Contains(s, sub) {

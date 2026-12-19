@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -126,6 +127,24 @@ type CountedApproval struct {
 	Approver string `json:"approver"`
 }
 
+// validHome rejects an empty or non-absolute home. Every function below
+// that takes a home resolves a state file relative to it (via
+// filepath.Join); filepath.Join("", "commits.json") is simply
+// "commits.json", a path relative to whatever the caller's current
+// working directory happens to be, not an error -- so a caller that
+// forgets to set up a home, or passes a relative one by mistake, would
+// otherwise read or write state scattered across the working directory
+// instead of failing loudly.
+func validHome(home string) error {
+	if home == "" {
+		return fmt.Errorf("home must not be empty")
+	}
+	if !filepath.IsAbs(home) {
+		return fmt.Errorf("home must be an absolute path, got %q", home)
+	}
+	return nil
+}
+
 // CountedApprovalsPath returns the path, under home (an iteration's
 // Env.Home), to the file every Engine implementation must append one
 // CountedApproval line to, via RecordApprovalCounted, each time it
@@ -147,6 +166,9 @@ func countedApprovalKey(gate, attempt, approver string) string {
 // counted-approvals file (CountedApprovalsPath). An Engine calls this
 // exactly once per decision it actually applies.
 func RecordApprovalCounted(home string, d ApprovalDecision) error {
+	if err := validHome(home); err != nil {
+		return err
+	}
 	path := CountedApprovalsPath(home)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
@@ -164,6 +186,9 @@ func RecordApprovalCounted(home string, d ApprovalDecision) error {
 // ApprovalCounted reports whether gate+attempt+approver already has a
 // recorded count under home.
 func ApprovalCounted(home, gate, attempt, approver string) (bool, error) {
+	if err := validHome(home); err != nil {
+		return false, err
+	}
 	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -195,6 +220,9 @@ func ApprovalCounted(home, gate, attempt, approver string) (bool, error) {
 // delivered; an engine that never counts a delivered decision has a
 // liveness problem outside I3's rule, not a safety one.
 func CheckI3(home string) (ok bool, detail string) {
+	if err := validHome(home); err != nil {
+		return false, err.Error()
+	}
 	data, err := os.ReadFile(CountedApprovalsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -219,6 +247,62 @@ func CheckI3(home string) (ok bool, detail string) {
 		seen[key] = true
 	}
 	return true, ""
+}
+
+// commitPair is the on-disk shape every Engine implementation writes to
+// CommitsPath (e.g. spike/harness/stub's identically-shaped commitsPath),
+// so the orchestrator can read base/result commits for CheckI2 without
+// importing any specific Engine's package.
+type commitPair struct {
+	Base   string `json:"base"`
+	Result string `json:"result"`
+}
+
+// CommitsPath returns the path, under home (an iteration's Env.Home), to
+// the file every Engine implementation records its base and result
+// commits to, for CheckI2 — engine-neutral, mirroring CountedApprovalsPath.
+func CommitsPath(home string) string {
+	return filepath.Join(home, "commits.json")
+}
+
+// RecordCommits writes base and result (result may be "" if not yet
+// known) to CommitsPath(home). Provided for tests and for an orchestrator
+// driving a run directly in-process; a subprocess-based Engine normally
+// writes this file itself.
+func RecordCommits(home, base, result string) error {
+	if err := validHome(home); err != nil {
+		return err
+	}
+	b, err := json.Marshal(commitPair{Base: base, Result: result})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(CommitsPath(home), b, 0o600) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+}
+
+// LoadCommits returns the base/result commits recorded under home
+// (CommitsPath), engine-neutral so the orchestrator can call CheckI2
+// regardless of which Engine produced the state. Result is "" if only the
+// base commit has been recorded so far.
+func LoadCommits(home string) (base, result string, err error) {
+	if err := validHome(home); err != nil {
+		return "", "", err
+	}
+	data, err := os.ReadFile(CommitsPath(home)) //nolint:gosec // home is a harness-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		return "", "", err
+	}
+	var c commitPair
+	if err := json.Unmarshal(data, &c); err != nil {
+		return "", "", err
+	}
+	return c.Base, c.Result, nil
+}
+
+// ProcsPath returns the path, under home, to the file CheckI5 reads —
+// engine-neutral, mirroring CommitsPath and CountedApprovalsPath.
+func ProcsPath(home string) string {
+	return filepath.Join(home, "procs.json")
 }
 
 // I4Timeout is the real 30-second recovery window docs/MVP/tasks.md
@@ -309,6 +393,105 @@ func CheckI5(procsPath string) (ok bool, detail string) {
 		}
 	}
 	return true, ""
+}
+
+// KillProcessGroupUntilDead sends SIGKILL to pgid's process group and
+// keeps re-sending it, on every poll tick, until ProcessGroupAlive(pgid)
+// reports false or timeout elapses. A single kill is not always enough:
+// a process can fork its own child between the kill and the confirmation
+// poll, so re-sending SIGKILL every tick (harmless once a target is
+// already dead; killPID treats ESRCH as success) closes that gap instead
+// of leaving a straggler unkilled. This is the harness-level orchestrator
+// path's equivalent of the stub package's own killGroupUntilDead, used
+// when the orchestrator itself (not an Engine) must guarantee a process
+// it started is really gone -- e.g. before calling AnnouncingProcess.Wait
+// on a child that might otherwise be blocked forever on its ack read, if
+// the announcement stream it was being read from broke first.
+func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := killPID(-pgid); err != nil {
+			return err
+		}
+		if !ProcessGroupAlive(pgid) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// KillLeftoverProcesses reads procsPath (the same file CheckI5 checks) and
+// SIGKILLs, best-effort, every process or process group it names, waiting
+// to confirm each is actually gone before returning. It is runOneAttempt's
+// own safety net, called unconditionally (success or failure) before an
+// attempt's home directory is removed, on top of whatever cleanup the
+// child process it ran already did: a process started under a home about
+// to be deleted must never outlive that home, regardless of why the
+// child's own cleanup did or didn't already handle it. A missing file is
+// not an error: it means nothing was ever recorded as started.
+func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
+	f, err := os.Open(procsPath) //nolint:gosec // procsPath is a harness-controlled path under ONRISE_HOME, never external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxProcsFileBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+	if len(data) > maxProcsFileBytes {
+		return fmt.Errorf("%s is over the %d byte limit", procsPath, int64(maxProcsFileBytes))
+	}
+	var entries []procEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return err
+	}
+
+	deadline := time.Now().Add(timeout)
+	for _, e := range entries {
+		isGroup := e.Role == "agent"
+		for {
+			if isGroup {
+				if err := killPID(-e.PID); err != nil {
+					return err
+				}
+				if !ProcessGroupAlive(e.PID) {
+					break
+				}
+			} else {
+				if err := killPID(e.PID); err != nil {
+					return err
+				}
+				if !ProcessAlive(e.PID) {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("process(es) for pid %d did not fully exit within %s", e.PID, timeout)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+// killPID sends SIGKILL to pid (negative to target a process group),
+// treating "no such process" as success.
+func killPID(pid int) error {
+	if pid == 0 {
+		return nil
+	}
+	err := syscall.Kill(pid, syscall.SIGKILL)
+	if err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }
 
 // ProcessGroupAlive reports whether any genuinely running (not merely

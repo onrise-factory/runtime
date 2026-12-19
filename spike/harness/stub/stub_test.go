@@ -145,6 +145,7 @@ func TestStub_RecordsIntentBeforeK1(t *testing.T) {
 func TestStub_CommitsWorktreeBeforeK3(t *testing.T) {
 	env := newEnv(t)
 	env.AgentBinary = buildFakeAgent(t)
+	t.Cleanup(func() { _ = cleanupLeftoverProcesses(env) })
 	run := harness.RunSpec{RunID: "r1", Step: "s1", AttemptID: "a1"}
 	e, _ := harness.Lookup("stub")
 
@@ -208,6 +209,7 @@ func TestStub_MarksPostedAfterK4(t *testing.T) {
 func TestStub_RecordsCleanWorktree_PassesI2(t *testing.T) {
 	env := newEnv(t)
 	env.AgentBinary = buildFakeAgent(t)
+	t.Cleanup(func() { _ = cleanupLeftoverProcesses(env) })
 	run := harness.RunSpec{RunID: "r1", Step: "s1", AttemptID: "a1"}
 	e, _ := harness.Lookup("stub")
 
@@ -385,5 +387,45 @@ func TestResetWorktreeTo_AllowsWorktreeProperlyInsideHome(t *testing.T) {
 
 	if err := resetWorktreeTo(worktree, home, commit); err != nil {
 		t.Fatalf("resetWorktreeTo refused a worktree properly inside home: %v", err)
+	}
+}
+
+// TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD is the
+// regression for validEnvHome: filepath.Join("", "intent.json") is just
+// "intent.json", relative to the process's working directory, not an
+// error -- so recordIntent/recordCommits with an empty env.Home used to
+// silently write intent.json/commits.json into the package directory.
+// t.Chdir moves this test's own working directory into a fresh
+// t.TempDir() first (never removing anything by a fixed relative path,
+// here or in cleanup, so a real file sitting at one of these names
+// elsewhere can never be mistaken for this test's own leftover and
+// deleted): the assertion is that the directory stays empty, not that
+// particular names are absent from it. t.Chdir is incompatible with
+// t.Parallel, so this test must stay (and must remain) non-parallel.
+func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	env := &harness.Env{Home: ""}
+	if err := recordIntent(env, harness.RunSpec{RunID: "r1", Step: "s1", AttemptID: "a1"}); err == nil {
+		t.Fatal("recordIntent with empty env.Home = nil error, want an error")
+	}
+	if err := recordCommits(env, "base", "result"); err == nil {
+		t.Fatal("recordCommits with empty env.Home = nil error, want an error")
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+	entries, err := os.ReadDir(cwd)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", cwd, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("recordIntent/recordCommits left %d entries in the working directory, want none: %v", len(entries), names)
 	}
 }

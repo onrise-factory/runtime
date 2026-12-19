@@ -139,7 +139,18 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 		return "", fmt.Errorf("awaiting spawn_child: %w", err)
 	}
 
-	if err := killGroup(cmd.Process.Pid); err != nil {
+	// killGroupUntilDead both sends the kill and confirms the whole group
+	// -- the leader and the child it spawned, a separate process in the
+	// same group, reaped by the kernel's own subreaper rather than by
+	// this process (its grandparent, not its parent) -- is fully gone,
+	// re-sending SIGKILL on every poll tick rather than trusting one
+	// signal to reach a process a busy machine is slow to schedule or
+	// exit. This is ordinary lifecycle cleanup, not the cleanupLeftovers
+	// fallback, and running it before drainAndReap (rather than after,
+	// as a separate confirmation step) just means the leader may still be
+	// a zombie when it returns success; ProcessGroupAlive already treats
+	// a zombie as not alive, and drainAndReap below still reaps it.
+	if err := killGroupUntilDead(cmd.Process.Pid, 5*time.Second); err != nil {
 		return "", err
 	}
 	// Synchronous, not backgrounded: CheckI5 must never race a reap this
@@ -147,18 +158,6 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 	// agent's stdout pipe close and the process itself exit, so this
 	// returns quickly, not after any real wait.
 	drainAndReap(cmd, scanner)
-	// cmd.Wait above only confirms the agent leader is reaped. Its child
-	// is a separate process in the same group, signaled at the same
-	// moment but reaped by the kernel's own subreaper, not by this
-	// process (which is its grandparent, not its parent, and so cannot
-	// wait() on it directly); it can still be finishing its own exit for
-	// a brief moment after. Poll until the whole group is confirmed gone
-	// -- not a kill-path sleep, just confirming a kill already sent has
-	// taken full effect -- so CheckI5 never sees a kill that is still in
-	// flight and mistakes it for a leak.
-	if err := awaitGroupExit(cmd.Process.Pid, 2*time.Second); err != nil {
-		return "", err
-	}
 
 	if err := announce(env, "K3"); err != nil {
 		return "", err
@@ -167,20 +166,6 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 		return "", err
 	}
 	return resultCommit, nil
-}
-
-// awaitGroupExit polls (no fixed sleep deciding a kill's timing -- this
-// is after the kill, confirming it) until harness.ProcessGroupAlive(pgid)
-// is false or timeout elapses.
-func awaitGroupExit(pgid int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for harness.ProcessGroupAlive(pgid) {
-		if time.Now().After(deadline) {
-			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	return nil
 }
 
 // postComment posts the result comment for run exactly once, ever. If
