@@ -99,7 +99,13 @@ func TestScript_SpawnAndSleep(t *testing.T) {
 }
 
 func TestScript_MissingOrMalformedExitsTwoNamingPath(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
 	cases := map[string]string{
+		"trailing data": writeScript(t, `{"steps": [{"kind": "exit", "code": 3}]} garbage`),
+		"edit via link": writeScript(t, `{"steps": [{"kind": "edit", "path": "link/escaped.txt", "content": "x"}]}`),
 		"missing":      filepath.Join(t.TempDir(), "nope.json"),
 		"not JSON":     writeScript(t, `{"steps": [`),
 		"unknown kind": writeScript(t, `{"steps": [{"kind": "dance"}]}`),
@@ -110,7 +116,7 @@ func TestScript_MissingOrMalformedExitsTwoNamingPath(t *testing.T) {
 	for name, path := range cases {
 		t.Run(name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			if code := RunScript(path, t.TempDir(), &stdout, &stderr); code != 2 {
+			if code := RunScript(path, dir, &stdout, &stderr); code != 2 {
 				t.Errorf("exit code = %d, want 2", code)
 			}
 			if !strings.Contains(stderr.String(), path) {
@@ -120,6 +126,9 @@ func TestScript_MissingOrMalformedExitsTwoNamingPath(t *testing.T) {
 				t.Errorf("stdout = %q, want nothing run", stdout.String())
 			}
 		})
+	}
+	if _, err := os.Stat(filepath.Join(outside, "escaped.txt")); !os.IsNotExist(err) {
+		t.Errorf("edit through a symlink wrote outside the working directory (stat err = %v)", err)
 	}
 }
 

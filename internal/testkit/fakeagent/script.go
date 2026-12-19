@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +74,9 @@ func LoadScript(path string) (*Script, error) {
 	if err := dec.Decode(&s); err != nil {
 		return nil, err
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("trailing data after the script")
+	}
 	for i, st := range s.Steps {
 		if err := st.validate(); err != nil {
 			return nil, fmt.Errorf("step %d (%q): %w", i+1, st.Kind, err)
@@ -113,17 +117,25 @@ func (st Step) validate() error {
 // directory (empty means the current one). It returns the exit code: 2 if
 // the script is missing or malformed, with a message naming path on stderr.
 func RunScript(path, dir string, stdout, stderr io.Writer) int {
+	if dir == "" {
+		dir = "."
+	}
 	s, err := LoadScript(path)
+	var root *os.Root
+	if err == nil {
+		root, err = os.OpenRoot(dir)
+	}
+	if err == nil {
+		defer func() { _ = root.Close() }()
+		err = s.checkEdits(root)
+	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "fakeagent: script %s: %v\n", path, err)
 		return 2
 	}
-	if dir == "" {
-		dir = "."
-	}
 	enc := json.NewEncoder(stdout)
 	for i, st := range s.Steps {
-		code, done, err := st.run(dir, stdout, enc)
+		code, done, err := st.run(dir, root, stdout, enc)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "fakeagent: script %s: step %d (%s): %v\n", path, i+1, st.Kind, err)
 			return 1
@@ -135,15 +147,25 @@ func RunScript(path, dir string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// checkEdits refuses an edit whose path leaves the working directory
+// through a symlink. Edits also write through root, which refuses the same.
+func (s *Script) checkEdits(root *os.Root) error {
+	for i, st := range s.Steps {
+		if _, err := root.Stat(st.Path); st.Kind == StepEdit && err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("step %d (%q): %w", i+1, st.Kind, err)
+		}
+	}
+	return nil
+}
+
 // run performs one step. done reports that the script should stop with code.
-func (st Step) run(dir string, stdout io.Writer, enc *json.Encoder) (code int, done bool, err error) {
+func (st Step) run(dir string, root *os.Root, stdout io.Writer, enc *json.Encoder) (code int, done bool, err error) {
 	switch st.Kind {
 	case StepEdit:
-		target := filepath.Join(dir, st.Path)
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		if err := root.MkdirAll(filepath.Dir(st.Path), 0o750); err != nil {
 			return 0, false, err
 		}
-		return 0, false, os.WriteFile(target, []byte(st.Content), 0o600)
+		return 0, false, root.WriteFile(st.Path, []byte(st.Content), 0o600)
 	case StepJSONL:
 		var line bytes.Buffer
 		if err := json.Compact(&line, st.Line); err != nil {
