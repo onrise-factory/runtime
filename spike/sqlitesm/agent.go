@@ -171,11 +171,27 @@ func cleanupLeftoverProcesses(env *harness.Env) error {
 // commits it, then stops its process group before announcing K3. It does
 // not write to the engine's SQLite database or the engine-neutral commits
 // file -- callers (engine.go's ensureResult) do that after this returns.
+//
+// Every return after startAgent succeeds leaves a real, already-started
+// agent process behind unless something kills and reaps it: the deferred
+// cleanup below does that on every path except the happy one, which does
+// it itself (and sets reaped so the deferred copy becomes a no-op).
 func runAgent(env *harness.Env) (resultCommit string, err error) {
 	cmd, scanner, err := startAgent(env)
 	if err != nil {
 		return "", err
 	}
+	reaped := false
+	defer func() {
+		if reaped {
+			return
+		}
+		if cmd.Process != nil {
+			_ = killGroupUntilDead(cmd.Process.Pid, 5*time.Second)
+		}
+		drainAndReap(cmd, scanner)
+	}()
+
 	existing, err := readProcs(env)
 	if err != nil {
 		return "", err
@@ -202,6 +218,7 @@ func runAgent(env *harness.Env) (resultCommit string, err error) {
 	if err := killGroupUntilDead(cmd.Process.Pid, 5*time.Second); err != nil {
 		return "", err
 	}
+	reaped = true
 	drainAndReap(cmd, scanner)
 
 	if err := announce(env, "K3"); err != nil {
