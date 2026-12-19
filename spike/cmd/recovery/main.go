@@ -17,8 +17,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/onrise-factory/runtime/spike/fakeagent/agentmain"
-	"github.com/onrise-factory/runtime/spike/fakegithub/githubmain"
+	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
+	"github.com/onrise-factory/runtime/internal/testkit/fakegithub"
 	"github.com/onrise-factory/runtime/spike/harness"
 	_ "github.com/onrise-factory/runtime/spike/harness/stub" // registers "stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"
 	_ "github.com/onrise-factory/runtime/spike/sqlitesm"     // registers "sqlitesm"
@@ -34,9 +34,9 @@ var validKillPoints = map[string]bool{"K1": true, "K2": true, "K3": true, "K4": 
 func main() {
 	switch filepath.Base(os.Args[0]) {
 	case "fakeagent":
-		os.Exit(agentmain.Run(os.Args[1:], os.Stdout))
+		os.Exit(fakeagent.Run(os.Args[1:], os.Stdout))
 	case "fakegithub":
-		os.Exit(githubmain.Run(os.Args[1:], os.Stdout, os.Stderr))
+		os.Exit(fakegithub.Run(os.Args[1:], os.Stdout, os.Stderr))
 	default:
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
@@ -325,7 +325,7 @@ func runReplay(engine string, seed int64, iteration int, killpoint string, stdou
 // prepareFakes places two copies of the already-running recovery binary
 // into destDir, named fakeagent and fakegithub, so harness.Run can spawn
 // them under those names and have main's argv0 dispatch route them to
-// agentmain.Run / githubmain.Run. This never shells out to go build or go
+// fakeagent.Run / fakegithub.Run. This never shells out to go build or go
 // run: the shipped CLI path must work from a bare recovery binary alone,
 // with no module source or Go toolchain available at runtime (unlike
 // harness.BuildBinary, which test TestMains may still use to build their

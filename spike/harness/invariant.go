@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
+	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
 
 // recoveredStatuses are the run states I4 treats as recovered: progressing

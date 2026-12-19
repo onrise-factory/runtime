@@ -79,11 +79,52 @@ jobs:
           version: v2.20.6
           args: build --snapshot --clean
       - run: |
-          for binary in $(find dist -type f -name onrise); do
+          while IFS= read -r -d '' binary; do
             metadata=$(go version -m "$binary")
             if [[ "$metadata" == *"GOOS=darwin"* && "$metadata" == *"GOARCH=arm64"* ]]; then
               test "$("$binary" --version)" = 'onrise 0.0.0-SNAPSHOT'
               exit 0
             fi
-          done
+          done < <(find dist -type f -name onrise -print0)
           exit 1
+
+  installer-shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: shellcheck -s sh install.sh scripts/install_test.sh
+      - run: sh scripts/install_test.sh
+
+  installer-prerelease:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            shell-command: dash
+          - os: macos-latest
+            shell-command: /bin/sh
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install prerelease
+        env:
+          ONRISE_VERSION: v0.0.1-rc.1
+          ONRISE_INSTALL_DIR: ${{ runner.temp }}/onrise-bin
+        run: |
+          ${{ matrix.shell-command }} install.sh
+          test "$("$ONRISE_INSTALL_DIR/onrise" --version)" = 'onrise 0.0.1-rc.1'
+
+  install-latest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install and compare latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONRISE_INSTALL_DIR: ${{ runner.temp }}/onrise-bin
+        run: |
+          sh install.sh
+          tag=$(gh release view --repo onrise-factory/runtime --json tagName --jq .tagName)
+          test "$("$ONRISE_INSTALL_DIR/onrise" --version)" = "onrise ${tag#v}"
