@@ -17,7 +17,7 @@ main() {
   archive="onrise_${version}_${os}_${arch}.tar.gz"
   base=${ONRISE_DOWNLOAD_BASE:-https://github.com/onrise-factory/runtime/releases/download}
   install_dir=${ONRISE_INSTALL_DIR:-$HOME/.local/bin}
-  tmp=$(mktemp -d) || { fail "installation failed: $install_dir/onrise"; return 1; }
+  tmp=$(mktemp -d 2>/dev/null) || { fail "installation failed: $install_dir/onrise"; return 1; }
   staged=
   trap 'cleanup' 0
   trap 'exit 1' 1 2 3 15
@@ -29,10 +29,10 @@ main() {
   elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 "$tmp/$archive" | awk '{print $1}')
   else fail 'sha256sum or shasum is required'; return 1; fi
   [ "$actual" = "$expected" ] || { fail "checksum mismatch: $archive"; return 1; }
-  mkdir -p "$tmp/extract" && tar -xzf "$tmp/$archive" -C "$tmp/extract" onrise 2>/dev/null && [ -f "$tmp/extract/onrise" ] || { fail "installation failed: $install_dir/onrise"; return 1; }
-  mkdir -p "$install_dir" || { fail "installation failed: $install_dir/onrise"; return 1; }
-  staged=$(mktemp "$install_dir/.onrise.XXXXXX") || { fail "installation failed: $install_dir/onrise"; return 1; }
-  if ! cp "$tmp/extract/onrise" "$staged" || ! chmod +x "$staged" || ! mv -f "$staged" "$install_dir/onrise"; then
+  mkdir -p "$tmp/extract" 2>/dev/null && tar -xzf "$tmp/$archive" -C "$tmp/extract" onrise 2>/dev/null && [ -f "$tmp/extract/onrise" ] || { fail "installation failed: $install_dir/onrise"; return 1; }
+  mkdir -p "$install_dir" 2>/dev/null || { fail "installation failed: $install_dir/onrise"; return 1; }
+  staged=$(mktemp "$install_dir/.onrise.XXXXXX" 2>/dev/null) || { fail "installation failed: $install_dir/onrise"; return 1; }
+  if ! cp "$tmp/extract/onrise" "$staged" 2>/dev/null || ! chmod +x "$staged" 2>/dev/null || ! mv -f "$staged" "$install_dir/onrise" 2>/dev/null; then
     fail "installation failed: $install_dir/onrise"; return 1
   fi
   staged=

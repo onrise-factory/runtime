@@ -88,6 +88,28 @@ test_install_dir_and_path_hint() {
   test ! -s "$work/err"
   echo 'PASS test_install_dir_and_path_hint'
 }
+test_install_failure_single_stderr_line() {
+  if [ "$(id -u)" -eq 0 ]; then echo 'SKIP test_install_failure_single_stderr_line (root bypasses directory permissions)'; return; fi
+  make_release v1.2.3 linux amd64 first
+  parent="$work/readonly"
+  target="$parent/sub"
+  mkdir -p "$parent"
+  chmod 500 "$parent"
+  if TEST_OS=Linux TEST_ARCH=x86_64 ONRISE_VERSION=v1.2.3 ONRISE_INSTALL_DIR="$target" sh "$root/install.sh" > "$work/out" 2> "$work/err"; then
+    echo 'install into read-only parent succeeded' >&2; exit 1
+  fi
+  expected="onrise installer: installation failed: $target/onrise"
+  if [ "$(cat "$work/err")" != "$expected" ] || [ "$(wc -l < "$work/err")" -ne 1 ]; then
+    printf 'expected one stderr line: %s\nactual stderr:\n' "$expected" >&2
+    cat "$work/err" >&2
+    exit 1
+  fi
+  test ! -e "$target/onrise"
+  test ! -e "$target"
+  test -z "$(find "$parent" -mindepth 1 -print)"
+  test ! -s "$work/out"
+  echo 'PASS test_install_failure_single_stderr_line'
+}
 test_upgrade_replaces_binary() {
   make_release v2.0.0 linux amd64 second
   TEST_OS=Linux TEST_ARCH=x86_64 ONRISE_VERSION=v2.0.0 ONRISE_INSTALL_DIR="$work/newbin" sh "$root/install.sh" > "$work/out" 2> "$work/err"
@@ -105,3 +127,4 @@ test_main_is_last_line
 test_tampered_checksum_leaves_no_install
 test_install_dir_and_path_hint
 test_upgrade_replaces_binary
+test_install_failure_single_stderr_line
