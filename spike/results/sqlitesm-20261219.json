@@ -2,7 +2,7 @@
   "engine": "sqlitesm",
   "engine_version": "sqlitesm",
   "commit": "",
-  "seed": 1124885586744489200,
+  "seed": 7115253549912835226,
   "iterations": 50,
   "kill_points": {
     "K1": {
@@ -12,10 +12,10 @@
       "records": [
         {
           "iteration": 1,
-          "seed": -462709248460168972,
+          "seed": -9040878188460763952,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 68,
+          "restart_latency_ms": 53,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -26,10 +26,10 @@
         },
         {
           "iteration": 2,
-          "seed": -462705949925284339,
+          "seed": -9040874889925879319,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 63,
+          "restart_latency_ms": 54,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -40,7 +40,7 @@
         },
         {
           "iteration": 3,
-          "seed": -462707049436912550,
+          "seed": -9040875989437507530,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 59,
@@ -54,10 +54,10 @@
         },
         {
           "iteration": 4,
-          "seed": -462712546995053605,
+          "seed": -9040872690902622897,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 68,
+          "restart_latency_ms": 57,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -68,10 +68,10 @@
         },
         {
           "iteration": 5,
-          "seed": -462713646506681816,
+          "seed": -9040873790414251108,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 74,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -82,10 +82,10 @@
         },
         {
           "iteration": 6,
-          "seed": -462710347971797183,
+          "seed": -9040870491879366475,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 70,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -96,10 +96,10 @@
         },
         {
           "iteration": 7,
-          "seed": -462711447483425394,
+          "seed": -9040871591390994686,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 84,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -110,10 +110,10 @@
         },
         {
           "iteration": 8,
-          "seed": -462716945041566449,
+          "seed": -9040868292856110053,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 79,
+          "restart_latency_ms": 54,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -124,10 +124,10 @@
         },
         {
           "iteration": 9,
-          "seed": -462718044553194660,
+          "seed": -9040869392367738264,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 74,
+          "restart_latency_ms": 57,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -138,10 +138,10 @@
         },
         {
           "iteration": 10,
-          "seed": 6130469663026343180,
+          "seed": 415576775964981408,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 73,
+          "restart_latency_ms": 54,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -152,10 +152,10 @@
         },
         {
           "iteration": 11,
-          "seed": 6130470762537971391,
+          "seed": 415577875476609619,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 68,
+          "restart_latency_ms": 54,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -166,10 +166,10 @@
         },
         {
           "iteration": 12,
-          "seed": 6130471862049599602,
+          "seed": 415578974988237830,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 79,
+          "restart_latency_ms": 63,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -180,357 +180,7 @@
         },
         {
           "iteration": 13,
-          "seed": 6130472961561227813,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 82,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 14,
-          "seed": 6130465264979830336,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 15,
-          "seed": 6130466364491458547,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 80,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 16,
-          "seed": 6130467464003086758,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 74,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 17,
-          "seed": 6130468563514714969,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 65,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 18,
-          "seed": 6130478459119368868,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 68,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 19,
-          "seed": 6130479558630997079,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 68,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 20,
-          "seed": 6133444941491714471,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 21,
-          "seed": 6133443841980086260,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 22,
-          "seed": 6133447140514970893,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 85,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 23,
-          "seed": 6133446041003342682,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 24,
-          "seed": 6133440543445201627,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 73,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 25,
-          "seed": 6133439443933573416,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 1369,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 26,
-          "seed": 6133442742468458049,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 141,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 27,
-          "seed": 6133441642956829838,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 83,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 28,
-          "seed": 6133436145398688783,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 69,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 29,
-          "seed": 6133435045887060572,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 68,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 30,
-          "seed": 6132453182003257374,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 124,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 31,
-          "seed": 6132454281514885585,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 32,
-          "seed": 6132450982980000952,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 33,
-          "seed": 6132452082491629163,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 74,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 34,
-          "seed": 6132457580049770218,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 35,
-          "seed": 6132458679561398429,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 36,
-          "seed": 6132455381026513796,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 74,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 37,
-          "seed": 6132456480538142007,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 62,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 38,
-          "seed": 6132444385910231686,
+          "seed": 415580074499866041,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 64,
@@ -543,11 +193,361 @@
           }
         },
         {
-          "iteration": 39,
-          "seed": 6132445485421859897,
+          "iteration": 14,
+          "seed": 415581174011494252,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 78,
+          "restart_latency_ms": 53,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 15,
+          "seed": 415582273523122463,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 60,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 16,
+          "seed": 415583373034750674,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 17,
+          "seed": 415584472546378885,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 18,
+          "seed": 415585572058007096,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 19,
+          "seed": 415586671569635307,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 54,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 20,
+          "seed": 418411316941941691,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 21,
+          "seed": 418410217430313480,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 63,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 22,
+          "seed": 418413515965198113,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 23,
+          "seed": 418412416453569902,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 24,
+          "seed": 418415714988454535,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 25,
+          "seed": 418414615476826324,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 59,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 26,
+          "seed": 418417914011710957,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 53,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 27,
+          "seed": 418416814500082746,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 52,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 28,
+          "seed": 418402520848916003,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 57,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 29,
+          "seed": 418401421337287792,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 54,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 30,
+          "seed": 417419557453484594,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 53,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 31,
+          "seed": 417420656965112805,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 55,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 32,
+          "seed": 417417358430228172,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 53,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 33,
+          "seed": 417418457941856383,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 54,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 34,
+          "seed": 417415159406971750,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 57,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 35,
+          "seed": 417416258918599961,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 36,
+          "seed": 417412960383715328,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 64,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 37,
+          "seed": 417414059895343539,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 57,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 38,
+          "seed": 417428353546510282,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 58,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 39,
+          "seed": 417429453058138493,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 59,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -558,10 +558,10 @@
         },
         {
           "iteration": 40,
-          "seed": 6127670306421485649,
+          "seed": 420394835918855885,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 74,
+          "restart_latency_ms": 55,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -572,10 +572,10 @@
         },
         {
           "iteration": 41,
-          "seed": 6127669206909857438,
+          "seed": 420393736407227674,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 63,
+          "restart_latency_ms": 59,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -586,10 +586,10 @@
         },
         {
           "iteration": 42,
-          "seed": 6127668107398229227,
+          "seed": 420392636895599463,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 63,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -600,10 +600,10 @@
         },
         {
           "iteration": 43,
-          "seed": 6127667007886601016,
+          "seed": 420391537383971252,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 454,
+          "restart_latency_ms": 60,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -614,10 +614,10 @@
         },
         {
           "iteration": 44,
-          "seed": 6127674704467998493,
+          "seed": 420390437872343041,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 208,
+          "restart_latency_ms": 59,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -628,10 +628,10 @@
         },
         {
           "iteration": 45,
-          "seed": 6127673604956370282,
+          "seed": 420389338360714830,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 216,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -642,10 +642,10 @@
         },
         {
           "iteration": 46,
-          "seed": 6127672505444742071,
+          "seed": 420388238849086619,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 156,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -656,10 +656,10 @@
         },
         {
           "iteration": 47,
-          "seed": 6127671405933113860,
+          "seed": 420387139337458408,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 80,
+          "restart_latency_ms": 57,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -670,10 +670,10 @@
         },
         {
           "iteration": 48,
-          "seed": 6127661510328459961,
+          "seed": 420386039825830197,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 73,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -684,10 +684,10 @@
         },
         {
           "iteration": 49,
-          "seed": 6127660410816831750,
+          "seed": 420384940314201986,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 74,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -698,10 +698,10 @@
         },
         {
           "iteration": 50,
-          "seed": 6126678546933028552,
+          "seed": 419403076430398788,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 74,
+          "restart_latency_ms": 58,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -719,10 +719,10 @@
       "records": [
         {
           "iteration": 1,
-          "seed": -2411799217629626679,
+          "seed": 7456811100451432709,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 84,
+          "restart_latency_ms": 69,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -733,10 +733,10 @@
         },
         {
           "iteration": 2,
-          "seed": -2411802516164511312,
+          "seed": 7456807801916548076,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 79,
+          "restart_latency_ms": 67,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -747,10 +747,10 @@
         },
         {
           "iteration": 3,
-          "seed": -2411801416652883101,
+          "seed": 7456808901428176287,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 73,
+          "restart_latency_ms": 70,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -761,161 +761,7 @@
         },
         {
           "iteration": 4,
-          "seed": -2411795919094742046,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 74,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 5,
-          "seed": -2411794819583113835,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 6,
-          "seed": -2411798118117998468,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 7,
-          "seed": -2411797018606370257,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 8,
-          "seed": -2411791521048229202,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 89,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 9,
-          "seed": -2411790421536600991,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 99,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 10,
-          "seed": -4658123260680257253,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 95,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 11,
-          "seed": -4658124360191885464,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 89,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 12,
-          "seed": -4658121061657000831,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 85,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 13,
-          "seed": -4658122161168629042,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 14,
-          "seed": -4658118862633744409,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 15,
-          "seed": -4658119962145372620,
+          "seed": 7456805602893291654,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 75,
@@ -928,92 +774,8 @@
           }
         },
         {
-          "iteration": 16,
-          "seed": -4658116663610487987,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 88,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 17,
-          "seed": -4658117763122116198,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 18,
-          "seed": -4658132056773282941,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 99,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 19,
-          "seed": -4658133156284911152,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 89,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 20,
-          "seed": -4661098539145628544,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 89,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 21,
-          "seed": -4661097439634000333,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 22,
-          "seed": -4661096340122372122,
+          "iteration": 5,
+          "seed": 7456806702404919865,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 74,
@@ -1026,11 +788,11 @@
           }
         },
         {
-          "iteration": 23,
-          "seed": -4661095240610743911,
+          "iteration": 6,
+          "seed": 7456803403870035232,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 95,
+          "restart_latency_ms": 70,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1040,8 +802,176 @@
           }
         },
         {
-          "iteration": 24,
-          "seed": -4661094141099115700,
+          "iteration": 7,
+          "seed": 7456804503381663443,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 8,
+          "seed": 7456818797032830186,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 73,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 9,
+          "seed": 7456819896544458397,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 10,
+          "seed": 8104267960947066127,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 84,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 11,
+          "seed": 8104266861435437916,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 12,
+          "seed": 8104270159970322549,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 68,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 13,
+          "seed": 8104269060458694338,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 68,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 14,
+          "seed": 8104263562900553283,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 15,
+          "seed": 8104262463388925072,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 16,
+          "seed": 8104265761923809705,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 17,
+          "seed": 8104264662412181494,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 18,
+          "seed": 8104276757040091815,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 19,
+          "seed": 8104275657528463604,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 78,
@@ -1054,11 +984,81 @@
           }
         },
         {
-          "iteration": 25,
-          "seed": -4661093041587487489,
+          "iteration": 20,
+          "seed": 8101327866853797588,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 85,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 21,
+          "seed": 8101328966365425799,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 70,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 22,
+          "seed": 8101330065877054010,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 23,
+          "seed": 8101331165388682221,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 73,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 24,
+          "seed": 8101323468807284744,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 25,
+          "seed": 8101324568318912955,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 73,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1069,10 +1069,10 @@
         },
         {
           "iteration": 26,
-          "seed": -4661091942075859278,
+          "seed": 8101325667830541166,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 95,
+          "restart_latency_ms": 68,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1083,10 +1083,10 @@
         },
         {
           "iteration": 27,
-          "seed": -4661090842564231067,
+          "seed": 8101326767342169377,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 100,
+          "restart_latency_ms": 68,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1097,10 +1097,10 @@
         },
         {
           "iteration": 28,
-          "seed": -4661089743052602856,
+          "seed": 8101319070760771900,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 186,
+          "restart_latency_ms": 64,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1111,10 +1111,10 @@
         },
         {
           "iteration": 29,
-          "seed": -4661088643540974645,
+          "seed": 8101320170272400111,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 85,
+          "restart_latency_ms": 69,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1125,10 +1125,10 @@
         },
         {
           "iteration": 30,
-          "seed": -4660106779657171447,
+          "seed": 8102319626342254685,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 100,
+          "restart_latency_ms": 73,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1139,10 +1139,10 @@
         },
         {
           "iteration": 31,
-          "seed": -4660107879168799658,
+          "seed": 8102318526830626474,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 89,
+          "restart_latency_ms": 73,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1153,10 +1153,10 @@
         },
         {
           "iteration": 32,
-          "seed": -4660108978680427869,
+          "seed": 8102317427318998263,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 79,
+          "restart_latency_ms": 68,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1167,10 +1167,10 @@
         },
         {
           "iteration": 33,
-          "seed": -4660110078192056080,
+          "seed": 8102316327807370052,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 76,
+          "restart_latency_ms": 68,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1181,10 +1181,10 @@
         },
         {
           "iteration": 34,
-          "seed": -4660102381610658603,
+          "seed": 8102315228295741841,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 89,
+          "restart_latency_ms": 69,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1195,105 +1195,7 @@
         },
         {
           "iteration": 35,
-          "seed": -4660103481122286814,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 36,
-          "seed": -4660104580633915025,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 90,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 37,
-          "seed": -4660105680145543236,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 85,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 38,
-          "seed": -4660097983564145759,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 80,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 39,
-          "seed": -4660099083075773970,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 83,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 40,
-          "seed": -4655323904075399722,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 90,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 41,
-          "seed": -4655322804563771511,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 77,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 42,
-          "seed": -4655326103098656144,
+          "seed": 8102314128784113630,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 74,
@@ -1306,11 +1208,109 @@
           }
         },
         {
-          "iteration": 43,
-          "seed": -4655325003587027933,
+          "iteration": 36,
+          "seed": 8102313029272485419,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 105,
+          "restart_latency_ms": 68,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 37,
+          "seed": 8102311929760857208,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 38,
+          "seed": 8102310830249228997,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 75,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 39,
+          "seed": 8102309730737600786,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 79,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 40,
+          "seed": 8099485085365294402,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 75,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 41,
+          "seed": 8099486184876922613,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 79,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 42,
+          "seed": 8099482886342037980,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 78,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 43,
+          "seed": 8099483985853666191,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 156,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1321,10 +1321,10 @@
         },
         {
           "iteration": 44,
-          "seed": -4655319506028886878,
+          "seed": 8099480687318781558,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 89,
+          "restart_latency_ms": 75,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1335,10 +1335,10 @@
         },
         {
           "iteration": 45,
-          "seed": -4655318406517258667,
+          "seed": 8099481786830409769,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 88,
+          "restart_latency_ms": 80,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1349,10 +1349,10 @@
         },
         {
           "iteration": 46,
-          "seed": -4655321705052143300,
+          "seed": 8099478488295525136,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 95,
+          "restart_latency_ms": 84,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1363,10 +1363,10 @@
         },
         {
           "iteration": 47,
-          "seed": -4655320605540515089,
+          "seed": 8099479587807153347,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 89,
+          "restart_latency_ms": 84,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1377,7 +1377,7 @@
         },
         {
           "iteration": 48,
-          "seed": -4655315107982374034,
+          "seed": 8099493881458320090,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 84,
@@ -1391,10 +1391,10 @@
         },
         {
           "iteration": 49,
-          "seed": -4655314008470745823,
+          "seed": 8099494980969948301,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 141,
+          "restart_latency_ms": 88,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1405,10 +1405,10 @@
         },
         {
           "iteration": 50,
-          "seed": -4654332144586942625,
+          "seed": 8100336107365340491,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 88,
+          "restart_latency_ms": 85,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1426,49 +1426,7 @@
       "records": [
         {
           "iteration": 1,
-          "seed": -1760816865642805014,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 73,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 2,
-          "seed": -1760817965154433225,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 160,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 3,
-          "seed": -1760819064666061436,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 80,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 4,
-          "seed": -1760820164177689647,
+          "seed": 8107758268066151622,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 79,
@@ -1481,8 +1439,50 @@
           }
         },
         {
+          "iteration": 2,
+          "seed": 8107757168554523411,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 79,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 3,
+          "seed": 8107756069042895200,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 79,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 4,
+          "seed": 8107763765624292677,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
           "iteration": 5,
-          "seed": -1760821263689317858,
+          "seed": 8107762666112664466,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 79,
@@ -1496,10 +1496,10 @@
         },
         {
           "iteration": 6,
-          "seed": -1760822363200946069,
+          "seed": 8107761566601036255,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 90,
+          "restart_latency_ms": 69,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1510,91 +1510,7 @@
         },
         {
           "iteration": 7,
-          "seed": -1760823462712574280,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 93,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 8,
-          "seed": -1760824562224202491,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 99,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 9,
-          "seed": -1760825661735830702,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 89,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 10,
-          "seed": 5928102273012402798,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 88,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 11,
-          "seed": 5928103372524031009,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 12,
-          "seed": 5928100073989146376,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 74,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 13,
-          "seed": 5928101173500774587,
+          "seed": 8107760467089408044,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 73,
@@ -1607,11 +1523,95 @@
           }
         },
         {
-          "iteration": 14,
-          "seed": 5928106671058915642,
+          "iteration": 8,
+          "seed": 8107768163670805521,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 84,
+          "restart_latency_ms": 73,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 9,
+          "seed": 8107767064159177310,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 10,
+          "seed": 213209385951041026,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 11,
+          "seed": 213210485462669237,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 12,
+          "seed": 213207186927784604,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 75,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 13,
+          "seed": 213208286439412815,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 78,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 14,
+          "seed": 213204987904528182,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1622,10 +1622,10 @@
         },
         {
           "iteration": 15,
-          "seed": 5928107770570543853,
+          "seed": 213206087416156393,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 80,
+          "restart_latency_ms": 73,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1636,10 +1636,10 @@
         },
         {
           "iteration": 16,
-          "seed": 5928104472035659220,
+          "seed": 213202788881271760,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 79,
+          "restart_latency_ms": 74,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1650,7 +1650,7 @@
         },
         {
           "iteration": 17,
-          "seed": 5928105571547287431,
+          "seed": 213203888392899971,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 74,
@@ -1664,7 +1664,7 @@
         },
         {
           "iteration": 18,
-          "seed": 5928093476919377110,
+          "seed": 213218182044066714,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 73,
@@ -1678,10 +1678,10 @@
         },
         {
           "iteration": 19,
-          "seed": 5928094576431005321,
+          "seed": 213219281555694925,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 78,
+          "restart_latency_ms": 69,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1692,10 +1692,10 @@
         },
         {
           "iteration": 20,
-          "seed": 5927110513523945701,
+          "seed": 212217626462583929,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 90,
+          "restart_latency_ms": 70,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1706,10 +1706,10 @@
         },
         {
           "iteration": 21,
-          "seed": 5927109414012317490,
+          "seed": 212216526950955718,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 94,
+          "restart_latency_ms": 74,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1720,10 +1720,10 @@
         },
         {
           "iteration": 22,
-          "seed": 5927108314500689279,
+          "seed": 212215427439327507,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 90,
+          "restart_latency_ms": 80,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1734,10 +1734,10 @@
         },
         {
           "iteration": 23,
-          "seed": 5927107214989061068,
+          "seed": 212214327927699296,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 84,
+          "restart_latency_ms": 72,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1748,10 +1748,10 @@
         },
         {
           "iteration": 24,
-          "seed": 5927106115477432857,
+          "seed": 212222024509096773,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 105,
+          "restart_latency_ms": 74,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -1762,329 +1762,7 @@
         },
         {
           "iteration": 25,
-          "seed": 5927105015965804646,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 85,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 26,
-          "seed": 5927103916454176435,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 74,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 27,
-          "seed": 5927102816942548224,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 28,
-          "seed": 5927119309616971389,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 110,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 29,
-          "seed": 5927118210105343178,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 30,
-          "seed": 5926259491523899612,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 89,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 31,
-          "seed": 5926260591035527823,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 32,
-          "seed": 5926261690547156034,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 33,
-          "seed": 5926262790058784245,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 34,
-          "seed": 5926255093477386768,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 85,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 35,
-          "seed": 5926256192989014979,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 94,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 36,
-          "seed": 5926257292500643190,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 37,
-          "seed": 5926258392012271401,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 84,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 38,
-          "seed": 5926268287616925300,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 90,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 39,
-          "seed": 5926269387128553511,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 74,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 40,
-          "seed": 5925267732035442515,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 41,
-          "seed": 5925266632523814304,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 83,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 42,
-          "seed": 5925269931058698937,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 77,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 43,
-          "seed": 5925268831547070726,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 44,
-          "seed": 5925272130081955359,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 78,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 45,
-          "seed": 5925271030570327148,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 79,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 46,
-          "seed": 5925274329105211781,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 83,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 47,
-          "seed": 5925273229593583570,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 83,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 48,
-          "seed": 5925276528128468203,
+          "seed": 212220924997468562,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 73,
@@ -2097,8 +1775,78 @@
           }
         },
         {
-          "iteration": 49,
-          "seed": 5925275428616839992,
+          "iteration": 26,
+          "seed": 212219825485840351,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 80,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 27,
+          "seed": 212218725974212140,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 78,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 28,
+          "seed": 212226422555609617,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 70,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 29,
+          "seed": 212225323043981406,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 76,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 30,
+          "seed": 211225866974126832,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 68,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 31,
+          "seed": 211226966485755043,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 74,
@@ -2111,11 +1859,263 @@
           }
         },
         {
-          "iteration": 50,
-          "seed": 5924311156919088170,
+          "iteration": 32,
+          "seed": 211228065997383254,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 33,
+          "seed": 211229165509011465,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 73,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 34,
+          "seed": 211230265020639676,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 70,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 35,
+          "seed": 211231364532267887,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 36,
+          "seed": 211232464043896098,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 37,
+          "seed": 211233563555524309,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 38,
+          "seed": 211234663067152520,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 68,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 39,
+          "seed": 211235762578780731,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 93,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 40,
+          "seed": 217992261532812751,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 41,
+          "seed": 217991162021184540,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 42,
+          "seed": 217994460556069173,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 73,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 43,
+          "seed": 217993361044440962,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 44,
+          "seed": 217987863486299907,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 74,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 45,
+          "seed": 217986763974671696,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 95,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 46,
+          "seed": 217990062509556329,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 73,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 47,
+          "seed": 217988962997928118,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 69,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 48,
+          "seed": 218001057625838439,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 71,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 49,
+          "seed": 217999958114210228,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 84,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 50,
+          "seed": 217000502044355654,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 73,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2133,10 +2133,10 @@
       "records": [
         {
           "iteration": 1,
-          "seed": -3587465219918906561,
+          "seed": -7218192474091977949,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2147,10 +2147,10 @@
         },
         {
           "iteration": 2,
-          "seed": -3587464120407278350,
+          "seed": -7218191374580349738,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2161,10 +2161,10 @@
         },
         {
           "iteration": 3,
-          "seed": -3587463020895650139,
+          "seed": -7218190275068721527,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 38,
+          "restart_latency_ms": 31,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2175,7 +2175,7 @@
         },
         {
           "iteration": 4,
-          "seed": -3587470717477047616,
+          "seed": -7218189175557093316,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 32,
@@ -2189,10 +2189,10 @@
         },
         {
           "iteration": 5,
-          "seed": -3587469617965419405,
+          "seed": -7218188076045465105,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 38,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2203,7 +2203,7 @@
         },
         {
           "iteration": 6,
-          "seed": -3587468518453791194,
+          "seed": -7218186976533836894,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 37,
@@ -2217,10 +2217,10 @@
         },
         {
           "iteration": 7,
-          "seed": -3587467418942162983,
+          "seed": -7218185877022208683,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2231,10 +2231,10 @@
         },
         {
           "iteration": 8,
-          "seed": -3587457523337509084,
+          "seed": -7218184777510580472,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2245,21 +2245,7 @@
         },
         {
           "iteration": 9,
-          "seed": -3587456423825880873,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 38,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 10,
-          "seed": 1245546029626055293,
+          "seed": -7218183677998952261,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 33,
@@ -2272,11 +2258,25 @@
           }
         },
         {
-          "iteration": 11,
-          "seed": 1245544930114427082,
+          "iteration": 10,
+          "seed": 2482786282658969929,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 31,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 11,
+          "seed": 2482785183147341718,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 33,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2287,7 +2287,7 @@
         },
         {
           "iteration": 12,
-          "seed": 1245543830602798871,
+          "seed": 2482784083635713507,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 31,
@@ -2301,10 +2301,10 @@
         },
         {
           "iteration": 13,
-          "seed": 1245542731091170660,
+          "seed": 2482782984124085296,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 33,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2315,10 +2315,10 @@
         },
         {
           "iteration": 14,
-          "seed": 1245541631579542449,
+          "seed": 2482790680705482773,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2329,10 +2329,10 @@
         },
         {
           "iteration": 15,
-          "seed": 1245540532067914238,
+          "seed": 2482789581193854562,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 43,
+          "restart_latency_ms": 36,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2343,10 +2343,10 @@
         },
         {
           "iteration": 16,
-          "seed": 1245539432556286027,
+          "seed": 2482788481682226351,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 33,
+          "restart_latency_ms": 42,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2357,10 +2357,10 @@
         },
         {
           "iteration": 17,
-          "seed": 1245538333044657816,
+          "seed": 2482787382170598140,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2371,10 +2371,10 @@
         },
         {
           "iteration": 18,
-          "seed": 1245537233533029605,
+          "seed": 2482795078751995617,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 43,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2385,10 +2385,10 @@
         },
         {
           "iteration": 19,
-          "seed": 1245536134021401394,
+          "seed": 2482793979240367406,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2399,10 +2399,10 @@
         },
         {
           "iteration": 20,
-          "seed": 1246502604742409638,
+          "seed": 2483778042147427026,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 33,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2413,49 +2413,7 @@
         },
         {
           "iteration": 21,
-          "seed": 1246503704254037849,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 37,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 22,
-          "seed": 1246500405719153216,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 43,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 23,
-          "seed": 1246501505230781427,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 36,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 24,
-          "seed": 1246507002788922482,
+          "seed": 2483779141659055237,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 38,
@@ -2468,8 +2426,50 @@
           }
         },
         {
+          "iteration": 22,
+          "seed": 2483775843124170604,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 37,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 23,
+          "seed": 2483776942635798815,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 32,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 24,
+          "seed": 2483773644100914182,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 31,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
           "iteration": 25,
-          "seed": 1246508102300550693,
+          "seed": 2483774743612542393,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 33,
@@ -2483,10 +2483,10 @@
         },
         {
           "iteration": 26,
-          "seed": 1246504803765666060,
+          "seed": 2483771445077657760,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 33,
+          "restart_latency_ms": 38,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2497,77 +2497,7 @@
         },
         {
           "iteration": 27,
-          "seed": 1246505903277294271,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 47,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 28,
-          "seed": 1246511400835435326,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 37,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 29,
-          "seed": 1246512500347063537,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 42,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 30,
-          "seed": 1247494364230866735,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 37,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 31,
-          "seed": 1247493264719238524,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 37,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 32,
-          "seed": 1247496563254123157,
+          "seed": 2483772544589285971,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 32,
@@ -2580,11 +2510,81 @@
           }
         },
         {
-          "iteration": 33,
-          "seed": 1247495463742494946,
+          "iteration": 28,
+          "seed": 2483786838240452714,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 32,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 29,
+          "seed": 2483787937752080925,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 32,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 30,
+          "seed": 2484769801635884123,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 32,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 31,
+          "seed": 2484768702124255912,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 33,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 32,
+          "seed": 2484772000659140545,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 52,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 33,
+          "seed": 2484770901147512334,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 33,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2595,7 +2595,7 @@
         },
         {
           "iteration": 34,
-          "seed": 1247489966184353891,
+          "seed": 2484774199682396967,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 32,
@@ -2609,10 +2609,10 @@
         },
         {
           "iteration": 35,
-          "seed": 1247488866672725680,
+          "seed": 2484773100170768756,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 31,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2623,10 +2623,10 @@
         },
         {
           "iteration": 36,
-          "seed": 1247492165207610313,
+          "seed": 2484776398705653389,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 38,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2637,7 +2637,7 @@
         },
         {
           "iteration": 37,
-          "seed": 1247491065695982102,
+          "seed": 2484775299194025178,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 37,
@@ -2651,7 +2651,7 @@
         },
         {
           "iteration": 38,
-          "seed": 1247503160323892423,
+          "seed": 2484761005542858435,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 37,
@@ -2665,10 +2665,10 @@
         },
         {
           "iteration": 39,
-          "seed": 1247502060812264212,
+          "seed": 2484759906031230224,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 31,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2679,7 +2679,7 @@
         },
         {
           "iteration": 40,
-          "seed": 1240868707160591824,
+          "seed": 2485620823635930212,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 37,
@@ -2693,10 +2693,10 @@
         },
         {
           "iteration": 41,
-          "seed": 1240869806672220035,
+          "seed": 2485621923147558423,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 90,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2707,10 +2707,10 @@
         },
         {
           "iteration": 42,
-          "seed": 1240870906183848246,
+          "seed": 2485623022659186634,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 38,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2721,10 +2721,10 @@
         },
         {
           "iteration": 43,
-          "seed": 1240872005695476457,
+          "seed": 2485624122170814845,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2735,10 +2735,10 @@
         },
         {
           "iteration": 44,
-          "seed": 1240873105207104668,
+          "seed": 2485616425589417368,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 31,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2749,10 +2749,10 @@
         },
         {
           "iteration": 45,
-          "seed": 1240874204718732879,
+          "seed": 2485617525101045579,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 41,
+          "restart_latency_ms": 31,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2763,10 +2763,10 @@
         },
         {
           "iteration": 46,
-          "seed": 1240875304230361090,
+          "seed": 2485618624612673790,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 38,
+          "restart_latency_ms": 33,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2777,10 +2777,10 @@
         },
         {
           "iteration": 47,
-          "seed": 1240876403741989301,
+          "seed": 2485619724124302001,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2791,10 +2791,10 @@
         },
         {
           "iteration": 48,
-          "seed": 1240877503253617512,
+          "seed": 2485612027542904524,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 38,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2805,10 +2805,10 @@
         },
         {
           "iteration": 49,
-          "seed": 1240878602765245723,
+          "seed": 2485613127054532735,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 32,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2819,10 +2819,10 @@
         },
         {
           "iteration": 50,
-          "seed": 1241719729160637913,
+          "seed": 2486612583124387309,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 42,
+          "restart_latency_ms": 38,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2840,7 +2840,7 @@
       "records": [
         {
           "iteration": 1,
-          "seed": -3066541899384173064,
+          "seed": -6559627889918527028,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -2854,10 +2854,10 @@
         },
         {
           "iteration": 2,
-          "seed": -3066538600849288431,
+          "seed": -6559624591383642395,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 27,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2868,7 +2868,7 @@
         },
         {
           "iteration": 3,
-          "seed": -3066539700360916642,
+          "seed": -6559625690895270606,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -2882,10 +2882,10 @@
         },
         {
           "iteration": 4,
-          "seed": -3066536401826032009,
+          "seed": -6559631188453411661,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2896,10 +2896,10 @@
         },
         {
           "iteration": 5,
-          "seed": -3066537501337660220,
+          "seed": -6559632287965039872,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2910,21 +2910,7 @@
         },
         {
           "iteration": 6,
-          "seed": -3066534202802775587,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 26,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 7,
-          "seed": -3066535302314403798,
+          "seed": -6559628989430155239,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -2937,11 +2923,25 @@
           }
         },
         {
-          "iteration": 8,
-          "seed": -3066549595965570541,
+          "iteration": 7,
+          "seed": -6559630088941783450,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 21,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 8,
+          "seed": -6559617994313873129,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2952,7 +2952,7 @@
         },
         {
           "iteration": 9,
-          "seed": -3066550695477198752,
+          "seed": -6559619093825501340,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -2966,10 +2966,10 @@
         },
         {
           "iteration": 10,
-          "seed": 762952810937166552,
+          "seed": -445490220275759308,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -2980,7 +2980,7 @@
         },
         {
           "iteration": 11,
-          "seed": 762953910448794763,
+          "seed": -445489120764131097,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -2994,10 +2994,10 @@
         },
         {
           "iteration": 12,
-          "seed": 762955009960422974,
+          "seed": -445488021252502886,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 27,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3008,7 +3008,7 @@
         },
         {
           "iteration": 13,
-          "seed": 762956109472051185,
+          "seed": -445486921740874675,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3022,21 +3022,7 @@
         },
         {
           "iteration": 14,
-          "seed": 762957208983679396,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 22,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 15,
-          "seed": 762958308495307607,
+          "seed": -445494618322272152,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3049,11 +3035,25 @@
           }
         },
         {
-          "iteration": 16,
-          "seed": 762959408006935818,
+          "iteration": 15,
+          "seed": -445493518810643941,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 22,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 16,
+          "seed": -445492419299015730,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3064,10 +3064,10 @@
         },
         {
           "iteration": 17,
-          "seed": 762960507518564029,
+          "seed": -445491319787387519,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3078,21 +3078,7 @@
         },
         {
           "iteration": 18,
-          "seed": 762944014844140864,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 22,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 19,
-          "seed": 762945114355769075,
+          "seed": -445499016368784996,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3105,11 +3091,25 @@
           }
         },
         {
-          "iteration": 20,
-          "seed": 765892905030435091,
+          "iteration": 19,
+          "seed": -445497916857156785,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 22,
+          "restart_latency_ms": 27,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 20,
+          "seed": -442690863670901777,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3120,7 +3120,7 @@
         },
         {
           "iteration": 21,
-          "seed": 765891805518806880,
+          "seed": -442691963182529988,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3134,10 +3134,10 @@
         },
         {
           "iteration": 22,
-          "seed": 765895104053691513,
+          "seed": -442688664647645355,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3148,10 +3148,10 @@
         },
         {
           "iteration": 23,
-          "seed": 765894004542063302,
+          "seed": -442689764159273566,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 27,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3162,7 +3162,7 @@
         },
         {
           "iteration": 24,
-          "seed": 765897303076947935,
+          "seed": -442695261717414621,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3176,7 +3176,7 @@
         },
         {
           "iteration": 25,
-          "seed": 765896203565319724,
+          "seed": -442696361229042832,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3190,21 +3190,7 @@
         },
         {
           "iteration": 26,
-          "seed": 765899502100204357,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 27,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 27,
-          "seed": 765898402588576146,
+          "seed": -442693062694158199,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3217,8 +3203,22 @@
           }
         },
         {
+          "iteration": 27,
+          "seed": -442694162205786410,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 27,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
           "iteration": 28,
-          "seed": 765901701123460779,
+          "seed": -442682067577876089,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3232,7 +3232,7 @@
         },
         {
           "iteration": 29,
-          "seed": 765900601611832568,
+          "seed": -442683167089504300,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3246,7 +3246,7 @@
         },
         {
           "iteration": 30,
-          "seed": 764936329914080746,
+          "seed": -443682623159358874,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3260,7 +3260,7 @@
         },
         {
           "iteration": 31,
-          "seed": 764937429425708957,
+          "seed": -443681523647730663,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3274,7 +3274,7 @@
         },
         {
           "iteration": 32,
-          "seed": 764934130890824324,
+          "seed": -443684822182615296,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3288,7 +3288,21 @@
         },
         {
           "iteration": 33,
-          "seed": 764935230402452535,
+          "seed": -443683722670987085,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 26,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 34,
+          "seed": -443678225112846030,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3301,36 +3315,8 @@
           }
         },
         {
-          "iteration": 34,
-          "seed": 764931931867567902,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 26,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
           "iteration": 35,
-          "seed": 764933031379196113,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 26,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 36,
-          "seed": 764929732844311480,
+          "seed": -443677125601217819,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 22,
@@ -3343,8 +3329,22 @@
           }
         },
         {
+          "iteration": 36,
+          "seed": -443680424136102452,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 26,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
           "iteration": 37,
-          "seed": 764930832355939691,
+          "seed": -443679324624474241,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 27,
@@ -3358,10 +3358,10 @@
         },
         {
           "iteration": 38,
-          "seed": 764927533821055058,
+          "seed": -443673827066333186,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 27,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3372,7 +3372,7 @@
         },
         {
           "iteration": 39,
-          "seed": 764928633332683269,
+          "seed": -443672727554704975,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 22,
@@ -3386,7 +3386,7 @@
         },
         {
           "iteration": 40,
-          "seed": 767735686518938277,
+          "seed": -448465498741130599,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3400,21 +3400,7 @@
         },
         {
           "iteration": 41,
-          "seed": 767734587007310066,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 22,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 42,
-          "seed": 767733487495681855,
+          "seed": -448466598252758810,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -3427,11 +3413,25 @@
           }
         },
         {
-          "iteration": 43,
-          "seed": 767732387984053644,
+          "iteration": 42,
+          "seed": -448467697764387021,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 21,
+          "restart_latency_ms": 27,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 43,
+          "seed": -448468797276015232,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3442,7 +3442,7 @@
         },
         {
           "iteration": 44,
-          "seed": 767731288472425433,
+          "seed": -448461100694617755,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 21,
@@ -3456,10 +3456,10 @@
         },
         {
           "iteration": 45,
-          "seed": 767730188960797222,
+          "seed": -448462200206245966,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 21,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3470,10 +3470,10 @@
         },
         {
           "iteration": 46,
-          "seed": 767729089449169011,
+          "seed": -448463299717874177,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 22,
+          "restart_latency_ms": 27,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3484,10 +3484,10 @@
         },
         {
           "iteration": 47,
-          "seed": 767727989937540800,
+          "seed": -448464399229502388,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 22,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3498,10 +3498,10 @@
         },
         {
           "iteration": 48,
-          "seed": 767744482611963965,
+          "seed": -448456702648104911,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 22,
+          "restart_latency_ms": 27,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3512,10 +3512,10 @@
         },
         {
           "iteration": 49,
-          "seed": 767743383100335754,
+          "seed": -448457802159733122,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 21,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3526,10 +3526,10 @@
         },
         {
           "iteration": 50,
-          "seed": 766884664518892188,
+          "seed": -449316520741176688,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 23,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3547,10 +3547,10 @@
       "records": [
         {
           "iteration": 1,
-          "seed": -4893155069288171859,
+          "seed": -8508541937227470975,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3561,10 +3561,10 @@
         },
         {
           "iteration": 2,
-          "seed": -4893158367823056492,
+          "seed": -8508545235762355608,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 32,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3575,10 +3575,10 @@
         },
         {
           "iteration": 3,
-          "seed": -4893157268311428281,
+          "seed": -8508544136250727397,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 32,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3589,10 +3589,10 @@
         },
         {
           "iteration": 4,
-          "seed": -4893160566846312914,
+          "seed": -8508538638692586342,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3603,10 +3603,10 @@
         },
         {
           "iteration": 5,
-          "seed": -4893159467334684703,
+          "seed": -8508537539180958131,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3617,10 +3617,10 @@
         },
         {
           "iteration": 6,
-          "seed": -4893162765869569336,
+          "seed": -8508540837715842764,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3631,10 +3631,10 @@
         },
         {
           "iteration": 7,
-          "seed": -4893161666357941125,
+          "seed": -8508539738204214553,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 52,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3645,10 +3645,10 @@
         },
         {
           "iteration": 8,
-          "seed": -4893164964892825758,
+          "seed": -8508551832832124874,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3659,10 +3659,10 @@
         },
         {
           "iteration": 9,
-          "seed": -4893163865381197547,
+          "seed": -8508550733320496663,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 32,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3673,10 +3673,10 @@
         },
         {
           "iteration": 10,
-          "seed": -3888922659981636409,
+          "seed": 7365607395227578819,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3687,10 +3687,10 @@
         },
         {
           "iteration": 11,
-          "seed": -3888923759493264620,
+          "seed": 7365606295715950608,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3701,10 +3701,10 @@
         },
         {
           "iteration": 12,
-          "seed": -3888920460958379987,
+          "seed": 7365609594250835241,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3715,10 +3715,10 @@
         },
         {
           "iteration": 13,
-          "seed": -3888921560470008198,
+          "seed": 7365608494739207030,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3729,10 +3729,10 @@
         },
         {
           "iteration": 14,
-          "seed": -3888927058028149253,
+          "seed": 7365611793274091663,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 42,
+          "restart_latency_ms": 20,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3743,10 +3743,10 @@
         },
         {
           "iteration": 15,
-          "seed": -3888928157539777464,
+          "seed": 7365610693762463452,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3757,10 +3757,10 @@
         },
         {
           "iteration": 16,
-          "seed": -3888924859004892831,
+          "seed": 7365613992297348085,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3771,10 +3771,10 @@
         },
         {
           "iteration": 17,
-          "seed": -3888925958516521042,
+          "seed": 7365612892785719874,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3785,10 +3785,10 @@
         },
         {
           "iteration": 18,
-          "seed": -3888931456074662097,
+          "seed": 7365616191320604507,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3799,10 +3799,10 @@
         },
         {
           "iteration": 19,
-          "seed": -3888932555586290308,
+          "seed": 7365615091808976296,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 41,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3813,10 +3813,10 @@
         },
         {
           "iteration": 20,
-          "seed": -3891757200958596692,
+          "seed": 7362667301134310280,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3827,10 +3827,10 @@
         },
         {
           "iteration": 21,
-          "seed": -3891756101446968481,
+          "seed": 7362668400645938491,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3841,10 +3841,10 @@
         },
         {
           "iteration": 22,
-          "seed": -3891755001935340270,
+          "seed": 7362669500157566702,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3855,10 +3855,10 @@
         },
         {
           "iteration": 23,
-          "seed": -3891753902423712059,
+          "seed": 7362670599669194913,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 41,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3869,10 +3869,10 @@
         },
         {
           "iteration": 24,
-          "seed": -3891761599005109536,
+          "seed": 7362671699180823124,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 41,
+          "restart_latency_ms": 27,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3883,10 +3883,10 @@
         },
         {
           "iteration": 25,
-          "seed": -3891760499493481325,
+          "seed": 7362672798692451335,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3897,10 +3897,10 @@
         },
         {
           "iteration": 26,
-          "seed": -3891759399981853114,
+          "seed": 7362673898204079546,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3911,10 +3911,10 @@
         },
         {
           "iteration": 27,
-          "seed": -3891758300470224903,
+          "seed": 7362674997715707757,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 282,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3925,10 +3925,10 @@
         },
         {
           "iteration": 28,
-          "seed": -3891748404865571004,
+          "seed": 7362658505041284592,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3939,10 +3939,10 @@
         },
         {
           "iteration": 29,
-          "seed": -3891747305353942793,
+          "seed": 7362659604552912803,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 63,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3953,10 +3953,10 @@
         },
         {
           "iteration": 30,
-          "seed": -3890765441470139595,
+          "seed": 7363659060622767377,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3967,10 +3967,10 @@
         },
         {
           "iteration": 31,
-          "seed": -3890766540981767806,
+          "seed": 7363657961111139166,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3981,10 +3981,10 @@
         },
         {
           "iteration": 32,
-          "seed": -3890767640493396017,
+          "seed": 7363656861599510955,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -3995,10 +3995,10 @@
         },
         {
           "iteration": 33,
-          "seed": -3890768740005024228,
+          "seed": 7363655762087882744,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4009,10 +4009,10 @@
         },
         {
           "iteration": 34,
-          "seed": -3890769839516652439,
+          "seed": 7363663458669280221,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4023,10 +4023,10 @@
         },
         {
           "iteration": 35,
-          "seed": -3890770939028280650,
+          "seed": 7363662359157652010,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4037,10 +4037,10 @@
         },
         {
           "iteration": 36,
-          "seed": -3890772038539908861,
+          "seed": 7363661259646023799,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 20,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4051,10 +4051,10 @@
         },
         {
           "iteration": 37,
-          "seed": -3890773138051537072,
+          "seed": 7363660160134395588,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4065,10 +4065,10 @@
         },
         {
           "iteration": 38,
-          "seed": -3890756645377113907,
+          "seed": 7363650264529741689,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4079,10 +4079,10 @@
         },
         {
           "iteration": 39,
-          "seed": -3890757744888742118,
+          "seed": 7363649165018113478,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4093,10 +4093,10 @@
         },
         {
           "iteration": 40,
-          "seed": -3893705535563408134,
+          "seed": 7368441936204539102,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4107,10 +4107,10 @@
         },
         {
           "iteration": 41,
-          "seed": -3893704436051779923,
+          "seed": 7368443035716167313,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4121,10 +4121,10 @@
         },
         {
           "iteration": 42,
-          "seed": -3893707734586664556,
+          "seed": 7368439737181282680,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 20,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4135,10 +4135,10 @@
         },
         {
           "iteration": 43,
-          "seed": -3893706635075036345,
+          "seed": 7368440836692910891,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 20,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4149,10 +4149,10 @@
         },
         {
           "iteration": 44,
-          "seed": -3893709933609920978,
+          "seed": 7368446334251051946,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4163,10 +4163,10 @@
         },
         {
           "iteration": 45,
-          "seed": -3893708834098292767,
+          "seed": 7368447433762680157,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 20,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4177,10 +4177,10 @@
         },
         {
           "iteration": 46,
-          "seed": -3893712132633177400,
+          "seed": 7368444135227795524,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 31,
+          "restart_latency_ms": 27,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4191,10 +4191,10 @@
         },
         {
           "iteration": 47,
-          "seed": -3893711033121549189,
+          "seed": 7368445234739423735,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 22,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4205,10 +4205,10 @@
         },
         {
           "iteration": 48,
-          "seed": -3893714331656433822,
+          "seed": 7368433140111513414,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 32,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4219,10 +4219,10 @@
         },
         {
           "iteration": 49,
-          "seed": -3893713232144805611,
+          "seed": 7368434239623141625,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 36,
+          "restart_latency_ms": 27,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4233,10 +4233,10 @@
         },
         {
           "iteration": 50,
-          "seed": -3892748960447053789,
+          "seed": 7369433695692996199,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 37,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4254,7 +4254,7 @@
       "records": [
         {
           "iteration": 1,
-          "seed": -4242207901673452946,
+          "seed": -7857594769612752062,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4268,7 +4268,7 @@
         },
         {
           "iteration": 2,
-          "seed": -4242209001185081157,
+          "seed": -7857595869124380273,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4282,10 +4282,10 @@
         },
         {
           "iteration": 3,
-          "seed": -4242210100696709368,
+          "seed": -7857596968636008484,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 21,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4296,7 +4296,7 @@
         },
         {
           "iteration": 4,
-          "seed": -4242202404115311891,
+          "seed": -7857598068147636695,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4310,7 +4310,7 @@
         },
         {
           "iteration": 5,
-          "seed": -4242203503626940102,
+          "seed": -7857599167659264906,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4324,7 +4324,21 @@
         },
         {
           "iteration": 6,
-          "seed": -4242204603138568313,
+          "seed": -7857600267170893117,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 21,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 7,
+          "seed": -7857601366682521328,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4337,25 +4351,11 @@
           }
         },
         {
-          "iteration": 7,
-          "seed": -4242205702650196524,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 25,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
           "iteration": 8,
-          "seed": -4242215598254850423,
+          "seed": -7857584874008098163,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 25,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4366,7 +4366,7 @@
         },
         {
           "iteration": 9,
-          "seed": -4242216697766478634,
+          "seed": -7857585973519726374,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4380,10 +4380,10 @@
         },
         {
           "iteration": 10,
-          "seed": 6666762838731890106,
+          "seed": -525451179768446282,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4394,7 +4394,7 @@
         },
         {
           "iteration": 11,
-          "seed": 6666763938243518317,
+          "seed": -525450080256818071,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4408,21 +4408,7 @@
         },
         {
           "iteration": 12,
-          "seed": 6666760639708633684,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 21,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 13,
-          "seed": 6666761739220261895,
+          "seed": -525453378791702704,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4435,8 +4421,22 @@
           }
         },
         {
+          "iteration": 13,
+          "seed": -525452279280074493,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 25,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
           "iteration": 14,
-          "seed": 6666758440685377262,
+          "seed": -525446781721933438,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4450,7 +4450,7 @@
         },
         {
           "iteration": 15,
-          "seed": 6666759540197005473,
+          "seed": -525445682210305227,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4464,10 +4464,10 @@
         },
         {
           "iteration": 16,
-          "seed": 6666756241662120840,
+          "seed": -525448980745189860,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 20,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4478,7 +4478,7 @@
         },
         {
           "iteration": 17,
-          "seed": 6666757341173749051,
+          "seed": -525447881233561649,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4492,7 +4492,7 @@
         },
         {
           "iteration": 18,
-          "seed": 6666754042638864418,
+          "seed": -525442383675420594,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4506,7 +4506,7 @@
         },
         {
           "iteration": 19,
-          "seed": 6666755142150492629,
+          "seed": -525441284163792383,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4520,7 +4520,7 @@
         },
         {
           "iteration": 20,
-          "seed": 6665771079243433009,
+          "seed": -526407754884800627,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4534,10 +4534,10 @@
         },
         {
           "iteration": 21,
-          "seed": 6665769979731804798,
+          "seed": -526408854396428838,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 25,
+          "restart_latency_ms": 21,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4548,10 +4548,10 @@
         },
         {
           "iteration": 22,
-          "seed": 6665768880220176587,
+          "seed": -526409953908057049,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 20,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4562,10 +4562,10 @@
         },
         {
           "iteration": 23,
-          "seed": 6665767780708548376,
+          "seed": -526411053419685260,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 25,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4576,7 +4576,7 @@
         },
         {
           "iteration": 24,
-          "seed": 6665775477289945853,
+          "seed": -526412152931313471,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4590,10 +4590,10 @@
         },
         {
           "iteration": 25,
-          "seed": 6665774377778317642,
+          "seed": -526413252442941682,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 20,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4604,7 +4604,7 @@
         },
         {
           "iteration": 26,
-          "seed": 6665773278266689431,
+          "seed": -526414351954569893,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 20,
@@ -4618,35 +4618,7 @@
         },
         {
           "iteration": 27,
-          "seed": 6665772178755061220,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 26,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 28,
-          "seed": 6665762283150407321,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 20,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 29,
-          "seed": 6665761183638779110,
+          "seed": -526415451466198104,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 21,
@@ -4659,8 +4631,8 @@
           }
         },
         {
-          "iteration": 30,
-          "seed": 6664920057243386920,
+          "iteration": 28,
+          "seed": -526416550977826315,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 25,
@@ -4673,11 +4645,39 @@
           }
         },
         {
-          "iteration": 31,
-          "seed": 6664921156755015131,
+          "iteration": 29,
+          "seed": -526417650489454526,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 20,
+          "restart_latency_ms": 26,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 30,
+          "seed": -527399514373257724,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 27,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
+          "iteration": 31,
+          "seed": -527398414861629513,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4688,7 +4688,7 @@
         },
         {
           "iteration": 32,
-          "seed": 6664922256266643342,
+          "seed": -527397315350001302,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4702,10 +4702,10 @@
         },
         {
           "iteration": 33,
-          "seed": 6664923355778271553,
+          "seed": -527396215838373091,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 21,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4716,7 +4716,7 @@
         },
         {
           "iteration": 34,
-          "seed": 6664924455289899764,
+          "seed": -527403912419770568,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4730,7 +4730,7 @@
         },
         {
           "iteration": 35,
-          "seed": 6664925554801527975,
+          "seed": -527402812908142357,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4744,10 +4744,10 @@
         },
         {
           "iteration": 36,
-          "seed": 6664926654313156186,
+          "seed": -527401713396514146,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 27,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4758,7 +4758,7 @@
         },
         {
           "iteration": 37,
-          "seed": 6664927753824784397,
+          "seed": -527400613884885935,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4772,7 +4772,7 @@
         },
         {
           "iteration": 38,
-          "seed": 6664911261150361232,
+          "seed": -527408310466283412,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4786,10 +4786,10 @@
         },
         {
           "iteration": 39,
-          "seed": 6664912360661989443,
+          "seed": -527407210954655201,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 25,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4800,7 +4800,7 @@
         },
         {
           "iteration": 40,
-          "seed": 6671545714313661831,
+          "seed": -528391273861714821,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4814,7 +4814,7 @@
         },
         {
           "iteration": 41,
-          "seed": 6671544614802033620,
+          "seed": -528392373373343032,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4828,7 +4828,7 @@
         },
         {
           "iteration": 42,
-          "seed": 6671547913336918253,
+          "seed": -528389074838458399,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4842,10 +4842,10 @@
         },
         {
           "iteration": 43,
-          "seed": 6671546813825290042,
+          "seed": -528390174350086610,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 26,
+          "restart_latency_ms": 25,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4856,21 +4856,7 @@
         },
         {
           "iteration": 44,
-          "seed": 6671541316267148987,
-          "pass": true,
-          "restarted": true,
-          "restart_latency_ms": 20,
-          "invariant_results": {
-            "I1": true,
-            "I2": true,
-            "I3": true,
-            "I4": true,
-            "I5": true
-          }
-        },
-        {
-          "iteration": 45,
-          "seed": 6671540216755520776,
+          "seed": -528386875815201977,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4883,8 +4869,22 @@
           }
         },
         {
+          "iteration": 45,
+          "seed": -528387975326830188,
+          "pass": true,
+          "restarted": true,
+          "restart_latency_ms": 25,
+          "invariant_results": {
+            "I1": true,
+            "I2": true,
+            "I3": true,
+            "I4": true,
+            "I5": true
+          }
+        },
+        {
           "iteration": 46,
-          "seed": 6671543515290405409,
+          "seed": -528384676791945555,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4898,10 +4898,10 @@
         },
         {
           "iteration": 47,
-          "seed": 6671542415778777198,
+          "seed": -528385776303573766,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 25,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4912,10 +4912,10 @@
         },
         {
           "iteration": 48,
-          "seed": 6671536918220636143,
+          "seed": -528400069954740509,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 25,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
@@ -4926,7 +4926,7 @@
         },
         {
           "iteration": 49,
-          "seed": 6671535818709007932,
+          "seed": -528401169466368720,
           "pass": true,
           "restarted": true,
           "restart_latency_ms": 26,
@@ -4940,10 +4940,10 @@
         },
         {
           "iteration": 50,
-          "seed": 6670553954825204734,
+          "seed": -529383033350171918,
           "pass": true,
           "restarted": true,
-          "restart_latency_ms": 21,
+          "restart_latency_ms": 26,
           "invariant_results": {
             "I1": true,
             "I2": true,
