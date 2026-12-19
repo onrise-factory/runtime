@@ -44,3 +44,41 @@
 	outline: 2px solid #0047ab;
 	outline-offset: 2px;
 }
+
+/* AppShell layout: sidebar beside a topbar + main content column. */
+.shell {
+	display: flex;
+	min-height: 100vh;
+}
+
+.shell-main {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+}
+
+.topbar {
+	display: flex;
+	justify-content: flex-end;
+	gap: 0.5rem;
+}
+
+.theme-toggle,
+.density-toggle {
+	border: none;
+	background: transparent;
+	cursor: pointer;
+}
+
+/* The theme-boot script sets html.dark before paint; swap the pair here. */
+.icon-moon {
+	display: none;
+}
+
+html.dark .icon-sun {
+	display: none;
+}
+
+html.dark .icon-moon {
+	display: inline;
+}

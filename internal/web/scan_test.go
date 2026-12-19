@@ -9,14 +9,31 @@ import (
 )
 
 // forbiddenPatterns are markup constructs that would let a component bypass
-// the gallery's strict CSP (no inline script/style, no event handlers, no
-// data: URIs).
+// the gallery's strict CSP (no inline style, no event handlers, no data:
+// URIs). Inline <script> is checked separately by hasInlineScript, since a
+// <script src="..."> tag loading a same-origin file is allowed under the
+// CSP's default-src 'self' and is how AppShell loads its own scripts.
 var forbiddenPatterns = map[string]*regexp.Regexp{
-	"<script":   regexp.MustCompile(`<script`),
 	"on*=":      regexp.MustCompile(`\son[a-zA-Z]+\s*=`),
 	"style=":    regexp.MustCompile(`\sstyle\s*=`),
 	"<style":    regexp.MustCompile(`<style`),
 	"data: URI": regexp.MustCompile(`data:`),
+}
+
+// scriptTag matches a <script> element, capturing its attributes and body.
+var scriptTag = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+
+// hasInlineScript reports whether data contains a <script> tag that is not
+// a bare same-origin "src" reference: either it has no src attribute, or
+// it has a non-whitespace body alongside one.
+func hasInlineScript(data []byte) bool {
+	for _, m := range scriptTag.FindAllSubmatch(data, -1) {
+		attrs, body := string(m[1]), string(m[2])
+		if !strings.Contains(attrs, "src=") || strings.TrimSpace(body) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func templFiles(t *testing.T) []string {
@@ -54,6 +71,30 @@ func TestNoForbiddenPatterns(t *testing.T) {
 				t.Errorf("%s: contains forbidden pattern %q", path, name)
 			}
 		}
+		if hasInlineScript(data) {
+			t.Errorf("%s: contains an inline <script> (a <script src=\"...\"> tag with no body is allowed)", path)
+		}
+	}
+}
+
+func TestHasInlineScript(t *testing.T) {
+	cases := []struct {
+		name   string
+		markup string
+		want   bool
+	}{
+		{"external src, empty body", `<script src="/static/app.js"></script>`, false},
+		{"external src, whitespace body", "<script src=\"/static/app.js\">\n\t</script>", false},
+		{"no src, inline body", `<script>alert(1)</script>`, true},
+		{"no src, empty body", `<script></script>`, true},
+		{"src plus inline body", `<script src="/static/app.js">alert(1)</script>`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasInlineScript([]byte(tc.markup)); got != tc.want {
+				t.Errorf("hasInlineScript(%q) = %v, want %v", tc.markup, got, tc.want)
+			}
+		})
 	}
 }
 

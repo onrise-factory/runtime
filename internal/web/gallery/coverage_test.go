@@ -78,8 +78,8 @@ func registeredComponentNames() []string {
 
 func TestCoverage_AllComponentsRegistered(t *testing.T) {
 	exported := exportedComponentFuncs(t)
-	if len(exported) < 4 {
-		t.Fatalf("expected at least 4 exported component functions, found %d — go/ast parsing is probably broken", len(exported))
+	if len(exported) < 5 {
+		t.Fatalf("expected at least 5 exported component functions, found %d — go/ast parsing is probably broken", len(exported))
 	}
 	registered := registeredComponentNames()
 

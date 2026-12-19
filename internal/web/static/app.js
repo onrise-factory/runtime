@@ -3,7 +3,29 @@
 (function () {
 	"use strict";
 
+	var THEME_KEY = "onrise-theme";
+	var DENSITY_KEY = "onrise-density";
 	var SIDEBAR_COLLAPSED_KEY = "onrise-sidebar-collapsed";
+
+	function resolveTheme() {
+		var params = new URLSearchParams(window.location.search);
+		var forced = params.get("theme");
+		if (forced === "light" || forced === "dark") {
+			return forced;
+		}
+		var stored = window.localStorage.getItem(THEME_KEY);
+		if (stored === "light" || stored === "dark") {
+			return stored;
+		}
+		return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+	}
+
+	function applyTheme(theme) {
+		document.documentElement.classList.toggle("dark", theme === "dark");
+	}
+
+	// Runs synchronously, before first paint, so the theme never flashes.
+	applyTheme(resolveTheme());
 
 	function applySidebarCollapsed(sidebar, collapsed) {
 		sidebar.setAttribute("data-collapsed", collapsed ? "true" : "false");
@@ -34,5 +56,41 @@
 		}
 	}
 
-	document.addEventListener("DOMContentLoaded", initSidebar);
+	function initThemeToggle() {
+		var toggle = document.querySelector('[data-action="toggle-theme"]');
+		if (!toggle) {
+			return;
+		}
+		toggle.addEventListener("click", function () {
+			var next = document.documentElement.classList.contains("dark") ? "light" : "dark";
+			applyTheme(next);
+			window.localStorage.setItem(THEME_KEY, next);
+		});
+	}
+
+	function applyDensity(density) {
+		document.documentElement.setAttribute("data-density", density);
+	}
+
+	function initDensityToggle() {
+		var toggle = document.querySelector('[data-action="toggle-density"]');
+		if (!toggle) {
+			return;
+		}
+
+		var stored = window.localStorage.getItem(DENSITY_KEY);
+		applyDensity(stored === "compact" ? "compact" : "comfortable");
+
+		toggle.addEventListener("click", function () {
+			var next = document.documentElement.getAttribute("data-density") === "compact" ? "comfortable" : "compact";
+			applyDensity(next);
+			window.localStorage.setItem(DENSITY_KEY, next);
+		});
+	}
+
+	document.addEventListener("DOMContentLoaded", function () {
+		initSidebar();
+		initThemeToggle();
+		initDensityToggle();
+	});
 })();

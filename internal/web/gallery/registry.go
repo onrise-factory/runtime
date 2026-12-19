@@ -22,6 +22,25 @@ type Entry struct {
 // Entries is the gallery's hand-written, explicit registry: every exported
 // component function must have at least one row here.
 var Entries = []Entry{
+	{Group: "layout", Name: "AppShell", Render: func() templ.Component {
+		return components.AppShell(components.AppShellProps{
+			Title: "ONRISE",
+			NavItems: []components.NavItem{
+				{Label: "Runs", Icon: "list-checks", Href: "/runs"},
+				{Label: "Repositories", Icon: "layers", Href: "/repos"},
+			},
+			NavSection: components.NavSection{
+				Label: "Settings",
+				Icon:  "settings",
+				Items: []components.NavItem{
+					{Label: "General", Icon: "settings", Href: "/settings/general"},
+					{Label: "Approvals", Icon: "list-checks", Href: "/settings/approvals"},
+				},
+			},
+			SidebarCollapsed: false,
+			Content:          "Page content goes here.",
+		})
+	}},
 	{Group: "layout", Name: "Button", Render: func() templ.Component {
 		return components.Button("Save", "primary")
 	}},
