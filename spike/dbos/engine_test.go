@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -318,5 +319,54 @@ func TestFullSmoke_RealSubprocess_K1(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Fatal("results JSON is empty")
+	}
+}
+
+// TestApprove_DeliveredTwiceAcrossProcessRestart_CountsOnce is a review
+// finding: Approve must be idempotent per (gate, attempt, approver), per
+// Engine.Approve's own godoc ("A decision already recorded as counted ...
+// must never be recorded again, including on a later Resume for the same
+// decision" -- spike/harness/engine.go:71-79). Each `approve` action is its
+// own OS process in the real harness (spike/cmd/recovery's child dispatch),
+// so two real subprocess calls with the same decision is a faithful model
+// of "a repeated delivery across a process restart", not just two in-process
+// calls sharing no accidental state.
+func TestApprove_DeliveredTwiceAcrossProcessRestart_CountsOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	bin := buildTaggedBinary(t, nil, t.TempDir())
+	f := newUpgradeFixture(t, "attempt-approve-twice")
+
+	startArgs := f.base
+	startArgs.action = "start"
+	if err := runToKillPoint(ctx, bin, startArgs, "K5"); err != nil {
+		t.Fatalf("start to K5: %v", err)
+	}
+
+	approveArgs := f.base
+	approveArgs.action = "approve"
+	approveArgs.gate = "g1"
+	approveArgs.approver = "alice"
+	approveArgs.approved = true
+
+	if err := runToCompletion(ctx, bin, approveArgs); err != nil {
+		t.Fatalf("first approve: %v", err)
+	}
+	// The exact same decision, delivered again, in its own fresh process
+	// -- exactly as the harness's own docs.dbos.dev-independent guarantee
+	// requires ("being delivered more than once is not itself a
+	// violation, but counting it more than once is (I3)").
+	if err := runToCompletion(ctx, bin, approveArgs); err != nil {
+		t.Fatalf("second (repeated) approve: %v", err)
+	}
+
+	data, err := os.ReadFile(harness.CountedApprovalsPath(f.home)) //nolint:gosec // f.home is this test's own tmp dir, never external input
+	if err != nil {
+		t.Fatalf("reading counted approvals: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 1 || lines[0] == "" {
+		t.Fatalf("counted_approvals.jsonl has %d line(s) after the same decision was delivered twice, want exactly 1:\n%s", len(lines), data)
 	}
 }

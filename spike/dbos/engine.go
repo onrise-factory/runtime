@@ -474,10 +474,19 @@ func reportIfTerminal(ctx tdbos.Context, env *harness.Env, attemptID string) (bo
 
 // Approve delivers one approval decision: see harness.Engine.Approve's
 // godoc. It persists the decision via dbos.Send (durable at-least-once
-// delivery to the waiting workflow's Recv topic), then applies it --
-// RecordApprovalCounted, the engine-neutral record CheckI3 reads -- exactly
-// once, before announcing K6, matching the persist-then-apply-then-announce
-// order the godoc requires.
+// delivery to the waiting workflow's Recv topic -- "at-least-once" meaning
+// Send itself may be called more than once for the same decision, e.g. a
+// retried call or a repeated delivery across a process restart), then
+// applies it -- RecordApprovalCounted, the engine-neutral record CheckI3
+// reads -- exactly once, before announcing K6, matching the
+// persist-then-apply-then-announce order the godoc requires. The godoc is
+// explicit that a decision already counted for this gate+attempt+approver
+// "must never be recorded again, including on a later Resume for the same
+// decision": checking harness.ApprovalCounted first is what makes a second
+// delivery of the identical decision a no-op for the counted-approvals
+// file, even though Send itself still runs every time (Send's own
+// at-least-once delivery is idempotent on DBOS's side by topic+workflow ID,
+// so resending an already-delivered decision is harmless).
 func (e *dbosEngine) Approve(_ context.Context, env *harness.Env, decision harness.ApprovalDecision) error {
 	client, cleanup, err := newClient(env.Home)
 	if err != nil {
@@ -488,8 +497,15 @@ func (e *dbosEngine) Approve(_ context.Context, env *harness.Env, decision harne
 	if err := tdbos.Send(client, decision.Attempt, decision, approvalTopic); err != nil {
 		return err
 	}
-	if err := harness.RecordApprovalCounted(env.Home, decision); err != nil {
+
+	counted, err := harness.ApprovalCounted(env.Home, decision.Gate, decision.Attempt, decision.Approver)
+	if err != nil {
 		return err
+	}
+	if !counted {
+		if err := harness.RecordApprovalCounted(env.Home, decision); err != nil {
+			return err
+		}
 	}
 	return env.Announce(harness.KillPoint("K6"))
 }
