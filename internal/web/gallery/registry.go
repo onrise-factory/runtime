@@ -116,6 +116,13 @@ var Entries = []Entry{
 			{Name: "Deploy", State: "failed"},
 		}})
 	}},
+	{Group: "run-detail", Name: "Tabs", Render: func() templ.Component {
+		return components.Tabs(components.TabsProps{ID: "run-tabs", Tabs: []components.Tab{
+			{ID: "logs", Label: "Logs", Body: "Log output goes here."},
+			{ID: "cost", Label: "Cost", Body: "Cost breakdown goes here."},
+			{ID: "gates", Label: "Gates", Body: "Approval gates go here."},
+		}})
+	}},
 	{Group: "actions", Name: "Dialog", Render: func() templ.Component {
 		return dialogDemo(components.DialogProps{
 			ID:           "demo-reject",

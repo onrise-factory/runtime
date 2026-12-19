@@ -136,10 +136,66 @@
 		}
 	}
 
+	// selectTab makes tab the only selected, focused tab within container
+	// (a .tabs element) and shows only its panel — the WAI-ARIA Tabs
+	// pattern's automatic-activation behaviour.
+	function selectTab(container, tab) {
+		var tabs = container.querySelectorAll('[role="tab"]');
+		for (var i = 0; i < tabs.length; i++) {
+			var selected = tabs[i] === tab;
+			tabs[i].setAttribute("aria-selected", selected ? "true" : "false");
+			tabs[i].setAttribute("tabindex", selected ? "0" : "-1");
+			var panel = document.getElementById(tabs[i].getAttribute("aria-controls"));
+			if (panel) {
+				panel.hidden = !selected;
+			}
+		}
+	}
+
+	// Drives every .tabs container: a focused tab's native click (fired by
+	// both Enter and Space on a <button>) selects it, and ArrowLeft/
+	// ArrowRight move focus among tabs, wrapping at the ends, and select
+	// the newly focused tab too (automatic activation).
+	function initTabs() {
+		var containers = document.querySelectorAll(".tabs");
+		for (var c = 0; c < containers.length; c++) {
+			(function (container) {
+				var tabs = container.querySelectorAll('[role="tab"]');
+				for (var i = 0; i < tabs.length; i++) {
+					(function (tab) {
+						tab.addEventListener("click", function () {
+							selectTab(container, tab);
+						});
+					})(tabs[i]);
+				}
+
+				var tablist = container.querySelector('[role="tablist"]');
+				if (!tablist) {
+					return;
+				}
+				tablist.addEventListener("keydown", function (event) {
+					if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+						return;
+					}
+					event.preventDefault();
+					var current = Array.prototype.indexOf.call(tabs, document.activeElement);
+					if (current === -1) {
+						return;
+					}
+					var delta = event.key === "ArrowRight" ? 1 : -1;
+					var next = tabs[(current + delta + tabs.length) % tabs.length];
+					next.focus();
+					selectTab(container, next);
+				});
+			})(containers[c]);
+		}
+	}
+
 	document.addEventListener("DOMContentLoaded", function () {
 		initSidebar();
 		initThemeToggle();
 		initDensityToggle();
 		initDialogs();
+		initTabs();
 	});
 })();
