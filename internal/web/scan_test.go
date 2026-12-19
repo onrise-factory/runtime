@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -186,16 +187,94 @@ func TestValidOverrideValue(t *testing.T) {
 	}
 }
 
-// customPropertyValues returns every value declared for name in css, in
-// file order — both a :root value and a .dark override, when both exist.
-func customPropertyValues(css []byte, name string) []string {
-	var values []string
-	for _, m := range customPropertyDecl.FindAllSubmatch(css, -1) {
-		if string(m[1]) == name {
-			values = append(values, string(m[2]))
+// cssRule matches a flat (non-nested) CSS rule: a selector followed by a
+// brace-delimited declaration block containing no further braces. That
+// covers top-level blocks such as :root{...} and .dark{...} regardless
+// of what unrelated @media/@supports wrapper surrounds them elsewhere in
+// the file, without needing a full CSS parser.
+var cssRule = regexp.MustCompile(`([^{}]+)\{([^{}]*)\}`)
+
+// cssComment matches a /* ... */ comment, so it can be stripped before a
+// captured selector is compared — app.css has comments ahead of :root
+// and .dark that the minified vendored CSS does not, and without this
+// the two would never compare equal.
+var cssComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+
+// propertyDecl is one declaration of a custom property, together with
+// the selector of the flat rule it was found in.
+type propertyDecl struct {
+	selector string
+	value    string
+}
+
+// declarationsOf returns every declaration of the custom property name
+// across css's flat (non-nested) rules, in file order.
+func declarationsOf(css []byte, name string) []propertyDecl {
+	var decls []propertyDecl
+	for _, m := range cssRule.FindAllSubmatch(css, -1) {
+		selector := strings.TrimSpace(string(cssComment.ReplaceAll(m[1], nil)))
+		for _, cm := range customPropertyDecl.FindAllSubmatch(m[2], -1) {
+			if string(cm[1]) == name {
+				decls = append(decls, propertyDecl{selector: selector, value: string(cm[2])})
+			}
 		}
 	}
-	return values
+	return decls
+}
+
+// missingOverrideSelectors returns, for the custom property name, every
+// selector (e.g. ":root", ".dark") under which vendoredCSS declares name
+// with a data: URI but appCSS has no valid root-absolute local SVG
+// override for name under that same selector — so a dark-mode-only
+// override can go missing without a light-only check ever catching it.
+func missingOverrideSelectors(vendoredCSS, appCSS []byte, name string) []string {
+	needed := map[string]bool{}
+	for _, d := range declarationsOf(vendoredCSS, name) {
+		if strings.Contains(d.value, "data:") {
+			needed[d.selector] = true
+		}
+	}
+	have := map[string]bool{}
+	for _, d := range declarationsOf(appCSS, name) {
+		if _, ok := validOverrideValue(d.value); ok {
+			have[d.selector] = true
+		}
+	}
+	var missing []string
+	for selector := range needed {
+		if !have[selector] {
+			missing = append(missing, selector)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+func TestMissingOverrideSelectors(t *testing.T) {
+	vendored := []byte(`:root{--icon: url('data:image/svg+xml;utf8,<svg/>');}.dark{--icon: url('data:image/svg+xml;utf8,<svg/>');}`)
+
+	t.Run("both overridden", func(t *testing.T) {
+		app := []byte(`:root{--icon: url(/static/icons/a.svg);}.dark{--icon: url(/static/icons/b.svg);}`)
+		if got := missingOverrideSelectors(vendored, app, "--icon"); len(got) != 0 {
+			t.Errorf("missingOverrideSelectors() = %v, want none", got)
+		}
+	})
+
+	t.Run("missing dark override is caught", func(t *testing.T) {
+		app := []byte(`:root{--icon: url(/static/icons/a.svg);}`)
+		got := missingOverrideSelectors(vendored, app, "--icon")
+		if len(got) != 1 || got[0] != ".dark" {
+			t.Errorf("missingOverrideSelectors() = %v, want [.dark]", got)
+		}
+	})
+
+	t.Run("missing light override is caught", func(t *testing.T) {
+		app := []byte(`.dark{--icon: url(/static/icons/b.svg);}`)
+		got := missingOverrideSelectors(vendored, app, "--icon")
+		if len(got) != 1 || got[0] != ":root" {
+			t.Errorf("missingOverrideSelectors() = %v, want [:root]", got)
+		}
+	})
 }
 
 func TestNoForbiddenDataURIs_Vendored(t *testing.T) {
@@ -214,23 +293,23 @@ func TestNoForbiddenDataURIs_Vendored(t *testing.T) {
 	}
 
 	for name := range needsOverride {
-		values := customPropertyValues(appCSS, name)
-		if len(values) == 0 {
-			t.Errorf("app.css does not redeclare %s, which the vendored CSS sets to a data: URI", name)
-			continue
+		// Every selector context (e.g. :root, .dark) where the vendored
+		// CSS sets name to a data: URI needs its own override in
+		// app.css under that same selector — a missing .dark override
+		// cannot be masked by a present :root one, or vice versa.
+		for _, selector := range missingOverrideSelectors(vendoredCSS, appCSS, name) {
+			t.Errorf("app.css does not override %s under selector %s, which the vendored CSS sets to a data: URI there", name, selector)
 		}
-		// Covers both the light (:root) and dark (.dark) override when
-		// app.css declares both: every declared value must pass, not just
-		// the first one found.
-		for _, value := range values {
-			path, ok := validOverrideValue(value)
+
+		for _, d := range declarationsOf(appCSS, name) {
+			path, ok := validOverrideValue(d.value)
 			if !ok {
-				t.Errorf("app.css overrides %s with %q; it must be a root-absolute local SVG url(), e.g. url(/static/icons/name.svg)", name, value)
+				t.Errorf("app.css overrides %s under %s with %q; it must be a root-absolute local SVG url(), e.g. url(/static/icons/name.svg)", name, d.selector, d.value)
 				continue
 			}
 			rel := strings.TrimPrefix(path, "/static/")
 			if _, err := static.Files.ReadFile(rel); err != nil {
-				t.Errorf("app.css overrides %s with %q, but %s is not embedded: %v", name, value, rel, err)
+				t.Errorf("app.css overrides %s under %s with %q, but %s is not embedded: %v", name, d.selector, d.value, rel, err)
 			}
 		}
 	}
