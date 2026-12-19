@@ -58,13 +58,13 @@ func TestRun_UnknownArgs(t *testing.T) {
 func TestBuild_VersionLdflags(t *testing.T) {
 	binPath := filepath.Join(t.TempDir(), "onrise")
 
-	buildCmd := exec.Command("go", "build", "-ldflags", "-X main.version=v0.0.1", "-o", binPath, ".")
+	buildCmd := exec.Command("go", "build", "-ldflags", "-X main.version=v0.0.1", "-o", binPath, ".") //nolint:gosec // test-only: fixed args plus a t.TempDir() path, no attacker-controlled input
 	buildCmd.Dir = "."
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build failed: %v\n%s", err, out)
 	}
 
-	runCmd := exec.Command(binPath, "--version")
+	runCmd := exec.Command(binPath, "--version") //nolint:gosec // test-only: binPath is the binary this test just built under t.TempDir()
 	out, err := runCmd.Output()
 	if err != nil {
 		t.Fatalf("run failed: %v", err)
