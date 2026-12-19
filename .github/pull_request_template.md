@@ -1,1 +1,1 @@
-First-time contributors must sign the [ONRISE Factory CLA v1.0](https://github.com/onrise-factory/runtime/blob/main/CLA.md). Follow the link in the CLA Assistant bot’s PR comment, sign in with GitHub and click “I agree”. One signature covers all onrise-factory repositories.
+Every commit author must sign the [ONRISE Factory CLA v1.0](https://github.com/onrise-factory/runtime/blob/main/CLA.md). Follow the link in the CLA Assistant bot’s PR comment, sign in with GitHub and click “I agree”. Posting a comment does not sign the CLA.
