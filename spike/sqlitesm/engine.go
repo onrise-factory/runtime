@@ -113,9 +113,21 @@ func (e *engine) ensureResult(db *sql.DB, env *harness.Env, run harness.RunSpec,
 // checking GitHub for the marker before posting if this attempt has no
 // local record of having posted yet (the one window -- at K4 -- where the
 // comment can already be on GitHub but not yet durably recorded locally).
+// It never moves the attempt backward: once a decision has reached it
+// ('approved' or 'completed'), it still posts the result comment if that
+// somehow never landed, but it must not reset status to
+// waiting_approval or re-announce K5 -- Resume calls this unconditionally
+// whenever an attempt already exists, including one a decision has long
+// since passed. It still reports a status on that path, though: 'approved'
+// and 'completed' are this engine's own values, not ones
+// spike/harness's CheckI4 recognizes as recovered (see recoveredStatuses),
+// so skipping the report entirely -- the naive fix for the
+// backward-movement bug -- would make CheckI4 burn its full 30s timeout
+// on every such resume instead of seeing an immediate recovered status.
 func (e *engine) postComment(db *sql.DB, env *harness.Env, run harness.RunSpec) error {
 	var postedInt int
-	if err := db.QueryRow(`SELECT posted FROM attempts WHERE attempt_id = ?`, run.AttemptID).Scan(&postedInt); err != nil {
+	var currentStatus string
+	if err := db.QueryRow(`SELECT posted, status FROM attempts WHERE attempt_id = ?`, run.AttemptID).Scan(&postedInt, &currentStatus); err != nil {
 		return err
 	}
 	if postedInt == 0 {
@@ -139,6 +151,14 @@ func (e *engine) postComment(db *sql.DB, env *harness.Env, run harness.RunSpec) 
 		}); err != nil {
 			return err
 		}
+	}
+
+	if currentStatus == "approved" || currentStatus == "completed" {
+		reported := "running"
+		if currentStatus == "completed" {
+			reported = "succeeded"
+		}
+		return status(env, reported)
 	}
 
 	if err := withImmediateTx(db, func(tx *sql.Tx) error {
@@ -302,6 +322,18 @@ func markApproved(db *sql.DB, attemptID string) error {
 	})
 }
 
+// testKillPointPostApprovalCommentPosted is not one of the harness's
+// public K1-K7 kill points -- spike/harness's killPointOrder and
+// spike/cmd/recovery's validKillPoints never include it, so the
+// 50-iteration sweep never selects it and it never appears in committed
+// results. It exists only so upgrade_test.go can SIGKILL a real child
+// process in the narrow window between finalize's own successful work
+// (posting its comment, recording finalized_by) and runPostApprovalStep
+// committing finalize_ran -- exercising the crash this reconciliation
+// rule exists for without adding a new point to the harness's own
+// public contract.
+const testKillPointPostApprovalCommentPosted = "X-test-post-approval-comment-posted"
+
 // runPostApprovalStep completes the post-approval step for run exactly
 // once, ever: it checks finalize_ran first (idempotency -- this must
 // behave the same whether called fresh from Approve or, after a kill
@@ -310,7 +342,11 @@ func markApproved(db *sql.DB, attemptID string) error {
 // to its terminal 'completed' status in one transaction -- so "completed"
 // is always an explicit, observed outcome, never confused with "the step
 // hasn't run yet", whether finalize did real work or (the default build's
-// no-op) nothing at all.
+// no-op) nothing at all. finalize itself (finalize_v1.go/finalize_v2.go)
+// is responsible for not re-posting its own comment on a retry here --
+// each checks GitHub for its marker before posting -- since a crash can
+// land after that comment is posted but before this function's own
+// commit below.
 func (e *engine) runPostApprovalStep(db *sql.DB, env *harness.Env, run harness.RunSpec) error {
 	var finalizeRan int
 	if err := db.QueryRow(`SELECT finalize_ran FROM attempts WHERE attempt_id = ?`, run.AttemptID).Scan(&finalizeRan); err != nil {
@@ -322,11 +358,15 @@ func (e *engine) runPostApprovalStep(db *sql.DB, env *harness.Env, run harness.R
 	if err := finalize(env, run); err != nil {
 		return err
 	}
+	if err := announce(env, testKillPointPostApprovalCommentPosted); err != nil {
+		return err
+	}
 	return withImmediateTx(db, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE attempts SET finalize_ran = 1, status = 'completed' WHERE attempt_id = ?`, run.AttemptID)
 		return err
 	})
 }
+
 
 // maybeRunPostApprovalStep runs runPostApprovalStep for attemptID if a
 // decision has reached it (nothing to finalize otherwise -- the attempt

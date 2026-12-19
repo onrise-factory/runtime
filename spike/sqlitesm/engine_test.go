@@ -201,3 +201,116 @@ func TestEngine_Approve_CountsExactlyOnceAcrossResume(t *testing.T) {
 		t.Errorf("counted_approvals.jsonl has %d lines, want exactly 1", lines)
 	}
 }
+
+// TestEngine_Resume_NeverMovesApprovedOrCompletedBackward is the
+// regression test for review-fix round 2's issue 1: once a decision has
+// reached an attempt, Resume must never move it backward. postComment
+// used to unconditionally reset status to waiting_approval and
+// re-announce K5 regardless of how far the attempt had already
+// progressed -- so resuming an attempt already approved (but not yet
+// finalized, the K6-kill window) or fully completed falsely reported it
+// as waiting for approval again. Covers both: an attempt already
+// completed by a normal Approve call, and one forced back to "approved,
+// finalize_ran=0" (the state a real K6 kill leaves, reproduced directly
+// here since the default build's Approve finishes synchronously).
+//
+// It also asserts env.Status is still called with one of
+// spike/harness's recognized recovered-run values (I4Timeout.md's
+// "running"/"waiting_approval"/.../"succeeded" set, never "approved" or
+// "completed" -- sqlitesm-only values the harness's CheckI4 does not
+// recognize): the naive fix for the backward-movement bug was to simply
+// stop reporting anything in this branch, which left CheckI4 waiting its
+// full 30-second timeout on every K6 resume instead of seeing an
+// immediate recovered status, as it did (if by accident, via the very
+// call this test is guarding) before the backward-movement bug was
+// fixed.
+func TestEngine_Resume_NeverMovesApprovedOrCompletedBackward(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		seedStatus string // "" to leave the state a real Approve call reached
+	}{
+		{name: "already completed"},
+		{name: "approved but not finalized", seedStatus: "approved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testEnv(t)
+			var announced []string
+			env.Announce = func(kp harness.KillPoint) error {
+				announced = append(announced, string(kp))
+				return nil
+			}
+			var reportedStatuses []string
+			env.Status = func(s string) error {
+				reportedStatuses = append(reportedStatuses, s)
+				return nil
+			}
+
+			run := harness.RunSpec{RunID: "run-back", Step: "K6", AttemptID: "attempt-back-" + tc.name}
+			e := &engine{}
+
+			if err := e.Start(context.Background(), env, run); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			decision := harness.ApprovalDecision{Gate: "g1", Attempt: run.AttemptID, Approver: "alice", Approved: true}
+			if err := e.Approve(context.Background(), env, decision); err != nil {
+				t.Fatalf("Approve: %v", err)
+			}
+
+			db, err := openDB(env.Home)
+			if err != nil {
+				t.Fatalf("openDB: %v", err)
+			}
+			if tc.seedStatus != "" {
+				if err := withImmediateTx(db, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`UPDATE attempts SET status = ?, finalize_ran = 0 WHERE attempt_id = ?`, tc.seedStatus, run.AttemptID)
+					return err
+				}); err != nil {
+					t.Fatalf("seeding status: %v", err)
+				}
+			}
+			_, statusBefore := scanAttempt(t, db, run.AttemptID)
+			_ = db.Close()
+
+			announced = nil        // only count announcements Resume itself makes
+			reportedStatuses = nil // only count statuses Resume itself reports
+
+			if err := e.Resume(context.Background(), env, run); err != nil {
+				t.Fatalf("Resume: %v", err)
+			}
+
+			db2, err := openDB(env.Home)
+			if err != nil {
+				t.Fatalf("openDB: %v", err)
+			}
+			defer func() { _ = db2.Close() }()
+			_, statusAfter := scanAttempt(t, db2, run.AttemptID)
+
+			if statusAfter != "completed" {
+				t.Errorf("status after Resume = %q, want %q (before Resume: %q)", statusAfter, "completed", statusBefore)
+			}
+			for _, kp := range announced {
+				if kp == "K5" {
+					t.Errorf("Resume re-announced K5 for an attempt already past waiting_approval (before Resume: %q)", statusBefore)
+				}
+			}
+
+			recognized := map[string]bool{
+				"running": true, "waiting_approval": true, "needs_reconcile": true,
+				"blocked": true, "succeeded": true, "failed": true, "cancelled": true,
+			}
+			sawRecognized := false
+			for _, s := range reportedStatuses {
+				if recognized[s] {
+					sawRecognized = true
+				}
+				if s == "approved" || s == "completed" {
+					t.Errorf("env.Status reported %q, which spike/harness's CheckI4 does not recognize as recovered", s)
+				}
+			}
+			if !sawRecognized {
+				t.Errorf("Resume reported statuses %v, want at least one of CheckI4's recognized recovered values (e.g. running/succeeded) -- otherwise CheckI4 always burns its full 30s timeout on this resume", reportedStatuses)
+			}
+		})
+	}
+}
