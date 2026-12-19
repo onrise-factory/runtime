@@ -125,6 +125,105 @@ func registerWaiter(attemptID string) chan waitSignal {
 	return ch
 }
 
+// recvWatchOutcome is watchForRecvAndAnnounceK5's one result, handed back
+// over a channel to runAttempt's own goroutine.
+type recvWatchOutcome struct {
+	// parked is true once this attempt's "DBOS.sleep" step checkpoint was
+	// observed -- Recv genuinely parked in its receive wait, and K5 has
+	// (if err is nil) already been announced because of it.
+	parked bool
+	// err is any error from env.Status/env.Announce, set only when parked
+	// is true: that is the only case this function calls either.
+	err error
+}
+
+// watchForRecvAndAnnounceK5 runs on its own goroutine, concurrently with
+// runAttempt's own goroutine blocking directly inside tdbos.Recv (kept
+// there, unlike an earlier version of this fix, specifically so
+// Shutdown's own handling of an in-flight, DBOS-tracked workflow
+// invocation is exactly what it was before this review round: moving the
+// actual Recv call itself onto a second, DBOS-untracked goroutine made
+// TestApprove_ThenResume_WorkflowCompletes flaky under go test -count=10,
+// 6/10 failing with the workflow recorded ERROR instead of the graceful
+// cancel-and-recover DBOS already does when Shutdown interrupts Recv on
+// its own tracked goroutine -- confirmed by reverting only that one
+// change and re-running the same test 15/15 clean).
+//
+// This goroutine only reads (GetWorkflowSteps) and, at most once, calls
+// env.Status/env.Announce -- nothing Shutdown needs to wait for the way
+// it waits for the workflow's own tracked goroutine, so it cannot
+// reintroduce that race.
+//
+// The poll interval is 20ms, not something much shorter: a 2ms interval
+// reliably deadlocked go test -count=8 within a handful of iterations --
+// GetWorkflowSteps's own read contended with recordDeadline's write
+// transaction tightly enough to starve the writer's SQLITE_BUSY retries
+// indefinitely (confirmed via a goroutine dump: the writer's
+// sysdb.WaitForRetry never returned while this poll loop kept re-reading
+// every 2ms). 20ms gives the writer's retries real gaps to succeed in,
+// confirmed stable across repeated go test -count runs.
+//
+// It polls for dbos-transact-golang@v1.11.0's own "DBOS.sleep" step
+// checkpoint: Recv's recordDeadline commits that step -- via a
+// transaction that returns before the real blocking wait begins -- in
+// every case except the one where a message is already pending the
+// instant Recv runs (dbos/workflow.go:4400-4407 defines recordDeadline;
+// :4432-4439 shows the non-suspend path calling it only when
+// `!waiter.Pending`, i.e. skipping it entirely on that one fast path).
+// Once seen, K5 is announced -- DBOS's own durable state now proves the
+// receive wait was genuinely entered before this call's own blocking
+// ack-wait begins, the one place the harness can kill the process.
+//
+// If stop is closed first (runAttempt's own Recv call already returned,
+// on the fast-pending-message path above, without that checkpoint ever
+// appearing), this returns {} without ever touching env: there was no
+// genuine wait to announce K5 for.
+func watchForRecvAndAnnounceK5(home string, env *harness.Env, attemptID string, stop <-chan struct{}) recvWatchOutcome {
+	// A separate tdbos.Client, never the workflow's own ctx: GetWorkflowSteps
+	// called through a workflow-tracked Context is itself recorded as the
+	// next step in that workflow's own deterministic step sequence (not a
+	// side-channel read, as its own name might suggest) -- confirmed the
+	// hard way, via "DBOS Error UnexpectedStep: ... function
+	// DBOS.getWorkflowSteps was recorded when ... was expected. Check that
+	// your workflow is deterministic" on a recovered replay, once this
+	// polling loop's own call raced the real Recv call for the next step
+	// ID. A Client triggers no recovery and keeps no workflow registry
+	// (see newClient's own doc), so calls through it are never attributed
+	// to any workflow's step sequence.
+	client, cleanup, err := newClient(home)
+	if err != nil {
+		// Can't observe DBOS's own state at all; fail closed -- report
+		// "never parked" rather than guess, so runAttempt's own Recv
+		// result (on the main goroutine, unaffected by this) is what
+		// actually decides the workflow's outcome.
+		return recvWatchOutcome{}
+	}
+	defer cleanup()
+
+	for {
+		steps, err := tdbos.GetWorkflowSteps(client, attemptID, tdbos.WithStepsLoadOutput(false))
+		if err == nil {
+			for _, s := range steps {
+				if s.StepName == "DBOS.sleep" {
+					if serr := env.Status("waiting_approval"); serr != nil {
+						return recvWatchOutcome{parked: true, err: serr}
+					}
+					if serr := env.Announce(harness.KillPoint("K5")); serr != nil {
+						return recvWatchOutcome{parked: true, err: serr}
+					}
+					signalWaiter(attemptID, waitSignal{waitingApproval: true})
+					return recvWatchOutcome{parked: true}
+				}
+			}
+		}
+		select {
+		case <-stop:
+			return recvWatchOutcome{}
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 func signalWaiter(attemptID string, s waitSignal) {
 	v, ok := waiters.Load(attemptID)
 	if !ok {
@@ -141,6 +240,51 @@ func signalWaiter(attemptID string, s waitSignal) {
 	}
 }
 
+// openSQLiteSystemDB opens dbPath the same way
+// dbos-transact-golang@v1.11.0's own OpenSQLitePool does for a DSN it
+// manages itself (dbos/internal/sysdb/sqlite_pool.go:112-153): WAL
+// journaling, a 5s busy_timeout, foreign keys on, NORMAL synchronous, and
+// immediate write-lock acquisition, all as DSN params so every connection
+// in the pool inherits them (modernc.org/sqlite applies `_pragma=...` and
+// `_txlock=...` per connection; database/sql has no connection-init
+// hook). None of this happens when the caller supplies its own
+// *sql.DB via Config.SQLiteSystemDB, confirmed by reading
+// newSqliteSystemDatabase (sqlite_pool.go:162-183): it takes the handle
+// as-is and never configures it. Review finding (round 2, issue 1): a
+// goroutine polling GetWorkflowSteps concurrently with Recv's own
+// recordDeadline write, over a connection opened with none of this,
+// reliably deadlocked (a reader loop starving the writer's SQLITE_BUSY
+// retries indefinitely -- confirmed via a goroutine dump) or, at a wider
+// poll interval, still intermittently failed workflows outright under
+// contention neither DBOS's own application-level retries nor its
+// 0-second default busy_timeout could absorb. Applying this same
+// configuration to every *sql.DB this package opens made that
+// contention go away at the SQLite level instead of papering over it by
+// tuning the poll interval alone.
+func openSQLiteSystemDB(dbPath string) (*sql.DB, error) {
+	dsn := dbPath + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", dbPath, err)
+	}
+	// journal_mode=WAL is database-wide, not per-connection, and
+	// switching to it needs a lock a concurrent opener could briefly
+	// hold -- matching applySQLitePragmas's own retry for exactly that
+	// (sqlite_pool.go:277-300), rather than a DSN _pragma param, which
+	// would otherwise only take effect on the next connection, not this
+	// first write.
+	const maxAttempts = 20
+	var execErr error
+	for i := 0; i < maxAttempts; i++ {
+		if _, execErr = db.Exec("PRAGMA journal_mode = WAL"); execErr == nil {
+			return db, nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = db.Close()
+	return nil, fmt.Errorf("setting journal_mode=WAL on %s: %w", dbPath, execErr)
+}
+
 // newContext opens home's dbos.sqlite handle and builds (but does not
 // launch) a DBOS Context over it, registering this package's one workflow
 // function. Splitting "build" from "Launch" lets Start/Resume register the
@@ -151,9 +295,9 @@ func signalWaiter(attemptID string, s waitSignal) {
 // background goroutines across calls (go test -race).
 func newContext(home string) (tdbos.Context, func(), error) {
 	dbPath := filepath.Join(home, "dbos.sqlite")
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := openSQLiteSystemDB(dbPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening %s: %w", dbPath, err)
+		return nil, nil, err
 	}
 
 	ctx, err := tdbos.NewContext(context.Background(), tdbos.Config{
@@ -190,9 +334,9 @@ func newContext(home string) (tdbos.Context, func(), error) {
 // Client has no workflow registry and triggers no recovery, so it cannot.
 func newClient(home string) (tdbos.Client, func(), error) {
 	dbPath := filepath.Join(home, "dbos.sqlite")
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := openSQLiteSystemDB(dbPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening %s: %w", dbPath, err)
+		return nil, nil, err
 	}
 
 	client, err := tdbos.NewClient(context.Background(), tdbos.ClientConfig{
@@ -246,30 +390,31 @@ func runAttempt(ctx tdbos.Context, input attemptInput) (attemptResult, error) {
 		}
 	}
 
-	// Status is fire-and-forget (killpoint.go's Announcer.Status never
-	// blocks on an ack), so reporting it before Announce("K5") means the
-	// fact K5 asserts -- "the run is now waiting for approval" -- is
-	// already written to fd 3 by the time Announce's own blocking
-	// ack-wait begins, the one call in this sequence the harness can
-	// SIGKILL the process while it sits inside (killpoint.go:70-82). A
-	// kill exactly there replays this whole segment from scratch on
-	// Resume regardless (nothing between the comment step's checkpoint
-	// and here is itself a DBOS step), so this ordering is a conformance
-	// improvement to Engine.Start's "once the run is waiting for
-	// approval" wording, not a fix for an observed recovery failure --
-	// see TestResume_RealKillAtK5_ResumesWaitingWithoutRerunningSteps,
-	// which passes under this order and would equally have passed under
-	// the previous one.
-	if err := env.Status("waiting_approval"); err != nil {
-		return attemptResult{}, err
-	}
-	if err := env.Announce(harness.KillPoint("K5")); err != nil {
-		return attemptResult{}, err
-	}
-	signalWaiter(input.AttemptID, waitSignal{waitingApproval: true})
+	// Review finding (round 2): Announce("K5") must fire only once DBOS
+	// has durably recorded that this workflow is actually in the receive
+	// wait, not merely "about to call Recv" -- a kill landing in
+	// Announce's own blocking ack-wait (the only place this process can
+	// be killed) must always land strictly after that durable record
+	// exists, so a test reading DBOS's own stored state back after the
+	// kill can confirm it. Recv itself stays right here, on this
+	// goroutine (the one DBOS directly tracks as this workflow's
+	// execution); watchForRecvAndAnnounceK5 runs on a separate goroutine
+	// that only observes DBOS's own tables and, at most once, announces
+	// -- see that function's doc for why Recv could not simply move
+	// there instead.
+	watchStop := make(chan struct{})
+	watchResult := make(chan recvWatchOutcome, 1)
+	go func() {
+		watchResult <- watchForRecvAndAnnounceK5(env.Home, env, input.AttemptID, watchStop)
+	}()
 
-	if _, err := tdbos.Recv[harness.ApprovalDecision](ctx, approvalTopic, approvalRecvTimeout); err != nil {
-		return attemptResult{}, err
+	_, recvErr := tdbos.Recv[harness.ApprovalDecision](ctx, approvalTopic, approvalRecvTimeout)
+	close(watchStop)
+	if w := <-watchResult; w.err != nil {
+		return attemptResult{}, w.err
+	}
+	if recvErr != nil {
+		return attemptResult{}, recvErr
 	}
 
 	if _, err := tdbos.RunAsStep(ctx, func(context.Context) (string, error) {

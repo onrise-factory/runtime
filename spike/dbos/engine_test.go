@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
@@ -395,6 +396,33 @@ func TestResume_RealKillAtK5_ResumesWaitingWithoutRerunningSteps(t *testing.T) {
 	startArgs.action = "start"
 	if err := runToKillPoint(ctx, bin, startArgs, "K5"); err != nil {
 		t.Fatalf("start to K5 (real SIGKILL while blocked in Announce(K5)): %v", err)
+	}
+
+	// Review finding (round 2): assert from DBOS's own stored state --
+	// not a log line, not a successful replay -- that the workflow was
+	// genuinely in the receive wait at the moment of the kill.
+	// "DBOS.sleep" is dbos-transact-golang@v1.11.0's own step checkpoint
+	// for Recv's recorded wait deadline, committed before Recv's real
+	// blocking wait begins (dbos/workflow.go:4400-4407, :4432-4439); its
+	// presence here, read back from a fresh connection before resume
+	// ever runs, is that proof.
+	client, cleanupClient, err := newClient(f.home)
+	if err != nil {
+		t.Fatalf("newClient (reading DBOS's state after the kill): %v", err)
+	}
+	steps, err := tdbos.GetWorkflowSteps(client, f.base.attemptID, tdbos.WithStepsLoadOutput(false))
+	cleanupClient()
+	if err != nil {
+		t.Fatalf("GetWorkflowSteps after the kill at K5: %v", err)
+	}
+	var sawSleepStep bool
+	for _, s := range steps {
+		if s.StepName == "DBOS.sleep" {
+			sawSleepStep = true
+		}
+	}
+	if !sawSleepStep {
+		t.Fatalf("DBOS's own recorded steps after the kill at K5 = %+v, want a \"DBOS.sleep\" step: the workflow must already be in the receive wait, not merely about to call Recv, when K5's ack-wait is where the kill lands", steps)
 	}
 
 	resumeArgs := f.base
