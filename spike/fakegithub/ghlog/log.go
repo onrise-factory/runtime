@@ -1,0 +1,154 @@
+// Package ghlog implements the fake GitHub server's on-disk log: every
+// comment, pull request and approval it receives, appended as one JSON line
+// each and fsync'd before the server responds, so the log is intact even if
+// the server process itself is killed and restarted.
+package ghlog
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+)
+
+// CommentRecord is one comment the fake GitHub server received.
+type CommentRecord struct {
+	ID   string `json:"id"`
+	Body string `json:"body"`
+}
+
+// ApprovalRecord is one approval decision the fake GitHub server received.
+type ApprovalRecord struct {
+	Gate     string `json:"gate"`
+	Attempt  string `json:"attempt"`
+	Approver string `json:"approver"`
+	Approved bool   `json:"approved"`
+}
+
+// PullRequestRecord is one pull request the fake GitHub server received.
+type PullRequestRecord struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+// entry is the on-disk envelope: one per line, tagging the record's kind so
+// it can be filtered back out by Comments/Approvals/PullRequests.
+type entry struct {
+	Kind   string          `json:"kind"`
+	Record json.RawMessage `json:"record"`
+}
+
+const (
+	kindComment     = "comment"
+	kindApproval    = "approval"
+	kindPullRequest = "pull_request"
+)
+
+// Log is an append-only, line-delimited JSON log file. The zero value is not
+// usable; construct one with Open.
+type Log struct {
+	path string
+	f    *os.File
+}
+
+// Open opens path for appending, creating it (and any record already in it)
+// if it does not exist yet. The file is opened 0o600, since it is state
+// under ONRISE_HOME, not a committed artifact.
+func Open(path string) (*Log, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600) //nolint:gosec // path is a harness-controlled log path under ONRISE_HOME, never external input
+	if err != nil {
+		return nil, err
+	}
+	return &Log{path: path, f: f}, nil
+}
+
+// Close closes the underlying file.
+func (l *Log) Close() error {
+	return l.f.Close()
+}
+
+// Append writes one line recording v under kind, fsyncing before it
+// returns.
+func (l *Log) Append(kind string, v any) error {
+	record, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	line, err := json.Marshal(entry{Kind: kind, Record: record})
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	if _, err := l.f.Write(line); err != nil {
+		return err
+	}
+	return l.f.Sync()
+}
+
+// Comments returns every CommentRecord appended so far, re-reading the file
+// from the start.
+func (l *Log) Comments() ([]CommentRecord, error) {
+	var out []CommentRecord
+	err := l.scan(kindComment, func(raw json.RawMessage) error {
+		var rec CommentRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return err
+		}
+		out = append(out, rec)
+		return nil
+	})
+	return out, err
+}
+
+// Approvals returns every ApprovalRecord appended so far, re-reading the
+// file from the start.
+func (l *Log) Approvals() ([]ApprovalRecord, error) {
+	var out []ApprovalRecord
+	err := l.scan(kindApproval, func(raw json.RawMessage) error {
+		var rec ApprovalRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return err
+		}
+		out = append(out, rec)
+		return nil
+	})
+	return out, err
+}
+
+// PullRequests returns every PullRequestRecord appended so far, re-reading
+// the file from the start.
+func (l *Log) PullRequests() ([]PullRequestRecord, error) {
+	var out []PullRequestRecord
+	err := l.scan(kindPullRequest, func(raw json.RawMessage) error {
+		var rec PullRequestRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return err
+		}
+		out = append(out, rec)
+		return nil
+	})
+	return out, err
+}
+
+func (l *Log) scan(wantKind string, visit func(json.RawMessage) error) error {
+	f, err := os.Open(l.path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		var e entry
+		if err := json.Unmarshal(scanner.Bytes(), &e); err != nil {
+			return err
+		}
+		if e.Kind != wantKind {
+			continue
+		}
+		if err := visit(e.Record); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
