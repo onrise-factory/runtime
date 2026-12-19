@@ -3,77 +3,15 @@ package dbos
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
+	"github.com/onrise-factory/runtime/spike/harness"
 )
-
-// atomicityInput/atomicityResult are the checkpointed input/output of
-// atomicityWorkflow -- see TestAtomicity_AppRowAndStepCheckpoint.
-type atomicityInput struct {
-	AttemptID    string
-	SimulateKill bool
-}
-
-type atomicityResult struct {
-	OK bool
-}
-
-var atomicityAppDBs sync.Map // map[string]*sql.DB
-
-// errSimulatedKill stands in for a real SIGKILL landing between the app
-// table's own commit and DBOS's own step-result commit: the step function
-// returns this instead of a successful value, right after its own commit
-// has already landed (design.md's "SQLite atomicity test" section).
-var errSimulatedKill = errors.New("dbos atomicity test: simulated kill between the app commit and DBOS's own step checkpoint")
-
-// atomicityWorkflow is this test's one registered workflow: a single step
-// that writes a row to app_marker on a second, independent *sql.DB handle
-// -- open on the same SQLite file DBOS's own SQLiteSystemDB handle uses --
-// commits that write, then either returns successfully (the commit case)
-// or simulates a kill by returning an error instead (the interrupted
-// case), per input.SimulateKill. Both cases share this one function so
-// the only difference between the two recorded outcomes is that one
-// thing, not two different code paths.
-func atomicityWorkflow(ctx tdbos.Context, input atomicityInput) (atomicityResult, error) {
-	v, ok := atomicityAppDBs.Load(input.AttemptID)
-	if !ok {
-		return atomicityResult{}, fmt.Errorf("no app db registered for attempt %s", input.AttemptID)
-	}
-	appDB := v.(*sql.DB) //nolint:forcetypeassert // atomicityAppDBs only ever stores *sql.DB, via atomicityAppDBs.Store below
-
-	_, err := tdbos.RunAsStep(ctx, func(context.Context) (string, error) {
-		tx, err := appDB.Begin()
-		if err != nil {
-			return "", err
-		}
-		if _, err := tx.Exec("INSERT INTO app_marker(attempt) VALUES (?)", input.AttemptID); err != nil {
-			_ = tx.Rollback()
-			return "", err
-		}
-		if err := tx.Commit(); err != nil {
-			return "", err
-		}
-		// The app table's own commit has now landed, on its own
-		// independent *sql.DB handle/transaction. In the interrupted
-		// case, simulate a kill right here, before this step function
-		// would otherwise return successfully and let DBOS commit its
-		// own step checkpoint.
-		if input.SimulateKill {
-			return "", errSimulatedKill
-		}
-		return "app-row-committed", nil
-	})
-	if err != nil {
-		return atomicityResult{}, err
-	}
-	return atomicityResult{OK: true}, nil
-}
 
 // atomicityObservation is everything TestAtomicity_AppRowAndStepCheckpoint
 // reads back independently for one attempt: whether the app table's own
@@ -88,35 +26,24 @@ type atomicityObservation struct {
 	workflowErr  error
 }
 
-func runAtomicityCase(t *testing.T, ctx tdbos.Context, appDB *sql.DB, attemptID string, simulateKill bool) atomicityObservation {
+// runAtomicityCommitCase runs AtomicityWorkflow in-process, to completion,
+// with no afterCommit hook: the control case, both writes expected to
+// land normally.
+func runAtomicityCommitCase(t *testing.T, ctx tdbos.Context, appDB *sql.DB, attemptID string) atomicityObservation {
 	t.Helper()
 
-	atomicityAppDBs.Store(attemptID, appDB)
-	t.Cleanup(func() { atomicityAppDBs.Delete(attemptID) })
+	RegisterAtomicityAttempt(attemptID, appDB, nil)
+	t.Cleanup(func() { UnregisterAtomicityAttempt(attemptID) })
 
-	handle, err := tdbos.RunWorkflow(ctx, atomicityWorkflow, atomicityInput{AttemptID: attemptID, SimulateKill: simulateKill}, tdbos.WithWorkflowID(attemptID))
+	handle, err := tdbos.RunWorkflow(ctx, AtomicityWorkflow, AtomicityInput{AttemptID: attemptID}, tdbos.WithWorkflowID(attemptID))
 	if err != nil {
 		t.Fatalf("RunWorkflow (attempt %s): %v", attemptID, err)
 	}
 	_, workflowErr := handle.GetResult()
 
-	var obs atomicityObservation
-	obs.workflowErr = workflowErr
+	obs := atomicityObservation{workflowErr: workflowErr}
+	obs.appRowLanded = appRowLanded(t, appDB, attemptID)
 
-	// Reopen the question each side answers independently of the other,
-	// exactly as a fresh process reconnecting to this file later would:
-	// did the app row survive?
-	var appRowCount int
-	if err := appDB.QueryRow("SELECT COUNT(*) FROM app_marker WHERE attempt = ?", attemptID).Scan(&appRowCount); err != nil {
-		t.Fatalf("querying app_marker (attempt %s): %v", attemptID, err)
-	}
-	obs.appRowLanded = appRowCount == 1
-
-	// Read DBOS's own recorded step/operation-output directly, instead
-	// of inferring it from the workflow's overall terminal status
-	// (review finding): GetWorkflowSteps is what actually answers "what
-	// did DBOS itself record for this one step", whether or not the
-	// workflow as a whole ended in SUCCESS or ERROR.
 	steps, err := tdbos.GetWorkflowSteps(ctx, attemptID, tdbos.WithStepsLoadOutput(true))
 	if err != nil {
 		t.Fatalf("GetWorkflowSteps (attempt %s): %v", attemptID, err)
@@ -128,6 +55,82 @@ func runAtomicityCase(t *testing.T, ctx tdbos.Context, appDB *sql.DB, attemptID 
 	return obs
 }
 
+// runAtomicityInterruptedCase is AC6's "interrupted" case (review finding:
+// a real interruption, not an injected error DBOS itself records cleanly).
+// It runs AtomicityWorkflow's one step in a separate OS process
+// (spike/dbos/cmd/atomicitychild) and SIGKILLs that process the instant
+// it signals (via markerPath) that the application row's own commit has
+// landed -- strictly before the step function could ever return and let
+// DBOS commit its own step checkpoint, which this never reaches.
+func runAtomicityInterruptedCase(t *testing.T, home, sysPath, attemptID string) atomicityObservation {
+	t.Helper()
+
+	bin, err := harness.BuildBinary("github.com/onrise-factory/runtime/spike/dbos/cmd/atomicitychild", t.TempDir())
+	if err != nil {
+		t.Fatalf("building atomicitychild: %v", err)
+	}
+
+	markerPath := filepath.Join(t.TempDir(), "committed.marker")
+	cmd := exec.Command(bin, "-db="+sysPath, "-attempt="+attemptID, "-marker="+markerPath) //nolint:gosec // bin, sysPath, attemptID and markerPath are all test-controlled values, never external input
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting atomicitychild: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(markerPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("atomicitychild never wrote %s within the deadline: the app row's own commit never signaled", markerPath)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// The marker exists: the app row's own commit has landed and
+	// atomicitychild is now blocked in select{}, strictly before its step
+	// function could return. Kill it right there.
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("killing atomicitychild: %v", err)
+	}
+	_ = cmd.Wait() // expected to report the kill signal; not itself an assertion
+
+	appDB, err := sql.Open("sqlite", sysPath)
+	if err != nil {
+		t.Fatalf("opening app db handle to read back the interrupted attempt: %v", err)
+	}
+	defer func() { _ = appDB.Close() }()
+
+	obs := atomicityObservation{}
+	obs.appRowLanded = appRowLanded(t, appDB, attemptID)
+
+	client, cleanup, err := newClient(home)
+	if err != nil {
+		t.Fatalf("newClient (reading back the interrupted attempt): %v", err)
+	}
+	defer cleanup()
+	steps, err := tdbos.GetWorkflowSteps(client, attemptID, tdbos.WithStepsLoadOutput(true))
+	if err != nil {
+		t.Fatalf("GetWorkflowSteps (interrupted attempt %s): %v", attemptID, err)
+	}
+	if len(steps) > 0 {
+		obs.stepFound = true
+		obs.step = steps[0]
+	}
+	return obs
+}
+
+func appRowLanded(t *testing.T, appDB *sql.DB, attemptID string) bool {
+	t.Helper()
+	var count int
+	if err := appDB.QueryRow("SELECT COUNT(*) FROM app_marker WHERE attempt = ?", attemptID).Scan(&count); err != nil {
+		t.Fatalf("querying app_marker (attempt %s): %v", attemptID, err)
+	}
+	return count == 1
+}
+
 // TestAtomicity_AppRowAndStepCheckpoint is AC6: write an application-table
 // row and a DBOS step result in the same SQLite file within one attempt,
 // and record whether they commit atomically. Per Assumption 6, the test
@@ -136,12 +139,16 @@ func runAtomicityCase(t *testing.T, ctx tdbos.Context, appDB *sql.DB, attemptID 
 // shared handle -- the more conservative, production-realistic scenario
 // that actually exercises SQLite's own file-level locking/WAL behavior.
 //
-// Review finding: this must observe both writes directly under a commit
-// case and an interrupted case, not infer the step's own outcome from the
-// workflow's overall terminal status alone (which only shows SUCCESS or
-// ERROR for the whole workflow, not what got checkpointed for the one
-// step in question). Both cases run against the same SQLite file and the
-// same registered workflow, differing only in SimulateKill.
+// Review finding (round 2): the interrupted case must be a real
+// interruption -- a SIGKILL landing strictly between the app commit and
+// DBOS's own step-checkpoint commit -- not an injected error DBOS itself
+// records cleanly as a normal step failure (which proves nothing was
+// actually interrupted). runAtomicityInterruptedCase runs the step in a
+// separate process (spike/dbos/cmd/atomicitychild) for exactly that
+// reason. Both cases observe DBOS's own step record via GetWorkflowSteps
+// directly, never inferring it from the workflow's overall terminal
+// status, and report whatever pairing is actually observed rather than
+// asserting a predetermined atomicity verdict.
 func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 	home := t.TempDir()
 	sysPath := filepath.Join(home, "dbos.sqlite")
@@ -170,7 +177,7 @@ func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dbos.NewContext: %v", err)
 	}
-	tdbos.RegisterWorkflow(ctx, atomicityWorkflow)
+	tdbos.RegisterWorkflow(ctx, AtomicityWorkflow)
 	if err := ctx.Launch(); err != nil {
 		t.Fatalf("Launch: %v", err)
 	}
@@ -181,14 +188,14 @@ func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 	// error. Asserted as a concrete expectation since it is the baseline
 	// the interrupted case is measured against, not the atomicity
 	// question itself.
-	commit := runAtomicityCase(t, ctx, appDB, "attempt-atomicity-commit", false)
+	commit := runAtomicityCommitCase(t, ctx, appDB, "attempt-atomicity-commit")
 	t.Logf("commit case: appRowLanded=%v stepFound=%v stepOutput=%v stepError=%v workflowErr=%v",
 		commit.appRowLanded, commit.stepFound, commit.step.Output, commit.step.Error, commit.workflowErr)
 	if commit.workflowErr != nil {
 		t.Fatalf("commit case: workflow returned an error, want success: %v", commit.workflowErr)
 	}
 	if !commit.appRowLanded {
-		t.Fatal("commit case: app_marker row did not land, want it to (no kill simulated)")
+		t.Fatal("commit case: app_marker row did not land, want it to (no kill)")
 	}
 	if !commit.stepFound {
 		t.Fatal("commit case: no step record found via GetWorkflowSteps, want one recording the successful output")
@@ -197,24 +204,21 @@ func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 		t.Fatalf("commit case: step recorded an error (%v), want none", commit.step.Error)
 	}
 
-	// Interrupted case: the step returns the simulated-kill error right
-	// after its own commit lands. What DBOS recorded for this one step
-	// is reported, not asserted to be any particular value -- that
-	// recorded state (found or not, with or without an error) is itself
-	// the observed answer to AC6's atomicity question.
-	interrupted := runAtomicityCase(t, ctx, appDB, "attempt-atomicity-interrupted", true)
-	t.Logf("interrupted case: appRowLanded=%v stepFound=%v stepOutput=%v stepError=%v workflowErr=%v",
-		interrupted.appRowLanded, interrupted.stepFound, interrupted.step.Output, interrupted.step.Error, interrupted.workflowErr)
-	if interrupted.workflowErr == nil {
-		t.Fatal("interrupted case: workflow returned no error, want the simulated-kill error to have propagated as the workflow's own outcome")
-	}
+	// Interrupted case: a real SIGKILL, in a separate process, strictly
+	// between the app row's own commit and DBOS's own step-checkpoint
+	// commit (runAtomicityInterruptedCase's own doc). What DBOS recorded
+	// for this one step is reported, not asserted to be any particular
+	// value -- that recorded state (found or not, with or without an
+	// error) is itself the observed answer to AC6's atomicity question.
+	interrupted := runAtomicityInterruptedCase(t, home, sysPath, "attempt-atomicity-interrupted")
+	t.Logf("interrupted case: appRowLanded=%v stepFound=%v stepOutput=%v stepError=%v",
+		interrupted.appRowLanded, interrupted.stepFound, interrupted.step.Output, interrupted.step.Error)
 	if !interrupted.appRowLanded {
-		t.Fatal("interrupted case: app_marker row did not survive its own commit -- unexpected, since that commit happened on an independent handle before the simulated kill, regardless of what DBOS itself recorded afterward")
+		t.Fatal("interrupted case: app_marker row did not survive its own commit -- unexpected, since that commit happened on an independent handle, and the process was killed only after confirming it")
 	}
 
-	// The observed answer (AC6): the app table's own commit survives
-	// independently of whatever DBOS recorded for the step in the same
-	// file -- see the two t.Logf lines above for exactly what each side
-	// shows, since that recorded detail is what answers "atomic or not"
-	// (design.md's expectation: not atomic), not a predetermined check.
+	// The observed answer (AC6): see the two t.Logf lines above for
+	// exactly what each side shows -- that recorded detail is what
+	// answers "atomic or not" (design.md's expectation: not atomic), not
+	// a predetermined check.
 }
