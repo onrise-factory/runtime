@@ -9,7 +9,12 @@ import (
 
 func TestDemoOutput(t *testing.T) {
 	dir := t.TempDir()
-	cmd := exec.Command("go", "run", ".", "--out-dir", dir)
+	binary := filepath.Join(t.TempDir(), "dsse-demo")
+	build := exec.Command("go", "build", "-o", binary, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, out)
+	}
+	cmd := exec.Command(binary, "--out-dir", dir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("demo: %v: %s", err, out)
@@ -25,7 +30,8 @@ func TestDemoOutput(t *testing.T) {
 	if len(entries) != 2 || entries[0].Name() != "envelope.json" || entries[1].Name() != "public-key.hex" {
 		t.Fatal(entries)
 	}
-	verify := exec.Command("go", "run", ".", "--verify", "--envelope", filepath.Join(dir, "envelope.json"), "--public-key", filepath.Join(dir, "public-key.hex"))
+	verifyArgs := []string{"--verify", "--envelope", filepath.Join(dir, "envelope.json"), "--public-key", filepath.Join(dir, "public-key.hex")}
+	verify := exec.Command(binary, verifyArgs...)
 	out, err = verify.CombinedOutput()
 	if err != nil || string(out) != "valid: accepted\n" {
 		t.Fatalf("verify: %v: %q", err, out)
@@ -37,7 +43,7 @@ func TestDemoOutput(t *testing.T) {
 		data[0] = '0'
 	}
 	_ = os.WriteFile(filepath.Join(dir, "public-key.hex"), data, 0600)
-	out, err = verify.CombinedOutput()
+	out, err = exec.Command(binary, verifyArgs...).CombinedOutput()
 	if err == nil || string(out) != "valid: rejected\n" {
 		t.Fatalf("tamper: %v: %q", err, out)
 	}
