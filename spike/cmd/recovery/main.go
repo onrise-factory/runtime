@@ -17,14 +17,28 @@ import (
 	"strings"
 	"time"
 
+	"github.com/onrise-factory/runtime/spike/fakeagent/agentmain"
+	"github.com/onrise-factory/runtime/spike/fakegithub/githubmain"
 	"github.com/onrise-factory/runtime/spike/harness"
 	_ "github.com/onrise-factory/runtime/spike/harness/stub" // registers "stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"
 )
 
 var validKillPoints = map[string]bool{"K1": true, "K2": true, "K3": true, "K4": true, "K5": true, "K6": true, "K7": true}
 
+// main dispatches on argv0 before anything else: the recovery binary plays
+// the fakeagent or fakegithub role itself when a copy of it is invoked
+// under that name (see prepareFakes), so a run never needs those binaries
+// built separately, and never needs a Go toolchain or this module's
+// source at runtime -- only the already-built recovery binary itself.
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	switch filepath.Base(os.Args[0]) {
+	case "fakeagent":
+		os.Exit(agentmain.Run(os.Args[1:], os.Stdout))
+	case "fakegithub":
+		os.Exit(githubmain.Run(os.Args[1:], os.Stdout, os.Stderr))
+	default:
+		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	}
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -163,7 +177,7 @@ func runParent(engine string, iterations int, seed int64, seedProvided bool, out
 	}
 	defer func() { _ = os.RemoveAll(buildDir) }()
 
-	agentBin, githubBin, err := buildFakes(buildDir)
+	agentBin, githubBin, err := prepareFakes(buildDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
 		return 1
@@ -229,7 +243,7 @@ func runReplay(engine string, seed int64, iteration int, killpoint string, stdou
 	}
 	defer func() { _ = os.RemoveAll(buildDir) }()
 
-	agentBin, githubBin, err := buildFakes(buildDir)
+	agentBin, githubBin, err := prepareFakes(buildDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "recovery: %v\n", err) //nolint:errcheck // best-effort diagnostic
 		return 1
@@ -257,18 +271,58 @@ func runReplay(engine string, seed int64, iteration int, killpoint string, stdou
 	return 0
 }
 
-// buildFakes compiles the fakeagent and fakegithub binaries runParent and
-// runReplay both need, into destDir.
-func buildFakes(destDir string) (agentBin, githubBin string, err error) {
-	agentBin, err = harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakeagent", destDir)
+// prepareFakes places two copies of the already-running recovery binary
+// into destDir, named fakeagent and fakegithub, so harness.Run can spawn
+// them under those names and have main's argv0 dispatch route them to
+// agentmain.Run / githubmain.Run. This never shells out to go build or go
+// run: the shipped CLI path must work from a bare recovery binary alone,
+// with no module source or Go toolchain available at runtime (unlike
+// harness.BuildBinary, which test TestMains may still use to build their
+// own helper binaries from source).
+func prepareFakes(destDir string) (agentBin, githubBin string, err error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", "", fmt.Errorf("locate running binary: %w", err)
+	}
+	agentBin, err = copyBinary(self, filepath.Join(destDir, "fakeagent"))
 	if err != nil {
 		return "", "", err
 	}
-	githubBin, err = harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakegithub", destDir)
+	githubBin, err = copyBinary(self, filepath.Join(destDir, "fakegithub"))
 	if err != nil {
 		return "", "", err
 	}
 	return agentBin, githubBin, nil
+}
+
+// copyBinary places a copy of (or, failing that, a hard link to) src at
+// dst, executable, and returns dst. A hard link is tried first since it
+// is instant and avoids doubling disk usage for what is typically a
+// multi-megabyte binary; it is expected to fail whenever destDir is on a
+// different filesystem than src (e.g. a build on one volume, -out
+// pointing at a tmpfs on another), so copyBinary falls back to a real
+// byte-for-byte copy in that case.
+func copyBinary(src, dst string) (string, error) {
+	if err := os.Link(src, dst); err == nil {
+		return dst, nil
+	}
+	in, err := os.Open(src) //nolint:gosec // src is this process's own executable path from os.Executable, not external input
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700) //nolint:gosec // dst is a fresh file under our own temp build dir; executable bits are required to run it
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, in); err != nil { //nolint:gosec // bounded by src's own size: this process's executable, not attacker-controlled input
+		_ = out.Close()
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 // gitCommit returns the current commit's SHA, best-effort, or "" if it

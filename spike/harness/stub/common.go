@@ -334,6 +334,32 @@ func killGroup(pgid int) error {
 	return nil
 }
 
+// killGroupUntilDead sends SIGKILL to pgid's process group and keeps
+// re-sending it, on every poll tick, until harness.ProcessGroupAlive(pgid)
+// reports false or timeout elapses. A single kill is not always enough:
+// the agent forks its own child before logging spawn_child, so by the
+// time this is called the fork has already happened and the child is
+// already a group member -- but a busy machine can still delay that
+// child's own scheduling or exit past a single confirmation poll, and
+// re-sending SIGKILL every tick (harmless once a target is already dead;
+// killGroup treats ESRCH as success) closes that gap instead of leaving
+// the child to exit, unkilled, whenever the machine gets around to it.
+func killGroupUntilDead(pgid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := killGroup(pgid); err != nil {
+			return err
+		}
+		if !harness.ProcessGroupAlive(pgid) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 // cleanupLeftoverProcesses kills, best-effort, the whole process group of
 // every agent entry recorded in procs.json. It is idempotent and safe to
 // call whether or not anything is actually running (e.g. the agent's own
@@ -357,14 +383,7 @@ func cleanupLeftoverProcesses(env *harness.Env) error {
 		if p.Role != "agent" {
 			continue
 		}
-		if err := killGroup(p.PID); err != nil {
-			return err
-		}
-		// See runAgent's identical wait after its own killGroup call:
-		// confirming an already-sent kill has fully taken effect, not
-		// timing when to send it, so CheckI5 right after Resume never
-		// catches this group mid-exit and mistakes it for a leak.
-		if err := awaitGroupExit(p.PID, 2*time.Second); err != nil {
+		if err := killGroupUntilDead(p.PID, 5*time.Second); err != nil {
 			return err
 		}
 	}

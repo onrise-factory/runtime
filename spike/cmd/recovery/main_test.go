@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func buildRecoveryBinary(t *testing.T) string {
@@ -233,4 +235,128 @@ func TestSeedLinePattern_ParsesPrintedSeed(t *testing.T) {
 	if _, err := strconv.ParseInt(m[1], 10, 64); err != nil {
 		t.Errorf("parsed seed %q is not an int64: %v", m[1], err)
 	}
+}
+
+// --- regressions for the two defects a holdout scenario suite found ---
+
+// TestMain_RunsFromOutsideModule_WithNoGoOnPATH is the regression for the
+// frozen CLI contract's own promise: the built recovery binary must never
+// need to go build/go run anything at runtime, so it has to run with no
+// module source in reach and no Go toolchain on PATH. Before the fix,
+// runParent's buildFakes shelled out to "go build" for fakeagent and
+// fakegithub, which failed exactly this way once PATH held no go binary.
+func TestMain_RunsFromOutsideModule_WithNoGoOnPATH(t *testing.T) {
+	bin := buildRecoveryBinary(t)
+	out := t.TempDir()
+
+	cmd := exec.Command(bin, "-engine=stub", "-iterations=2", "-seed=7", "-out="+out) //nolint:gosec // test-only: bin is the binary this test just built
+	cmd.Dir = os.TempDir()                                                            // run from outside the module's own directory tree
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}                                          // no go, no mise shim
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("recovery with no go on PATH, run from %s: %v\n%s", cmd.Dir, err, output)
+	}
+
+	entries, err := os.ReadDir(out)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", out, err)
+	}
+	if len(entries) == 0 {
+		t.Fatalf("no results files written to %s", out)
+	}
+}
+
+// TestMain_Stub_LeavesNoLiveProcessAfterRun is the regression for the
+// leaked fakeagent/fakegithub processes a holdout scenario and go test
+// ./... both found: a kill at K2 (agent still running) or K6/K7 (an
+// uninterrupted start, then a kill at approve/cancel) leaves the agent's
+// whole process group orphaned until something explicitly reaps it.
+// Before the fix, that reaping could fail to keep up and the group
+// -- including its 24h-sleeping grandchild -- outlived the run. This
+// polls briefly rather than checking exactly once, because a process
+// mid-SIGKILL is legitimately visible for a short moment as a zombie
+// before its owner reaps it (ProcessGroupAlive's own doc explains why
+// that is not a leak); what must not happen is a genuinely running
+// fakeagent/fakegithub surviving past that short window.
+func TestMain_Stub_LeavesNoLiveProcessAfterRun(t *testing.T) {
+	bin := buildRecoveryBinary(t)
+	out := t.TempDir()
+
+	cmd := exec.Command(bin, "-engine=stub", "-iterations=3", "-seed=101", "-out="+out) //nolint:gosec // test-only: bin is the binary this test just built
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("recovery -engine=stub -iterations=3: %v\n%s", err, output)
+	}
+
+	time.Sleep(500 * time.Millisecond)
+	if orphans, desc := orphanedFakeProcesses(t); len(orphans) != 0 {
+		t.Fatalf("orphaned fakeagent/fakegithub process(es) survived the run: %s", desc)
+	}
+}
+
+// orphanedFakeProcesses lists every process on the machine whose command
+// line mentions fakeagent or fakegithub and whose parent is PID 1: a
+// process still owned by a live parent (e.g. a concurrently running,
+// unrelated spike/harness/stub test's own fakegithub server, legitimately
+// still up) is not a leak from this test's run and must not fail it;
+// reparented-to-init is the actual signal that whatever started a process
+// has already gone away without reaping it. This reads /proc directly,
+// not ps: walking all of /proc once is unavoidable to find processes this
+// test does not already know the PIDs of, but spawning a ps process
+// (which does the same walk) repeatedly, at tight intervals, was observed
+// in this environment to add enough extra concurrent fork/exec load, on
+// top of spike/harness/stub's own subprocess-heavy tests running at the
+// same time, to trigger a rare runtime/kernel race ("epollwait ... failed
+// with 9") in the test binary itself.
+func orphanedFakeProcesses(t *testing.T) (pids []string, desc string) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Skip("no /proc on this platform; this check only runs on Linux")
+	}
+	var lines []string
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		stat, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat")) //nolint:gosec // fixed /proc/<pid>/stat path built from a numeric directory entry
+		if err != nil {
+			continue // gone by the time this read ran
+		}
+		ppid := ppidFromStat(string(stat))
+		if ppid != 1 {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline")) //nolint:gosec // fixed /proc/<pid>/cmdline path built from a numeric directory entry
+		if err != nil || len(cmdline) == 0 {
+			continue // gone, or a zombie (an empty cmdline), by the time this read ran
+		}
+		args := strings.ReplaceAll(string(cmdline), "\x00", " ")
+		if !strings.Contains(args, "fakeagent") && !strings.Contains(args, "fakegithub") {
+			continue
+		}
+		pids = append(pids, strconv.Itoa(pid))
+		lines = append(lines, fmt.Sprintf("%d (ppid=1): %s", pid, strings.TrimSpace(args)))
+	}
+	return pids, strings.Join(lines, "; ")
+}
+
+// ppidFromStat extracts the PPID (4th whitespace-separated field) from the
+// contents of /proc/<pid>/stat. The 2nd field, the command name in
+// parens, can itself contain spaces or parens, so this splits on the
+// last ')' rather than counting fields from the start.
+func ppidFromStat(stat string) int {
+	i := strings.LastIndexByte(stat, ')')
+	if i < 0 || i+2 >= len(stat) {
+		return 0
+	}
+	fields := strings.Fields(stat[i+2:])
+	if len(fields) < 2 {
+		return 0
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0
+	}
+	return ppid
 }

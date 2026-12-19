@@ -303,7 +303,14 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 	if err != nil {
 		return nil, err
 	}
+	// Deferred in this order so os.RemoveAll (LIFO: runs last) never
+	// deletes procs.json out from under KillLeftoverProcesses (runs
+	// first): a safety net on top of whatever the child processes' own
+	// cleanup already did, so a process recorded under home never
+	// outlives this function, on any return path -- success, an
+	// invariant failure, or an error partway through the attempt.
 	defer func() { _ = os.RemoveAll(home) }()
+	defer func() { _ = KillLeftoverProcesses(ProcsPath(home), 5*time.Second) }()
 
 	worktreeDir := filepath.Join(home, "worktree")
 	if err := os.MkdirAll(worktreeDir, 0o750); err != nil {

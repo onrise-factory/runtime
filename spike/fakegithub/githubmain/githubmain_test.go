@@ -1,4 +1,4 @@
-package main
+package githubmain
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 func buildFakeGitHub(t *testing.T) string {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "fakegithub")
-	cmd := exec.Command("go", "build", "-o", binPath, ".") //nolint:gosec // test-only: fixed args plus a t.TempDir() path, no attacker-controlled input
+	cmd := exec.Command("go", "build", "-o", binPath, "github.com/onrise-factory/runtime/spike/fakegithub") //nolint:gosec // test-only: fixed args plus a t.TempDir() path, no attacker-controlled input
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fakegithub: %v\n%s", err, out)
 	}

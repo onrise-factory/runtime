@@ -145,6 +145,7 @@ func TestStub_RecordsIntentBeforeK1(t *testing.T) {
 func TestStub_CommitsWorktreeBeforeK3(t *testing.T) {
 	env := newEnv(t)
 	env.AgentBinary = buildFakeAgent(t)
+	t.Cleanup(func() { _ = cleanupLeftoverProcesses(env) })
 	run := harness.RunSpec{RunID: "r1", Step: "s1", AttemptID: "a1"}
 	e, _ := harness.Lookup("stub")
 
@@ -208,6 +209,7 @@ func TestStub_MarksPostedAfterK4(t *testing.T) {
 func TestStub_RecordsCleanWorktree_PassesI2(t *testing.T) {
 	env := newEnv(t)
 	env.AgentBinary = buildFakeAgent(t)
+	t.Cleanup(func() { _ = cleanupLeftoverProcesses(env) })
 	run := harness.RunSpec{RunID: "r1", Step: "s1", AttemptID: "a1"}
 	e, _ := harness.Lookup("stub")
 

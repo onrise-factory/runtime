@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -359,6 +360,77 @@ func CheckI5(procsPath string) (ok bool, detail string) {
 		}
 	}
 	return true, ""
+}
+
+// KillLeftoverProcesses reads procsPath (the same file CheckI5 checks) and
+// SIGKILLs, best-effort, every process or process group it names, waiting
+// to confirm each is actually gone before returning. It is runOneAttempt's
+// own safety net, called unconditionally (success or failure) before an
+// attempt's home directory is removed, on top of whatever cleanup the
+// child process it ran already did: a process started under a home about
+// to be deleted must never outlive that home, regardless of why the
+// child's own cleanup did or didn't already handle it. A missing file is
+// not an error: it means nothing was ever recorded as started.
+func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
+	f, err := os.Open(procsPath) //nolint:gosec // procsPath is a harness-controlled path under ONRISE_HOME, never external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxProcsFileBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+	if len(data) > maxProcsFileBytes {
+		return fmt.Errorf("%s is over the %d byte limit", procsPath, int64(maxProcsFileBytes))
+	}
+	var entries []procEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return err
+	}
+
+	deadline := time.Now().Add(timeout)
+	for _, e := range entries {
+		isGroup := e.Role == "agent"
+		for {
+			if isGroup {
+				if err := killPID(-e.PID); err != nil {
+					return err
+				}
+				if !ProcessGroupAlive(e.PID) {
+					break
+				}
+			} else {
+				if err := killPID(e.PID); err != nil {
+					return err
+				}
+				if !ProcessAlive(e.PID) {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("process(es) for pid %d did not fully exit within %s", e.PID, timeout)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+// killPID sends SIGKILL to pid (negative to target a process group),
+// treating "no such process" as success.
+func killPID(pid int) error {
+	if pid == 0 {
+		return nil
+	}
+	err := syscall.Kill(pid, syscall.SIGKILL)
+	if err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }
 
 // ProcessGroupAlive reports whether any genuinely running (not merely
