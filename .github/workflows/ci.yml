@@ -79,11 +79,11 @@ jobs:
           version: v2.20.6
           args: build --snapshot --clean
       - run: |
-          for binary in $(find dist -type f -name onrise); do
+          while IFS= read -r -d '' binary; do
             metadata=$(go version -m "$binary")
             if [[ "$metadata" == *"GOOS=darwin"* && "$metadata" == *"GOARCH=arm64"* ]]; then
               test "$("$binary" --version)" = 'onrise 0.0.0-SNAPSHOT'
               exit 0
             fi
-          done
+          done < <(find dist -type f -name onrise -print0)
           exit 1
