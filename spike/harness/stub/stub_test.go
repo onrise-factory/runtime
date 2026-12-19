@@ -27,7 +27,7 @@ func TestStub_AllFourNamesRegistered(t *testing.T) {
 func buildFakeGitHubServer(t *testing.T) string {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "fakegithub")
-	cmd := exec.Command("go", "build", "-o", binPath, "../../fakegithub") //nolint:gosec // test-only: fixed args plus a t.TempDir() path, no attacker-controlled input
+	cmd := exec.Command("go", "build", "-o", binPath, "../../../internal/testkit/fakegithub/cmd/fakegithub") //nolint:gosec // test-only: fixed args plus a t.TempDir() path, no attacker-controlled input
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fakegithub: %v\n%s", err, out)
 	}
@@ -106,7 +106,7 @@ func newEnv(t *testing.T) *harness.Env {
 func buildFakeAgent(t *testing.T) string {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "fakeagent")
-	cmd := exec.Command("go", "build", "-o", binPath, "../../fakeagent") //nolint:gosec // test-only: fixed args plus a t.TempDir() path, no attacker-controlled input
+	cmd := exec.Command("go", "build", "-o", binPath, "../../../internal/testkit/fakeagent/cmd/fakeagent") //nolint:gosec // test-only: fixed args plus a t.TempDir() path, no attacker-controlled input
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fakeagent: %v\n%s", err, out)
 	}

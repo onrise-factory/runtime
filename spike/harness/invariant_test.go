@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
+	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
 
 func openTestLog(t *testing.T) *ghlog.Log {

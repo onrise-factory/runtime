@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
+	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
@@ -163,11 +163,11 @@ func newUpgradeFixture(t *testing.T, attemptID string) *upgradeFixture {
 	if err := os.MkdirAll(worktree, 0o750); err != nil {
 		t.Fatalf("mkdir worktree: %v", err)
 	}
-	agentBin, err := harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakeagent", t.TempDir())
+	agentBin, err := harness.BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakeagent/cmd/fakeagent", t.TempDir())
 	if err != nil {
 		t.Fatalf("building fakeagent: %v", err)
 	}
-	githubBin, err := harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakegithub", t.TempDir())
+	githubBin, err := harness.BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakegithub/cmd/fakegithub", t.TempDir())
 	if err != nil {
 		t.Fatalf("building fakegithub: %v", err)
 	}

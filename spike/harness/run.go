@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/onrise-factory/runtime/spike/fakegithub/ghlog"
+	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
 
 // RunParams configures one orchestration run (Run) or one replayed attempt

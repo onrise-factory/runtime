@@ -13,7 +13,7 @@ import (
 // harness.BuildBinary (already exported for exactly this use).
 func buildFakeAgent(t *testing.T) string {
 	t.Helper()
-	bin, err := harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakeagent", t.TempDir())
+	bin, err := harness.BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakeagent/cmd/fakeagent", t.TempDir())
 	if err != nil {
 		t.Fatalf("building fakeagent: %v", err)
 	}

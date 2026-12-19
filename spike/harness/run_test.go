@@ -32,11 +32,11 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	testAgentBinary, err = BuildBinary("github.com/onrise-factory/runtime/spike/fakeagent", dir)
+	testAgentBinary, err = BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakeagent/cmd/fakeagent", dir)
 	if err != nil {
 		panic(err)
 	}
-	testGitHubBinary, err = BuildBinary("github.com/onrise-factory/runtime/spike/fakegithub", dir)
+	testGitHubBinary, err = BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakegithub/cmd/fakegithub", dir)
 	if err != nil {
 		panic(err)
 	}
@@ -295,7 +295,7 @@ func TestDeriveSeed_SameTripleReproducesSameSeed(t *testing.T) {
 
 func TestBuildBinary_BuildsARunnableBinary(t *testing.T) {
 	dir := t.TempDir()
-	path, err := BuildBinary("github.com/onrise-factory/runtime/spike/fakeagent", dir)
+	path, err := BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakeagent/cmd/fakeagent", dir)
 	if err != nil {
 		t.Fatalf("BuildBinary: %v", err)
 	}
