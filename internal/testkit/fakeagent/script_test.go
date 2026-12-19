@@ -106,12 +106,12 @@ func TestScript_MissingOrMalformedExitsTwoNamingPath(t *testing.T) {
 	cases := map[string]string{
 		"trailing data": writeScript(t, `{"steps": [{"kind": "exit", "code": 3}]} garbage`),
 		"edit via link": writeScript(t, `{"steps": [{"kind": "edit", "path": "link/escaped.txt", "content": "x"}]}`),
-		"missing":      filepath.Join(t.TempDir(), "nope.json"),
-		"not JSON":     writeScript(t, `{"steps": [`),
-		"unknown kind": writeScript(t, `{"steps": [{"kind": "dance"}]}`),
-		"edit escapes": writeScript(t, `{"steps": [{"kind": "edit", "path": "../out.txt"}]}`),
-		"bad duration": writeScript(t, `{"steps": [{"kind": "sleep", "duration": "soon"}]}`),
-		"bad line":     writeScript(t, `{"steps": [{"kind": "jsonl"}]}`),
+		"missing":       filepath.Join(t.TempDir(), "nope.json"),
+		"not JSON":      writeScript(t, `{"steps": [`),
+		"unknown kind":  writeScript(t, `{"steps": [{"kind": "dance"}]}`),
+		"edit escapes":  writeScript(t, `{"steps": [{"kind": "edit", "path": "../out.txt"}]}`),
+		"bad duration":  writeScript(t, `{"steps": [{"kind": "sleep", "duration": "soon"}]}`),
+		"bad line":      writeScript(t, `{"steps": [{"kind": "jsonl"}]}`),
 	}
 	for name, path := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -129,6 +129,21 @@ func TestScript_MissingOrMalformedExitsTwoNamingPath(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "escaped.txt")); !os.IsNotExist(err) {
 		t.Errorf("edit through a symlink wrote outside the working directory (stat err = %v)", err)
+	}
+}
+
+func TestScript_StepsAfterExitNeverRun(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	script := writeScript(t, `{"steps": [{"kind": "exit", "code": 3}, {"kind": "edit", "path": "link/escaped.txt", "content": "x"}]}`)
+	var stdout, stderr bytes.Buffer
+	if code := RunScript(script, dir, &stdout, &stderr); code != 3 {
+		t.Errorf("exit code = %d, want 3 from the exit step (stderr: %s)", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(outside, "escaped.txt")); !os.IsNotExist(err) {
+		t.Errorf("an edit after exit wrote outside the working directory (stat err = %v)", err)
 	}
 }
 

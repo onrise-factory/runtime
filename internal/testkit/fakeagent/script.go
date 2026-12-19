@@ -127,7 +127,6 @@ func RunScript(path, dir string, stdout, stderr io.Writer) int {
 	}
 	if err == nil {
 		defer func() { _ = root.Close() }()
-		err = s.checkEdits(root)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "fakeagent: script %s: %v\n", path, err)
@@ -138,6 +137,9 @@ func RunScript(path, dir string, stdout, stderr io.Writer) int {
 		code, done, err := st.run(dir, root, stdout, enc)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "fakeagent: script %s: step %d (%s): %v\n", path, i+1, st.Kind, err)
+			if errors.Is(err, errEscapes) {
+				return 2
+			}
 			return 1
 		}
 		if done {
@@ -147,21 +149,19 @@ func RunScript(path, dir string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// checkEdits refuses an edit whose path leaves the working directory
-// through a symlink. Edits also write through root, which refuses the same.
-func (s *Script) checkEdits(root *os.Root) error {
-	for i, st := range s.Steps {
-		if _, err := root.Stat(st.Path); st.Kind == StepEdit && err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("step %d (%q): %w", i+1, st.Kind, err)
-		}
-	}
-	return nil
-}
+// errEscapes marks an edit refused, when it runs, because its path leaves
+// the working directory through a symlink. The script is then malformed.
+var errEscapes = errors.New("path leaves the working directory")
 
 // run performs one step. done reports that the script should stop with code.
 func (st Step) run(dir string, root *os.Root, stdout io.Writer, enc *json.Encoder) (code int, done bool, err error) {
 	switch st.Kind {
 	case StepEdit:
+		// Writing through root refuses an escape too; checking first lets
+		// the refusal be told apart from an ordinary write error.
+		if _, err := root.Stat(st.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return 0, false, fmt.Errorf("%w: %w", errEscapes, err)
+		}
 		if err := root.MkdirAll(filepath.Dir(st.Path), 0o750); err != nil {
 			return 0, false, err
 		}
