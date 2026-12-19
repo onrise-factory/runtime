@@ -147,8 +147,13 @@ func appRowLanded(t *testing.T, appDB *sql.DB, attemptID string) bool {
 // separate process (spike/dbos/cmd/atomicitychild) for exactly that
 // reason. Both cases observe DBOS's own step record via GetWorkflowSteps
 // directly, never inferring it from the workflow's overall terminal
-// status, and report whatever pairing is actually observed rather than
-// asserting a predetermined atomicity verdict.
+// status.
+//
+// Review finding (round 3): the interrupted case must assert the pairing
+// the PR reports (not atomic: the app row lands, but DBOS never records a
+// successful step for that attempt), read from DBOS's own checkpoint via
+// GetWorkflowSteps, not merely log it -- otherwise the test would still
+// pass if DBOS recorded a successful step, contradicting the PR's finding.
 func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 	home := t.TempDir()
 	sysPath := filepath.Join(home, "dbos.sqlite")
@@ -206,19 +211,26 @@ func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 
 	// Interrupted case: a real SIGKILL, in a separate process, strictly
 	// between the app row's own commit and DBOS's own step-checkpoint
-	// commit (runAtomicityInterruptedCase's own doc). What DBOS recorded
-	// for this one step is reported, not asserted to be any particular
-	// value -- that recorded state (found or not, with or without an
-	// error) is itself the observed answer to AC6's atomicity question.
+	// commit (runAtomicityInterruptedCase's own doc). This asserts the
+	// pairing AC6's answer rests on, read from DBOS's own checkpoint via
+	// GetWorkflowSteps: the app row survives, but DBOS never records a
+	// successful step for this attempt -- i.e. the two writes are not
+	// atomic. If DBOS's own recovery ever changed to recheckpoint a
+	// successful step here, this assertion is what would catch it.
 	interrupted := runAtomicityInterruptedCase(t, home, sysPath, "attempt-atomicity-interrupted")
 	t.Logf("interrupted case: appRowLanded=%v stepFound=%v stepOutput=%v stepError=%v",
 		interrupted.appRowLanded, interrupted.stepFound, interrupted.step.Output, interrupted.step.Error)
 	if !interrupted.appRowLanded {
 		t.Fatal("interrupted case: app_marker row did not survive its own commit -- unexpected, since that commit happened on an independent handle, and the process was killed only after confirming it")
 	}
+	if interrupted.stepFound && interrupted.step.Error == nil {
+		t.Fatalf("interrupted case: DBOS recorded a successful step (output=%v, error=%v) for an attempt killed before its step checkpoint could commit -- this contradicts the PR's 'not atomic; no step' finding: either DBOS's checkpointing behaviour changed, or the kill no longer lands where this test intends",
+			interrupted.step.Output, interrupted.step.Error)
+	}
 
-	// The observed answer (AC6): see the two t.Logf lines above for
-	// exactly what each side shows -- that recorded detail is what
-	// answers "atomic or not" (design.md's expectation: not atomic), not
-	// a predetermined check.
+	// The observed answer (AC6, asserted above): the app row commits on
+	// its own independent handle, but DBOS never records a successful
+	// step checkpoint for the killed attempt -- the two writes are not
+	// atomic (design.md's expectation, confirmed here against DBOS's real
+	// checkpoint read rather than a predetermined guess).
 }
