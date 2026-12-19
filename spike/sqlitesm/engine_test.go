@@ -32,12 +32,12 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// startFakeGitHubForTest starts a real fakegithub server for this test,
-// returning its base URL and a stop function. Built fresh per test rather
-// than shared, mirroring spike/harness/run_test.go's own binary-building
-// pattern but at the package level (no access to harness's unexported
-// helpers here).
-func startFakeGitHubForTest(t *testing.T) (addr string) {
+// startFakeGitHubWithLog starts a real fakegithub server for this test,
+// returning its base URL and its on-disk log path. Built fresh per test
+// rather than shared, mirroring spike/harness/run_test.go's own
+// binary-building pattern but at the package level (no access to
+// harness's unexported helpers here).
+func startFakeGitHubWithLog(t *testing.T) (addr, logPath string) {
 	t.Helper()
 	dir := t.TempDir()
 	bin, err := harness.BuildBinary("github.com/onrise-factory/runtime/spike/fakegithub", dir)
@@ -54,7 +54,7 @@ func startFakeGitHubForTest(t *testing.T) (addr string) {
 		t.Fatalf("closing reserved listener: %v", err)
 	}
 
-	logPath := filepath.Join(dir, "fakegithub.log.jsonl")
+	logPath = filepath.Join(dir, "fakegithub.log.jsonl")
 	cmd := exec.Command(bin, "-addr="+rawAddr, "-log="+logPath) //nolint:gosec // bin is a freshly built test binary; rawAddr/logPath are test-controlled
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting fakegithub: %v", err)
@@ -66,12 +66,12 @@ func startFakeGitHubForTest(t *testing.T) (addr string) {
 		resp, err := http.Get("http://" + rawAddr + "/comments") //nolint:gosec // rawAddr is a loopback address this test just reserved
 		if err == nil {
 			_ = resp.Body.Close()
-			return "http://" + rawAddr
+			return "http://" + rawAddr, logPath
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("fakegithub at %s never came up", rawAddr)
-	return ""
+	return "", ""
 }
 
 func testEnv(t *testing.T) *harness.Env {
@@ -81,9 +81,10 @@ func testEnv(t *testing.T) *harness.Env {
 	if err := os.MkdirAll(worktree, 0o750); err != nil {
 		t.Fatalf("mkdir worktree: %v", err)
 	}
+	addr, _ := startFakeGitHubWithLog(t)
 	return &harness.Env{
 		Home:        home,
-		GitHubAddr:  startFakeGitHubForTest(t),
+		GitHubAddr:  addr,
 		AgentBinary: testAgentBinary,
 		WorktreeDir: worktree,
 		Announce:    func(harness.KillPoint) error { return nil },
