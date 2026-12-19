@@ -1,0 +1,17 @@
+package components
+
+// StatusBadge renders a run's state as a labelled badge. The 8 known run
+// states each carry their own icon and colour; an unrecognized state
+// renders with the neutral base style, no icon, and the raw string as its
+// label.
+templ StatusBadge(state string) {
+	{{ icon, label := statusBadgeMeta(state) }}
+	<span class="status-badge" data-state={ state }>
+		if icon != "" {
+			<svg class="icon" aria-hidden="true">
+				<use href={ iconHref(icon) }></use>
+			</svg>
+		}
+		{ label }
+	</span>
+}

@@ -1,0 +1,12 @@
+package components
+
+// PageHeader renders a page's title and an optional description. Pass an
+// empty description to omit it.
+templ PageHeader(title string, description string) {
+	<header class="page-header">
+		<h1>{ title }</h1>
+		if description != "" {
+			<p class="text-muted-foreground">{ description }</p>
+		}
+	</header>
+}
