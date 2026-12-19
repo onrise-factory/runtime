@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -72,6 +74,65 @@ func TestRun_ChildMode_UnknownEngine_ExitsTwo(t *testing.T) {
 	if code != 2 {
 		t.Errorf("exit code = %d, want 2; stderr: %s", code, stderr.String())
 	}
+}
+
+// TestRun_ChildMode_InProcess_NeverCrashesTheNetpoller is the regression
+// for runChild wrapping fd 3/4 before it has any business doing so. Run
+// in-process (no subprocess, no harness.StartAnnouncingProcess), fd 3 and
+// fd 4 here are whatever this test binary's own OS-level file descriptors
+// 3 and 4 happen to be -- observed, in this environment, to include the
+// Go runtime's own netpoll epoll fd. The engine and action are both
+// real and registered, so the only thing stopping runChild from wrapping
+// them is the harness.AnnouncingFDsEnv marker that only
+// harness.StartAnnouncingProcess sets.
+//
+// On the old code (which wrapped fd 3/4 unconditionally, before
+// validating anything, and only closed them on the one path that fell
+// through to the bottom of the function), the *os.File wrapping the
+// netpoll fd becomes unreachable the moment runChild returns on this
+// early-exit path; nothing explicit ever closes it. Forcing several GCs
+// is what runs its finalizer -- closing that fd for real -- and real
+// network and timer work right after is what turns that into a
+// deterministic, observable crash (runtime: epollwait ... failed; fatal
+// error: runtime: netpoll failed) instead of a rare, timing-dependent
+// one that might not show up in this one process's remaining lifetime.
+func TestRun_ChildMode_InProcess_NeverCrashesTheNetpoller(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-runtime-under-test", "-engine=stub", "-action=start"}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2 (missing the harness.AnnouncingFDsEnv marker); stderr: %s", code, stderr.String())
+	}
+
+	for i := 0; i < 5; i++ {
+		runtime.GC()
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		conn, err := ln.Accept()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}()
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("net.DialTimeout: %v (a dead netpoller would hang or fail here)", err)
+	}
+	_ = conn.Close()
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Accept did not complete in time; the netpoller may be dead")
+	}
+
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
 }
 
 // --- parent mode end to end, via the real built binary (AC3's own shape) ---

@@ -98,14 +98,45 @@ type childConfig struct {
 	approved                                        bool
 }
 
+var validActions = map[string]bool{"start": true, "resume": true, "approve": true, "cancel": true}
+
 // runChild dispatches one Start/Resume/Approve/Cancel call for the
 // registered engine named in cfg, over the fd-3/fd-4 rendezvous protocol
 // harness.StartAnnouncingProcess wires into this process's inherited
 // file descriptors (see harness.Announcer's doc). This mode is never a
 // supported public interface -- only the parent re-execs itself into it.
+//
+// Every early-exit check -- the harness.AnnouncingFDsEnv marker, the
+// engine, the action -- runs before fd 3 or fd 4 is ever wrapped in an
+// *os.File, and fd3/fd4 are closed on every return path after that via
+// defer, not just the one that used to fall through to the bottom of the
+// function. A process that reaches this function any other way than
+// through harness.StartAnnouncingProcess (an in-process test calling
+// run() directly, say) does not have fd 3 or fd 4 wired up as the pipe
+// ends this expects; wrapping whatever those fd numbers happen to be
+// there -- in the Go runtime's own epoll fd's case -- and letting the
+// wrapper become unreachable hands that fd to the garbage collector's
+// finalizer to close, crashing the netpoller. The marker is the one
+// signal that distinguishes the two.
 func runChild(cfg childConfig, stderr io.Writer) int {
+	if os.Getenv(harness.AnnouncingFDsEnv) != "1" {
+		fmt.Fprintln(stderr, "recovery: child mode must be started by the parent process, not invoked directly") //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
+	e, ok := harness.Lookup(cfg.engine)
+	if !ok {
+		fmt.Fprintf(stderr, "recovery: unknown engine %q\n", cfg.engine) //nolint:errcheck // best-effort diagnostic to the parent's captured stderr
+		return 2
+	}
+	if !validActions[cfg.action] {
+		fmt.Fprintf(stderr, "recovery: unknown action %q\n", cfg.action) //nolint:errcheck // best-effort diagnostic
+		return 2
+	}
+
 	fd3 := os.NewFile(3, "fd3")
 	fd4 := os.NewFile(4, "fd4")
+	defer func() { _ = fd3.Close() }()
+	defer func() { _ = fd4.Close() }()
 	ann := harness.NewAnnouncerWithAck(fd3, fd4)
 	env := &harness.Env{
 		Home:        cfg.home,
@@ -116,12 +147,6 @@ func runChild(cfg childConfig, stderr io.Writer) int {
 		Status:      ann.Status,
 	}
 	spec := harness.RunSpec{RunID: cfg.runID, Step: cfg.step, AttemptID: cfg.attemptID}
-
-	e, ok := harness.Lookup(cfg.engine)
-	if !ok {
-		fmt.Fprintf(stderr, "recovery: unknown engine %q\n", cfg.engine) //nolint:errcheck // best-effort diagnostic to the parent's captured stderr
-		return 2
-	}
 
 	var err error
 	switch cfg.action {
@@ -134,13 +159,8 @@ func runChild(cfg childConfig, stderr io.Writer) int {
 		err = e.Approve(context.Background(), env, decision)
 	case "cancel":
 		err = e.Cancel(context.Background(), env, spec)
-	default:
-		fmt.Fprintf(stderr, "recovery: unknown action %q\n", cfg.action) //nolint:errcheck // best-effort diagnostic
-		return 2
 	}
 
-	_ = fd3.Close()
-	_ = fd4.Close()
 	if err != nil {
 		fmt.Fprintf(stderr, "recovery: action %q on engine %q failed: %v\n", cfg.action, cfg.engine, err) //nolint:errcheck // best-effort diagnostic
 		return 1

@@ -42,6 +42,30 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 
+	// This process is always re-exec'd through startHelperProcess, which
+	// always goes through harness.StartAnnouncingProcess -- so fd 3 and
+	// fd 4 are always the real pipe ends by the time ONRISE_HELPER=1 gets
+	// here. The marker and action checks below are still done before
+	// wrapping either fd, matching spike/cmd/recovery/main.go's runChild:
+	// never wrap an fd this process cannot first prove it owns.
+	if os.Getenv(harness.AnnouncingFDsEnv) != "1" {
+		fmt.Fprintln(os.Stderr, "helper: must be started by startHelperProcess, not invoked directly") //nolint:errcheck // best-effort diagnostic
+		os.Exit(2)
+	}
+	e, ok := harness.Lookup(os.Getenv(envEngine))
+	if !ok {
+		fmt.Fprintf(os.Stderr, "helper: unknown engine %q\n", os.Getenv(envEngine)) //nolint:errcheck // best-effort diagnostic to the parent's captured stderr
+		os.Exit(2)
+	}
+	action := os.Getenv(envAction)
+	if !validHelperActions[action] {
+		fmt.Fprintf(os.Stderr, "helper: unknown action %q\n", action) //nolint:errcheck // best-effort diagnostic to the parent's captured stderr
+		os.Exit(2)
+	}
+
+	// Not deferred: this function always ends by calling os.Exit, which
+	// skips deferred calls outright, so fd3/fd4 are closed explicitly on
+	// the one path below that reaches them, same as the original code.
 	fd3 := os.NewFile(3, "fd3")
 	fd4 := os.NewFile(4, "fd4")
 	ann := harness.NewAnnouncerWithAck(fd3, fd4)
@@ -59,14 +83,8 @@ func TestHelperProcess(t *testing.T) {
 		AttemptID: os.Getenv(envAttemptID),
 	}
 
-	e, ok := harness.Lookup(os.Getenv(envEngine))
-	if !ok {
-		fmt.Fprintf(os.Stderr, "helper: unknown engine %q\n", os.Getenv(envEngine)) //nolint:errcheck // best-effort diagnostic to the parent's captured stderr
-		os.Exit(2)
-	}
-
 	var err error
-	switch action := os.Getenv(envAction); action {
+	switch action {
 	case "start":
 		err = e.Start(context.Background(), env, run)
 	case "approve":
@@ -80,9 +98,6 @@ func TestHelperProcess(t *testing.T) {
 		err = e.Approve(context.Background(), env, decision)
 	case "cancel":
 		err = e.Cancel(context.Background(), env, run)
-	default:
-		fmt.Fprintf(os.Stderr, "helper: unknown action %q\n", action) //nolint:errcheck // best-effort diagnostic to the parent's captured stderr
-		os.Exit(2)
 	}
 
 	_ = fd3.Close()
@@ -94,3 +109,5 @@ func TestHelperProcess(t *testing.T) {
 	}
 	os.Exit(0)
 }
+
+var validHelperActions = map[string]bool{"start": true, "approve": true, "cancel": true}
