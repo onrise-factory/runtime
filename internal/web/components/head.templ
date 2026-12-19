@@ -5,6 +5,16 @@ type HeadProps struct {
 	Title string
 }
 
+// htmxConfigMeta renders the htmx-config meta tag with the exact content
+// AC7 pins, byte-identical everywhere it is used. Head and AppShell both
+// call it, rather than each writing out the literal tag, so the two can
+// never drift into conflicting configuration — htmx 2 reads only the
+// first meta[name="htmx-config"] it finds, so whichever copy comes first
+// in a given page must match every other copy on it.
+templ htmxConfigMeta() {
+	<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'/>
+}
+
 // Head renders every tag a page using AppShell must carry in its own
 // <head>, in the order that makes each one effective: the blocking
 // theme-boot script first (prevents a light/dark flash), then the
@@ -18,6 +28,6 @@ templ Head(props HeadProps) {
 	<link rel="stylesheet" href="/static/vendor/basecoat/basecoat-mira.cdn.min.css"/>
 	<link rel="stylesheet" href="/static/app.css"/>
 	<title>{ props.Title }</title>
-	<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'/>
+	@htmxConfigMeta()
 	<script src="/static/vendor/htmx/htmx.min.js"></script>
 }

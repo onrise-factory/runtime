@@ -15,6 +15,19 @@ func testAppShellProps() AppShellProps {
 	}
 }
 
+// TestAppShell_HtmxConfigMeta pins AC7's literal contract: AppShell's own
+// rendered markup must include the htmx-config meta tag, so any page that
+// renders AppShell carries the configuration even if it does not also
+// render Head.
+func TestAppShell_HtmxConfigMeta(t *testing.T) {
+	got := render(t, AppShell(testAppShellProps()))
+
+	want := `<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>`
+	if !strings.Contains(got, want) {
+		t.Errorf("AppShell: missing exact htmx-config meta tag, got: %s", got)
+	}
+}
+
 func TestAppShell_SidebarIsFirstAside(t *testing.T) {
 	got := render(t, AppShell(testAppShellProps()))
 
