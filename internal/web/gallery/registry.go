@@ -106,4 +106,14 @@ var Entries = []Entry{
 	{Group: "run-detail", Name: "CostBar/full", Render: func() templ.Component {
 		return components.CostBar(components.CostBarProps{Label: "Run cost", Value: 100, Max: 100})
 	}},
+	{Group: "run-detail", Name: "StageTimeline", Render: func() templ.Component {
+		return components.StageTimeline(components.StageTimelineProps{Stages: []components.Stage{
+			{Name: "Plan", State: "succeeded"},
+			{Name: "Build", State: "running"},
+			{Name: "Review", State: "waiting_approval"},
+			{Name: "Security scan", State: "blocked"},
+			{Name: "Reconcile", State: "needs_reconcile"},
+			{Name: "Deploy", State: "failed"},
+		}})
+	}},
 }

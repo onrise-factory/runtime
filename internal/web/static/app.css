@@ -125,6 +125,23 @@
 	height: 0.625rem;
 }
 
+/* StageTimeline: layout only — colour comes entirely from StatusBadge's
+ * own rules above. */
+.stage-timeline {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	list-style: none;
+	padding: 0;
+	margin: 0;
+}
+
+.stage-timeline li {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+}
+
 /* AppShell layout: sidebar beside a topbar + main content column. */
 .shell {
 	display: flex;
