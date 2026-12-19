@@ -1,0 +1,43 @@
+package gallery
+
+import "github.com/onrise-factory/runtime/internal/web/components"
+
+// Page is the gallery's own minimal shared page shell. It does not reuse
+// components.AppShell, so a Button or StatusBadge can be rendered without
+// needing a fake run/nav context. It does render components.Head, the
+// same head component AppShell pages must use, so the gallery's AppShell
+// entry proves AC7's htmx-config meta is actually effective.
+templ Page(title string, body templ.Component) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			@components.Head(components.HeadProps{Title: title})
+		</head>
+		<body>
+			<h1>{ title }</h1>
+			@body
+		</body>
+	</html>
+}
+
+// IndexBody lists every gallery group as a link to its page.
+templ IndexBody(groups []string) {
+	<ul>
+		for _, group := range groups {
+			<li>
+				<a href={ templ.URL("/g/" + group) }>{ group }</a>
+			</li>
+		}
+	</ul>
+}
+
+// GroupBody renders every entry in a group, each under a heading carrying
+// its component name.
+templ GroupBody(entries []Entry) {
+	for _, e := range entries {
+		<section>
+			<h2>{ componentName(e.Name) }</h2>
+			@e.Render()
+		</section>
+	}
+}

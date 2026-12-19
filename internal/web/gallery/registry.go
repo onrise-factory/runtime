@@ -1,0 +1,97 @@
+// Package gallery renders every UI component in internal/web/components for
+// manual and automated inspection. It is the only package allowed to import
+// both components and static.
+package gallery
+
+import (
+	"github.com/a-h/templ"
+
+	"github.com/onrise-factory/runtime/internal/web/components"
+)
+
+// Entry is one gallery page row: a named example rendered by Render. Name
+// carries the component's exported function name as the text before the
+// first "/", e.g. "StatusBadge/queued" registers the StatusBadge function
+// for AC2's coverage check.
+type Entry struct {
+	Group  string
+	Name   string
+	Render func() templ.Component
+}
+
+// Entries is the gallery's hand-written, explicit registry: every exported
+// component function must have at least one row here.
+var Entries = []Entry{
+	{Group: "layout", Name: "AppShell", Render: func() templ.Component {
+		return components.AppShell(components.AppShellProps{
+			Title: "ONRISE",
+			NavItems: []components.NavItem{
+				{Label: "Runs", Icon: "list-checks", Href: "/runs"},
+				{Label: "Repositories", Icon: "layers", Href: "/repos"},
+			},
+			NavSection: components.NavSection{
+				Label: "Settings",
+				Icon:  "settings",
+				Items: []components.NavItem{
+					{Label: "General", Icon: "settings", Href: "/settings/general"},
+					{Label: "Approvals", Icon: "list-checks", Href: "/settings/approvals"},
+				},
+			},
+			SidebarCollapsed: false,
+			Content:          "Page content goes here.",
+		})
+	}},
+	{Group: "layout", Name: "Head", Render: func() templ.Component {
+		return components.Head(components.HeadProps{Title: "ONRISE"})
+	}},
+	{Group: "layout", Name: "Button", Render: func() templ.Component {
+		return components.Button("Save", "primary")
+	}},
+	{Group: "layout", Name: "PageHeader", Render: func() templ.Component {
+		return components.PageHeader("Runs", "All runs across every repository.")
+	}},
+	{Group: "layout", Name: "Sidebar", Render: func() templ.Component {
+		return components.Sidebar(
+			[]components.NavItem{
+				{Label: "Runs", Icon: "list-checks", Href: "/runs"},
+				{Label: "Repositories", Icon: "layers", Href: "/repos"},
+			},
+			components.NavSection{
+				Label: "Settings",
+				Icon:  "settings",
+				Items: []components.NavItem{
+					{Label: "General", Icon: "settings", Href: "/settings/general"},
+					{Label: "Approvals", Icon: "list-checks", Href: "/settings/approvals"},
+				},
+			},
+			false,
+		)
+	}},
+	{Group: "status", Name: "StatusBadge/queued", Render: func() templ.Component {
+		return components.StatusBadge("queued")
+	}},
+	{Group: "status", Name: "StatusBadge/running", Render: func() templ.Component {
+		return components.StatusBadge("running")
+	}},
+	{Group: "status", Name: "StatusBadge/waiting_approval", Render: func() templ.Component {
+		return components.StatusBadge("waiting_approval")
+	}},
+	{Group: "status", Name: "StatusBadge/blocked", Render: func() templ.Component {
+		return components.StatusBadge("blocked")
+	}},
+	{Group: "status", Name: "StatusBadge/needs_reconcile", Render: func() templ.Component {
+		return components.StatusBadge("needs_reconcile")
+	}},
+	{Group: "status", Name: "StatusBadge/succeeded", Render: func() templ.Component {
+		return components.StatusBadge("succeeded")
+	}},
+	{Group: "status", Name: "StatusBadge/failed", Render: func() templ.Component {
+		return components.StatusBadge("failed")
+	}},
+	{Group: "status", Name: "StatusBadge/cancelled", Render: func() templ.Component {
+		return components.StatusBadge("cancelled")
+	}},
+	{Group: "status", Name: "StatusBadge/mystery_state", Render: func() templ.Component {
+		return components.StatusBadge("mystery_state")
+	}},
+}
