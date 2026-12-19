@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,8 +33,35 @@ func TestReader_Scan200MBFile_HeapStaysUnder64MiB(t *testing.T) {
 
 	r := NewReader(f, Options{})
 
-	var m runtime.MemStats
-	var maxHeap uint64
+	// Sample HeapAlloc from a separate goroutine while the scan runs,
+	// without forcing a GC in between samples: a sample taken only after
+	// Next() returns (optionally GC'd first) can miss a transient
+	// mid-decode peak that is already collected by the time that sample
+	// is read.
+	var maxHeap atomic.Uint64
+	stopSampling := make(chan struct{})
+	samplingDone := make(chan struct{})
+	go func() {
+		defer close(samplingDone)
+		var m runtime.MemStats
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopSampling:
+				return
+			case <-ticker.C:
+				runtime.ReadMemStats(&m)
+				for {
+					cur := maxHeap.Load()
+					if m.HeapAlloc <= cur || maxHeap.CompareAndSwap(cur, m.HeapAlloc) {
+						break
+					}
+				}
+			}
+		}
+	}()
+
 	lines := 0
 	for {
 		_, err := r.Next()
@@ -41,19 +69,16 @@ func TestReader_Scan200MBFile_HeapStaysUnder64MiB(t *testing.T) {
 			break
 		}
 		lines++
-		runtime.GC()
-		runtime.ReadMemStats(&m)
-		if m.HeapAlloc > maxHeap {
-			maxHeap = m.HeapAlloc
-		}
 	}
+	close(stopSampling)
+	<-samplingDone
 	elapsed := time.Since(start)
 
 	if lines != heapTestLineCount {
 		t.Fatalf("read %d lines, want %d", lines, heapTestLineCount)
 	}
-	if maxHeap >= heapTestMaxHeap {
-		t.Errorf("max HeapAlloc = %d bytes, want < %d bytes", maxHeap, heapTestMaxHeap)
+	if got := maxHeap.Load(); got >= heapTestMaxHeap {
+		t.Errorf("max HeapAlloc = %d bytes, want < %d bytes", got, heapTestMaxHeap)
 	}
 	if elapsed >= 60*time.Second {
 		t.Errorf("scan took %s, want < 60s", elapsed)

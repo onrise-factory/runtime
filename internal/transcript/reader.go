@@ -6,6 +6,7 @@ package transcript
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -101,8 +102,16 @@ func (r *Reader) Next() (Line, error) {
 		if len(chunk) > 0 {
 			gotAny = true
 		}
+		// MaxLineSize excludes the trailing newline, so only the final
+		// chunk of a line (the one ReadSlice found '\n' in) should have
+		// its newline bytes excluded from the count; an intermediate,
+		// buffer-full chunk never contains one.
+		contentLen := len(chunk)
+		if err == nil {
+			contentLen -= trailingNewlineLen(chunk)
+		}
 		if !overflow {
-			if len(r.buf)+len(chunk) > r.maxLine {
+			if len(r.buf)+contentLen > r.maxLine {
 				overflow = true
 				r.buf = r.buf[:0]
 			} else {
@@ -143,17 +152,33 @@ func (r *Reader) finishLine(data []byte, truncated bool) (Line, error) {
 	return Line{Number: r.line, Data: data, Truncated: truncated}, nil
 }
 
+// errNotValidJSON is returned by checkValidJSON for an invalid line.
+var errNotValidJSON = errors.New("transcript: not valid JSON")
+
+// checkValidJSON reports whether data is valid JSON without decoding it
+// into a Go value: json.Valid only scans the bytes, so unlike
+// json.Unmarshal its cost and allocation count do not grow with the
+// number of elements in an array or object on the line.
 func checkValidJSON(data []byte) error {
-	var v any
-	return json.Unmarshal(data, &v)
+	if json.Valid(data) {
+		return nil
+	}
+	return errNotValidJSON
+}
+
+// trailingNewlineLen returns the number of bytes at the end of b that make
+// up its line terminator: 2 for "\r\n", 1 for "\n", 0 otherwise.
+func trailingNewlineLen(b []byte) int {
+	n := len(b)
+	if n == 0 || b[n-1] != '\n' {
+		return 0
+	}
+	if n >= 2 && b[n-2] == '\r' {
+		return 2
+	}
+	return 1
 }
 
 func trimNewline(b []byte) []byte {
-	if n := len(b); n > 0 && b[n-1] == '\n' {
-		b = b[:n-1]
-	}
-	if n := len(b); n > 0 && b[n-1] == '\r' {
-		b = b[:n-1]
-	}
-	return b
+	return b[:len(b)-trailingNewlineLen(b)]
 }

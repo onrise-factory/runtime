@@ -133,3 +133,49 @@ func TestReader_Next_MaxLineSizeOption_Honored(t *testing.T) {
 		t.Errorf("LineTooLongError.Max = %d, want 3", tooLong.Max)
 	}
 }
+
+func TestReader_Next_LineAtExactMaxLineSize_NotRejected(t *testing.T) {
+	// A JSON string "aaaaaaaaaa" (10 a's plus 2 quotes) is 12 valid-JSON
+	// bytes, exactly MaxLineSize; it must not be rejected as too long.
+	const maxSize = 12
+	content := `"` + strings.Repeat("a", maxSize-2) + `"`
+	r := NewReader(strings.NewReader(content+"\n"), Options{MaxLineSize: maxSize})
+
+	line, err := r.Next()
+	if err != nil {
+		t.Fatalf("Next(): unexpected error: %v (a line of exactly MaxLineSize content bytes must not be rejected)", err)
+	}
+	if string(line.Data) != content {
+		t.Errorf("Data = %q, want %q", line.Data, content)
+	}
+}
+
+func TestReader_Next_CRLFLineAtExactMaxLineSize_NotRejected(t *testing.T) {
+	const maxSize = 12
+	content := `"` + strings.Repeat("a", maxSize-2) + `"`
+	r := NewReader(strings.NewReader(content+"\r\n"), Options{MaxLineSize: maxSize})
+
+	line, err := r.Next()
+	if err != nil {
+		t.Fatalf("Next(): unexpected error: %v (CRLF must not count toward MaxLineSize)", err)
+	}
+	if string(line.Data) != content {
+		t.Errorf("Data = %q, want %q", line.Data, content)
+	}
+}
+
+func TestCheckValidJSON_LargeArray_DoesNotAllocateProportionally(t *testing.T) {
+	// Decoding into a Go value (as opposed to just validating the bytes)
+	// allocates roughly once per element for a large array, breaking the
+	// one-line memory bound a transcript reader promises. A validity check
+	// that only scans the bytes should allocate a small, constant number
+	// of times regardless of how many elements the line has.
+	data := []byte("[" + strings.Repeat("1,", 100000) + "1]")
+
+	allocs := testing.AllocsPerRun(5, func() {
+		_ = checkValidJSON(data)
+	})
+	if allocs > 10 {
+		t.Errorf("checkValidJSON allocated %.0f times for one 100000-element line, want a small constant number", allocs)
+	}
+}
