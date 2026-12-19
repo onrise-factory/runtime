@@ -246,10 +246,24 @@ func runAttempt(ctx tdbos.Context, input attemptInput) (attemptResult, error) {
 		}
 	}
 
-	if err := env.Announce(harness.KillPoint("K5")); err != nil {
+	// Status is fire-and-forget (killpoint.go's Announcer.Status never
+	// blocks on an ack), so reporting it before Announce("K5") means the
+	// fact K5 asserts -- "the run is now waiting for approval" -- is
+	// already written to fd 3 by the time Announce's own blocking
+	// ack-wait begins, the one call in this sequence the harness can
+	// SIGKILL the process while it sits inside (killpoint.go:70-82). A
+	// kill exactly there replays this whole segment from scratch on
+	// Resume regardless (nothing between the comment step's checkpoint
+	// and here is itself a DBOS step), so this ordering is a conformance
+	// improvement to Engine.Start's "once the run is waiting for
+	// approval" wording, not a fix for an observed recovery failure --
+	// see TestResume_RealKillAtK5_ResumesWaitingWithoutRerunningSteps,
+	// which passes under this order and would equally have passed under
+	// the previous one.
+	if err := env.Status("waiting_approval"); err != nil {
 		return attemptResult{}, err
 	}
-	if err := env.Status("waiting_approval"); err != nil {
+	if err := env.Announce(harness.KillPoint("K5")); err != nil {
 		return attemptResult{}, err
 	}
 	signalWaiter(input.AttemptID, waitSignal{waitingApproval: true})
@@ -258,7 +272,22 @@ func runAttempt(ctx tdbos.Context, input attemptInput) (attemptResult, error) {
 		return attemptResult{}, err
 	}
 
+	if _, err := tdbos.RunAsStep(ctx, func(context.Context) (string, error) {
+		return "", postApprovalStep(env)
+	}); err != nil {
+		return attemptResult{}, err
+	}
+
 	return attemptResult{Done: true}, nil
+}
+
+// postApprovalStep runs after Recv returns successfully: the one place in
+// this workflow where version-differentiated code genuinely executes
+// after approval (review finding: AC3's upgrade test must observe which
+// version's code ran a step after approval, not before it -- see
+// version_v1.go/version_v2.go's postApprovalExtra).
+func postApprovalStep(env *harness.Env) error {
+	return postApprovalExtra(env.WorktreeDir)
 }
 
 // Start begins a new run: see harness.Engine.Start's godoc for the ordering

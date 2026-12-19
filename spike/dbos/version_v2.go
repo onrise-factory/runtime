@@ -19,3 +19,13 @@ const commentStepEnabled = true
 func agentStepExtra(worktreeDir string) error {
 	return os.WriteFile(filepath.Join(worktreeDir, "v2-extra.txt"), []byte("v2\n"), 0o600) //nolint:gosec // worktreeDir is a harness-controlled test worktree, never external input
 }
+
+// postApprovalExtra is v2's post-approval step body (review finding,
+// AC3): the one place in this build's workflow where version-differentiated
+// code runs strictly after Recv returns, so a test observing this file can
+// tell which version's code actually ran the post-approval step, as
+// opposed to agentStepExtra's marker, which only shows which version's
+// *pre*-approval checkpoint got reused on replay.
+func postApprovalExtra(worktreeDir string) error {
+	return os.WriteFile(filepath.Join(worktreeDir, "v2-post-approval.txt"), []byte("v2\n"), 0o600) //nolint:gosec // worktreeDir is a harness-controlled test worktree, never external input
+}

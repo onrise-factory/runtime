@@ -370,3 +370,78 @@ func TestApprove_DeliveredTwiceAcrossProcessRestart_CountsOnce(t *testing.T) {
 		t.Fatalf("counted_approvals.jsonl has %d line(s) after the same decision was delivered twice, want exactly 1:\n%s", len(lines), data)
 	}
 }
+
+// TestResume_RealKillAtK5_ResumesWaitingWithoutRerunningSteps is a review
+// finding: Engine.Start's godoc (spike/harness/engine.go:44-50) requires
+// announcing K5 "once the run is waiting for approval", and Announce
+// itself (spike/harness/killpoint.go:70-82) is the one call the harness
+// can SIGKILL the runtime-under-test while blocked inside -- so a real
+// kill at K5 lands exactly at the Announce(K5) call, before anything after
+// it in program order has run. This test drives a real subprocess through
+// a real SIGKILL at K5 (via the harness's own Announce/ack rendezvous, not
+// an in-process call) and checks the two things that would be wrong if the
+// kill ever landed somewhere that let earlier, already-completed steps
+// re-run: the resumed process must itself report waiting_approval again
+// (not silently finish or hang), and it must not have spawned a second
+// agent or posted a second comment.
+func TestResume_RealKillAtK5_ResumesWaitingWithoutRerunningSteps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	bin := buildTaggedBinary(t, nil, t.TempDir())
+	f := newUpgradeFixture(t, "attempt-k5-realkill")
+
+	startArgs := f.base
+	startArgs.action = "start"
+	if err := runToKillPoint(ctx, bin, startArgs, "K5"); err != nil {
+		t.Fatalf("start to K5 (real SIGKILL while blocked in Announce(K5)): %v", err)
+	}
+
+	resumeArgs := f.base
+	resumeArgs.action = "resume"
+	ap, err := startChildBinary(ctx, bin, resumeArgs)
+	if err != nil {
+		t.Fatalf("starting resume: %v", err)
+	}
+	var sawWaitingApproval bool
+	for {
+		ev, ok, everr := ap.Events.Next()
+		if everr != nil {
+			t.Fatalf("reading resume announcements: %v", everr)
+		}
+		if !ok {
+			break
+		}
+		if ev.KillPoint != "" {
+			if err := ap.Ack(); err != nil {
+				t.Fatalf("acking resume's %s: %v", ev.KillPoint, err)
+			}
+			continue
+		}
+		if ev.Status == "waiting_approval" {
+			sawWaitingApproval = true
+		}
+	}
+	if err := ap.Wait(); err != nil {
+		t.Fatalf("resume exited with error: %v", err)
+	}
+	if !sawWaitingApproval {
+		t.Fatal("resume never reported waiting_approval: it should resume straight into the approval wait, the same state Start was killed at K5 trying to reach")
+	}
+
+	n, err := f.commentCountForMarker()
+	if err != nil {
+		t.Fatalf("commentCountForMarker: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("comments for attempt marker = %d, want exactly 1 (no duplicate post from re-running the comment step across the real K5 kill)", n)
+	}
+
+	entries, err := readProcs(f.home)
+	if err != nil {
+		t.Fatalf("readProcs: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("procs entries = %+v, want exactly one agent spawn across the kill-at-K5/resume sequence (no re-run of the agent step)", entries)
+	}
+}

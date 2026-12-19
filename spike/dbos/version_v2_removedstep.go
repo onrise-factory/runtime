@@ -21,3 +21,9 @@ const commentStepEnabled = false
 func agentStepExtra(worktreeDir string) error {
 	return os.WriteFile(filepath.Join(worktreeDir, "v2-extra.txt"), []byte("v2\n"), 0o600) //nolint:gosec // worktreeDir is a harness-controlled test worktree, never external input
 }
+
+// postApprovalExtra matches version_v2.go's: this build's point is the
+// removed comment step, not a different post-approval action.
+func postApprovalExtra(worktreeDir string) error {
+	return os.WriteFile(filepath.Join(worktreeDir, "v2-post-approval.txt"), []byte("v2\n"), 0o600) //nolint:gosec // worktreeDir is a harness-controlled test worktree, never external input
+}
