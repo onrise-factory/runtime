@@ -139,4 +139,7 @@ var Entries = []Entry{
 			RejectLabel:  "Reject",
 		})
 	}},
+	{Group: "run-detail", Name: "TranscriptTail", Render: func() templ.Component {
+		return components.TranscriptTail(components.TranscriptTailProps{Lines: transcriptTailFixture()})
+	}},
 }

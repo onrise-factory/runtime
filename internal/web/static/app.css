@@ -225,3 +225,16 @@ html.dark .icon-sun {
 html.dark .icon-moon {
 	display: inline;
 }
+
+.transcript-tail {
+	overflow-y: auto;
+	overflow-x: hidden;
+	max-height: 24rem;
+	margin: 0;
+	font-family: inherit;
+}
+
+.transcript-line {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
