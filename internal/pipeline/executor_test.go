@@ -9,16 +9,18 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
 type promptAgent struct{ inputs []core.StepInput }
 
-func (a *promptAgent) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+func (a *promptAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
 	a.inputs = append(a.inputs, input)
 	if err := os.WriteFile(filepath.Join(input.WorkDir, "edit-"+strings.ReplaceAll(input.StepID, "/", "-")), []byte(input.Prompt), 0o600); err != nil {
 		return core.StepResult{}, err
@@ -101,7 +103,7 @@ type editingAgent struct {
 	edit  bool
 }
 
-func (a *editingAgent) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+func (a *editingAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
 	a.calls++
 	if a.edit {
 		if err := os.WriteFile(filepath.Join(input.WorkDir, "edit-"+strings.ReplaceAll(input.StepID, "/", "-")), []byte(input.Prompt), 0o600); err != nil {
@@ -204,5 +206,81 @@ func TestExecutor_PushAndEnsureDraftPROnce(t *testing.T) {
 	gitTest(t, workDir, "commit", "--allow-empty", "-m", "different tip")
 	if err := gh.Push(context.Background(), workDir, "onrise/run1", strings.Repeat("0", 40)); err == nil {
 		t.Fatal("stale zero-OID lease was accepted")
+	}
+}
+
+type identityAgent struct {
+	started chan procs.Identity
+	release chan struct{}
+}
+
+func (a *identityAgent) Run(ctx context.Context, _ core.StepInput, onStart func(procs.Identity)) (core.StepResult, error) {
+	cmd := exec.CommandContext(ctx, "sleep", "30") //nolint:gosec // fixed test command
+	h, err := procs.Start(cmd)
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	defer func() { _ = h.Stop(context.Background(), procs.StopOptions{}) }()
+	id := h.Identity()
+	onStart(id)
+	a.started <- id
+	<-a.release
+	return core.StepResult{Status: core.StepFailed}, nil
+}
+
+func TestExecutor_AgentIdentityFileLifecycle(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	agent := &identityAgent{started: make(chan procs.Identity, 1), release: make(chan struct{})}
+	e := &compositeExecutor{options: Options{Home: home, Worktrees: manager, Agent: agent}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Run(context.Background(), core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1")})
+		done <- err
+	}()
+	id := <-agent.started
+	path, err := attemptFile(home, "run1", "attempt1", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path) //nolint:gosec // path is built from validated test-owned attempt IDs
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := procs.LoadIdentities(file)
+	_ = file.Close()
+	if err != nil || len(ids) != 1 || ids[0] != id {
+		t.Fatalf("identities = %+v, %v", ids, err)
+	}
+	close(agent.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("identity file remains: %v", err)
+	}
+}
+
+type saveFailureAgent struct{}
+
+func (saveFailureAgent) Run(ctx context.Context, _ core.StepInput, onStart func(procs.Identity)) (core.StepResult, error) {
+	onStart(procs.Identity{PID: 99, StartTime: 1, GroupID: 99})
+	<-ctx.Done()
+	return core.StepResult{}, ctx.Err()
+}
+func TestExecutor_IdentitySaveFailureCancelsAgent(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	path, err := attemptFile(home, "run1", "attempt1", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := &compositeExecutor{options: Options{Home: home, Worktrees: manager, Agent: saveFailureAgent{}}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err = e.Run(ctx, core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1")})
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("save failure did not cancel promptly: %v", err)
 	}
 }

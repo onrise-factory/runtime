@@ -10,6 +10,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
@@ -32,11 +33,16 @@ type GitHub interface {
 	PostComment(context.Context, string, string, int, string, string, string, string) (github.Comment, bool, error)
 }
 
+type Agent interface {
+	Run(context.Context, core.StepInput, func(procs.Identity)) (core.StepResult, error)
+}
+
 type Options struct {
 	Home        string
 	Store       core.Store
 	Worktrees   Worktrees
-	Agent       core.Executor
+	Agent       Agent
+	StepLabel   func(core.StepKind) (core.StepLabel, bool)
 	GitHub      GitHub
 	Owner       string
 	Repo        string
@@ -57,6 +63,9 @@ type RunResult struct {
 func New(options Options) (*Pipeline, error) {
 	if options.Home == "" || options.Store == nil || options.Worktrees == nil || options.Agent == nil || options.GitHub == nil || options.Owner == "" || options.Repo == "" || options.BaseBranch == "" || options.PRTitle == "" || options.IssueNumber <= 0 {
 		return nil, errors.New("pipeline: missing required option")
+	}
+	if options.StepLabel == nil {
+		options.StepLabel = core.StepKind.Label
 	}
 	return &Pipeline{options: options}, nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
 	"github.com/onrise-factory/runtime/internal/worktree"
@@ -49,7 +50,7 @@ type blockingAgent struct {
 	release chan struct{}
 }
 
-func (a *blockingAgent) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+func (a *blockingAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
 	a.entered <- input
 	<-a.release
 	return core.StepResult{Status: core.StepFailed, ExitCode: 7}, nil
@@ -117,7 +118,7 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 	}
 }
 
-func newIntegrationPipeline(t *testing.T, home string, manager *worktree.Manager, agent core.Executor, gh GitHub) *Pipeline {
+func newIntegrationPipeline(t *testing.T, home string, manager *worktree.Manager, agent Agent, gh GitHub) *Pipeline {
 	t.Helper()
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(home))
 	if err != nil {
@@ -175,7 +176,7 @@ func (a failingAgent) Run(context.Context, core.StepInput) (core.StepResult, err
 func TestRun_NonzeroExitFailsBeforePR(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	gh := &recordingGitHub{}
-	p := newIntegrationPipeline(t, home, manager, failingAgent{core.StepResult{Status: core.StepFailed, ExitCode: 37}}, gh)
+	p := newIntegrationPipeline(t, home, manager, executorAdapter{failingAgent{core.StepResult{Status: core.StepFailed, ExitCode: 37}}}, gh)
 	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one"}}}}}, "run1", "HEAD")
 	if err != nil || result.Run.State != core.RunFailed || !strings.Contains(result.Reason, "37") || len(gh.prs) != 0 {
 		t.Fatalf("result = %+v, PRs %v, err %v", result, gh.prs, err)
@@ -215,7 +216,7 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	t.Cleanup(func() { _ = blobs.Close() })
 	agent := host.New(blobs, host.WithClaudePath(launcher), host.WithEnv(append(os.Environ(), fakeagent.ScriptEnv+"="+script)))
 	gh := &recordingGitHub{}
-	p := newIntegrationPipeline(t, home, manager, agent, gh)
+	p := newIntegrationPipeline(t, home, manager, executorAdapter{agent}, gh)
 	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
 	if err != nil || result.Run.State != core.RunSucceeded || len(gh.prs) != 1 || len(gh.comments) != 1 {
 		t.Fatalf("result = %+v, PRs %d, comments %d, err %v", result, len(gh.prs), len(gh.comments), err)
@@ -242,4 +243,10 @@ func TestRun_RejectsLoaderProblemsBeforeCreate(t *testing.T) {
 			}
 		})
 	}
+}
+
+type executorAdapter struct{ core.Executor }
+
+func (a executorAdapter) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	return a.Executor.Run(ctx, input)
 }
