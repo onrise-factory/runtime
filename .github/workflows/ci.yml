@@ -36,6 +36,34 @@ jobs:
       - name: verify vendored checksums
         run: go test ./internal/web/static/... -run TestVendorChecksums -v
 
+  screenshot:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+      ONRISE_SCREENSHOT_ADDR: localhost:9333
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: start headless-shell
+        run: |
+          docker run -d --rm --network host --name headless-shell \
+            chromedp/headless-shell@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0 \
+            --no-sandbox --remote-debugging-address=0.0.0.0 --remote-debugging-port=9333
+          for i in $(seq 1 30); do curl -sf http://localhost:9333/json/version && break; sleep 1; done
+      - run: go test ./internal/web/gallery/... -run TestScreenshot -v
+      - name: stop headless-shell
+        if: always()
+        run: docker stop headless-shell
+      - name: upload screenshot diff artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshot-diff
+          path: internal/web/gallery/testdata/screenshots-diff/
+          if-no-files-found: ignore
+
   cross-build:
     runs-on: ubuntu-latest
     steps:
