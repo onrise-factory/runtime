@@ -708,12 +708,12 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 	if err := sink.err(); err != nil {
 		return core.StepResult{}, err
 	}
+	if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+		return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+	}
 
 	ev, ok := sink.lastResult()
 	if !ok {
-		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
-			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
-		}
 		return core.StepResult{Status: core.StepFailed, ExitCode: exitCode, CLIVersion: cliVersion}, nil
 	}
 

@@ -235,3 +235,35 @@ func TestRun_CodexEnvironmentAndMissingBinary(t *testing.T) {
 		t.Errorf("missing claude error = %v", err)
 	}
 }
+
+func TestRun_CodexBlobLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lines   []string
+		options []host.Option
+		envKey  string
+	}{
+		{"codex", []string{`{"type":"thread.started","thread_id":"t"}`, `{"type":"turn.completed"}`}, []host.Option{host.WithCodex(), host.WithCodexPath(fakeCodexBin)}, "FAKECODEX_SCRIPT="},
+		{"claude", []string{`{"type":"system"}`, `{"type":"result","result":"done"}`}, []host.Option{host.WithClaudePath(fakeClaudeBin)}, "FAKECLAUDE_SCRIPT="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blobs := newFakeBlobStore()
+			script := writeScript(t, fakeScript{Lines: tc.lines, Stderr: []string{"diagnostic"}})
+			opts := append(tc.options, host.WithEnv(baseEnv(tc.envKey+script)))
+			e := host.New(blobs, opts...)
+			got, err := e.Run(context.Background(), codexInput(t.TempDir()))
+			if err != nil || got.Status != core.StepSucceeded {
+				t.Fatalf("result = %+v, err = %v", got, err)
+			}
+			prefix := "runs/codex/steps/step/attempts/attempt/"
+			transcript, ok := blobs.get(prefix + "transcript.jsonl")
+			if !ok || string(transcript) != strings.Join(tc.lines, "\n")+"\n" {
+				t.Errorf("transcript = %q", transcript)
+			}
+			stderr, ok := blobs.get(prefix + "stderr-tail.txt")
+			if !ok || string(stderr) != "diagnostic" {
+				t.Errorf("stderr tail = %q, present = %t", stderr, ok)
+			}
+		})
+	}
+}
