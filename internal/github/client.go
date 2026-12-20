@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -127,16 +128,23 @@ func (c *Client) redact(s string) string {
 	return strings.ReplaceAll(s, c.token, "[REDACTED]")
 }
 
-// redactedError wraps err, reporting msg (already redacted) from Error()
-// while keeping err reachable through Unwrap so errors.Is/errors.As still
-// see through to it (e.g. context.DeadlineExceeded).
+// redactedError reports msg (already redacted) from Error(), while letting
+// errors.Is and errors.As see through to original for sentinel/type checks
+// (e.g. errors.Is(err, context.DeadlineExceeded)). It deliberately has no
+// Unwrap method: original's own Error() text may still contain whatever
+// msg was redacted of (for example if a *url.Error's URL embedded it), and
+// exposing original through Unwrap would let a caller walk straight past
+// the redaction by calling Error() on it directly.
 type redactedError struct {
-	msg string
-	err error
+	msg      string
+	original error
 }
 
 func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.err }
+
+func (e *redactedError) Is(target error) bool { return errors.Is(e.original, target) }
+
+func (e *redactedError) As(target any) bool { return errors.As(e.original, target) }
 
 // do is the only place any Client method makes a request: it applies the
 // client's timeout to ctx, sets the auth header, issues the request, and
@@ -155,7 +163,7 @@ func (c *Client) do(ctx context.Context, method, path string, out any) error {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		msg := c.redact(fmt.Sprintf("github: request failed: %v", err))
-		return &redactedError{msg: msg, err: err}
+		return &redactedError{msg: msg, original: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 

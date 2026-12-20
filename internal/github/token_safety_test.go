@@ -98,4 +98,49 @@ func TestClient_TokenNeverInErrors(t *testing.T) {
 
 		assertTokenNeverAppears(t, c, token, &logBuf)
 	})
+
+	t.Run("network failure where the transport error itself contains the token", func(t *testing.T) {
+		// Simulates a bug elsewhere (e.g. the token ending up in the request
+		// URL) by using a base URL that embeds the token: http.Client wraps
+		// any RoundTripper error in a *url.Error whose URL field is the
+		// request's URL, so this makes the token appear deep in the error
+		// chain's text even though the client never puts it there itself.
+		srv := newFakeServer(t)
+		baseURL := srv.URL + "/" + token
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		hc := &http.Client{Transport: newLoopbackTransport(t, failingRoundTripper{})}
+		c, err := New(context.Background(), WithBaseURL(baseURL), WithToken(token), WithHTTPClient(hc), WithLogger(logger))
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+
+		_, getErr := c.GetIssue(context.Background(), "acme", "widget", 1)
+		if getErr == nil {
+			t.Fatal("GetIssue() returned nil error, want one for this failure case")
+		}
+
+		// Walk every level the error exposes via errors.Unwrap, checking
+		// each one's own Error() text, not just the top-level message.
+		for level, err := 0, error(getErr); err != nil; level++ {
+			if strings.Contains(err.Error(), token) {
+				t.Fatalf("error chain level %d contains the token: %q", level, err.Error())
+			}
+			err = errors.Unwrap(err)
+		}
+		if strings.Contains(logBuf.String(), token) {
+			t.Fatalf("log output contains the token: %q", logBuf.String())
+		}
+	})
+}
+
+// failingRoundTripper always fails without making any real connection.
+// http.Client wraps its error in a *url.Error carrying the request's own
+// URL, which is how a token embedded in the URL (rather than only the
+// Authorization header) would otherwise leak into the error chain.
+type failingRoundTripper struct{}
+
+func (failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("simulated transport failure")
 }
