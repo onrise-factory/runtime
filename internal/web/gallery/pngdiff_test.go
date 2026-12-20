@@ -1,29 +1,32 @@
 package gallery
 
 import (
-	"fmt"
 	"image"
 	"image/color"
 	"testing"
 )
 
 // compareImages counts the pixels where a and b differ by exact RGBA
-// value. It returns an error instead of panicking when the two images
-// have different dimensions, since that is itself a meaningful mismatch
-// a screenshot comparison can hit (a baseline captured at a different
-// viewport, for example). diff is the same size as a and b: magenta at
-// every mismatching pixel, a's own pixel everywhere else.
-func compareImages(a, b image.Image) (mismatchRatio float64, diff *image.NRGBA, err error) {
-	bounds := a.Bounds()
-	if bounds != b.Bounds() {
-		return 0, nil, fmt.Errorf("image dimensions differ: %v vs %v", bounds, b.Bounds())
-	}
+// value. a and b need not be the same size (a baseline captured at a
+// different viewport, for example): every pixel outside their overlap
+// counts as a mismatch too, and the ratio is over the union's pixel
+// count — the larger image's, since both always start at (0,0) here.
+// diff covers that same union: magenta at every mismatching or
+// out-of-overlap pixel, a's own pixel everywhere else.
+func compareImages(a, b image.Image) (mismatchRatio float64, diff *image.NRGBA) {
+	union := a.Bounds().Union(b.Bounds())
+	overlap := a.Bounds().Intersect(b.Bounds())
 
 	magenta := color.NRGBA{255, 0, 255, 255}
-	out := image.NewNRGBA(bounds)
+	out := image.NewNRGBA(union)
 	mismatched := 0
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+	for y := union.Min.Y; y < union.Max.Y; y++ {
+		for x := union.Min.X; x < union.Max.X; x++ {
+			if !(image.Point{X: x, Y: y}).In(overlap) {
+				mismatched++
+				out.SetNRGBA(x, y, magenta)
+				continue
+			}
 			ar, ag, ab, aa := a.At(x, y).RGBA()
 			br, bg, bb, ba := b.At(x, y).RGBA()
 			if ar != br || ag != bg || ab != bb || aa != ba {
@@ -35,8 +38,8 @@ func compareImages(a, b image.Image) (mismatchRatio float64, diff *image.NRGBA, 
 		}
 	}
 
-	total := bounds.Dx() * bounds.Dy()
-	return float64(mismatched) / float64(total), out, nil
+	total := union.Dx() * union.Dy()
+	return float64(mismatched) / float64(total), out
 }
 
 func solidImage(width, height int, c color.NRGBA) *image.NRGBA {
@@ -56,10 +59,7 @@ func TestPNGDiff_ComputesMismatchRatio(t *testing.T) {
 	t.Run("identical", func(t *testing.T) {
 		a := solidImage(10, 10, white)
 		b := solidImage(10, 10, white)
-		ratio, diff, err := compareImages(a, b)
-		if err != nil {
-			t.Fatalf("compareImages: %v", err)
-		}
+		ratio, diff := compareImages(a, b)
 		if ratio != 0 {
 			t.Errorf("ratio = %v, want 0", ratio)
 		}
@@ -72,10 +72,7 @@ func TestPNGDiff_ComputesMismatchRatio(t *testing.T) {
 		a := solidImage(10, 10, white)
 		b := solidImage(10, 10, white)
 		b.SetNRGBA(0, 0, black)
-		ratio, diff, err := compareImages(a, b)
-		if err != nil {
-			t.Fatalf("compareImages: %v", err)
-		}
+		ratio, diff := compareImages(a, b)
 		if ratio != 0.01 {
 			t.Errorf("ratio = %v, want 0.01", ratio)
 		}
@@ -87,11 +84,25 @@ func TestPNGDiff_ComputesMismatchRatio(t *testing.T) {
 		}
 	})
 
-	t.Run("mismatched dimensions return an error, not a panic", func(t *testing.T) {
-		a := solidImage(10, 10, white)
-		b := solidImage(5, 5, white)
-		if _, _, err := compareImages(a, b); err == nil {
-			t.Error("compareImages with mismatched dimensions: want an error, got nil")
+	t.Run("mismatched dimensions count every pixel outside the overlap as differing", func(t *testing.T) {
+		a := solidImage(4, 4, white)
+		b := solidImage(4, 5, white)
+		ratio, diff := compareImages(a, b)
+		// Union is 4x5 (20 pixels); only the one extra row (4 pixels) lies
+		// outside the 4x4 overlap, and that overlap is pixel-identical.
+		if want := 4.0 / 20.0; ratio != want {
+			t.Errorf("ratio = %v, want %v", ratio, want)
+		}
+		if got, want := diff.Bounds(), image.Rect(0, 0, 4, 5); got != want {
+			t.Errorf("diff bounds = %v, want %v (the union of both images)", got, want)
+		}
+		for x := 0; x < 4; x++ {
+			if got := diff.NRGBAAt(x, 4); got != (color.NRGBA{255, 0, 255, 255}) {
+				t.Errorf("diff at out-of-overlap pixel (%d, 4) = %v, want magenta", x, got)
+			}
+		}
+		if got := diff.NRGBAAt(0, 0); got != white {
+			t.Errorf("diff at matching overlap pixel = %v, want the actual image's own pixel", got)
 		}
 	})
 }

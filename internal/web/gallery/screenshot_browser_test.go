@@ -183,10 +183,7 @@ func TestScreenshot(t *testing.T) {
 					t.Fatalf("read baseline %s: %v (run with -update to create it)", baselinePath, err)
 				}
 
-				ratio, diff, err := compareImages(expected, actual)
-				if err != nil {
-					t.Fatalf("compare %s against baseline: %v", name, err)
-				}
+				ratio, diff := compareImages(expected, actual)
 				if ratio <= screenshotMismatchThreshold {
 					return
 				}
