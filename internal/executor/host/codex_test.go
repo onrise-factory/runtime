@@ -48,8 +48,16 @@ func TestRun_CodexArgvAndStdin(t *testing.T) {
 			if got := readCapture(t, stdin); got != prompt {
 				t.Errorf("stdin = %q", got)
 			}
-			if got := readCapture(t, cwd); got != workDir {
-				t.Errorf("cwd = %q, want %q", got, workDir)
+			gotCWD, err := filepath.EvalSymlinks(readCapture(t, cwd))
+			if err != nil {
+				t.Fatalf("resolve captured cwd: %v", err)
+			}
+			wantCWD, err := filepath.EvalSymlinks(workDir)
+			if err != nil {
+				t.Fatalf("resolve worktree cwd: %v", err)
+			}
+			if gotCWD != wantCWD {
+				t.Errorf("cwd = %q, want %q", gotCWD, wantCWD)
 			}
 		})
 	}
