@@ -182,6 +182,23 @@ func (e *Engine) ensureLaunched() error {
 // process.
 func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, gate string) error {
 	attemptID := string(attempt.ID)
+
+	// Store's attempt intent is written FIRST, this package's own
+	// attemptRow SECOND (fix round 4, issue 1): that order is what lets
+	// Recover tell the two possible crash gaps apart unambiguously. A
+	// crash before either write leaves the run queued with no intent at
+	// all — nothing for Recover to do. A crash between them leaves the
+	// Store's intent durably recorded but no attemptRow — Recover cannot
+	// safely resume without the gate and worktree only attemptRow
+	// carries, so it marks the run needs_reconcile instead of guessing
+	// (listUnfinishedStoreAttempts). A crash after both writes (or later)
+	// behaves exactly as before: Recover resumes it from attemptRow,
+	// since the Store's intent is now guaranteed to already exist too.
+	if err := e.store.WithTx(ctx, func(tx core.StoreTx) error {
+		return tx.RecordAttemptIntent(ctx, runID, attempt)
+	}); err != nil {
+		return err
+	}
 	row := attemptRow{
 		AttemptID:  attemptID,
 		RunID:      runID,
@@ -190,11 +207,6 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		WorkDir:    e.workDir(runID),
 	}
 	if err := e.saveAttemptRow(ctx, row); err != nil {
-		return err
-	}
-	if err := e.store.WithTx(ctx, func(tx core.StoreTx) error {
-		return tx.RecordAttemptIntent(ctx, runID, attempt)
-	}); err != nil {
 		return err
 	}
 	if err := e.ensureRunning(ctx, runID); err != nil {
@@ -351,7 +363,10 @@ func (e *Engine) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	known := make(map[string]bool, len(rows))
 	for _, row := range rows {
+		known[row.AttemptID] = true
+
 		_, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID)
 		if err == nil {
 			continue
@@ -366,7 +381,92 @@ func (e *Engine) Recover(ctx context.Context) error {
 			return werr
 		}
 	}
+
+	// fix round 4, issue 1: an attempt the Store knows was intended but
+	// this package's own bookkeeping never recorded (a crash between
+	// Start's two writes) cannot be safely resumed — only attemptRow
+	// carries the gate and worktree a resume needs — so the run is
+	// marked needs_reconcile instead of guessed at.
+	storeAttempts, err := e.listUnfinishedStoreAttempts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, sa := range storeAttempts {
+		if known[sa.AttemptID] {
+			continue
+		}
+		if err := e.markNeedsReconcile(ctx, sa.RunID); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// unfinishedStoreAttempt is one row read directly from
+// internal/store/sqlite's own runs+attempts tables (listUnfinishedStoreAttempts):
+// an attempt whose intent core.Store durably recorded, for a run that is
+// not yet terminal.
+type unfinishedStoreAttempt struct {
+	AttemptID string
+	RunID     string
+}
+
+// listUnfinishedStoreAttempts reads core.Store's own "runs" and
+// "attempts" tables directly off the shared onrise.db file: core.Store
+// exposes no method to list them, and a raw, read-only query against its
+// own already-known schema (internal/store/sqlite/migrations/0001_init.sql)
+// is the only way Recover can tell whether Start's first write
+// (RecordAttemptIntent) landed when its second (saveAttemptRow) did not
+// (fix round 4, issue 1). This never writes to either table: ownership of
+// them stays entirely with core.Store/internal/store/sqlite.
+func (e *Engine) listUnfinishedStoreAttempts(ctx context.Context) ([]unfinishedStoreAttempt, error) {
+	rows, err := e.db.QueryContext(ctx, `
+		SELECT a.id, a.run_id
+		FROM attempts a
+		JOIN runs r ON r.id = a.run_id
+		WHERE r.state IN ('queued', 'running', 'waiting_approval')
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("engine: list unfinished store attempts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []unfinishedStoreAttempt
+	for rows.Next() {
+		var sa unfinishedStoreAttempt
+		if err := rows.Scan(&sa.AttemptID, &sa.RunID); err != nil {
+			return nil, fmt.Errorf("engine: scan unfinished store attempt: %w", err)
+		}
+		out = append(out, sa)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("engine: list unfinished store attempts: %w", err)
+	}
+	return out, nil
+}
+
+// markNeedsReconcile moves runID to core.RunNeedsReconcile, idempotently
+// and regardless of which of RunQueued, RunRunning or RunWaitingApproval
+// it currently sits in: core's own transition table only allows
+// RunRunning -> RunNeedsReconcile directly, so this goes via RunRunning
+// first when the run isn't there already. A run already in
+// RunNeedsReconcile is left alone — routing it back through RunRunning
+// first, the way a naive "always ensureRunning then ensureState" would,
+// is itself a valid transition and would wrongly move it back out.
+func (e *Engine) markNeedsReconcile(ctx context.Context, runID string) error {
+	run, err := e.getRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.State == core.RunNeedsReconcile {
+		return nil
+	}
+	if run.State != core.RunRunning {
+		if err := e.ensureState(ctx, runID, core.RunRunning); err != nil {
+			return err
+		}
+	}
+	return e.ensureState(ctx, runID, core.RunNeedsReconcile)
 }
 
 // newClient opens a second *sql.DB against the same onrise.db file as a
