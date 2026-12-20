@@ -1,5 +1,18 @@
 // Package worktree creates and manages one git worktree per run,
 // against a single source repository, by shelling out to the git CLI.
+//
+// Residual TOCTOU: Create validates the worktree root and run
+// directory against the protected directories before running `git
+// worktree add`, then re-validates both immediately after `git
+// worktree add` succeeds, rolling back (worktree remove, prune, and
+// deleting the branch) and returning ErrUnsafeRoot if the re-check now
+// fails. This narrows, but cannot fully close, the window between the
+// first check and git's own directory creation: the git CLI gives this
+// package no way to hold an open directory handle across that
+// operation, so a filesystem change timed exactly inside that window
+// (for example, swapping a parent directory for a symlink) could in
+// principle still slip through for the instant between `worktree add`
+// returning and the re-check running.
 package worktree
 
 import (
@@ -46,6 +59,13 @@ type StatusInfo struct {
 // ErrBaseMismatch is wrapped into Create's error when runID already has
 // a recorded worktree created from a different base commit.
 var ErrBaseMismatch = errors.New("worktree: run already has a worktree created from a different base commit")
+
+// postAddExtraProtected, when non-nil, is appended to the protected
+// directory list used only for Create's post-`worktree add`
+// re-validation (not the pre-validation that runs before it). Tests
+// use it to deterministically exercise the rollback path without
+// reproducing a genuine filesystem race; production code leaves it nil.
+var postAddExtraProtected func() []string
 
 // createLocks serializes Create's resolve -> compare -> worktree add ->
 // rev-parse -> write-metadata sequence per source repository, keyed by
@@ -163,10 +183,19 @@ func (m *Manager) protectedDirs() []string {
 //
 // Idempotent: if runID already has a recorded worktree, Create resolves
 // baseRef again and compares it to the commit recorded at the first
-// Create. An equal commit returns the existing worktree's path and that
-// commit without running `git worktree add` again. A different commit
-// returns an error wrapping ErrBaseMismatch and leaves the existing
-// worktree untouched — no git command runs in that case either.
+// Create. An equal commit, with the worktree directory still intact and
+// genuinely this run's own worktree of the source repository (see
+// verifyWorktreeIdentity), returns the existing commit without running
+// `git worktree add` again. A different commit returns an error
+// wrapping ErrBaseMismatch and leaves the existing worktree untouched —
+// no git command runs in that case either.
+//
+// Replay-safe: the recorded base is written before `git worktree add`
+// runs, so a Create interrupted between the two leaves "record present,
+// worktree missing" — a state a later Create call repairs by
+// (re-)running `worktree add`, reusing the branch "onrise/<runID>" if
+// an earlier, equally interrupted attempt already created it, rather
+// than failing on `-b`.
 func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, error) {
 	if err := validateRunID(runID); err != nil {
 		return "", err
@@ -206,14 +235,64 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 	if err != nil {
 		return "", err
 	}
-	if ok {
-		if existing == resolved {
-			return existing, nil
-		}
+	if ok && existing != resolved {
 		return "", fmt.Errorf("worktree: run %s has a worktree from %s, requested base resolves to %s: %w", runID, existing, resolved, ErrBaseMismatch)
 	}
 
-	if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", runRoot, "-b", "onrise/"+runID, baseRef); err != nil {
+	if _, err := os.Lstat(runRoot); err == nil {
+		// The directory already exists: either an idempotent replay
+		// (ok was true and matched above) or a worktree left behind by
+		// an interrupted Create that never got as far as writing the
+		// record (ok was false). Either way, trust it only once its
+		// identity and HEAD are confirmed.
+		if err := m.verifyWorktreeIdentity(ctx, runRoot); err != nil {
+			return "", err
+		}
+		head, err := runGit(ctx, runRoot, "rev-parse", "HEAD")
+		if err != nil {
+			return "", err
+		}
+		head = strings.TrimSpace(head)
+		if head != resolved {
+			return "", fmt.Errorf("worktree: run %s's existing worktree HEAD is %s, not the requested base %s: %w", runID, head, resolved, ErrBaseMismatch)
+		}
+		if !ok {
+			if err := writeRecordedBase(m.worktreeDir, runID, head); err != nil {
+				return "", err
+			}
+		}
+		return head, nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("worktree: lstat %s: %w", runRoot, err)
+	}
+
+	// Fresh create, or repairing a record whose worktree directory is
+	// missing: write (or confirm) the record before `worktree add` runs,
+	// so an interruption between the two is resumable on retry.
+	if !ok {
+		if err := writeRecordedBase(m.worktreeDir, runID, resolved); err != nil {
+			return "", err
+		}
+	}
+
+	if err := m.addWorktree(ctx, runID, runRoot, baseRef); err != nil {
+		return "", err
+	}
+
+	// Re-validate after the fact: the git CLI gives this package no way
+	// to hold a directory handle across `worktree add`'s own filesystem
+	// work, so re-check now and roll back if the created paths turned
+	// out unsafe in that window (see the package doc comment).
+	postProtected := protected
+	if postAddExtraProtected != nil {
+		postProtected = append(append([]string{}, protected...), postAddExtraProtected()...)
+	}
+	if err := validateRoot(m.worktreeDir, postProtected...); err != nil {
+		m.rollbackCreate(ctx, runID, runRoot)
+		return "", err
+	}
+	if err := validateRoot(runRoot, postProtected...); err != nil {
+		m.rollbackCreate(ctx, runID, runRoot)
 		return "", err
 	}
 
@@ -222,12 +301,44 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 		return "", err
 	}
 	head = strings.TrimSpace(head)
-
-	if err := writeRecordedBase(m.worktreeDir, runID, head); err != nil {
-		return "", err
+	if head != resolved {
+		return "", fmt.Errorf("worktree: run %s's newly created worktree HEAD is %s, not the requested base %s", runID, head, resolved)
 	}
 
 	return head, nil
+}
+
+// addWorktree runs `git worktree add` for runID at runRoot checked out
+// from baseRef. It first prunes stale worktree administration (so a
+// directory removed out from under this package, as in Create's
+// "record present, worktree missing" repair path, does not block
+// re-adding at the same path), then creates branch "onrise/<runID>"
+// with -b only if it does not already exist in m.sourceRepo — reusing
+// it instead if it does, so a retry after an interrupted Create does
+// not fail on "-b branch-already-exists".
+func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef string) error {
+	branch := "onrise/" + runID
+	if _, err := runGit(ctx, m.sourceRepo, "worktree", "prune"); err != nil {
+		return err
+	}
+	if _, err := runGit(ctx, m.sourceRepo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+		_, err := runGit(ctx, m.sourceRepo, "worktree", "add", runRoot, branch)
+		return err
+	}
+	_, err := runGit(ctx, m.sourceRepo, "worktree", "add", runRoot, "-b", branch, baseRef)
+	return err
+}
+
+// rollbackCreate undoes a `worktree add` that post-add validation found
+// unsafe: removes the worktree registration, prunes, deletes the
+// branch, and removes any recorded base — best effort, since the
+// caller already has the ErrUnsafeRoot it will return and a failed
+// rollback step here must not mask it.
+func (m *Manager) rollbackCreate(ctx context.Context, runID, runRoot string) {
+	_, _ = runGit(ctx, m.sourceRepo, "worktree", "remove", "--force", runRoot)
+	_, _ = runGit(ctx, m.sourceRepo, "worktree", "prune")
+	_, _ = runGit(ctx, m.sourceRepo, "branch", "-D", "onrise/"+runID)
+	_ = removeRecordedBase(m.worktreeDir, runID)
 }
 
 // Status reports runID's worktree state: StatusMissing if it was never
@@ -265,8 +376,12 @@ func (m *Manager) Status(ctx context.Context, runID string) (StatusInfo, error) 
 // Reset runs `git reset --hard <base>` then `git clean -ffdx` inside
 // runID's worktree, where <base> is the commit Create recorded for
 // runID. Afterward Status(ctx, runID) reports StatusClean and the
-// worktree's HEAD equals that base commit. Returns an error if runID has
-// no recorded worktree.
+// worktree's HEAD equals that base commit. Returns an error, running no
+// git command, if runID has no recorded worktree, the recorded base is
+// not a valid commit SHA, or the run directory is not genuinely this
+// run's own worktree of the source repository (see
+// verifyWorktreeIdentity) — for example because it has been replaced by
+// a symlink.
 func (m *Manager) Reset(ctx context.Context, runID string) error {
 	if err := validateRunID(runID); err != nil {
 		return err
@@ -284,6 +399,10 @@ func (m *Manager) Reset(ctx context.Context, runID string) error {
 	}
 
 	runRoot := filepath.Join(m.worktreeDir, runID)
+	if err := m.verifyWorktreeIdentity(ctx, runRoot); err != nil {
+		return err
+	}
+
 	if _, err := runGit(ctx, runRoot, "reset", "--hard", base); err != nil {
 		return err
 	}
@@ -297,27 +416,33 @@ func (m *Manager) Reset(ctx context.Context, runID string) error {
 // recorded-base metadata, then runs `git -C sourceRepo worktree prune`.
 // A runID with no recorded worktree, or whose directory is already gone,
 // is not an error: Remove still runs `worktree prune` and returns nil.
+// If the directory exists but is a symlink, or is not genuinely this
+// run's own worktree of the source repository, Remove returns an error
+// without deleting anything (see verifyWorktreeIdentity).
 func (m *Manager) Remove(ctx context.Context, runID string) error {
 	if err := validateRunID(runID); err != nil {
 		return err
 	}
+	if err := checkGitVersion(ctx); err != nil {
+		return err
+	}
 
 	runRoot := filepath.Join(m.worktreeDir, runID)
-	if _, err := os.Stat(runRoot); err == nil {
+	if _, err := os.Lstat(runRoot); err == nil {
+		if err := m.verifyWorktreeIdentity(ctx, runRoot); err != nil {
+			return err
+		}
 		if err := os.RemoveAll(runRoot); err != nil {
 			return fmt.Errorf("worktree: remove %s: %w", runRoot, err)
 		}
 	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("worktree: stat %s: %w", runRoot, err)
+		return fmt.Errorf("worktree: lstat %s: %w", runRoot, err)
 	}
 
 	if err := removeRecordedBase(m.worktreeDir, runID); err != nil {
 		return err
 	}
 
-	if err := checkGitVersion(ctx); err != nil {
-		return err
-	}
 	if _, err := runGit(ctx, m.sourceRepo, "worktree", "prune"); err != nil {
 		return err
 	}

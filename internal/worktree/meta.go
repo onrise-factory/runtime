@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 )
 
 // metaDirName is the subdirectory of <root>/worktrees holding each run's
@@ -12,13 +13,23 @@ import (
 // property for metadata too).
 const metaDirName = ".meta"
 
+// recordedBaseSHAPattern is the only shape writeRecordedBase ever
+// writes: exactly 40 lowercase hex characters. readRecordedBase
+// requires the file to still match it, rather than trusting its
+// contents as a git revision outright — a tampered or corrupted
+// sidecar could otherwise hold something `git` resolves anyway (e.g.
+// "HEAD" or a branch name), silently steering Reset or Create's
+// idempotent check at a commit other than the one actually recorded.
+var recordedBaseSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
 func metaPath(worktreesDir, runID string) string {
 	return filepath.Join(worktreesDir, metaDirName, runID+".base")
 }
 
 // readRecordedBase reads the base commit recorded for runID under
-// worktreesDir, if any. The second return value is false if no metadata
-// file exists yet (a fresh run).
+// worktreesDir, if any, and requires it to be exactly a 40-character
+// lowercase hex commit SHA. The second return value is false if no
+// metadata file exists yet (a fresh run).
 func readRecordedBase(worktreesDir, runID string) (string, bool, error) {
 	data, err := os.ReadFile(metaPath(worktreesDir, runID))
 	if err != nil {
@@ -27,7 +38,11 @@ func readRecordedBase(worktreesDir, runID string) (string, bool, error) {
 		}
 		return "", false, fmt.Errorf("worktree: read recorded base for %s: %w", runID, err)
 	}
-	return string(data), true, nil
+	commit := string(data)
+	if !recordedBaseSHAPattern.MatchString(commit) {
+		return "", false, fmt.Errorf("worktree: recorded base for %s is not a 40-character lowercase hex commit SHA: %q", runID, commit)
+	}
+	return commit, true, nil
 }
 
 // writeRecordedBase writes commit as the base recorded for runID under

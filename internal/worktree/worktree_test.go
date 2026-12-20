@@ -672,6 +672,400 @@ func TestStatus_RenamedTrackedFileReportsNewPathOnly(t *testing.T) {
 	}
 }
 
+// --- Review round 2 fixes ---
+
+// Issue 2: validateRunID and the git-version gate must run before any
+// filesystem change, in every exported method.
+
+func TestCreate_OldGitMakesNoStateChange(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	fakeGitOldVersion(t, "2.9.0")
+
+	if _, err := m.Create(context.Background(), "run-old-git", "main"); !errors.Is(err, ErrGitVersionTooOld) {
+		t.Errorf("Create error = %v, want ErrGitVersionTooOld", err)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-old-git")
+	if _, err := os.Stat(runRoot); !os.IsNotExist(err) {
+		t.Errorf("worktree dir created despite old git: stat err = %v", err)
+	}
+	if _, err := os.Stat(metaPath(m.worktreeDir, "run-old-git")); !os.IsNotExist(err) {
+		t.Errorf("base record written despite old git: stat err = %v", err)
+	}
+}
+
+func TestStatus_OldGitReturnsErrorWithoutStateChange(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	metaBefore, err := os.ReadFile(metaPath(m.worktreeDir, "run-1")) //nolint:gosec // test's own t.TempDir() path
+	if err != nil {
+		t.Fatalf("read meta before: %v", err)
+	}
+
+	fakeGitOldVersion(t, "2.9.0")
+
+	if _, err := m.Status(ctx, "run-1"); !errors.Is(err, ErrGitVersionTooOld) {
+		t.Errorf("Status error = %v, want ErrGitVersionTooOld", err)
+	}
+
+	if _, err := os.Stat(runRoot); err != nil {
+		t.Errorf("worktree dir gone after Status with old git: %v", err)
+	}
+	metaAfter, err := os.ReadFile(metaPath(m.worktreeDir, "run-1")) //nolint:gosec // test's own t.TempDir() path
+	if err != nil {
+		t.Fatalf("read meta after: %v", err)
+	}
+	if string(metaBefore) != string(metaAfter) {
+		t.Errorf("recorded base changed: before=%q after=%q", metaBefore, metaAfter)
+	}
+}
+
+func TestReset_OldGitLeavesWorktreeIntact(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	readme := filepath.Join(runRoot, "README.md")
+	if err := os.WriteFile(readme, []byte("modified\n"), 0o600); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+
+	fakeGitOldVersion(t, "2.9.0")
+
+	if err := m.Reset(ctx, "run-1"); !errors.Is(err, ErrGitVersionTooOld) {
+		t.Errorf("Reset error = %v, want ErrGitVersionTooOld", err)
+	}
+
+	data, err := os.ReadFile(readme) //nolint:gosec // test's own t.TempDir() path
+	if err != nil {
+		t.Fatalf("read README after Reset attempt: %v", err)
+	}
+	if string(data) != "modified\n" {
+		t.Errorf("README content = %q, want unchanged %q (Reset must not have run)", data, "modified\n")
+	}
+}
+
+func TestRemove_OldGitLeavesWorktreeAndRecordIntact(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+
+	fakeGitOldVersion(t, "2.9.0")
+
+	if err := m.Remove(ctx, "run-1"); !errors.Is(err, ErrGitVersionTooOld) {
+		t.Errorf("Remove error = %v, want ErrGitVersionTooOld", err)
+	}
+
+	if _, err := os.Stat(runRoot); err != nil {
+		t.Errorf("worktree dir removed despite old git: %v", err)
+	}
+	if _, err := os.Stat(metaPath(m.worktreeDir, "run-1")); err != nil {
+		t.Errorf("recorded base removed despite old git: %v", err)
+	}
+}
+
+// Issue 3: Reset and Remove must refuse to act when the run directory
+// is a symlink, or is not genuinely this run's own worktree of the
+// source repository.
+
+func TestReset_RejectsSubstitutedRunDirectory(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if err := os.RemoveAll(runRoot); err != nil {
+		t.Fatalf("remove real worktree: %v", err)
+	}
+
+	otherRepoDir := filepath.Join(t.TempDir(), "other-repo")
+	if _, err := runGit(ctx, repoDir, "clone", repoDir, otherRepoDir); err != nil {
+		t.Fatalf("clone other repo: %v", err)
+	}
+	sentinel := filepath.Join(otherRepoDir, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("sentinel\n"), 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	if err := os.Symlink(otherRepoDir, runRoot); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := m.Reset(ctx, "run-1"); err == nil {
+		t.Fatal("Reset on a substituted run directory: want error, got nil")
+	}
+
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Errorf("sentinel file removed from the substituted target (Reset ran clean against it): %v", err)
+	}
+}
+
+func TestRemove_RejectsSubstitutedRunDirectory(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if err := os.RemoveAll(runRoot); err != nil {
+		t.Fatalf("remove real worktree: %v", err)
+	}
+
+	otherRepoDir := filepath.Join(t.TempDir(), "other-repo")
+	if _, err := runGit(ctx, repoDir, "clone", repoDir, otherRepoDir); err != nil {
+		t.Fatalf("clone other repo: %v", err)
+	}
+	if err := os.Symlink(otherRepoDir, runRoot); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := m.Remove(ctx, "run-1"); err == nil {
+		t.Fatal("Remove on a substituted run directory: want error, got nil")
+	}
+
+	info, err := os.Lstat(runRoot)
+	if err != nil {
+		t.Fatalf("lstat run directory after refused Remove: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("run directory entry is no longer a symlink")
+	}
+	if _, err := os.Stat(otherRepoDir); err != nil {
+		t.Errorf("substituted target directory gone after refused Remove: %v", err)
+	}
+}
+
+// Issue 5: the recorded-base sidecar must be validated as a 40-char
+// hex SHA, and Create's idempotent path must confirm the worktree
+// directory still exists and is genuinely this run's own worktree
+// before trusting a recorded-base match.
+
+func TestCreate_RejectsTamperedSidecar(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := os.WriteFile(metaPath(m.worktreeDir, "run-1"), []byte("not-a-sha"), 0o600); err != nil {
+		t.Fatalf("tamper with sidecar: %v", err)
+	}
+
+	if _, err := m.Create(ctx, "run-1", "main"); err == nil {
+		t.Fatal("Create with a tampered sidecar: want error, got nil")
+	}
+}
+
+func TestReset_RejectsTamperedSidecar(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// "HEAD" is a valid revision that `git reset --hard` would resolve
+	// without error (a no-op here, since the worktree's HEAD already is
+	// the base) — a tampered sidecar must be rejected on format alone,
+	// not rely on git happening to fail to resolve it.
+	if err := os.WriteFile(metaPath(m.worktreeDir, "run-1"), []byte("HEAD"), 0o600); err != nil {
+		t.Fatalf("tamper with sidecar: %v", err)
+	}
+
+	if err := m.Reset(ctx, "run-1"); err == nil {
+		t.Fatal("Reset with a tampered sidecar (\"HEAD\", not a 40-char SHA): want error, got nil")
+	}
+}
+
+func TestReadRecordedBase_RejectsNonSHAContent(t *testing.T) {
+	worktreesDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(worktreesDir, metaDirName), 0o700); err != nil {
+		t.Fatalf("mkdir meta: %v", err)
+	}
+	if err := os.WriteFile(metaPath(worktreesDir, "run-1"), []byte("HEAD"), 0o600); err != nil {
+		t.Fatalf("write sidecar: %v", err)
+	}
+
+	if _, _, err := readRecordedBase(worktreesDir, "run-1"); err == nil {
+		t.Fatal("readRecordedBase with non-SHA content: want error, got nil")
+	}
+}
+
+func TestCreate_IdempotentPathRejectsSubstitutedWorktree(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if err := os.RemoveAll(runRoot); err != nil {
+		t.Fatalf("remove real worktree: %v", err)
+	}
+
+	// otherRepoDir is a clone of repoDir, so it shares the same base
+	// commit: a check that compared only the recorded SHA (or only the
+	// substituted directory's own HEAD) against the request would be
+	// fooled into reporting success.
+	otherRepoDir := filepath.Join(t.TempDir(), "other-repo")
+	if _, err := runGit(ctx, repoDir, "clone", repoDir, otherRepoDir); err != nil {
+		t.Fatalf("clone other repo: %v", err)
+	}
+	if err := os.Symlink(otherRepoDir, runRoot); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := m.Create(ctx, "run-1", "main"); err == nil {
+		t.Fatal("Create (idempotent replay) on a substituted worktree: want error, got nil")
+	}
+}
+
+func TestCreate_RepairsRecordedBaseWithMissingWorktree(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	commit, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if commit != baseCommit {
+		t.Fatalf("commit = %s, want %s", commit, baseCommit)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if err := os.RemoveAll(runRoot); err != nil {
+		t.Fatalf("remove worktree directory (record stays intact): %v", err)
+	}
+
+	repaired, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create (repair): %v", err)
+	}
+	if repaired != baseCommit {
+		t.Errorf("repaired commit = %s, want %s", repaired, baseCommit)
+	}
+	if _, err := os.Stat(runRoot); err != nil {
+		t.Errorf("worktree directory not recreated: %v", err)
+	}
+}
+
+// Issue 6: a Create interrupted after `worktree add` created the
+// branch and checkout, but before anything else, must be retryable —
+// the retry reuses the existing branch instead of failing on `-b`.
+
+func TestCreate_RetryAfterInterruptedCreateReusesExistingBranch(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+
+	// Simulate the state left behind by a Create that crashed right
+	// after `worktree add` finished: the branch and checkout exist, but
+	// this package never got to record anything.
+	if _, err := runGit(ctx, repoDir, "worktree", "add", runRoot, "-b", "onrise/run-1", "main"); err != nil {
+		t.Fatalf("simulate interrupted create: %v", err)
+	}
+
+	commit, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create (retry after interrupted create): %v", err)
+	}
+	if commit != baseCommit {
+		t.Errorf("commit = %s, want %s", commit, baseCommit)
+	}
+}
+
+// Issue 4: Create re-validates the created paths after `worktree add`
+// succeeds and rolls back if they are now unsafe. postAddExtraProtected
+// is a test-only hook (see its doc comment) used here to exercise that
+// path deterministically, since reproducing the genuine filesystem race
+// it guards against is not practical in a unit test.
+
+func TestCreate_PostAddRevalidationRollsBackOnNewlyUnsafeRoot(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	root := t.TempDir()
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	postAddExtraProtected = func() []string { return []string{m.worktreeDir} }
+	t.Cleanup(func() { postAddExtraProtected = nil })
+
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-toctou", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Fatalf("Create error = %v, want ErrUnsafeRoot", err)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-toctou")
+	if _, err := os.Stat(runRoot); !os.IsNotExist(err) {
+		t.Errorf("worktree dir still exists after rollback: err=%v", err)
+	}
+	if _, err := os.Stat(metaPath(m.worktreeDir, "run-toctou")); !os.IsNotExist(err) {
+		t.Errorf("base record still exists after rollback: err=%v", err)
+	}
+	list, err := runGit(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("worktree list: %v", err)
+	}
+	if strings.Contains(list, runRoot) {
+		t.Errorf("worktree list still mentions rolled-back dir: %s", list)
+	}
+	if _, err := runGit(ctx, repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/onrise/run-toctou"); err == nil {
+		t.Error("branch onrise/run-toctou still exists after rollback")
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {
