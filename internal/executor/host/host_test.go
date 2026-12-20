@@ -25,12 +25,13 @@ import (
 var fakeClaudeBin string
 
 func TestMain(m *testing.M) {
+	// os.Exit does not run deferred calls, so cleanup must happen
+	// explicitly, before exiting, on every path -- not via defer.
 	dir, err := os.MkdirTemp("", "fakeclaude")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fakeclaude: creating temp dir:", err)
 		os.Exit(1)
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
 
 	fakeClaudeBin = filepath.Join(dir, "fakeclaude")
 	cmd := exec.Command("go", "build", "-o", fakeClaudeBin, "./testdata/fakeclaude") //nolint:gosec // test-only: fixed args building this package's own testdata
@@ -38,10 +39,13 @@ func TestMain(m *testing.M) {
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "fakeclaude: build failed:", err)
+		_ = os.RemoveAll(dir)
 		os.Exit(1)
 	}
 
-	os.Exit(m.Run())
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 // fakeBlobStore is a minimal in-memory core.BlobStore used only by this
@@ -152,6 +156,8 @@ func baseEnv(overrides ...string) []string {
 func TestRun_Argv(t *testing.T) {
 	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}})
 	argvOut := filepath.Join(t.TempDir(), "argv.txt")
+	stdinOut := filepath.Join(t.TempDir(), "stdin.txt")
+	cwdOut := filepath.Join(t.TempDir(), "cwd.txt")
 
 	blobs := newFakeBlobStore()
 	executor := host.New(blobs,
@@ -159,6 +165,8 @@ func TestRun_Argv(t *testing.T) {
 		host.WithEnv(baseEnv(
 			"FAKECLAUDE_SCRIPT="+scriptPath,
 			"FAKECLAUDE_ARGV_OUT="+argvOut,
+			"FAKECLAUDE_STDIN_OUT="+stdinOut,
+			"FAKECLAUDE_CWD_OUT="+cwdOut,
 		)),
 	)
 
@@ -181,6 +189,30 @@ func TestRun_Argv(t *testing.T) {
 	wantArgv := []string{"-p", "--output-format", "stream-json", "--verbose"}
 	if string(got) != strings.Join(wantArgv, "\n") {
 		t.Errorf("argv = %q, want %q", strings.Split(string(got), "\n"), wantArgv)
+	}
+
+	gotStdin, err := os.ReadFile(stdinOut) //nolint:gosec // test-only: stdinOut is a path this test built itself under t.TempDir()
+	if err != nil {
+		t.Fatalf("reading stdin-out: %v", err)
+	}
+	if string(gotStdin) != "do the thing" {
+		t.Errorf("stdin = %q, want %q", string(gotStdin), "do the thing")
+	}
+
+	gotCwd, err := os.ReadFile(cwdOut) //nolint:gosec // test-only: cwdOut is a path this test built itself under t.TempDir()
+	if err != nil {
+		t.Fatalf("reading cwd-out: %v", err)
+	}
+	wantCwd, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatalf("resolving workDir: %v", err)
+	}
+	gotCwdResolved, err := filepath.EvalSymlinks(string(gotCwd))
+	if err != nil {
+		t.Fatalf("resolving observed cwd: %v", err)
+	}
+	if gotCwdResolved != wantCwd {
+		t.Errorf("cwd = %q, want %q", gotCwdResolved, wantCwd)
 	}
 }
 

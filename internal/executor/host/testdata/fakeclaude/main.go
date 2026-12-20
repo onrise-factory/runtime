@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -34,6 +35,24 @@ func run() int {
 	if argvOut := os.Getenv("FAKECLAUDE_ARGV_OUT"); argvOut != "" {
 		if err := os.WriteFile(argvOut, []byte(strings.Join(os.Args[1:], "\n")), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, "fakeclaude: writing argv-out:", err)
+		}
+	}
+
+	if stdinOut := os.Getenv("FAKECLAUDE_STDIN_OUT"); stdinOut != "" {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fakeclaude: reading stdin:", err)
+		} else if err := os.WriteFile(stdinOut, data, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, "fakeclaude: writing stdin-out:", err)
+		}
+	}
+
+	if cwdOut := os.Getenv("FAKECLAUDE_CWD_OUT"); cwdOut != "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fakeclaude: getting cwd:", err)
+		} else if err := os.WriteFile(cwdOut, []byte(wd), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, "fakeclaude: writing cwd-out:", err)
 		}
 	}
 
