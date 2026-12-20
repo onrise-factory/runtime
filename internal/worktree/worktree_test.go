@@ -1066,6 +1066,165 @@ func TestCreate_PostAddRevalidationRollsBackOnNewlyUnsafeRoot(t *testing.T) {
 	}
 }
 
+// --- Review round 3 fixes ---
+
+// Issue 1: idempotent Create must compare the requested base against
+// the RECORDED base, never against the worktree's current HEAD — HEAD
+// legitimately moves once the agent commits inside its own worktree.
+
+func TestCreate_IdempotentAfterAgentCommitSucceeds(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	commit, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if commit != baseCommit {
+		t.Fatalf("commit = %s, want %s", commit, baseCommit)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if _, err := runGit(ctx, runRoot, "commit", "--allow-empty", "-m", "agent work"); err != nil {
+		t.Fatalf("simulate agent commit: %v", err)
+	}
+	movedHead, err := runGit(ctx, runRoot, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("rev-parse after agent commit: %v", err)
+	}
+	movedHead = strings.TrimSpace(movedHead)
+	if movedHead == baseCommit {
+		t.Fatalf("test setup broken: agent commit did not move HEAD")
+	}
+
+	replay, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create (idempotent replay after agent commit): %v", err)
+	}
+	if replay != baseCommit {
+		t.Errorf("replay commit = %s, want recorded base %s", replay, baseCommit)
+	}
+
+	headAfter, err := runGit(ctx, runRoot, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("rev-parse after replay: %v", err)
+	}
+	if strings.TrimSpace(headAfter) != movedHead {
+		t.Errorf("HEAD after replay = %s, want unchanged %s", strings.TrimSpace(headAfter), movedHead)
+	}
+
+	if _, err := runGit(ctx, repoDir, "checkout", "-b", "other"); err != nil {
+		t.Fatalf("checkout other: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "extra.txt"), []byte("extra\n"), 0o600); err != nil {
+		t.Fatalf("write extra: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "add", "extra.txt"); err != nil {
+		t.Fatalf("add extra: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "commit", "-m", "extra"); err != nil {
+		t.Fatalf("commit extra: %v", err)
+	}
+	if _, err := m.Create(ctx, "run-1", "other"); !errors.Is(err, ErrBaseMismatch) {
+		t.Errorf("Create with a different base after agent commit: want errors.Is(err, ErrBaseMismatch), got %v", err)
+	}
+}
+
+// Issue 2: the retry path must check an existing branch's tip before
+// reusing it, and must fail without creating any worktree when the tip
+// does not match the requested base.
+
+func TestCreate_RetryWithMismatchedExistingBranchTipFails(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := runGit(ctx, repoDir, "checkout", "-b", "other"); err != nil {
+		t.Fatalf("checkout other: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "extra.txt"), []byte("extra\n"), 0o600); err != nil {
+		t.Fatalf("write extra: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "add", "extra.txt"); err != nil {
+		t.Fatalf("add extra: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "commit", "-m", "extra"); err != nil {
+		t.Fatalf("commit extra: %v", err)
+	}
+	otherCommit, err := runGit(ctx, repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("rev-parse other: %v", err)
+	}
+	otherCommit = strings.TrimSpace(otherCommit)
+	if otherCommit == baseCommit {
+		t.Fatalf("test setup broken: otherCommit == baseCommit")
+	}
+	if _, err := runGit(ctx, repoDir, "branch", "onrise/run-1", "other"); err != nil {
+		t.Fatalf("create pre-existing branch at the wrong tip: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "checkout", "main"); err != nil {
+		t.Fatalf("checkout main: %v", err)
+	}
+
+	if _, err := m.Create(ctx, "run-1", "main"); !errors.Is(err, ErrBaseMismatch) {
+		t.Errorf("Create error = %v, want errors.Is(err, ErrBaseMismatch)", err)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if _, err := os.Stat(runRoot); !os.IsNotExist(err) {
+		t.Errorf("worktree dir created despite mismatched branch tip: stat err = %v", err)
+	}
+	tip, err := runGit(ctx, repoDir, "rev-parse", "refs/heads/onrise/run-1")
+	if err != nil {
+		t.Fatalf("rev-parse branch: %v", err)
+	}
+	if strings.TrimSpace(tip) != otherCommit {
+		t.Errorf("pre-existing branch tip = %s, want untouched %s", strings.TrimSpace(tip), otherCommit)
+	}
+}
+
+// Issue 3: rollback must delete the branch only when this Create call
+// created it, never one it merely reused.
+
+func TestCreate_RollbackAfterReuseKeepsPreexistingBranch(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	root := t.TempDir()
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+
+	if _, err := runGit(ctx, repoDir, "branch", "onrise/run-1", "main"); err != nil {
+		t.Fatalf("create pre-existing branch at the correct base: %v", err)
+	}
+
+	postAddExtraProtected = func() []string { return []string{m.worktreeDir} }
+	t.Cleanup(func() { postAddExtraProtected = nil })
+
+	if _, err := m.Create(ctx, "run-1", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Fatalf("Create error = %v, want ErrUnsafeRoot", err)
+	}
+
+	if _, err := os.Stat(runRoot); !os.IsNotExist(err) {
+		t.Errorf("worktree dir still exists after rollback: err=%v", err)
+	}
+	tip, err := runGit(ctx, repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/onrise/run-1")
+	if err != nil {
+		t.Fatal("branch onrise/run-1 was deleted by rollback despite being reused, not created, by this call")
+	}
+	if strings.TrimSpace(tip) != baseCommit {
+		t.Errorf("branch tip = %s, want unchanged %s", strings.TrimSpace(tip), baseCommit)
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {
