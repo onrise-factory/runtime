@@ -30,8 +30,10 @@ type cliHooks interface {
 // value if the line carries none), and, only on the CLI's terminal event,
 // the result to report.
 type lineEvent struct {
-	usage  tokenUsage
-	result *runResult
+	usage     tokenUsage
+	result    *runResult
+	sessionID string
+	finalText string
 }
 
 // tokenUsage is one usage delta: tokens to add to the running per-step

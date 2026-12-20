@@ -40,6 +40,7 @@ type transcriptSink struct {
 	mu                                   sync.Mutex
 	buf                                  []byte
 	result                               *runResult
+	sessionID, finalText                 string
 	usageInput, usageCached, usageOutput int64
 	firstErr                             error
 
@@ -124,7 +125,19 @@ func (s *transcriptSink) appendLine(data []byte) {
 	s.buf = append(s.buf, '\n')
 	buf := append([]byte(nil), s.buf...)
 	ev, _ := s.cli.parseLine(data)
+	if ev.sessionID != "" {
+		s.sessionID = ev.sessionID
+	}
+	if ev.finalText != "" {
+		s.finalText = ev.finalText
+	}
 	if ev.result != nil {
+		if ev.result.SessionID == "" {
+			ev.result.SessionID = s.sessionID
+		}
+		if ev.result.FinalText == "" {
+			ev.result.FinalText = s.finalText
+		}
 		s.result = ev.result
 	}
 	s.usageInput += ev.usage.Input

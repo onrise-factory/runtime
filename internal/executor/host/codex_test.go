@@ -51,3 +51,47 @@ func TestRun_CodexArgvAndStdin(t *testing.T) {
 		})
 	}
 }
+
+func TestRun_CodexOutcomeEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lines  []string
+		failed bool
+	}{
+		{"completed", []string{`{"type":"thread.started","thread_id":"thread-7"}`, `{"type":"item.completed","item":{"type":"agent_message","text":"final answer"}}`, `{"type":"turn.completed"}`, `{"type":"future.event"}`}, false},
+		{"failed", []string{`{"type":"thread.started","thread_id":"thread-7"}`, `{"type":"turn.failed","error":{"message":"bad"}}`}, true},
+		{"missing terminal", []string{`{"type":"thread.started","thread_id":"thread-7"}`}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blobs := newFakeBlobStore()
+			script := writeScript(t, fakeScript{Lines: tc.lines})
+			e := host.New(blobs, host.WithCodex(), host.WithCodexPath(fakeCodexBin), host.WithEnv(baseEnv("FAKECODEX_SCRIPT="+script)))
+			got, err := e.Run(context.Background(), codexInput(t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStatus := core.StepSucceeded
+			if tc.failed {
+				wantStatus = core.StepFailed
+			}
+			if got.Status != wantStatus {
+				t.Errorf("status = %q, want %q", got.Status, wantStatus)
+			}
+			if got.CLIVersion != "fakecodex-test-version" {
+				t.Errorf("version = %q", got.CLIVersion)
+			}
+			if tc.name != "missing terminal" {
+				if got.SessionID != "thread-7" {
+					t.Errorf("session = %q", got.SessionID)
+				}
+			}
+			if tc.name == "completed" && got.FinalText != "final answer" {
+				t.Errorf("final text = %q", got.FinalText)
+			}
+			b, ok := blobs.get("runs/codex/steps/step/attempts/attempt/transcript.jsonl")
+			if !ok || string(b) != strings.Join(tc.lines, "\n")+"\n" {
+				t.Errorf("transcript = %q", b)
+			}
+		})
+	}
+}
