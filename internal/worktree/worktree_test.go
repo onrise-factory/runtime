@@ -1225,6 +1225,116 @@ func TestCreate_RollbackAfterReuseKeepsPreexistingBranch(t *testing.T) {
 	}
 }
 
+// --- Review round 4 fixes ---
+
+// Issue: Create must not run a repository-wide `git worktree prune`
+// when repairing its own stale, prunable entry — that would also drop
+// other runs' unrelated stale entries.
+
+func TestCreate_RetryAfterManualDeletionDoesNotPruneUnrelatedStaleEntry(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create run-1: %v", err)
+	}
+	if _, err := m.Create(ctx, "run-2", "main"); err != nil {
+		t.Fatalf("Create run-2: %v", err)
+	}
+
+	run1Root := filepath.Join(m.worktreeDir, "run-1")
+	run2Root := filepath.Join(m.worktreeDir, "run-2")
+
+	// Simulate both run directories being deleted externally, leaving
+	// their worktree administrative entries stale (prunable) without
+	// this package's knowledge.
+	if err := os.RemoveAll(run1Root); err != nil {
+		t.Fatalf("remove run-1 dir: %v", err)
+	}
+	if err := os.RemoveAll(run2Root); err != nil {
+		t.Fatalf("remove run-2 dir: %v", err)
+	}
+
+	commit, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create (retry run-1 after manual deletion): %v", err)
+	}
+	if commit != baseCommit {
+		t.Errorf("commit = %s, want %s", commit, baseCommit)
+	}
+	if _, err := os.Stat(run1Root); err != nil {
+		t.Errorf("run-1 directory not recreated: %v", err)
+	}
+
+	// run-2's stale entry must survive untouched: still registered
+	// (and its directory still gone), proving run-1's retry did not
+	// run a repository-wide prune.
+	listing, err := runGit(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("worktree list: %v", err)
+	}
+	if !strings.Contains(listing, run2Root) {
+		t.Errorf("run-2's stale worktree entry was pruned away by run-1's retry:\n%s", listing)
+	}
+	if _, err := os.Stat(run2Root); !os.IsNotExist(err) {
+		t.Errorf("run-2 directory unexpectedly recreated: err=%v", err)
+	}
+}
+
+// Issue: rollbackCreate must not fall back to a repository-wide
+// `git worktree prune` when `worktree remove` itself fails.
+
+func TestCreate_RollbackOnAddFailureDoesNotPruneUnrelatedStaleEntry(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	// An unrelated run with a stale (prunable) administrative entry
+	// that must survive this test's rollback untouched.
+	if _, err := m.Create(ctx, "run-unrelated", "main"); err != nil {
+		t.Fatalf("Create run-unrelated: %v", err)
+	}
+	unrelatedRoot := filepath.Join(m.worktreeDir, "run-unrelated")
+	if err := os.RemoveAll(unrelatedRoot); err != nil {
+		t.Fatalf("remove run-unrelated dir: %v", err)
+	}
+
+	// Make `git worktree add` itself fail without ever registering
+	// anything for run-1, by making its parent directory unwritable,
+	// so rollback's `worktree remove --force` has nothing to remove and
+	// fails.
+	//nolint:gosec // worktreeDir is this test's own t.TempDir() path, not external input
+	if err := os.Chmod(m.worktreeDir, 0o500); err != nil {
+		t.Fatalf("chmod worktreeDir read-only: %v", err)
+	}
+	//nolint:gosec // worktreeDir is this test's own t.TempDir() path, not external input
+	t.Cleanup(func() { _ = os.Chmod(m.worktreeDir, 0o700) })
+
+	if _, err := m.Create(ctx, "run-1", "main"); err == nil {
+		t.Fatal("Create with an unwritable worktree root: want error, got nil")
+	}
+
+	//nolint:gosec // worktreeDir is this test's own t.TempDir() path, not external input
+	if err := os.Chmod(m.worktreeDir, 0o700); err != nil {
+		t.Fatalf("restore worktreeDir permissions: %v", err)
+	}
+
+	listing, err := runGit(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("worktree list: %v", err)
+	}
+	if !strings.Contains(listing, unrelatedRoot) {
+		t.Errorf("unrelated stale worktree entry was pruned away by rollback:\n%s", listing)
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {

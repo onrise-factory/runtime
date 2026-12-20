@@ -21,7 +21,14 @@
 //     branch) undoes only what the current Create call itself created:
 //     it never deletes a branch, admin entry or recorded base that
 //     pre-dated the call, since that state may belong to another
-//     still-valid attempt.
+//     still-valid attempt. In particular, neither Create nor its
+//     rollback ever runs a repository-wide `git worktree prune`: that
+//     would drop every other run's stale administrative entry too, not
+//     only this run's own. Only Remove runs it, and only because the
+//     caller is explicitly done with this one run — even there, prune
+//     only drops the administrative entries of worktrees whose
+//     directories are already gone, and never one that is locked (see
+//     git-worktree(1)).
 //
 // Threat model: the sidecar file lives under ONRISE_HOME at mode 0700,
 // owned by the OS user running this process. A different OS user
@@ -326,8 +333,7 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 
 	createdBranch, err := m.addWorktree(ctx, runID, runRoot, baseRef, resolved)
 	if err != nil {
-		m.rollbackCreate(ctx, runID, runRoot, createdBranch, wroteRecord)
-		return "", err
+		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
 	}
 
 	// Re-validate after the fact: the git CLI gives this package no way
@@ -339,51 +345,103 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 		postProtected = append(append([]string{}, protected...), postAddExtraProtected()...)
 	}
 	if err := validateRoot(m.worktreeDir, postProtected...); err != nil {
-		m.rollbackCreate(ctx, runID, runRoot, createdBranch, wroteRecord)
-		return "", err
+		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
 	}
 	if err := validateRoot(runRoot, postProtected...); err != nil {
-		m.rollbackCreate(ctx, runID, runRoot, createdBranch, wroteRecord)
-		return "", err
+		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
 	}
 
 	head, err := runGit(ctx, runRoot, "rev-parse", "HEAD")
 	if err != nil {
-		m.rollbackCreate(ctx, runID, runRoot, createdBranch, wroteRecord)
-		return "", err
+		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
 	}
 	head = strings.TrimSpace(head)
 	if head != resolved {
-		m.rollbackCreate(ctx, runID, runRoot, createdBranch, wroteRecord)
-		return "", fmt.Errorf("worktree: run %s's newly created worktree HEAD is %s, not the requested base %s", runID, head, resolved)
+		err := fmt.Errorf("worktree: run %s's newly created worktree HEAD is %s, not the requested base %s", runID, head, resolved)
+		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
 	}
 
 	return head, nil
 }
 
+// worktreeEntry is one block of `git worktree list --porcelain`.
+type worktreeEntry struct {
+	path   string
+	branch string // full ref, e.g. "refs/heads/onrise/run-1"; empty if detached or bare
+}
+
+func parseWorktreeList(output string) []worktreeEntry {
+	var entries []worktreeEntry
+	var current worktreeEntry
+	flush := func() {
+		if current.path != "" {
+			entries = append(entries, current)
+		}
+		current = worktreeEntry{}
+	}
+	for _, line := range strings.Split(output, "\n") {
+		switch {
+		case line == "":
+			flush()
+		case strings.HasPrefix(line, "worktree "):
+			current.path = strings.TrimPrefix(line, "worktree ")
+		case strings.HasPrefix(line, "branch "):
+			current.branch = strings.TrimPrefix(line, "branch ")
+		}
+	}
+	flush()
+	return entries
+}
+
 // addWorktree runs `git worktree add` for runID at runRoot checked out
 // from baseRef, which the caller has already resolved to resolvedBase.
-// It first prunes stale worktree administration (so a directory
-// removed out from under this package, as in Create's "record
-// present, worktree missing" repair path, does not block re-adding at
-// the same path), then either reuses an existing branch
-// "onrise/<runID>" — only if its tip is exactly resolvedBase, checked
-// before any worktree is created, so a mismatch leaves nothing behind
-// to roll back — or creates it fresh with -b. The returned bool is
-// true only when this call itself created the branch (false when it
-// reused one that pre-existed), so the caller's rollback can tell
-// whether deleting the branch is safe.
+// It never runs a repository-wide `git worktree prune` (see the
+// package doc comment's state invariants): instead it lists existing
+// worktrees and, if runRoot itself is already registered — stale from
+// an earlier attempt whose directory was later removed outside this
+// package, which is the only way Create reaches this function with
+// such an entry still present — passes `--force` to overwrite only
+// that one entry. It also refuses to proceed, before creating
+// anything, if branch "onrise/<runID>" is checked out at some OTHER
+// path: `--force` must never be used to override that safeguard.
+//
+// Otherwise it either reuses the existing branch "onrise/<runID>" —
+// only if its tip is exactly resolvedBase, checked before any worktree
+// is created, so a mismatch leaves nothing behind to roll back — or
+// creates it fresh with -b. The returned bool is true only when this
+// call itself created the branch (false when it reused one that
+// pre-existed), so the caller's rollback can tell whether deleting the
+// branch is safe.
 func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef, resolvedBase string) (createdBranch bool, err error) {
 	branch := "onrise/" + runID
-	if _, err := runGit(ctx, m.sourceRepo, "worktree", "prune"); err != nil {
+	fullBranchRef := "refs/heads/" + branch
+
+	listing, err := runGit(ctx, m.sourceRepo, "worktree", "list", "--porcelain")
+	if err != nil {
 		return false, err
 	}
+	cleanRunRoot := filepath.Clean(runRoot)
+	ownEntryExists := false
+	for _, e := range parseWorktreeList(listing) {
+		switch {
+		case filepath.Clean(e.path) == cleanRunRoot:
+			ownEntryExists = true
+		case e.branch == fullBranchRef:
+			return false, fmt.Errorf("worktree: branch %s is already checked out at %s: %w", branch, e.path, ErrBaseMismatch)
+		}
+	}
 
-	tip, verifyErr := runGit(ctx, m.sourceRepo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+	tip, verifyErr := runGit(ctx, m.sourceRepo, "rev-parse", "--verify", "--quiet", fullBranchRef)
 	if verifyErr == nil {
 		tip = strings.TrimSpace(tip)
 		if tip != resolvedBase {
 			return false, fmt.Errorf("worktree: branch %s already exists at %s, not the requested base %s: %w", branch, tip, resolvedBase, ErrBaseMismatch)
+		}
+		if ownEntryExists {
+			if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", "--force", runRoot, branch); err != nil {
+				return false, err
+			}
+			return false, nil
 		}
 		if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", runRoot, branch); err != nil {
 			return false, err
@@ -391,10 +449,25 @@ func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef, reso
 		return false, nil
 	}
 
+	if ownEntryExists {
+		if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", "--force", runRoot, "-b", branch, baseRef); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
 	if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", runRoot, "-b", branch, baseRef); err != nil {
 		return true, err
 	}
 	return true, nil
+}
+
+// failCreate rolls back what this Create call created and returns
+// cause, combined with the rollback's own error if that also failed.
+func (m *Manager) failCreate(ctx context.Context, runID, runRoot string, createdBranch, wroteRecord bool, cause error) (string, error) {
+	if rbErr := m.rollbackCreate(ctx, runID, runRoot, createdBranch, wroteRecord); rbErr != nil {
+		return "", fmt.Errorf("%w (rollback also failed: %v)", cause, rbErr)
+	}
+	return "", cause
 }
 
 // rollbackCreate undoes a `worktree add` this specific Create call
@@ -403,13 +476,16 @@ func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef, reso
 // only if this call wrote it (wroteRecord) — never a branch, admin
 // entry or record that pre-dated the call, since that state may belong
 // to another still-valid attempt (see the package doc comment's state
-// invariants). It prunes only when `worktree remove` itself failed to
-// clear the directory's admin entry, since a successful remove already
-// does that. Best effort throughout: the caller already has the error
-// it will return, and a failed rollback step here must not mask it.
-func (m *Manager) rollbackCreate(ctx context.Context, runID, runRoot string, createdBranch, wroteRecord bool) {
+// invariants). If `worktree remove` itself fails, rollbackCreate does
+// not fall back to a repository-wide `worktree prune` — that would
+// drop every other run's stale administrative entry too, not only
+// this one's; the error is returned instead, and the next Create for
+// this runID repairs the leftover entry via addWorktree's own targeted
+// handling.
+func (m *Manager) rollbackCreate(ctx context.Context, runID, runRoot string, createdBranch, wroteRecord bool) error {
+	var rollbackErr error
 	if _, err := runGit(ctx, m.sourceRepo, "worktree", "remove", "--force", runRoot); err != nil {
-		_, _ = runGit(ctx, m.sourceRepo, "worktree", "prune")
+		rollbackErr = fmt.Errorf("remove worktree %s during rollback: %w", runRoot, err)
 	}
 	if createdBranch {
 		_, _ = runGit(ctx, m.sourceRepo, "branch", "-D", "onrise/"+runID)
@@ -417,6 +493,7 @@ func (m *Manager) rollbackCreate(ctx context.Context, runID, runRoot string, cre
 	if wroteRecord {
 		_ = removeRecordedBase(m.worktreeDir, runID)
 	}
+	return rollbackErr
 }
 
 // Status reports runID's worktree state: StatusMissing if it was never
