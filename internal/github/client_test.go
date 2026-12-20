@@ -23,9 +23,7 @@ func (d *deadlineCapture) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestClient_DoAppliesAuthContextAndTimeout(t *testing.T) {
 	t.Run("sends bearer token from WithToken", func(t *testing.T) {
 		srv := newFakeServer(t)
-		var gotAuth string
 		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
-			gotAuth = r.Header.Get("Authorization")
 			w.WriteHeader(http.StatusOK)
 		})
 		c := newTestClient(t, srv, WithToken("secret-token"))
@@ -33,6 +31,9 @@ func TestClient_DoAppliesAuthContextAndTimeout(t *testing.T) {
 		if err := c.do(context.Background(), http.MethodGet, "/ping", nil); err != nil {
 			t.Fatalf("do() unexpected error: %v", err)
 		}
+		// Read back the request fakeServer already recorded under its own
+		// mutex, rather than a bare variable the handler goroutine wrote.
+		gotAuth := srv.LastRequest().Header.Get("Authorization")
 		if gotAuth != "Bearer secret-token" {
 			t.Fatalf("Authorization header = %q, want %q", gotAuth, "Bearer secret-token")
 		}

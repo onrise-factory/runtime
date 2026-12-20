@@ -36,9 +36,7 @@ func TestDo_RateLimit_Cases(t *testing.T) {
 
 	t.Run("429 with Retry-After seconds", func(t *testing.T) {
 		srv := newFakeServer(t)
-		var requestReceived time.Time
 		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
-			requestReceived = time.Now()
 			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(http.StatusTooManyRequests)
 		})
@@ -50,7 +48,9 @@ func TestDo_RateLimit_Cases(t *testing.T) {
 		if !errors.As(err, &rlErr) {
 			t.Fatalf("GetIssue() error = %v, want *RateLimitError", err)
 		}
-		wantReset := requestReceived.Add(30 * time.Second)
+		// fakeServer already recorded the receipt time under its own
+		// mutex, rather than a bare variable the handler goroutine wrote.
+		wantReset := srv.LastRequestTime().Add(30 * time.Second)
 		if diff := rlErr.Reset.Sub(wantReset); diff < -2*time.Second || diff > 2*time.Second {
 			t.Fatalf("RateLimitError.Reset = %v, want ~%v", rlErr.Reset, wantReset)
 		}
@@ -97,6 +97,120 @@ func TestDo_RateLimit_Cases(t *testing.T) {
 		}
 		if statusErr.StatusCode != http.StatusInternalServerError {
 			t.Fatalf("StatusError.StatusCode = %d, want %d", statusErr.StatusCode, http.StatusInternalServerError)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("fake server received %d requests, want exactly 1", got)
+		}
+	})
+
+	t.Run("403 with Retry-After alone", func(t *testing.T) {
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "15")
+			w.WriteHeader(http.StatusForbidden)
+		})
+		c := newTestClient(t, srv)
+
+		_, err := c.GetIssue(context.Background(), "acme", "widget", 1)
+
+		var rlErr *RateLimitError
+		if !errors.As(err, &rlErr) {
+			t.Fatalf("GetIssue() error = %v, want *RateLimitError", err)
+		}
+		wantReset := srv.LastRequestTime().Add(15 * time.Second)
+		if diff := rlErr.Reset.Sub(wantReset); diff < -2*time.Second || diff > 2*time.Second {
+			t.Fatalf("RateLimitError.Reset = %v, want ~%v", rlErr.Reset, wantReset)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("fake server received %d requests, want exactly 1", got)
+		}
+	})
+
+	t.Run("429 with X-RateLimit-Reset alone", func(t *testing.T) {
+		resetAt := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		c := newTestClient(t, srv)
+
+		_, err := c.GetIssue(context.Background(), "acme", "widget", 1)
+
+		var rlErr *RateLimitError
+		if !errors.As(err, &rlErr) {
+			t.Fatalf("GetIssue() error = %v, want *RateLimitError", err)
+		}
+		if !rlErr.Reset.Equal(resetAt) {
+			t.Fatalf("RateLimitError.Reset = %v, want %v", rlErr.Reset, resetAt)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("fake server received %d requests, want exactly 1", got)
+		}
+	})
+
+	t.Run("both X-RateLimit-Reset and Retry-After present, X-RateLimit-Reset wins", func(t *testing.T) {
+		resetAt := time.Date(2026, 7, 8, 9, 10, 11, 0, time.UTC)
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+			w.Header().Set("Retry-After", "999")
+			w.WriteHeader(http.StatusForbidden)
+		})
+		c := newTestClient(t, srv)
+
+		_, err := c.GetIssue(context.Background(), "acme", "widget", 1)
+
+		var rlErr *RateLimitError
+		if !errors.As(err, &rlErr) {
+			t.Fatalf("GetIssue() error = %v, want *RateLimitError", err)
+		}
+		if !rlErr.Reset.Equal(resetAt) {
+			t.Fatalf("RateLimitError.Reset = %v, want the X-RateLimit-Reset value %v, not a Retry-After-derived one", rlErr.Reset, resetAt)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("fake server received %d requests, want exactly 1", got)
+		}
+	})
+
+	t.Run("403 with neither shape is a StatusError", func(t *testing.T) {
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		})
+		c := newTestClient(t, srv)
+
+		_, err := c.GetIssue(context.Background(), "acme", "widget", 1)
+
+		var statusErr *StatusError
+		if !errors.As(err, &statusErr) {
+			t.Fatalf("GetIssue() error = %v, want *StatusError", err)
+		}
+		if statusErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("StatusError.StatusCode = %d, want %d", statusErr.StatusCode, http.StatusForbidden)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("fake server received %d requests, want exactly 1", got)
+		}
+	})
+
+	t.Run("429 with neither shape is a StatusError", func(t *testing.T) {
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		c := newTestClient(t, srv)
+
+		_, err := c.GetIssue(context.Background(), "acme", "widget", 1)
+
+		var statusErr *StatusError
+		if !errors.As(err, &statusErr) {
+			t.Fatalf("GetIssue() error = %v, want *StatusError", err)
+		}
+		if statusErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("StatusError.StatusCode = %d, want %d", statusErr.StatusCode, http.StatusTooManyRequests)
 		}
 		if got := srv.RequestCount(); got != 1 {
 			t.Fatalf("fake server received %d requests, want exactly 1", got)

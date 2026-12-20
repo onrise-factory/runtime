@@ -6,18 +6,21 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeServer is a small httptest-based GitHub stand-in shared by this
 // package's own tests. Tests install a handler with SetHandler before
-// issuing calls; every request received is recorded so a test can assert
-// exactly how many were made.
+// issuing calls; every request received, and when it was received, is
+// recorded under a mutex so tests can read them back without racing the
+// handler goroutine.
 type fakeServer struct {
 	URL string
 
-	mu       sync.Mutex
-	handler  http.HandlerFunc
-	requests []*http.Request
+	mu           sync.Mutex
+	handler      http.HandlerFunc
+	requests     []*http.Request
+	requestTimes []time.Time
 }
 
 // newFakeServer starts a loopback httptest.Server and returns a *fakeServer
@@ -28,6 +31,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fs.mu.Lock()
 		fs.requests = append(fs.requests, r)
+		fs.requestTimes = append(fs.requestTimes, time.Now())
 		h := fs.handler
 		fs.mu.Unlock()
 		if h == nil {
@@ -54,6 +58,27 @@ func (fs *fakeServer) RequestCount() int {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	return len(fs.requests)
+}
+
+// LastRequest returns the most recently received request, or nil if none.
+func (fs *fakeServer) LastRequest() *http.Request {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if len(fs.requests) == 0 {
+		return nil
+	}
+	return fs.requests[len(fs.requests)-1]
+}
+
+// LastRequestTime returns when the fake server received its most recent
+// request, or the zero Time if it has received none.
+func (fs *fakeServer) LastRequestTime() time.Time {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if len(fs.requestTimes) == 0 {
+		return time.Time{}
+	}
+	return fs.requestTimes[len(fs.requestTimes)-1]
 }
 
 // loopbackOnlyTransport fails the test if any request it carries targets a
