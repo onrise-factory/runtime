@@ -143,6 +143,23 @@ func TestRun_Init_RepositoriesFromOrigin(t *testing.T) {
 		{name: "NoOrigin", noOrigin: true, wantOK: false},
 		{name: "NonGitHubHost", originURL: "git@gitlab.com:acme/repo.git", wantOK: false},
 		{name: "InvalidOwnerCharacters", originURL: "git@github.com:ac me/repo.git", wantOK: false},
+		// A host-confusion suffix: not the literal github.com host
+		// the SSH regexp anchors on.
+		{name: "SSHHostConfusionSuffix", originURL: "git@github.com.evil.com:acme/repo.git", wantOK: false},
+		{name: "HTTPSHostConfusionSuffix", originURL: "https://github.com.evil.com/acme/repo", wantOK: false},
+		// A port suffix changes the host:port pair the HTTPS regexp
+		// anchors on; design.md only documents the bare host.
+		{name: "HTTPSWithPort", originURL: "https://github.com:8443/acme/repo.git", wantOK: false},
+		// A trailing slash folds into the name capture group, which
+		// then fails the GitHub-character check ("repo/" contains
+		// "/"), falling back to the placeholder rather than silently
+		// using "repo/" as the name.
+		{name: "HTTPSTrailingSlash", originURL: "https://github.com/acme/repo/", wantOK: false},
+		// The ssh:// scheme form isn't one of the two forms
+		// design.md documents (SSH scp-like, or bare HTTPS).
+		{name: "SSHSchemeForm", originURL: "ssh://git@github.com/acme/repo.git", wantOK: false},
+		// Embedded userinfo isn't part of either documented form.
+		{name: "HTTPSWithUserinfo", originURL: "https://user@github.com/acme/repo.git", wantOK: false},
 	}
 
 	for _, tt := range tests {
