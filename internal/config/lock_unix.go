@@ -23,10 +23,18 @@ func unlockFile(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }
 
+// tokenFileExactMode is the only permission-bit pattern ever accepted
+// for an existing token file. AC6 requires mode 0600 exactly, not
+// merely "no wider than 0600": a file at 0400, 0200 or 0000 is just
+// as wrong as one at 0644, since writeAndPublishToken always creates
+// the file at exactly 0600 — anything else means some other process
+// touched it, and the token must be treated as invalid and recreated
+// the same way a wide-open or corrupt one would be.
+const tokenFileExactMode = os.FileMode(0o600)
+
 // hasDisallowedPermissionBits reports whether mode's permission bits
-// include any group or other bits (any of rwx for group or other), a
-// token file must never have regardless of the owner bits it was
-// created with.
+// differ from tokenFileExactMode at all, in either direction (wider
+// or narrower).
 func hasDisallowedPermissionBits(mode os.FileMode) bool {
-	return mode.Perm()&0o077 != 0
+	return mode.Perm() != tokenFileExactMode
 }
