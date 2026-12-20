@@ -20,3 +20,16 @@ func RecordIntentOnlyAttemptForTest(e *Engine, runID string, attempt core.Attemp
 		WorkDir:    e.workDir(runID),
 	})
 }
+
+// RunIDForAttemptForTest returns the run ID this package's own
+// bookkeeping recorded for attemptID. The harness shim's Approve
+// (harness.Engine's signature, not this package's own) is given only an
+// attempt ID, never a run ID, so it needs this to call this package's
+// own Send, which requires one.
+func RunIDForAttemptForTest(ctx context.Context, e *Engine, attemptID string) (string, error) {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		return "", err
+	}
+	return row.RunID, nil
+}
