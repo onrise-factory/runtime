@@ -137,10 +137,18 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		tail.consume(stderr)
 	}()
 
+	// handle.Wait must not run concurrently with the stdout/stderr drain
+	// above: exec.Cmd.Wait's own documented contract is that it closes a
+	// pipe cmd created (such as our StdoutPipe/StderrPipe) as soon as it
+	// sees the process exit, which races a still-draining reader on a
+	// fast-exiting process and can silently truncate the last line(s).
+	// Gating the Wait call behind both pipes' own EOF makes that safe.
 	var state *os.ProcessState
 	waitDone := make(chan struct{})
 	go func() {
 		defer close(waitDone)
+		<-stdoutDone
+		<-stderrDone
 		state, _ = handle.Wait()
 	}()
 
@@ -149,20 +157,14 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 
 	select {
 	case <-waitDone:
-		<-stdoutDone
-		<-stderrDone
 		return e.finish(ctx, input, sink, tail, state, cliVersion)
 	case <-ctx.Done():
 		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
 		<-waitDone
-		<-stdoutDone
-		<-stderrDone
 		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
 	case <-timer.C:
 		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
 		<-waitDone
-		<-stdoutDone
-		<-stderrDone
 		return core.StepResult{Status: core.StepTimeout}, nil
 	}
 }

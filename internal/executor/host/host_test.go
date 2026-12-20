@@ -634,3 +634,48 @@ func TestRun_NeverOpensClaudeConfig(t *testing.T) {
 		t.Errorf("Status = %q, want %q", result.Status, core.StepSucceeded)
 	}
 }
+
+func TestRun_StripsGitHubTokenEnv(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_DUMP_ENV=1",
+			"GITHUB_TOKEN=secret1",
+			"GH_TOKEN=secret2",
+			"ORDINARY_VAR=survives",
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-11",
+		StepID:    "step-11",
+		AttemptID: "attempt-11",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepSucceeded {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepSucceeded)
+	}
+
+	b, ok := blobs.get("runs/run-11/steps/step-11/attempts/attempt-11/transcript.jsonl")
+	if !ok {
+		t.Fatal("transcript blob was never written")
+	}
+	got := string(b)
+	if strings.Contains(got, "GITHUB_TOKEN=secret1") {
+		t.Error("transcript contains GITHUB_TOKEN=secret1, want it stripped from the child's environment")
+	}
+	if strings.Contains(got, "GH_TOKEN=secret2") {
+		t.Error("transcript contains GH_TOKEN=secret2, want it stripped from the child's environment")
+	}
+	if !strings.Contains(got, "ORDINARY_VAR=survives") {
+		t.Error("transcript does not contain ORDINARY_VAR=survives: the filter must remove only GITHUB_TOKEN/GH_TOKEN, not the whole environment")
+	}
+}
