@@ -1,0 +1,291 @@
+package ledger_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/ledger"
+)
+
+// mustRunGit runs git with args in dir, failing the test on any error.
+// Mirrors internal/github's own push_test.go helper of the same name
+// (unexported there, so duplicated here rather than imported).
+func mustRunGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...) //nolint:gosec // args are this test's own fixed literals
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v (dir=%q) failed: %v\n%s", args, dir, err, out)
+	}
+	return string(out)
+}
+
+// setupWorktreeFixture creates a bare repository and a clone of it with
+// "origin" pointed at the bare repo, both on branch, with one commit
+// already pushed. Mirrors internal/github's push_test.go setupPushFixture.
+func setupWorktreeFixture(t *testing.T, branch string) (bareDir, cloneDir, firstCommit string) {
+	t.Helper()
+	bareDir = filepath.Join(t.TempDir(), "bare.git")
+	mustRunGit(t, "", "init", "--bare", "-b", branch, bareDir)
+
+	cloneDir = t.TempDir()
+	mustRunGit(t, "", "init", "-b", branch, cloneDir)
+	mustRunGit(t, cloneDir, "config", "user.email", "test@example.com")
+	mustRunGit(t, cloneDir, "config", "user.name", "Test")
+	mustRunGit(t, cloneDir, "remote", "add", "origin", bareDir)
+	if err := os.WriteFile(filepath.Join(cloneDir, "file.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatalf("write file.txt: %v", err)
+	}
+	mustRunGit(t, cloneDir, "add", "file.txt")
+	mustRunGit(t, cloneDir, "commit", "-m", "initial change commit")
+	mustRunGit(t, cloneDir, "push", "origin", branch)
+	firstCommit = strings.TrimSpace(mustRunGit(t, cloneDir, "rev-parse", "HEAD"))
+	return bareDir, cloneDir, firstCommit
+}
+
+// commentRecord is one comment a fakePublishServer has stored.
+type commentRecord struct {
+	ID   int64
+	Body string
+}
+
+// fakePublishServer is a minimal GitHub REST stand-in covering only
+// what Publish's own calls need: the authenticated-user lookup
+// PostComment's marker search makes, and the issue-comments list/create
+// endpoints. It is a separate, from-scratch fake rather than a reuse of
+// internal/github's own (unexported, test-only) fakeServer, since that
+// type is not part of the package's importable surface.
+type fakePublishServer struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu       sync.Mutex
+	comments []commentRecord
+	posts    int
+	pushes   int
+}
+
+func newFakePublishServer(t *testing.T) *fakePublishServer {
+	t.Helper()
+	fs := &fakePublishServer{t: t}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /user", fs.handleUser)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", fs.handleListComments)
+	mux.HandleFunc("POST /repos/{owner}/{repo}/issues/{number}/comments", fs.handleCreateComment)
+	fs.srv = httptest.NewServer(mux)
+	t.Cleanup(fs.srv.Close)
+	return fs
+}
+
+func (fs *fakePublishServer) URL() string { return fs.srv.URL }
+
+func (fs *fakePublishServer) handleUser(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "login": "onrise-bot"})
+}
+
+func (fs *fakePublishServer) handleListComments(w http.ResponseWriter, _ *http.Request) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	type wire struct {
+		ID   int64  `json:"id"`
+		Body string `json:"body"`
+		User struct {
+			ID    int64  `json:"id"`
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	out := make([]wire, len(fs.comments))
+	for i, c := range fs.comments {
+		out[i].ID = c.ID
+		out[i].Body = c.Body
+		out[i].User.ID = 1
+		out[i].User.Login = "onrise-bot"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (fs *fakePublishServer) handleCreateComment(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	fs.mu.Lock()
+	rec := commentRecord{ID: int64(len(fs.comments) + 1), Body: in.Body}
+	fs.comments = append(fs.comments, rec)
+	fs.posts++
+	fs.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"id": rec.ID, "body": rec.Body,
+		"user": map[string]any{"id": 1, "login": "onrise-bot"},
+	})
+}
+
+func (fs *fakePublishServer) PostCount() int {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return fs.posts
+}
+
+func (fs *fakePublishServer) Comments() []commentRecord {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	out := make([]commentRecord, len(fs.comments))
+	copy(out, fs.comments)
+	return out
+}
+
+// newTestGithubClient builds a *github.Client pointed at srv with a
+// fixed test token.
+func newTestGithubClient(t *testing.T, srv *fakePublishServer) *github.Client {
+	t.Helper()
+	c, err := github.New(context.Background(), github.WithBaseURL(srv.URL()), github.WithToken("test-token"))
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+	return c
+}
+
+// signedEnvelopeForCommit builds and signs a minimal valid Statement
+// whose subject names changeCommit, the shape Publish's AC1 requires.
+func signedEnvelopeForCommit(t *testing.T, signer *fakeSigner, changeCommit string) ledger.Envelope {
+	t.Helper()
+	in := baseValidInput()
+	in.ChangeRefs.Commit = changeCommit
+	stmt, err := ledger.Build(in)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	env, err := ledger.Sign(context.Background(), signer, stmt)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	return env
+}
+
+func basePublishInput(runID string, seq int, env ledger.Envelope, worktreeDir, branch, changeCommit string) ledger.PublishInput {
+	return ledger.PublishInput{
+		RunID:        runID,
+		Seq:          seq,
+		Envelope:     env,
+		WorktreeDir:  worktreeDir,
+		Branch:       branch,
+		ChangeCommit: changeCommit,
+		Owner:        "acme",
+		Repo:         "widget",
+		PRNumber:     7,
+		Summary: ledger.PublishSummary{
+			Gates: []ledger.GateOutcome{
+				{Name: "build", Outcome: "passed"},
+				{Name: "test", Outcome: "passed"},
+			},
+			InputTokens:  100,
+			OutputTokens: 50,
+			Retries:      0,
+			KeyID:        "test-key-1",
+		},
+		VerifyCommand: "onrise verify evidence/" + runID + "/" + strconv.Itoa(seq) + ".dsse.json --key public-key.hex",
+	}
+}
+
+func TestPublish_HappyPathCommitsPushesAndComments(t *testing.T) {
+	_, cloneDir, changeCommit := setupWorktreeFixture(t, "onrise/run-1")
+	signer := realKeyIDSigner(t)
+	env := signedEnvelopeForCommit(t, signer, changeCommit)
+
+	srv := newFakePublishServer(t)
+	gh := newTestGithubClient(t, srv)
+	w, err := ledger.NewWriter(ledger.WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+
+	in := basePublishInput("run-1", 0, env, cloneDir, "onrise/run-1", changeCommit)
+
+	result, err := ledger.Publish(context.Background(), w, gh, in)
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if !result.LocalFileWritten {
+		t.Error("LocalFileWritten = false, want true")
+	}
+	if !result.CommitCreated {
+		t.Error("CommitCreated = false, want true")
+	}
+	if !result.CommentPosted {
+		t.Error("CommentPosted = false, want true")
+	}
+	if result.CommitSHA == "" {
+		t.Fatal("CommitSHA is empty")
+	}
+
+	// Exactly one new commit exists on the branch, parent is the
+	// change commit.
+	log := mustRunGit(t, cloneDir, "log", "--format=%H", changeCommit+".."+result.CommitSHA)
+	commits := strings.Fields(log)
+	if len(commits) != 1 {
+		t.Fatalf("commits between change commit and evidence commit = %v, want exactly 1", commits)
+	}
+	parent := strings.TrimSpace(mustRunGit(t, cloneDir, "rev-parse", result.CommitSHA+"^"))
+	if parent != changeCommit {
+		t.Errorf("evidence commit's parent = %q, want %q", parent, changeCommit)
+	}
+
+	// The commit's file matches the envelope's bytes exactly.
+	wantData, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	gotFile, err := os.ReadFile(filepath.Join(cloneDir, "evidence", "run-1", "0.dsse.json"))
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	if string(gotFile) != string(wantData) {
+		t.Errorf("committed file bytes differ from the envelope's own encoding")
+	}
+
+	// The remote (bare repo) now has the evidence commit pushed.
+	remoteTip := strings.TrimSpace(mustRunGit(t, cloneDir, "ls-remote", "origin", "refs/heads/onrise/run-1"))
+	if !strings.HasPrefix(remoteTip, result.CommitSHA) {
+		t.Errorf("remote tip = %q, want it to start with %q", remoteTip, result.CommitSHA)
+	}
+
+	// Exactly one POST to the comments endpoint, with the expected
+	// VerifyCommand string and every GateOutcome name.
+	if got := srv.PostCount(); got != 1 {
+		t.Fatalf("PostCount = %d, want 1", got)
+	}
+	comments := srv.Comments()
+	if len(comments) != 1 {
+		t.Fatalf("len(comments) = %d, want 1", len(comments))
+	}
+	body := comments[0].Body
+	if !strings.Contains(body, in.VerifyCommand) {
+		t.Errorf("comment body = %q, want it to contain VerifyCommand %q", body, in.VerifyCommand)
+	}
+	for _, g := range in.Summary.Gates {
+		if !strings.Contains(body, g.Name) {
+			t.Errorf("comment body = %q, want it to contain gate name %q", body, g.Name)
+		}
+	}
+}

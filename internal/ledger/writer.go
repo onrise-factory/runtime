@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"strings"
@@ -288,6 +289,47 @@ func (w *Writer) writeConfined(runRoot *os.Root, seq int, data []byte) (string, 
 
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// readExisting reads back the bytes Write previously wrote for
+// runID/seq, confined by *os.Root the same way Write's own writes are.
+// It exists only for Publish's idempotency check (publish.go), to
+// confirm a pre-existing file's bytes before treating a second Write
+// call's ErrExists as "already done" rather than a real conflict.
+func (w *Writer) readExisting(runID string, seq int) ([]byte, error) {
+	if err := validateRunID(runID); err != nil {
+		return nil, err
+	}
+
+	homeRoot, err := os.OpenRoot(w.home)
+	if err != nil {
+		return nil, fmt.Errorf("ledger: open ONRISE_HOME %s: %w", w.home, err)
+	}
+	defer func() { _ = homeRoot.Close() }()
+
+	evidenceRoot, err := homeRoot.OpenRoot("evidence")
+	if err != nil {
+		return nil, fmt.Errorf("ledger: open evidence dir under %s: %w", w.home, err)
+	}
+	defer func() { _ = evidenceRoot.Close() }()
+
+	runRoot, err := evidenceRoot.OpenRoot(runID)
+	if err != nil {
+		return nil, fmt.Errorf("ledger: open run dir %s under evidence: %w", runID, err)
+	}
+	defer func() { _ = runRoot.Close() }()
+
+	f, err := runRoot.Open(fmt.Sprintf("%d.dsse.json", seq))
+	if err != nil {
+		return nil, fmt.Errorf("ledger: open %d.dsse.json under %s: %w", seq, runID, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("ledger: read %d.dsse.json under %s: %w", seq, runID, err)
+	}
+	return data, nil
 }
 
 // cleanupAfterFailure removes name (within root) after a failure on the
