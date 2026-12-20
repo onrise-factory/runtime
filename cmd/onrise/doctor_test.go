@@ -12,7 +12,7 @@ import (
 
 // writeFakeTool writes an always-succeeding fake binary named name
 // into dir. git and the agent CLIs print a version string (git's is
-// parsed by worktree.CheckGitVersion; the others just need a non-empty
+// parsed by worktree.VersionAtLeast; the others just need a non-empty
 // OK detail); every other tool answers any invocation with exit 0.
 func writeFakeTool(t *testing.T, dir, name string) {
 	t.Helper()
@@ -104,6 +104,45 @@ func TestRun_Doctor_TextAndJSONAgree(t *testing.T) {
 		c := report.Checks[i]
 		if want := c.Level + " " + c.Name + ": " + c.Detail; line != want {
 			t.Errorf("line %d = %q, want %q (from JSON)", i, line, want)
+		}
+	}
+}
+
+// TestRun_Doctor_MultiLineVersionOutputStaysOneLine proves a check
+// whose underlying CLI prints a multi-line --version (here, a second
+// line holding a token-like value) still produces exactly one report
+// line, in both output modes, with that second line never surfacing
+// in either.
+func TestRun_Doctor_MultiLineVersionOutputStaysOneLine(t *testing.T) {
+	const secondLineToken = "sekrit-token-abc123" //nolint:gosec // test fixture: a token-like value that must never leak, not a real credential
+	t.Setenv("GITHUB_TOKEN", "x")
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	dir := t.TempDir()
+	for _, name := range allTools {
+		writeFakeTool(t, dir, name)
+	}
+	gitScript := "#!/bin/sh\nprintf 'git version 9.9.9\\n" + secondLineToken + "\\n'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(gitScript), 0o700); err != nil { //nolint:gosec // test fixture, not a secret
+		t.Fatalf("write fake git: %v", err)
+	}
+	t.Setenv("PATH", dir)
+
+	textOut, report, textCode, jsonCode := runDoctorBoth(t)
+
+	if textCode != 0 || jsonCode != 0 {
+		t.Fatalf("text exit = %d, json exit = %d, want both 0 (out: %s)", textCode, jsonCode, textOut)
+	}
+	lines := strings.Split(strings.TrimRight(textOut, "\n"), "\n")
+	if len(lines) != len(report.Checks) {
+		t.Fatalf("got %d text lines, want one per check (%d)", len(lines), len(report.Checks))
+	}
+	if strings.Contains(textOut, secondLineToken) {
+		t.Errorf("text output contains the second line's token: %q", textOut)
+	}
+	for _, c := range report.Checks {
+		if strings.Contains(c.Detail, secondLineToken) {
+			t.Errorf("json check %+v detail contains the second line's token", c)
 		}
 	}
 }

@@ -254,7 +254,7 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 	if err := validateRunID(runID); err != nil {
 		return "", err
 	}
-	if err := CheckGitVersion(ctx); err != nil {
+	if err := checkGitVersion(ctx); err != nil {
 		return "", err
 	}
 
@@ -576,7 +576,7 @@ func (m *Manager) Status(ctx context.Context, runID string) (StatusInfo, error) 
 	if err := validateRunID(runID); err != nil {
 		return StatusInfo{}, err
 	}
-	if err := CheckGitVersion(ctx); err != nil {
+	if err := checkGitVersion(ctx); err != nil {
 		return StatusInfo{}, err
 	}
 
@@ -614,7 +614,7 @@ func (m *Manager) Reset(ctx context.Context, runID string) error {
 	if err := validateRunID(runID); err != nil {
 		return err
 	}
-	if err := CheckGitVersion(ctx); err != nil {
+	if err := checkGitVersion(ctx); err != nil {
 		return err
 	}
 
@@ -665,7 +665,7 @@ func (m *Manager) Remove(ctx context.Context, runID string) error {
 	if err := validateRunID(runID); err != nil {
 		return err
 	}
-	if err := CheckGitVersion(ctx); err != nil {
+	if err := checkGitVersion(ctx); err != nil {
 		return err
 	}
 

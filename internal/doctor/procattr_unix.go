@@ -16,15 +16,18 @@ func setProcessGroup(cmd *exec.Cmd) {
 
 // killProcessGroup sends SIGKILL to cmd's whole process group, so a
 // timeout ends a forked child (e.g. a shell script's own `sleep`) as
-// well as cmd's own process. It falls back to killing just cmd's
-// process if the group cannot be resolved.
+// well as cmd's own process. setProcessGroup starts cmd with Setpgid
+// true and Pgid left at its zero value, which setpgid(2) defines as
+// making cmd's own pid its process group id too — so that pid is
+// always the group id, with no Getpgid lookup needed. A lookup would
+// be wrong here anyway: if cmd's own process has already exited and
+// been reaped (its wrapper script can exit before a forked
+// grandchild that is still holding the output pipe open does),
+// Getpgid(pid) fails even though the group, identified by that same
+// number, is still alive through the grandchild and still signalable.
 func killProcessGroup(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	pgid, err := syscall.Getpgid(cmd.Process.Pid)
-	if err != nil {
-		return cmd.Process.Kill()
-	}
-	return syscall.Kill(-pgid, syscall.SIGKILL)
+	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }

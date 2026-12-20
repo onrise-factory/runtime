@@ -61,6 +61,39 @@ func prepareCmd(cmd *exec.Cmd) {
 	cmd.WaitDelay = cmdKillGrace
 }
 
+// maxVersionDetailLen caps a sanitized version string's length, so an
+// unexpectedly long line cannot inflate a Check's Detail.
+const maxVersionDetailLen = 80
+
+// sanitizeVersionOutput reduces raw version-command output to a
+// single line safe to put in a Check's Detail: the first non-empty
+// line, trimmed, with control characters stripped and length capped.
+// A CLI that prints several lines (banners, release notes, a
+// multi-line "logged in as ..." notice) must not split one check
+// across several report lines, and a line past the first could echo
+// something sensitive; callers that put version output into a Detail
+// always sanitize it first.
+func sanitizeVersionOutput(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var b strings.Builder
+		for _, r := range line {
+			if r >= 0x20 && r != 0x7f {
+				b.WriteRune(r)
+			}
+		}
+		line = b.String()
+		if len(line) > maxVersionDetailLen {
+			line = line[:maxVersionDetailLen]
+		}
+		return line
+	}
+	return ""
+}
+
 // runVersion runs name with args (typically "--version") under
 // cmdTimeout and returns its trimmed combined output, for display only.
 func runVersion(ctx context.Context, name string, args ...string) (string, error) {
@@ -70,10 +103,24 @@ func runVersion(ctx context.Context, name string, args ...string) (string, error
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // name/args are package-internal literals, never external input
 	prepareCmd(cmd)
 	out, err := cmd.CombinedOutput()
+	cleanupProcessGroup(cmd)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// cleanupProcessGroup runs after a command has returned from Wait or
+// CombinedOutput, for any reason, and kills whatever remains of its
+// process group. cmd.Cancel only runs when ctx itself is done; a
+// wrapper that exits well inside cmdTimeout after forking a
+// grandchild never cancels its context, yet that grandchild can still
+// be holding the output pipe open when WaitDelay gives up on it. This
+// unconditional cleanup is what actually ends that grandchild in that
+// case — cmd.Cancel's own call to the same kill only covers the
+// still-running-past-the-deadline case.
+func cleanupProcessGroup(cmd *exec.Cmd) {
+	_ = killProcessGroup(cmd)
 }
 
 // runProbe runs name with args (typically a status/login subcommand)
@@ -90,7 +137,9 @@ func runProbe(ctx context.Context, name string, args ...string) error {
 	prepareCmd(cmd)
 	cmd.Stdout = &bytes.Buffer{}
 	cmd.Stderr = &bytes.Buffer{}
-	return cmd.Run()
+	err := cmd.Run()
+	cleanupProcessGroup(cmd)
+	return err
 }
 
 // resolveHome returns the ONRISE_HOME directory to inspect: the

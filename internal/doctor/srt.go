@@ -22,5 +22,5 @@ func checkSRT(ctx context.Context) Check {
 			return Check{"srt", WARN, "srt installed but bwrap is missing; fix: install bubblewrap"}
 		}
 	}
-	return Check{"srt", OK, version}
+	return Check{"srt", OK, sanitizeVersionOutput(version)}
 }

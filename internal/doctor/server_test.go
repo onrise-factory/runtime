@@ -35,6 +35,18 @@ func TestCheckServer(t *testing.T) {
 			return `{"pid":` + strconv.Itoa(deadPid(t)) + `,"port":4242}`
 		}, WARN, nil},
 		{"malformed", func(t *testing.T) string { return "not json" }, WARN, nil},
+		{"missing port", func(t *testing.T) string {
+			return `{"pid":` + strconv.Itoa(os.Getpid()) + `}`
+		}, WARN, nil},
+		{"port zero", func(t *testing.T) string {
+			return `{"pid":` + strconv.Itoa(os.Getpid()) + `,"port":0}`
+		}, WARN, nil},
+		{"negative port", func(t *testing.T) string {
+			return `{"pid":` + strconv.Itoa(os.Getpid()) + `,"port":-1}`
+		}, WARN, nil},
+		{"port out of range", func(t *testing.T) string {
+			return `{"pid":` + strconv.Itoa(os.Getpid()) + `,"port":70000}`
+		}, WARN, nil},
 	}
 
 	for _, tt := range tests {
