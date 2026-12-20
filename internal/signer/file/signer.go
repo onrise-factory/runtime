@@ -74,9 +74,9 @@ func New(opts ...Option) (*Signer, error) {
 	keyDir := filepath.Join(home, "keys")
 	keyPath := filepath.Join(keyDir, keyFileName)
 
-	displayPath, err := canonicalize(keyPath)
+	displayPath, err := checkNotForbidden(home, keyPath)
 	if err != nil {
-		return nil, fmt.Errorf("signer: resolve key path %s: %w", keyPath, err)
+		return nil, err
 	}
 
 	priv, err := loadOrCreateKey(keyDir, displayPath, cfg.logger, cfg.ownerCheck)
