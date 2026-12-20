@@ -52,11 +52,62 @@ func hashTree(t *testing.T, root string) map[string][32]byte {
 	return sums
 }
 
+// isolateGitEnv points every git process this test (directly, or via
+// initGitRepo/setOrigin) starts away from the machine's real HOME, so
+// a developer's own global or system git config, such as a
+// url.<...>.insteadOf rewrite rule, can never change what a test
+// observes. It returns the temp HOME it set, so a test can still
+// write its own file there (e.g. a hostile $HOME/.gitconfig, to prove
+// this isolation ignores it). Git config lookup order, narrowest
+// first, is local repo config, global ($HOME/.gitconfig or
+// $XDG_CONFIG_HOME/git/config), then system (/etc/gitconfig);
+// GIT_CONFIG_GLOBAL replaces the global step with a known-empty file
+// and GIT_CONFIG_NOSYSTEM skips the system step outright, so only the
+// per-test repo's own local config (set directly by setOrigin, never
+// through a file on disk) can affect a test.
+func isolateGitEnv(t *testing.T) string {
+	t.Helper()
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	emptyConfig := filepath.Join(home, ".empty-gitconfig")
+	if err := os.WriteFile(emptyConfig, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", emptyConfig)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	unsetEnvForTest(t, "GIT_DIR")
+	unsetEnvForTest(t, "GIT_WORK_TREE")
+
+	return home
+}
+
+// unsetEnvForTest unsets key for the process, restoring whatever
+// value (or absence) it had once the test ends. t.Setenv has no
+// unset counterpart, so this uses os.Unsetenv directly with its own
+// t.Cleanup.
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	prev, had := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("Unsetenv %s: %v", key, err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(key, prev)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
 func initGitRepo(t *testing.T, dir string) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
+	isolateGitEnv(t)
 	run := func(args ...string) {
 		cmd := exec.Command("git", args...) //nolint:gosec // test-only: fixed args, dir is t.TempDir()
 		cmd.Dir = dir
@@ -877,5 +928,41 @@ func TestOpenInitTarget_ForceOverwritesRegularFile(t *testing.T) {
 	}
 	if string(data) != "new\n" {
 		t.Errorf("content = %q, want %q (truncated, not appended)", string(data), "new\n")
+	}
+}
+
+// TestRepoFromOrigin_IgnoresHostileGlobalGitConfig proves that the
+// isolation isolateGitEnv applies (and initGitRepo applies for every
+// other test in this file) actually matters: it writes a global
+// gitconfig with a url.<...>.insteadOf rule that rewrites
+// git@github.com: to an attacker-controlled host, at the exact path
+// ($HOME/.gitconfig) git would read it from absent that isolation,
+// then asserts repoFromOrigin still resolves the real GitHub owner
+// and name despite it.
+func TestRepoFromOrigin_IgnoresHostileGlobalGitConfig(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	home := isolateGitEnv(t)
+	hostile := "[url \"https://evil.example/\"]\n\tinsteadOf = git@github.com:\n"
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte(hostile), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...) //nolint:gosec // test-only: fixed args, dir is t.TempDir()
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	runGit("remote", "add", "origin", "git@github.com:acme/repo.git")
+
+	owner, name, ok := repoFromOrigin(dir)
+	if !ok || owner != "acme" || name != "repo" {
+		t.Errorf("repoFromOrigin = (%q, %q, %v), want (\"acme\", \"repo\", true) despite the hostile global gitconfig", owner, name, ok)
 	}
 }
