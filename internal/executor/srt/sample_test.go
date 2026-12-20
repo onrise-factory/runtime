@@ -18,6 +18,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/pipeline"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -93,6 +94,12 @@ type sampleGitHub struct {
 	prs      int
 }
 
+type sampleAgent struct{ core.Executor }
+
+func (a sampleAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	return a.Executor.Run(ctx, input)
+}
+
 func (*sampleGitHub) Push(ctx context.Context, dir, branch, _ string) error {
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "push", "origin", branch+":"+branch) //nolint:gosec // disposable local origin
 	out, err := cmd.CombinedOutput()
@@ -152,7 +159,7 @@ func TestSampleFactoryClaudeSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := &sampleGitHub{}
-	pipe, err := pipeline.New(pipeline.Options{Home: home, Store: store, Worktrees: manager, Agent: executor, GitHub: gh, Owner: "fixture", Repo: "sample", BaseBranch: "main", PRTitle: "sample", IssueNumber: 1})
+	pipe, err := pipeline.New(pipeline.Options{Home: home, Store: store, Worktrees: manager, Agent: sampleAgent{executor}, GitHub: gh, Owner: "fixture", Repo: "sample", BaseBranch: "main", PRTitle: "sample", IssueNumber: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
