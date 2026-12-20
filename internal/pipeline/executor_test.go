@@ -13,12 +13,13 @@ import (
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
 type promptAgent struct{ inputs []core.StepInput }
 
-func (a *promptAgent) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+func (a *promptAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
 	a.inputs = append(a.inputs, input)
 	if err := os.WriteFile(filepath.Join(input.WorkDir, "edit-"+strings.ReplaceAll(input.StepID, "/", "-")), []byte(input.Prompt), 0o600); err != nil {
 		return core.StepResult{}, err
@@ -101,7 +102,7 @@ type editingAgent struct {
 	edit  bool
 }
 
-func (a *editingAgent) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+func (a *editingAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
 	a.calls++
 	if a.edit {
 		if err := os.WriteFile(filepath.Join(input.WorkDir, "edit-"+strings.ReplaceAll(input.StepID, "/", "-")), []byte(input.Prompt), 0o600); err != nil {
