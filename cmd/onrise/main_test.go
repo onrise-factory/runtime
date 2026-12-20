@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/signer/file"
 )
 
 type failingWriter struct{}
@@ -79,10 +82,27 @@ func TestRun_UnknownArgs(t *testing.T) {
 	}
 }
 
-var keyPublicLinePattern = regexp.MustCompile(`^public key: [0-9a-f]{64}\nkey id: [0-9a-f]{64}\n$`)
+// loadKeyIndependently loads the key under home through the signer
+// package directly, independently of whatever the CLI itself printed,
+// so a test can assert the CLI's output against the real key rather
+// than against a value derived from that same output.
+func loadKeyIndependently(t *testing.T, home string) (keyID string, pub []byte) {
+	t.Helper()
+
+	signer, err := file.New(file.WithHome(home))
+	if err != nil {
+		t.Fatalf("independently load key: %v", err)
+	}
+	keyID, pub, err = signer.KeyID(context.Background())
+	if err != nil {
+		t.Fatalf("independently load key: KeyID: %v", err)
+	}
+	return keyID, pub
+}
 
 func TestRun_KeyPublic(t *testing.T) {
-	t.Setenv("ONRISE_HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
 	var stdout, stderr bytes.Buffer
 
 	code := run([]string{"key", "public"}, &stdout, &stderr)
@@ -90,16 +110,20 @@ func TestRun_KeyPublic(t *testing.T) {
 	if code != 0 {
 		t.Errorf("exit code = %d, want 0", code)
 	}
-	if !keyPublicLinePattern.MatchString(stdout.String()) {
-		t.Errorf("stdout = %q, want it to match %q", stdout.String(), keyPublicLinePattern.String())
-	}
 	if stderr.String() != "" {
 		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	wantKeyID, wantPub := loadKeyIndependently(t, home)
+	want := "public key: " + hex.EncodeToString(wantPub) + "\nkey id: " + wantKeyID + "\n"
+	if stdout.String() != want {
+		t.Errorf("stdout = %q, want %q (the real key, loaded independently)", stdout.String(), want)
 	}
 }
 
 func TestRun_KeyPublicJSON(t *testing.T) {
-	t.Setenv("ONRISE_HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
 	var stdout, stderr bytes.Buffer
 
 	code := run([]string{"key", "public", "--json"}, &stdout, &stderr)
@@ -111,20 +135,10 @@ func TestRun_KeyPublicJSON(t *testing.T) {
 		t.Errorf("stderr = %q, want empty", stderr.String())
 	}
 
-	var out struct {
-		PublicKey string `json:"publicKey"`
-		KeyID     string `json:"keyId"`
-	}
-	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
-		t.Fatalf("stdout = %q is not valid JSON: %v", stdout.String(), err)
-	}
-
-	wantBytes, err := json.Marshal(out)
-	if err != nil {
-		t.Fatalf("remarshal: %v", err)
-	}
-	if got := stdout.String(); got != string(wantBytes)+"\n" {
-		t.Errorf("stdout = %q, want %q (fields publicKey then keyId)", got, string(wantBytes)+"\n")
+	wantKeyID, wantPub := loadKeyIndependently(t, home)
+	want := `{"publicKey":"` + hex.EncodeToString(wantPub) + `","keyId":"` + wantKeyID + `"}` + "\n"
+	if stdout.String() != want {
+		t.Errorf("stdout = %q, want %q (the real key, loaded independently, fields publicKey then keyId)", stdout.String(), want)
 	}
 }
 
