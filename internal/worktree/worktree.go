@@ -325,21 +325,34 @@ func (m *Manager) Remove(ctx context.Context, runID string) error {
 }
 
 // parsePorcelain splits `git status --porcelain=v1 -z` output on its
-// NUL record separator. Each non-empty record's first two bytes are the
-// XY status code, and the path starts at byte 3 (porcelain v1's
-// fixed-width "XY path" prefix); "??" records are untracked, every
-// other record is a changed tracked file.
+// NUL record separator. Each record at least 3 bytes long has its XY
+// status code in the first two bytes and its path starting at byte 3
+// (porcelain v1's fixed-width "XY path" prefix); a record shorter than
+// that is malformed or truncated and is skipped rather than indexed
+// into. "??" records are untracked; every other record is a changed
+// tracked file, reported under its path field — which for a rename or
+// copy (X or Y == 'R' or 'C') is the new path, per git-status(1)'s -z
+// format: "the field order is reversed... so that the paths are always
+// in the same [position as non-rename entries]". A rename/copy record
+// is followed by exactly one extra NUL-terminated field holding the
+// original path, which is consumed here and discarded rather than
+// mistaken for a following "XY path" record.
 func parsePorcelain(output string) (changed, untracked []string) {
-	for _, record := range strings.Split(output, "\x00") {
-		if record == "" {
+	records := strings.Split(output, "\x00")
+	for i := 0; i < len(records); i++ {
+		record := records[i]
+		if len(record) < 3 {
 			continue
 		}
 		code := record[:2]
 		path := record[3:]
 		if code == "??" {
 			untracked = append(untracked, path)
-		} else {
-			changed = append(changed, path)
+			continue
+		}
+		changed = append(changed, path)
+		if code[0] == 'R' || code[0] == 'C' || code[1] == 'R' || code[1] == 'C' {
+			i++ // consume and discard the rename/copy's original-path field
 		}
 	}
 	return changed, untracked

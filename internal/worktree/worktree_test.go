@@ -594,6 +594,84 @@ func TestCreate_DefaultEnvHomeLayoutStillWorks(t *testing.T) {
 	}
 }
 
+func TestParsePorcelain_RenameRecordConsumesOrigPath(t *testing.T) {
+	// Porcelain v1 -z: a rename/copy record is "XY PATH\0ORIG_PATH\0" —
+	// the new path in the usual position, then one extra NUL-terminated
+	// field holding the original path, which must be consumed and not
+	// mistaken for a following "XY path" record.
+	output := "R  new.txt\x00old.txt\x00?? extra.txt\x00"
+	changed, untracked := parsePorcelain(output)
+	if len(changed) != 1 || changed[0] != "new.txt" {
+		t.Errorf("changed = %v, want exactly [new.txt]", changed)
+	}
+	if len(untracked) != 1 || untracked[0] != "extra.txt" {
+		t.Errorf("untracked = %v, want exactly [extra.txt]", untracked)
+	}
+}
+
+func TestParsePorcelain_CopyRecordConsumesOrigPath(t *testing.T) {
+	output := "C  copy.txt\x00orig.txt\x00"
+	changed, untracked := parsePorcelain(output)
+	if len(changed) != 1 || changed[0] != "copy.txt" {
+		t.Errorf("changed = %v, want exactly [copy.txt]", changed)
+	}
+	if len(untracked) != 0 {
+		t.Errorf("untracked = %v, want empty", untracked)
+	}
+}
+
+func TestParsePorcelain_DoesNotPanicOnShortRecord(t *testing.T) {
+	// A record shorter than 3 bytes (malformed/truncated) must be
+	// skipped defensively, never indexed into.
+	output := "R\x00?\x00\x00"
+	changed, untracked := parsePorcelain(output)
+	if len(changed) != 0 || len(untracked) != 0 {
+		t.Errorf("changed=%v untracked=%v, want both empty for malformed short records", changed, untracked)
+	}
+}
+
+func TestParsePorcelain_PathsWithSpacesAndNewline(t *testing.T) {
+	output := "?? with space.txt\x00?? weird\nname.txt\x00"
+	_, untracked := parsePorcelain(output)
+	if !containsString(untracked, "with space.txt") {
+		t.Errorf("untracked = %v, want to contain 'with space.txt'", untracked)
+	}
+	if !containsString(untracked, "weird\nname.txt") {
+		t.Errorf("untracked = %v, want to contain 'weird\\nname.txt'", untracked)
+	}
+}
+
+func TestStatus_RenamedTrackedFileReportsNewPathOnly(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+
+	if _, err := runGit(ctx, runRoot, "mv", "README.md", "renamed.md"); err != nil {
+		t.Fatalf("git mv: %v", err)
+	}
+
+	info, err := m.Status(ctx, "run-1")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if info.Status != StatusDirty {
+		t.Fatalf("Status = %v, want %v (%+v)", info.Status, StatusDirty, info)
+	}
+	if len(info.Changed) != 1 || info.Changed[0] != "renamed.md" {
+		t.Errorf("Changed = %v, want exactly [renamed.md] (README.md is the rename's orig path, must be consumed)", info.Changed)
+	}
+	if len(info.Untracked) != 0 {
+		t.Errorf("Untracked = %v, want empty", info.Untracked)
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {
