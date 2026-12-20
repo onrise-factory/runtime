@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +22,19 @@ func TestValidateRunID_Table(t *testing.T) {
 		{"path-separator", "a/b", true},
 		{"leading-dot", ".hidden", true},
 		{"embedded-dotdot", "a..b", true},
+		{"trailing-dot", "a.", true},
+		{"dot-lock-suffix", "a.lock", true},
+		{"at-brace", "a@{b", true},
+		{"tilde", "a~b", true},
+		{"caret", "a^b", true},
+		{"colon", "a:b", true},
+		{"question-mark", "a?b", true},
+		{"asterisk", "a*b", true},
+		{"open-bracket", "a[b", true},
+		{"space", "a b", true},
+		{"control-char", "a\x01b", true},
+		{"too-long", strings.Repeat("a", 101), true},
+		{"max-length-ok", strings.Repeat("a", 100), false},
 	}
 
 	for _, tc := range cases {

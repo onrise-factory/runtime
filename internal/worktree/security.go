@@ -21,16 +21,34 @@ var ErrUnsafeRoot = errors.New("worktree: root is inside or contains a protected
 
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
-// validateRunID rejects runID unless it matches runIDPattern and
-// contains no ".." segment. This doubles as git branch-name safety:
-// runID becomes the suffix of "onrise/<runID>", and the charset here is
-// strictly narrower than git's own ref-name rules.
+// maxRunIDLength bounds runID so it cannot be used to build an
+// unreasonably long path component or ref name.
+const maxRunIDLength = 100
+
+// validateRunID rejects runID unless it matches runIDPattern, contains
+// no ".." segment, does not end in "." or ".lock", and is at most
+// maxRunIDLength characters. This doubles as git branch-name safety:
+// runID becomes the suffix of "onrise/<runID>", and git's own
+// `check-ref-format` rejects a ref component that is empty, contains
+// "..", "@{", "~", "^", ":", "?", "*", "[", a space or a control
+// character, or ends in "." or ".lock" — runIDPattern's charset already
+// excludes everything but the last two, which are checked explicitly
+// below.
 func validateRunID(runID string) error {
+	if len(runID) > maxRunIDLength {
+		return fmt.Errorf("worktree: run ID %q is longer than %d characters: %w", runID, maxRunIDLength, ErrInvalidRunID)
+	}
 	if !runIDPattern.MatchString(runID) {
 		return fmt.Errorf("worktree: run ID %q does not match %s: %w", runID, runIDPattern.String(), ErrInvalidRunID)
 	}
 	if strings.Contains(runID, "..") {
 		return fmt.Errorf("worktree: run ID %q contains \"..\": %w", runID, ErrInvalidRunID)
+	}
+	if strings.HasSuffix(runID, ".") {
+		return fmt.Errorf("worktree: run ID %q ends with \".\": %w", runID, ErrInvalidRunID)
+	}
+	if strings.HasSuffix(runID, ".lock") {
+		return fmt.Errorf("worktree: run ID %q ends with \".lock\": %w", runID, ErrInvalidRunID)
 	}
 	return nil
 }
