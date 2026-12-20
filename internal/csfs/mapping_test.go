@@ -193,6 +193,26 @@ pipeline:
 	}
 }
 
+func TestResolveAgent_HarnessOverrideWithNoTypeFallsBackToDefaultModel(t *testing.T) {
+	defaults, err := parseYAMLDocument([]byte("model: claude-sonnet-4-6\n"))
+	if err != nil {
+		t.Fatalf("parseYAMLDocument defaults: %v", err)
+	}
+	override, err := parseYAMLDocument([]byte("role: lead\nharness:\n  reasoningLevel: high\n"))
+	if err != nil {
+		t.Fatalf("parseYAMLDocument override: %v", err)
+	}
+
+	agent := resolveAgent(defaults, override)
+
+	if agent.Model != "claude-sonnet-4-6" {
+		t.Errorf("Model = %q, want %q: a harness override with no type and no default harness to borrow one from cannot stand on its own", agent.Model, "claude-sonnet-4-6")
+	}
+	if !reflect.DeepEqual(agent.Harness, Harness{}) {
+		t.Errorf("Harness = %+v, want zero value", agent.Harness)
+	}
+}
+
 func TestLoad_XKeysSurviveAtRootAndNestedObject(t *testing.T) {
 	dir := filepath.Join("testdata", "valid", "x-keys")
 

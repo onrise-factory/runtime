@@ -279,7 +279,17 @@ func resolveAgent(defaults, override *yaml.Node) Agent {
 
 	switch {
 	case overrideHarness != nil && !isExplicitNull(overrideHarness):
-		a.Harness = mergeHarness(mappingChild(defaults, "harness"), overrideHarness)
+		if merged := mergeHarness(mappingChild(defaults, "harness"), overrideHarness); merged.Type != "" {
+			a.Harness = merged
+		} else {
+			// The override's harness has no type, and there is no
+			// default harness to borrow one from (defaults used
+			// model instead), so it cannot stand on its own: a
+			// harness with no type is indistinguishable from
+			// unset (SPEC.md 3.1). Fall back to the default's
+			// model instead of returning a type-less harness.
+			a.Model = decodeString(mappingChild(defaults, "model"))
+		}
 	case overrideModel != nil && !isExplicitNull(overrideModel):
 		a.Model = decodeString(overrideModel)
 	default:
