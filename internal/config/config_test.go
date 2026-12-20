@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -322,5 +323,80 @@ func TestStore_SetTheme_ReadWhilePausedBeforeRenameSeesOnlyWholeValues(t *testin
 	}
 	if final.Mode != ModeDark {
 		t.Errorf("Theme.Mode after write = %q, want new value %q", final.Mode, ModeDark)
+	}
+}
+
+func TestLoad_ExecutorSandboxDefaultsToZero(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	got, err := store.ExecutorSandbox()
+	if err != nil {
+		t.Fatalf("ExecutorSandbox: %v", err)
+	}
+	if got != 0 {
+		t.Errorf("ExecutorSandbox = %d, want 0 (absent executor.sandbox)", got)
+	}
+}
+
+func TestLoad_ExecutorSandboxAcceptsZeroOneTwo(t *testing.T) {
+	for _, level := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {
+			dir := t.TempDir()
+			seed := []byte(fmt.Sprintf("executor:\n  sandbox: %d\n", level))
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), seed, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			store, err := Load(WithHome(dir))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			got, err := store.ExecutorSandbox()
+			if err != nil {
+				t.Fatalf("ExecutorSandbox: %v", err)
+			}
+			if got != level {
+				t.Errorf("ExecutorSandbox = %d, want %d", got, level)
+			}
+		})
+	}
+}
+
+func TestLoad_InvalidExecutorSandbox_NamesFileKeyAndAllowedValues(t *testing.T) {
+	badValues := map[string]string{
+		"quoted string": "executor:\n  sandbox: \"1\"\n",
+		"float":         "executor:\n  sandbox: 1.5\n",
+		"negative":      "executor:\n  sandbox: -1\n",
+		"out of range":  "executor:\n  sandbox: 3\n",
+	}
+
+	for name, seed := range badValues {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			_, err := Load(WithHome(dir))
+			if err == nil {
+				t.Fatal("Load: want error, got nil")
+			}
+			if !errors.Is(err, ErrInvalidSandbox) {
+				t.Errorf("Load error = %v, want errors.Is(err, ErrInvalidSandbox)", err)
+			}
+			got := err.Error()
+			for _, want := range []string{path, "executor.sandbox", "0, 1, 2"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("Load error = %q, want it to contain %q", got, want)
+				}
+			}
+		})
 	}
 }

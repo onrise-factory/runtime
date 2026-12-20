@@ -39,6 +39,12 @@ var (
 	ErrUnknownMode  = errors.New("config: unknown theme mode")
 )
 
+// ErrInvalidSandbox is returned (wrapped, so errors.Is matches) when
+// executor.sandbox in config.yaml is anything other than 0, 1, or 2 —
+// including a quoted string, a float, or an out-of-range integer. Its
+// text names the allowed values as the literal substring "0, 1, 2".
+var ErrInvalidSandbox = errors.New("config: executor.sandbox must be one of 0, 1, 2")
+
 // Theme is the persisted UI theme choice: a built-in theme ID and a
 // light/dark/system mode.
 type Theme struct {
@@ -48,7 +54,38 @@ type Theme struct {
 
 // Config is the typed shape of config.yaml.
 type Config struct {
-	Theme Theme `yaml:"theme"`
+	Theme    Theme          `yaml:"theme"`
+	Executor ExecutorConfig `yaml:"executor"`
+}
+
+// ExecutorConfig is config.yaml's "executor" key.
+type ExecutorConfig struct {
+	Sandbox SandboxLevel `yaml:"sandbox"`
+}
+
+// SandboxLevel is executor.sandbox: 0, 1 or 2, default 0 (Go's own zero
+// value, so an absent key already means 0 with no extra code).
+type SandboxLevel int
+
+// UnmarshalYAML rejects every shape ErrInvalidSandbox names: a quoted
+// string ("1"), a float, and an in-range-type-but-out-of-range int (-1,
+// 3, ...) all produce the same ErrInvalidSandbox-wrapped error. The tag
+// check comes first because node.Decode alone is not strict enough: it
+// silently truncates a float node like 1.5 into the int 1 instead of
+// failing, so a plain Decode-then-range-check would accept "1.5".
+func (s *SandboxLevel) UnmarshalYAML(node *yaml.Node) error {
+	if node.Tag != "!!int" {
+		return fmt.Errorf("%w (got %q)", ErrInvalidSandbox, node.Value)
+	}
+	var raw int
+	if err := node.Decode(&raw); err != nil {
+		return fmt.Errorf("%w (got %q)", ErrInvalidSandbox, node.Value)
+	}
+	if raw < 0 || raw > 2 {
+		return fmt.Errorf("%w (got %d)", ErrInvalidSandbox, raw)
+	}
+	*s = SandboxLevel(raw)
+	return nil
 }
 
 // defaultConfig is written to config.yaml the first time Load finds it
@@ -172,6 +209,19 @@ func (s *Store) Theme() (Theme, error) {
 		return Theme{}, err
 	}
 	return cfg.Theme, nil
+}
+
+// ExecutorSandbox returns the currently stored sandbox level (0, 1, or
+// 2), re-reading config.yaml from disk (same pattern as Theme).
+func (s *Store) ExecutorSandbox() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := s.readConfig()
+	if err != nil {
+		return 0, err
+	}
+	return int(cfg.Executor.Sandbox), nil
 }
 
 // SetTheme validates t, then atomically persists it as the new theme.
