@@ -148,10 +148,17 @@ func checkWriteTargets(root string, items []writeItem, force bool, stderr io.Wri
 // any failure it removes every file and directory it created so far
 // (deepest directories last) before returning, so a refusal here
 // changes nothing, the same guarantee checkWriteTargets gives in the
-// ordinary case. With --force, a target that already existed is
-// overwritten in place and is not tracked for rollback: the user
-// asked for that file to be replaced, so an already-overwritten
-// template file is not restored if a later target then fails.
+// ordinary case. Ownership for that rollback comes only from
+// openInitTarget's own exclusive-create result, never from a
+// separate Lstat beforehand: a file is "ours" only once an
+// O_WRONLY|O_CREATE|O_EXCL open through rt has actually succeeded,
+// which is also the only thing that can observe "did not exist a
+// moment ago" without a gap between checking and creating. With
+// --force, a target that already existed is overwritten in place
+// through openInitTarget's fallback and is never added to
+// createdFiles: the user asked for that file to be replaced, so an
+// already-overwritten template file is not restored if a later
+// target then fails.
 func writeItems(root string, items []writeItem, force bool, stderr io.Writer) int {
 	rt, err := os.OpenRoot(root)
 	if err != nil {
@@ -164,7 +171,7 @@ func writeItems(root string, items []writeItem, force bool, stderr io.Writer) in
 	fail := func(dest string, err error) int {
 		rollbackWrite(rt, createdFiles, createdDirs)
 		switch {
-		case isRootEscapeError(err):
+		case isRootEscapeError(err) || errors.Is(err, errSymlinkTarget):
 			_, _ = fmt.Fprintf(stderr, "%s is a symlink or not a directory, refusing to write through it\n", dest)
 		case errors.Is(err, fs.ErrExist):
 			_, _ = fmt.Fprintf(stderr, "%s already exists (use --force to overwrite)\n", dest)
@@ -181,14 +188,11 @@ func writeItems(root string, items []writeItem, force bool, stderr io.Writer) in
 			return fail(item.dest, err)
 		}
 
-		_, statErr := rt.Lstat(item.dest)
-		isFresh := errors.Is(statErr, fs.ErrNotExist)
-
-		f, err := openInitTarget(rt, item.dest, force)
+		f, owned, err := openInitTarget(rt, item.dest, force)
 		if err != nil {
 			return fail(item.dest, err)
 		}
-		if isFresh {
+		if owned {
 			createdFiles = append(createdFiles, item.dest)
 		}
 		if _, err := f.Write(item.data); err != nil {
@@ -289,21 +293,49 @@ func checkParentDirs(root, dest string) (badRel string, err error) {
 	return "", nil
 }
 
-// openInitTarget opens rel (relative to rt) the way the write phase
-// needs to: without force, O_EXCL refuses to open if anything now
-// exists at rel (a file or a symlink), so an existing file is never
-// truncated; with force, O_TRUNC allows overwriting an existing file,
-// and rt itself — not a flag — is what refuses to resolve rel through
-// a symlink that would escape the repository root, however late that
-// symlink appeared.
-func openInitTarget(rt *os.Root, rel string, force bool) (*os.File, error) {
-	flags := os.O_WRONLY | os.O_CREATE
-	if force {
-		flags |= os.O_TRUNC
-	} else {
-		flags |= os.O_EXCL
+// errSymlinkTarget signals that openInitTarget's --force fallback
+// found rel already resolving through a symlink. An O_EXCL failure
+// alone cannot tell that apart from an ordinary existing file — both
+// simply "already exist" — so this is what actually refuses a
+// symlink target under --force, regardless of what it points to:
+// os.Root's own OpenFile follows a symlink whose target resolves
+// inside the repository (it only refuses one that would escape),
+// so passing it a no-follow flag changes nothing for a non-exclusive
+// open; only checking first, as the fallback below does, catches
+// this case.
+var errSymlinkTarget = errors.New("target is a symlink")
+
+// openInitTarget opens rel (relative to rt) for the write phase and
+// reports whether this call is the one that created it: the only
+// basis writeItems' rollback (below) uses to treat a file as "ours"
+// to remove. It always tries an exclusive create first
+// (O_WRONLY|O_CREATE|O_EXCL): that can only succeed when rel did not
+// already exist, so a success here always means owned, and it is
+// the only attempt without --force (its error, typically
+// fs.ErrExist, is returned as-is). With --force, a failed exclusive
+// attempt falls back to an overwrite open — but refuses first if
+// rel is itself a symlink (errSymlinkTarget) — and that fallback's
+// file is never owned: the user asked for an existing target to be
+// replaced, so rollback must never delete it.
+func openInitTarget(rt *os.Root, rel string, force bool) (f *os.File, owned bool, err error) {
+	f, err = rt.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err == nil {
+		return f, true, nil
 	}
-	return rt.OpenFile(rel, flags, 0o644)
+	if !force || !errors.Is(err, fs.ErrExist) {
+		return nil, false, err
+	}
+
+	info, statErr := rt.Lstat(rel)
+	if statErr != nil {
+		return nil, false, statErr
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, errSymlinkTarget
+	}
+
+	f, err = rt.OpenFile(rel, os.O_WRONLY|os.O_TRUNC, 0o644)
+	return f, false, err
 }
 
 // renderFactory renders software-factory.yaml.tmpl with the given
