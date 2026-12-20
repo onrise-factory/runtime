@@ -57,3 +57,18 @@ func commitStage(ctx context.Context, dir, attempt string, stage int, name strin
 	}
 	return nil
 }
+
+func remoteTip(ctx context.Context, dir, branch string) (string, error) {
+	out, err := git(ctx, dir, "ls-remote", "origin", "refs/heads/"+branch)
+	if err != nil {
+		return "", err
+	}
+	if out == "" {
+		return strings.Repeat("0", 40), nil
+	}
+	fields := strings.Fields(out)
+	if len(fields) != 2 || fields[1] != "refs/heads/"+branch {
+		return "", fmt.Errorf("pipeline: invalid remote ref response")
+	}
+	return fields[0], nil
+}

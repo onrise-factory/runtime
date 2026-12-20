@@ -80,6 +80,25 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				if err := commitStage(ctx, input.WorkDir, string(e.attempt.ID), i, stage.Name); err != nil {
 					return core.StepResult{}, err
 				}
+			case core.StepPush:
+				branch := "onrise/" + e.runID
+				head, err := git(ctx, input.WorkDir, "rev-parse", "HEAD")
+				if err != nil {
+					return core.StepResult{}, err
+				}
+				tip, err := remoteTip(ctx, input.WorkDir, branch)
+				if err != nil {
+					return core.StepResult{}, err
+				}
+				if tip != head {
+					if err := e.options.GitHub.Push(ctx, input.WorkDir, branch, tip); err != nil {
+						return core.StepResult{}, err
+					}
+				}
+			case core.StepEnsureDraftPR:
+				if _, err := e.options.GitHub.OpenDraftPR(ctx, e.options.Owner, e.options.Repo, "onrise/"+e.runID, e.options.BaseBranch, e.options.PRTitle, e.options.PRBody); err != nil {
+					return core.StepResult{}, err
+				}
 			}
 		}
 	}

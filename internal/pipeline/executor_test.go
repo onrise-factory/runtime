@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
@@ -40,7 +42,7 @@ func TestExecutor_ProcessesStagesInOrder(t *testing.T) {
 	}
 	agent := &promptAgent{}
 	home, _, manager := repoFixture(t)
-	e := &compositeExecutor{options: Options{Agent: agent, Worktrees: manager}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Prompt: "first"}, {Prompt: "second"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
+	e := &compositeExecutor{options: Options{Agent: agent, Worktrees: manager, GitHub: &githubSpy{}}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Prompt: "first"}, {Prompt: "second"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
 	result, err := e.Run(context.Background(), core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1")})
 	if err != nil || result.Status != core.StepSucceeded {
 		t.Fatalf("result = %+v, %v", result, err)
@@ -112,7 +114,7 @@ func (a *editingAgent) Run(_ context.Context, input core.StepInput) (core.StepRe
 func TestExecutor_CommitOncePerStage(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	agent := &editingAgent{edit: true}
-	e := &compositeExecutor{options: Options{Worktrees: manager, Agent: agent}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one", Prompt: "first"}, {Name: "two", Prompt: "second"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
+	e := &compositeExecutor{options: Options{Worktrees: manager, Agent: agent, GitHub: &githubSpy{}}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one", Prompt: "first"}, {Name: "two", Prompt: "second"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
 	workDir := filepath.Join(home, "worktrees", "run1")
 	for range 2 {
 		result, err := e.Run(context.Background(), core.StepInput{WorkDir: workDir})
@@ -138,5 +140,60 @@ func TestExecutor_AgentWithoutChangesFails(t *testing.T) {
 	result, err := e.Run(context.Background(), core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1")})
 	if err != nil || result.Status != core.StepFailed || e.reason != "agent produced no changes" {
 		t.Fatalf("result = %+v, %v, reason = %q", result, err, e.reason)
+	}
+}
+
+type recordingGitHub struct {
+	pushes []string
+	prs    []github.PullRequest
+}
+
+func (g *recordingGitHub) Push(ctx context.Context, dir, branch, expected string) error {
+	g.pushes = append(g.pushes, expected)
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "push", "--force-with-lease=refs/heads/"+branch+":"+expected, "origin", branch+":"+branch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return errors.New(string(out))
+	}
+	return nil
+}
+
+func (g *recordingGitHub) OpenDraftPR(_ context.Context, _, _, head, _, _, _ string) (github.PullRequest, error) {
+	for _, pr := range g.prs {
+		if pr.Head == head {
+			return pr, nil
+		}
+	}
+	pr := github.PullRequest{Number: 1, Head: head, Draft: true, State: "open"}
+	g.prs = append(g.prs, pr)
+	return pr, nil
+}
+
+func (g *recordingGitHub) PostComment(context.Context, string, string, int, string, string, string, string) (github.Comment, bool, error) {
+	return github.Comment{}, false, nil
+}
+
+func TestExecutor_PushAndEnsureDraftPROnce(t *testing.T) {
+	home, bare, manager := repoFixture(t)
+	gh := &recordingGitHub{}
+	e := &compositeExecutor{options: Options{Worktrees: manager, Agent: &editingAgent{edit: true}, GitHub: gh, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title"}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one", Prompt: "first"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
+	workDir := filepath.Join(home, "worktrees", "run1")
+	for range 2 {
+		result, err := e.Run(context.Background(), core.StepInput{WorkDir: workDir})
+		if err != nil || result.Status != core.StepSucceeded {
+			t.Fatalf("result = %+v, %v", result, err)
+		}
+	}
+	if len(gh.pushes) != 1 || gh.pushes[0] != strings.Repeat("0", 40) {
+		t.Fatalf("leases = %v", gh.pushes)
+	}
+	if len(gh.prs) != 1 || !gh.prs[0].Draft || gh.prs[0].Head != "onrise/run1" {
+		t.Fatalf("PRs = %+v", gh.prs)
+	}
+	if got := gitTest(t, bare, "rev-parse", "refs/heads/onrise/run1"); got != gitTest(t, workDir, "rev-parse", "HEAD") {
+		t.Fatalf("remote ref = %s", got)
+	}
+	gitTest(t, workDir, "commit", "--allow-empty", "-m", "different tip")
+	if err := gh.Push(context.Background(), workDir, "onrise/run1", strings.Repeat("0", 40)); err == nil {
+		t.Fatal("stale zero-OID lease was accepted")
 	}
 }
