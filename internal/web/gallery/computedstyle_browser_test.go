@@ -1,13 +1,122 @@
 package gallery
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chromedp/chromedp"
 )
+
+// clickFirst invokes .click() on the first element matching selector via
+// JS, rather than chromedp.Click's simulated mouse event at the node's
+// computed screen coordinates. This is required for ".sidebar-collapse-
+// toggle": the gallery stacks more than one AppShell/Sidebar demo on
+// /g/layout, and (pre-existing, out of this task's allowed-files scope)
+// the vendored Basecoat stylesheet's own ".sidebar>nav{position:fixed;
+// inset-block:0;z-index:50}" rule matches this app's own "<aside
+// class=\"sidebar\"><nav>...</nav>...</aside>" markup too, since it only
+// targets the ".sidebar>nav" combinator and both happen to reuse that
+// class name. That fixed, full-height nav visually covers the toggle
+// button underneath it, so a real mouse click at the button's own
+// coordinates lands on the nav instead (confirmed live with
+// document.elementFromPoint). firing .click() directly still exercises
+// app.js's real click listener, which is what AC1/AC2 need checked.
+func clickFirst(ctx context.Context, selector string) error {
+	_, err := chromedp.Run(ctx, chromedp.Evaluate[any](fmt.Sprintf(`document.querySelector(%q).click()`, selector)))
+	return err
+}
+
+// TestComputedStyle_Sidebar checks AC1: .sidebar is 216px wide by default
+// and 56px once collapsed, on /g/layout.
+func TestComputedStyle_Sidebar(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+"/g/layout")); err != nil {
+		t.Fatalf("navigate to /g/layout: %v", err)
+	}
+	width, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".sidebar")).width`))
+	if err != nil {
+		t.Fatalf("read expanded sidebar width: %v", err)
+	}
+	if width != "216px" {
+		t.Errorf("expanded .sidebar width = %q, want %q", width, "216px")
+	}
+
+	if err := clickFirst(ctx, ".sidebar-collapse-toggle"); err != nil {
+		t.Fatalf("click sidebar collapse toggle: %v", err)
+	}
+	// .sidebar has `transition: width 0.15s ease` (app.css:24-26); wait it
+	// out before reading the settled value, the same way
+	// csp_browser_test.go:91 waits after a navigation.
+	if err := chromedp.Do(ctx, chromedp.Sleep(200*time.Millisecond)); err != nil {
+		t.Fatalf("wait for collapse transition: %v", err)
+	}
+	width, err = chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".sidebar")).width`))
+	if err != nil {
+		t.Fatalf("read collapsed sidebar width: %v", err)
+	}
+	if width != "56px" {
+		t.Errorf("collapsed .sidebar width = %q, want %q", width, "56px")
+	}
+}
+
+// TestComputedStyle_SidebarPersists checks AC2: the collapsed state
+// survives a reload, in both directions.
+func TestComputedStyle_SidebarPersists(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+"/g/layout")); err != nil {
+		t.Fatalf("navigate to /g/layout: %v", err)
+	}
+	if err := clickFirst(ctx, ".sidebar-collapse-toggle"); err != nil {
+		t.Fatalf("click sidebar collapse toggle: %v", err)
+	}
+	// The registry's AppShell entry always server-renders
+	// SidebarCollapsed: false, so a reload with the opposite value
+	// already in localStorage makes app.js flip data-collapsed again on
+	// DOMContentLoaded — the same width transition as a live click, so
+	// the same settle wait applies.
+	if err := chromedp.Do(ctx, chromedp.Reload(), chromedp.Sleep(200*time.Millisecond)); err != nil {
+		t.Fatalf("reload after collapsing: %v", err)
+	}
+	width, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".sidebar")).width`))
+	if err != nil {
+		t.Fatalf("read sidebar width after collapse + reload: %v", err)
+	}
+	if width != "56px" {
+		t.Errorf("after collapse + reload, .sidebar width = %q, want %q", width, "56px")
+	}
+
+	if err := clickFirst(ctx, ".sidebar-collapse-toggle"); err != nil {
+		t.Fatalf("click sidebar collapse toggle again: %v", err)
+	}
+	if err := chromedp.Do(ctx, chromedp.Reload(), chromedp.Sleep(200*time.Millisecond)); err != nil {
+		t.Fatalf("reload after expanding: %v", err)
+	}
+	width, err = chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".sidebar")).width`))
+	if err != nil {
+		t.Fatalf("read sidebar width after expand + reload: %v", err)
+	}
+	if width != "216px" {
+		t.Errorf("after expand + reload, .sidebar width = %q, want %q", width, "216px")
+	}
+}
 
 // galleryPages is the fixed list of every gallery page, duplicated from
 // csp_browser_test.go's own pages slice (csp_browser_test.go:83) rather
