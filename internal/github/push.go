@@ -33,7 +33,12 @@ func buildPushArgs(branch, expectedCommit string) []string {
 // GIT_TERMINAL_PROMPT=0 and askpassTokenEnv onto cmd.Env (appended to
 // os.Environ()) — the token is never placed in cmd.Args.
 func buildPushCmd(ctx context.Context, worktreeDir, branch, expectedCommit, token, askpassPath string) *exec.Cmd {
-	args := append([]string{"-C", worktreeDir}, buildPushArgs(branch, expectedCommit)...)
+	// "-c credential.helper=" resets git's credential-helper list to empty
+	// for this invocation only — never written to .git/config — so a
+	// helper configured in the repository's, the user's or the system's
+	// own config (e.g. "store", which would persist the token to disk) is
+	// never consulted or invoked. GIT_ASKPASS alone supplies the token.
+	args := append([]string{"-C", worktreeDir, "-c", "credential.helper="}, buildPushArgs(branch, expectedCommit)...)
 	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // args are built from caller-controlled branch/commit values, never shell-interpreted
 	cmd.Env = append(os.Environ(),
 		"GIT_ASKPASS="+askpassPath,

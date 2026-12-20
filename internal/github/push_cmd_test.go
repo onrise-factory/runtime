@@ -57,6 +57,31 @@ func TestBuildPushCmd_TokenNeverInArgsEnvCarriesAskpass(t *testing.T) {
 	})
 }
 
+func TestBuildPushCmd_DisablesConfiguredCredentialHelpers(t *testing.T) {
+	cmd := buildPushCmd(context.Background(), "/some/dir", "feature/foo", "", "tok", "/path/to/askpass.sh")
+
+	// "-c credential.helper=" must appear, and before "push", so a
+	// credential.helper configured in the repository's own .git/config (or
+	// global/system config) is never consulted or invoked for this push —
+	// only GIT_ASKPASS supplies the token.
+	wantFlag, wantValue := "-c", "credential.helper="
+	flagIdx, pushIdx := -1, -1
+	for i, arg := range cmd.Args {
+		if arg == wantFlag && i+1 < len(cmd.Args) && cmd.Args[i+1] == wantValue {
+			flagIdx = i
+		}
+		if arg == "push" {
+			pushIdx = i
+		}
+	}
+	if flagIdx == -1 {
+		t.Fatalf("cmd.Args = %v, want %q followed by %q", cmd.Args, wantFlag, wantValue)
+	}
+	if pushIdx == -1 || flagIdx > pushIdx {
+		t.Fatalf("cmd.Args = %v, want %q %q to precede the push subcommand", cmd.Args, wantFlag, wantValue)
+	}
+}
+
 func TestAskpassHelper_PrintsTokenFromEnv(t *testing.T) {
 	path, cleanup, err := writeAskpassHelper()
 	if err != nil {
