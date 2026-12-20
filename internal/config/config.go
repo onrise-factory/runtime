@@ -69,7 +69,11 @@ func (e *EventsConfig) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.MappingNode {
 		return fmt.Errorf("events.poll_interval: expected mapping")
 	}
+	present := false
 	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "poll_interval" {
+			present = true
+		}
 		if node.Content[i].Value == "poll_interval" && node.Content[i+1].Tag != "!!str" {
 			return fmt.Errorf("events.poll_interval: expected duration string")
 		}
@@ -82,6 +86,9 @@ func (e *EventsConfig) UnmarshalYAML(node *yaml.Node) error {
 		return fmt.Errorf("events.poll_interval: %w", err)
 	}
 	if v.PollInterval == "" {
+		if present {
+			return fmt.Errorf("events.poll_interval: expected duration string")
+		}
 		return nil
 	}
 	d, err := time.ParseDuration(v.PollInterval)

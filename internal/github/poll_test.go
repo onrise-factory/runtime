@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -46,6 +47,31 @@ func TestListIssuesConditional304(t *testing.T) {
 	}
 	if !second.NotModified || len(second.Items) != 0 {
 		t.Fatalf("304 page = %+v", second)
+	}
+}
+
+func TestClientThrottleAcrossCalls(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	clockNow := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	wait := func(ctx context.Context, d time.Duration) error { mu.Lock(); now = now.Add(d); mu.Unlock(); return nil }
+	var sent []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = append(sent, clockNow())
+		_, _ = w.Write([]byte(`{"number":1}`))
+	}))
+	defer server.Close()
+	c, err := New(context.Background(), WithBaseURL(server.URL), WithToken("test"), WithClock(clockNow, wait))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := c.GetIssue(context.Background(), "acme", "repo", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 2 || sent[1].Sub(sent[0]) < time.Second {
+		t.Fatalf("request times = %v", sent)
 	}
 }
 

@@ -42,12 +42,13 @@ type Config struct {
 
 // Poller implements core.EventSource.
 type Poller struct {
-	client *github.Client
-	store  *events.Store
-	cfg    Config
-	clock  Clock
-	nextAt time.Time
-	delay  time.Duration
+	client   *github.Client
+	store    *events.Store
+	cfg      Config
+	clock    Clock
+	nextAt   time.Time
+	delay    time.Duration
+	lowReset time.Time
 }
 
 // New validates the interval and constructs a poller.
@@ -87,9 +88,34 @@ func (p *Poller) Next(ctx context.Context) (core.Event, core.DeliveryToken, erro
 			}
 		}
 		if err := p.poll(ctx); err != nil {
+			var rate *github.RateLimitError
+			if errors.As(err, &rate) {
+				p.nextAt = rate.Reset
+				if !p.nextAt.After(p.clock.Now()) {
+					p.nextAt = p.clock.Now().Add(p.cfg.Interval)
+				}
+				continue
+			}
 			return core.Event{}, "", err
 		}
 		p.nextAt = p.clock.Now().Add(p.delay)
+		if !p.lowReset.IsZero() && p.lowReset.Before(p.nextAt) && p.lowReset.After(p.clock.Now()) {
+			p.nextAt = p.lowReset
+		}
+	}
+}
+
+func (p *Poller) adjust(remaining, limit int, reset time.Time) {
+	if !p.lowReset.IsZero() && !p.clock.Now().Before(p.lowReset) {
+		p.delay = p.cfg.Interval
+		p.lowReset = time.Time{}
+		return
+	}
+	if limit > 0 && remaining*10 < limit {
+		p.delay = 2 * p.cfg.Interval
+		if !reset.IsZero() {
+			p.lowReset = reset
+		}
 	}
 }
 
@@ -118,6 +144,7 @@ func (p *Poller) poll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	p.adjust(page.Remaining, page.Limit, page.Reset)
 	if !page.NotModified {
 		latest := since
 		for _, issue := range page.Items {
@@ -150,7 +177,7 @@ func (p *Poller) poll(ctx context.Context) error {
 				continue
 			}
 			updated := issue.UpdatedAt.UTC().Format(time.RFC3339Nano)
-			if _, err := p.store.Enqueue(core.Event{Kind: kind, Repo: repo, ID: strconv.Itoa(issue.Number)}, events.SourceGitHub, strconv.Itoa(issue.Number), kind, updated, true); err != nil {
+			if _, err := p.store.Enqueue(core.Event{Kind: kind, Repo: repo, ID: strconv.Itoa(issue.Number)}, events.SourceGitHub, fmt.Sprintf("%s#%d", repo, issue.Number), kind, updated, true); err != nil {
 				return err
 			}
 		}
@@ -178,6 +205,7 @@ func (p *Poller) poll(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		p.adjust(page.Remaining, page.Limit, page.Reset)
 		if page.NotModified {
 			continue
 		}
@@ -194,7 +222,7 @@ func (p *Poller) poll(ctx context.Context) error {
 				continue
 			}
 			id := strconv.FormatInt(comment.ID, 10)
-			if _, err := p.store.Enqueue(core.Event{Kind: events.IssueCommentCreated, Repo: repo, ID: id}, events.SourceGitHub, id, events.IssueCommentCreated, when.UTC().Format(time.RFC3339Nano), false); err != nil {
+			if _, err := p.store.Enqueue(core.Event{Kind: events.IssueCommentCreated, Repo: repo, ID: id}, events.SourceGitHub, repo+"#"+id, events.IssueCommentCreated, when.UTC().Format(time.RFC3339Nano), false); err != nil {
 				return err
 			}
 		}

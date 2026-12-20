@@ -27,11 +27,15 @@ const (
 
 // Client reads GitHub issues over the REST API.
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
-	timeout    time.Duration
-	logger     *slog.Logger
+	baseURL     string
+	token       string
+	httpClient  *http.Client
+	timeout     time.Duration
+	logger      *slog.Logger
+	clockNow    func() time.Time
+	clockWait   func(context.Context, time.Duration) error
+	requestMu   sync.Mutex
+	nextRequest time.Time
 
 	// userOnce/userVal/userErr memoize authenticatedUser's GET /user call
 	// across every call on this *Client.
@@ -49,6 +53,24 @@ type clientOptions struct {
 	timeout     time.Duration
 	logger      *slog.Logger
 	ghAuthToken func(ctx context.Context) (string, error)
+	clockNow    func() time.Time
+	clockWait   func(context.Context, time.Duration) error
+}
+
+// WithClock supplies the clock shared by the request throttle and rate parser.
+func WithClock(now func() time.Time, wait func(context.Context, time.Duration) error) Option {
+	return func(o *clientOptions) { o.clockNow = now; o.clockWait = wait }
+}
+
+func waitReal(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // Option configures New.
@@ -112,6 +134,8 @@ func New(ctx context.Context, opts ...Option) (*Client, error) {
 		timeout:     defaultTimeout,
 		logger:      slog.Default(),
 		ghAuthToken: defaultGHAuthToken,
+		clockNow:    time.Now,
+		clockWait:   waitReal,
 	}
 	for _, opt := range opts {
 		opt(o)
@@ -132,6 +156,8 @@ func New(ctx context.Context, opts ...Option) (*Client, error) {
 		httpClient: o.httpClient,
 		timeout:    o.timeout,
 		logger:     o.logger,
+		clockNow:   o.clockNow,
+		clockWait:  o.clockWait,
 	}, nil
 }
 
@@ -220,6 +246,15 @@ func (c *Client) requestWithETag(ctx context.Context, method, path string, body,
 		req.Header.Set("Content-Type", "application/json")
 	}
 
+	c.requestMu.Lock()
+	if wait := c.nextRequest.Sub(c.clockNow()); wait > 0 {
+		if err := c.clockWait(ctx, wait); err != nil {
+			c.requestMu.Unlock()
+			return nil, err
+		}
+	}
+	c.nextRequest = c.clockNow().Add(time.Second)
+	c.requestMu.Unlock()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("github: request failed: %w", c.sanitizeRequestErr(err))
@@ -231,7 +266,7 @@ func (c *Client) requestWithETag(ctx context.Context, method, path string, body,
 		return h, nil
 	}
 
-	if rl, ok := parseRateLimit(resp, time.Now()); ok {
+	if rl, ok := parseRateLimit(resp, c.clockNow()); ok {
 		return nil, rl
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

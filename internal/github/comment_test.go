@@ -15,6 +15,11 @@ import (
 	"time"
 )
 
+func fastClock() Option {
+	now := time.Now()
+	return WithClock(func() time.Time { return now }, func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil })
+}
+
 // buildCommentFixture returns total comments, each authored by a filler
 // user, except index markerIndex which carries marker in its body and is
 // authored by the user with markerAuthorID.
@@ -323,7 +328,7 @@ func TestFindCommentByMarker_HasNoPageCountLimit(t *testing.T) {
 	mux.HandleFunc("GET /user", fakeUserHandler(ghUser{ID: 7, Login: "onrise-bot"}))
 	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", lazyPagedCommentsHandler(marker, 7, targetPage, perPage))
 	srv.SetHandler(mux.ServeHTTP)
-	c := newTestClient(t, srv)
+	c := newTestClient(t, srv, fastClock())
 
 	comment, found, err := c.FindCommentByMarker(context.Background(), "o", "r", 1, marker)
 	if err != nil {
@@ -357,7 +362,7 @@ func TestPostComment_SkipsWithNoPageCountLimit(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	})
 	srv.SetHandler(mux.ServeHTTP)
-	c := newTestClient(t, srv)
+	c := newTestClient(t, srv, fastClock())
 
 	comment, created, err := c.PostComment(context.Background(), "o", "r", 1, run, step, attempt, "hello")
 	if err != nil {

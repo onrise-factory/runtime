@@ -8,6 +8,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/github"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -43,6 +44,55 @@ func TestPollCatchesUpAfter24Hours(t *testing.T) {
 	event, _, err := p.Next(ctx)
 	if err != nil || event.Kind != events.IssueOpened || event.ID != "7" {
 		t.Fatalf("Next = %+v, %v", event, err)
+	}
+}
+
+func TestNewRejectsInvalidInterval(t *testing.T) {
+	s, err := events.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	c, err := github.New(context.Background(), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, interval := range []time.Duration{29 * time.Second, 61 * time.Second} {
+		if _, err := New(c, s, Config{Owner: "acme", Repo: "repo", Interval: interval}); err == nil {
+			t.Errorf("New(%v) accepted invalid interval", interval)
+		}
+	}
+}
+
+func TestPoll304NoDelivery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "old" {
+			t.Errorf("If-None-Match = %q", r.Header.Get("If-None-Match"))
+		}
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer server.Close()
+	s, err := events.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.SaveCursor("issues:acme/repo", time.Now().UTC(), "old"); err != nil {
+		t.Fatal(err)
+	}
+	c, err := github.New(context.Background(), github.WithBaseURL(server.URL), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(c, s, Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueOpened}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Pending(context.Background()); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("304 queued event: %v", err)
 	}
 }
 
@@ -85,6 +135,74 @@ func TestPollIssueOnlyOnceAcrossLabels(t *testing.T) {
 	}
 	if _, _, err := s.Pending(context.Background()); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("second issue delivery = %v", err)
+	}
+}
+
+type testClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	waits []time.Duration
+}
+
+func (c *testClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *testClock) Wait(ctx context.Context, d time.Duration) error {
+	c.mu.Lock()
+	c.waits = append(c.waits, d)
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+	return nil
+}
+
+func TestPollBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		firstStatus int
+		remaining   string
+		want        time.Duration
+	}{
+		{"low remaining", 200, "9", 90 * time.Second}, {"forbidden", 403, "0", 20 * time.Second}, {"too many", 429, "0", 20 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{now: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)}
+			var calls int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if calls == 1 {
+					w.Header().Set("X-RateLimit-Limit", "100")
+					w.Header().Set("X-RateLimit-Remaining", tc.remaining)
+					if tc.firstStatus != 200 {
+						w.Header().Set("Retry-After", "20")
+						w.WriteHeader(tc.firstStatus)
+						return
+					}
+					_, _ = w.Write([]byte(`[]`))
+					return
+				}
+				_, _ = w.Write([]byte(`[{"number":7,"updated_at":"2026-12-20T00:01:00Z"}]`))
+			}))
+			defer server.Close()
+			s, err := events.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			c, err := github.New(context.Background(), github.WithBaseURL(server.URL), github.WithToken("test"), github.WithClock(clock.Now, clock.Wait))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := New(c, s, Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueOpened}}, Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _, err := p.Next(context.Background())
+			if err != nil || e.ID != "7" {
+				t.Fatalf("Next = %+v, %v", e, err)
+			}
+			elapsed := clock.Now().Sub(time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
+			if elapsed < tc.want {
+				t.Fatalf("elapsed = %v, want at least %v", elapsed, tc.want)
+			}
+		})
 	}
 }
 
