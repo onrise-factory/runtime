@@ -3,8 +3,10 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +20,72 @@ func fakeUserHandler(user ghUser) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(user)
 	}
+}
+
+// commentFixturePageSize is how many comments commentFixtureStore.handleList
+// serves per page, independent of any per_page query parameter the caller
+// sends — the fake controls pagination through its own fixed page size.
+const commentFixturePageSize = 50
+
+// commentFixtureStore is a small in-test comment store, mounted at
+// GET/POST /repos/{owner}/{repo}/issues/{number}/comments, guarded by its
+// own mutex so concurrent requests within one test are never a data race.
+type commentFixtureStore struct {
+	mu       sync.Mutex
+	comments []commentWire
+}
+
+// handleList serves one page of s.comments, keyed by the "page" query
+// parameter (1-based, default 1), emitting a Link: <...>; rel="next"
+// response header on every page but the last.
+func (s *commentFixtureStore) handleList(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	page := 1
+	if p := r.URL.Query().Get("page"); p != "" {
+		if parsed, err := strconv.Atoi(p); err == nil && parsed > 0 {
+			page = parsed
+		}
+	}
+
+	start := (page - 1) * commentFixturePageSize
+	if start > len(s.comments) {
+		start = len(s.comments)
+	}
+	end := start + commentFixturePageSize
+	if end > len(s.comments) {
+		end = len(s.comments)
+	}
+
+	if end < len(s.comments) {
+		next := fmt.Sprintf("http://%s%s?page=%d", r.Host, r.URL.Path, page+1)
+		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="next"`, next))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(s.comments[start:end])
+}
+
+// handleCreate decodes a posted {"body": "..."}, appends it as a new
+// comment and responds with the stored record.
+func (s *commentFixtureStore) handleCreate(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	rec := commentWire{ID: int64(len(s.comments) + 1), Body: in.Body}
+	s.comments = append(s.comments, rec)
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(rec)
 }
 
 // fakeServer is a small httptest-based GitHub stand-in shared by this
