@@ -5,6 +5,7 @@ package contracttest
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,6 +61,56 @@ func RunStore(t *testing.T, newStore StoreFactory) {
 		}
 		if got != run {
 			t.Errorf("GetRun = %+v, want %+v", got, run)
+		}
+	})
+
+	t.Run("CreateRun_EnforcesRunQueued", func(t *testing.T) {
+		store := newStore(t)
+
+		// core.StoreTx.CreateRun's godoc says it creates a new run in
+		// RunQueued: an empty State is accepted and stored as RunQueued.
+		emptyState := newTestRun("run-empty-state")
+		emptyState.State = ""
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.CreateRun(context.Background(), emptyState)
+		})
+		if err != nil {
+			t.Fatalf("CreateRun (empty State): %v", err)
+		}
+
+		var got core.Run
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			var err error
+			got, err = tx.GetRun(context.Background(), emptyState.ID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if got.State != core.RunQueued {
+			t.Errorf("GetRun.State = %s, want %s (empty State defaults to RunQueued)", got.State, core.RunQueued)
+		}
+
+		// Any other explicit initial state is rejected, and nothing is
+		// written: not even the run itself.
+		wrongState := newTestRun("run-wrong-state")
+		wrongState.State = core.RunSucceeded
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.CreateRun(context.Background(), wrongState)
+		})
+		if err == nil {
+			t.Fatal("CreateRun (State = RunSucceeded) = nil, want an error naming the rejected state")
+		}
+		if !strings.Contains(err.Error(), string(core.RunSucceeded)) {
+			t.Errorf("CreateRun error = %v, want it to name the rejected state %q", err, core.RunSucceeded)
+		}
+
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			_, err := tx.GetRun(context.Background(), wrongState.ID)
+			return err
+		})
+		if err == nil || !errors.Is(err, core.ErrNotFound) {
+			t.Errorf("GetRun after rejected CreateRun = %v, want errors.Is(err, core.ErrNotFound) (nothing should have been written)", err)
 		}
 	})
 

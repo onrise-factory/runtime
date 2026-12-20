@@ -15,8 +15,15 @@ type storeTx struct {
 	tx *sql.Tx
 }
 
-// CreateRun implements core.StoreTx.
+// CreateRun implements core.StoreTx. Per core.StoreTx's documented
+// contract, a run is always created in RunQueued: run.State must be
+// empty or core.RunQueued, and is stored as core.RunQueued either way.
+// Any other initial state is rejected before anything is written.
 func (s *storeTx) CreateRun(ctx context.Context, run core.Run) error {
+	if run.State != "" && run.State != core.RunQueued {
+		return fmt.Errorf("sqlite: create run %s: invalid initial state %q, want %q or empty", run.ID, run.State, core.RunQueued)
+	}
+
 	var exists int
 	err := s.tx.QueryRowContext(ctx, "SELECT 1 FROM runs WHERE id = ?", run.ID).Scan(&exists)
 	switch {
@@ -28,7 +35,7 @@ func (s *storeTx) CreateRun(ctx context.Context, run core.Run) error {
 
 	_, err = s.tx.ExecContext(ctx,
 		"INSERT INTO runs (id, factory, state, created_at, version) VALUES (?, ?, ?, ?, ?)",
-		run.ID, run.Factory, string(run.State), run.CreatedAt.UTC().Format(time.RFC3339Nano), run.Version,
+		run.ID, run.Factory, string(core.RunQueued), run.CreatedAt.UTC().Format(time.RFC3339Nano), run.Version,
 	)
 	if err != nil {
 		return fmt.Errorf("sqlite: insert run %s: %w", run.ID, err)
