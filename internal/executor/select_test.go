@@ -2,13 +2,18 @@ package executor_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor"
 	"github.com/onrise-factory/runtime/internal/executor/host"
+	"github.com/onrise-factory/runtime/internal/executor/srt"
 )
 
 // fakeBlobStore is a no-op core.BlobStore: Select never needs to touch
@@ -34,8 +39,8 @@ func TestSelect_Level0ReturnsWorkingHostExecutor(t *testing.T) {
 	}
 }
 
-func TestSelect_Level1And2ReturnExactNotAvailableMessage(t *testing.T) {
-	for _, level := range []int{1, 2} {
+func TestSelect_Level2ReturnsExactNotAvailableMessage(t *testing.T) {
+	for _, level := range []int{2} {
 		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {
 			exec, err := executor.Select(level, fakeBlobStore{}, t.TempDir())
 			if exec != nil {
@@ -47,6 +52,65 @@ func TestSelect_Level1And2ReturnExactNotAvailableMessage(t *testing.T) {
 			want := fmt.Sprintf("sandbox level %d is not available in this build", level)
 			if err.Error() != want {
 				t.Errorf("Select(%d) error = %q, want exactly %q", level, err.Error(), want)
+			}
+		})
+	}
+}
+
+func selectTools(t *testing.T, missing string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"srt", "node", "bwrap", "socat", "rg"} {
+		if name == missing {
+			continue
+		}
+		body := "#!/bin/sh\nexit 0\n"
+		if name == "node" {
+			body = "#!/bin/sh\necho v22.12.0\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+}
+func TestSelect_Level1ReturnsSRTExecutor(t *testing.T) {
+	selectTools(t, "")
+	got, err := executor.Select(1, fakeBlobStore{}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.(*srt.Executor); !ok {
+		t.Fatalf("executor type %T", got)
+	}
+}
+func TestSelect_Level1DependencyErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		want error
+	}{{"srt", srt.ErrSRTNotFound}, {"node", srt.ErrNodeUnavailable}}
+	if runtime.GOOS == "linux" {
+		cases = append(cases, struct {
+			name string
+			want error
+		}{"bwrap", srt.ErrBwrapNotFound}, struct {
+			name string
+			want error
+		}{"socat", srt.ErrSocatNotFound}, struct {
+			name string
+			want error
+		}{"rg", srt.ErrRGNotFound})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			selectTools(t, tc.name)
+			got, err := executor.Select(1, fakeBlobStore{}, t.TempDir())
+			if got != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, %v; want %v", got, err, tc.want)
+			}
+			var dep *srt.DependencyError
+			if !errors.As(err, &dep) || dep.ExitCode() != 2 {
+				t.Fatalf("error code: %v", err)
 			}
 		})
 	}

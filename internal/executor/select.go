@@ -1,14 +1,15 @@
 // Package executor selects the core.Executor for a run's sandbox
-// level. Only level 0 is implemented; 1 and 2 are reserved for the
-// later P4-03/P4-04 tasks.
+// level.
 package executor
 
 import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/onrise-factory/runtime/internal/config"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
+	"github.com/onrise-factory/runtime/internal/executor/srt"
 )
 
 // Select returns the core.Executor for level, backed by home (an
@@ -17,6 +18,20 @@ func Select(level int, blobs core.BlobStore, home string) (core.Executor, error)
 	switch level {
 	case 0:
 		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
+	case 1:
+		store, err := config.Load(config.WithHome(home))
+		if err != nil {
+			return nil, err
+		}
+		domains, err := store.SRTAllowedDomains()
+		if err != nil {
+			return nil, err
+		}
+		selected, err := srt.New(blobs, home, domains)
+		if err != nil {
+			return nil, err
+		}
+		return selected, nil
 	default:
 		return nil, fmt.Errorf("sandbox level %d is not available in this build", level)
 	}
