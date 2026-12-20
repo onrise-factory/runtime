@@ -1,0 +1,737 @@
+// Package engine is the one thin adapter between the runtime's
+// engine-neutral internal/core interfaces (core.Store, core.Executor) and
+// DBOS Transact Go v1.11.0, the engine P0-10 chose. No package outside
+// internal/engine may import dbos-transact-golang, and no shipped package
+// may import spike/ (AC8, enforced by deps_test.go): this package is where
+// the P0-06 spike's proven DBOS mapping (spike/dbos) is ported into
+// production code, driven by core.Store/core.Executor instead of the
+// spike's own file-based harness bookkeeping.
+package engine
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
+	_ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite" // registers the "sqlite" database/sql driver name Config.SQLiteSystemDB needs
+
+	"github.com/onrise-factory/runtime/internal/core"
+)
+
+// appName is DBOS Config.AppName: required, and must match
+// `^[a-z0-9-_]{3,256}$`.
+const appName = "onrise-runtime"
+
+// approvalTopic is the Recv/Send topic every attempt's workflow uses. One
+// topic is enough: each attempt is its own DBOS workflow ID
+// (tdbos.WithWorkflowID(attempt.ID)), so a decision sent to that ID can
+// never be mistaken for a different attempt's.
+const approvalTopic = "approval"
+
+// approvalRecvTimeout stands in for "no timeout" (dbos.Recv computes its
+// deadline as time.Now().Add(timeout), so a literal 0 would expire
+// immediately): see spike/dbos/engine.go's identical constant and
+// comment, confirmed by reading dbos-transact-golang@v1.11.0's source.
+const approvalRecvTimeout = 100 * 365 * 24 * time.Hour
+
+// runAgentCheckName is the core.CheckAttempt.Name recorded for the one
+// step this engine runs per attempt.
+const runAgentCheckName = "run_agent"
+
+// ErrNoMatchingWait is returned by Send when runID is not currently
+// waiting for approval at gate under attemptID — including a run that has
+// already been cancelled or reached a terminal state. It never causes the
+// run to resume.
+var ErrNoMatchingWait = errors.New("engine: no matching wait for this run, gate and attempt")
+
+// waitSignal is sent at most twice per attempt, from runAttempt's own
+// goroutine: once if the workflow reaches a durable waiting-for-approval
+// point, and always (via its deferred signal) once the workflow function
+// returns. It is the one thing Start/WaitForEvent need that DBOS's own
+// status table does not give them — whether this process's own run of the
+// workflow reached the approval wait, or finished before ever getting
+// there.
+type waitSignal struct {
+	waitingApproval bool
+}
+
+// Engine implements the runtime's start/durable-step/wait/cancel/recover
+// contract over DBOS Transact Go, sharing one SQLite file with the
+// caller's core.Store (AC7).
+type Engine struct {
+	store core.Store
+	exec  core.Executor
+	home  string
+
+	db      *sql.DB
+	ctx     tdbos.Context
+	cleanup func()
+
+	launchOnce sync.Once
+	launchErr  error
+
+	waiters   sync.Map // map[string]chan waitSignal
+	stepExecs sync.Map // map[string]*stepExecution
+
+	// workDirFunc computes the worktree directory for one run's attempt.
+	// Always e.defaultWorkDir in production; the harness shim overrides
+	// it (SetWorkDirForTest) to point this package's own step execution
+	// at harness.Env.WorktreeDir instead (fix round 4, issue 4).
+	workDirFunc func(runID string) string
+
+	// onIntentRecorded, if set, is called by Start the instant both of
+	// its own writes are durably committed, before anything else. Always
+	// nil in production; the harness shim sets it (SetIntentRecordedHookForTest)
+	// to announce K1 at exactly that moment (fix round 4, issue 4).
+	onIntentRecorded func(runID, attemptID string) error
+}
+
+// stepExecution tracks one attempt's currently executing step, so Cancel
+// can interrupt it: cancel stops core.Executor.Run's context, and done
+// closes once runStep has actually returned (fix round 4, issue 2).
+type stepExecution struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// attemptRow is this package's own bookkeeping for one attempt, stored in
+// a table it owns in the shared onrise.db file (never in core.Store's own
+// tables — AC7's "one file, two table sets" is two independent schemas
+// sharing a file, not a merged one). It is what lets Recover and
+// WaitForEvent rebuild a workflow's durable input from only the attempt
+// ID, without any in-memory registry surviving a process restart.
+type attemptRow struct {
+	AttemptID  string
+	RunID      string
+	Gate       string
+	BaseCommit string
+	WorkDir    string
+
+	// Decided, DecisionApprover and DecisionApproved record the one
+	// approval/rejection Send has reserved for this attempt, if any
+	// (reserveDecision), atomically and before ever calling dbos.Send.
+	// They let a later, exactly-repeated Send recognize itself as a
+	// duplicate instead of erroring (fix round 3, S06), and let a
+	// concurrent, conflicting Send lose instead of also being delivered
+	// (fix round 4, issue 3).
+	//
+	// Delivered records whether that reserved decision's dbos.Send has
+	// actually been confirmed (markDecisionDelivered), separately from
+	// Decided: a decision can be reserved well before delivery is
+	// confirmed (reserveDecision commits first; the DBOS round-trip
+	// that follows takes real time), and every caller that observes
+	// Decided=true, Delivered=false in that window must still redeliver
+	// rather than treat it as already done — deliverDecision's own
+	// idempotency key is what makes any number of such redeliveries
+	// collapse to at most one DBOS message (fix round 4 pass 2, issue
+	// 3).
+	Decided          bool
+	DecisionApprover string
+	DecisionApproved bool
+	Delivered        bool
+}
+
+// Open builds (but does not Launch) an Engine sharing home's onrise.db
+// file with store (opened separately by the caller, against the same
+// root, via internal/store/sqlite.Open). exec runs each attempt's one
+// step.
+func Open(_ context.Context, home string, store core.Store, exec core.Executor) (*Engine, error) {
+	dbPath := filepath.Join(home, "onrise.db")
+	db, err := openSQLiteSystemDB(dbPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := ensureEngineTables(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	logFile, err := os.OpenFile(filepath.Join(home, "engine.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // home is a caller-controlled ONRISE_HOME-shaped directory, never external input
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("engine: opening engine.log: %w", err)
+	}
+	logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	dctx, err := tdbos.NewContext(context.Background(), tdbos.Config{
+		AppName:        appName,
+		SQLiteSystemDB: db,
+		Logger:         logger,
+	})
+	if err != nil {
+		_ = logFile.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("engine: dbos.NewContext: %w", err)
+	}
+
+	e := &Engine{store: store, exec: exec, home: home, db: db, ctx: dctx}
+	e.workDirFunc = e.defaultWorkDir
+	tdbos.RegisterWorkflow(dctx, e.runAttempt)
+
+	e.cleanup = func() {
+		_ = tdbos.Shutdown(dctx, 10*time.Second)
+		_ = logFile.Close()
+		_ = db.Close()
+	}
+	return e, nil
+}
+
+// Close shuts down the underlying DBOS Context and releases the *sql.DB
+// handle Open opened. Must be called before the process exits.
+func (e *Engine) Close() error {
+	if e.cleanup != nil {
+		e.cleanup()
+	}
+	return nil
+}
+
+// ensureLaunched calls tdbos.Context.Launch exactly once per Engine,
+// replaying every PENDING workflow for this process's ApplicationVersion.
+// Start, WaitForEvent and Recover all need this to have happened before
+// RunWorkflow/Recv can do anything useful, but Launch itself must run at
+// most once (research.md's own finding: a second Launch on an
+// already-launched Context is not what any of these methods want).
+func (e *Engine) ensureLaunched() error {
+	e.launchOnce.Do(func() {
+		e.launchErr = e.ctx.Launch()
+	})
+	return e.launchErr
+}
+
+// Start begins a new run: it records this package's own attempt
+// bookkeeping and the Store's attempt intent, then launches the DBOS
+// workflow keyed by attempt.ID. gate is the approval gate this attempt
+// waits at once its step succeeds: a non-empty gate means the run sits
+// in core.RunWaitingApproval until Send delivers a decision for this
+// same run, gate and attempt ID (or Cancel stops it); an empty gate
+// means the attempt reaches a terminal state as soon as its step
+// finishes, with no approval wait (AC1's path). Start returns once the
+// workflow reaches a durable waiting-for-approval point or a terminal
+// state — never blocking on an approval that may arrive in a much later
+// process.
+func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, gate string) error {
+	attemptID := string(attempt.ID)
+
+	// Store's attempt intent is written FIRST, this package's own
+	// attemptRow SECOND (fix round 4, issue 1): that order is what lets
+	// Recover tell the two possible crash gaps apart unambiguously. A
+	// crash before either write leaves the run queued with no intent at
+	// all — nothing for Recover to do. A crash between them leaves the
+	// Store's intent durably recorded but no attemptRow — Recover cannot
+	// safely resume without the gate and worktree only attemptRow
+	// carries, so it marks the run needs_reconcile instead of guessing
+	// (listUnfinishedStoreAttempts). A crash after both writes (or later)
+	// behaves exactly as before: Recover resumes it from attemptRow,
+	// since the Store's intent is now guaranteed to already exist too.
+	if err := e.store.WithTx(ctx, func(tx core.StoreTx) error {
+		return tx.RecordAttemptIntent(ctx, runID, attempt)
+	}); err != nil {
+		return err
+	}
+	row := attemptRow{
+		AttemptID:  attemptID,
+		RunID:      runID,
+		Gate:       gate,
+		BaseCommit: attempt.BaseCommit,
+		WorkDir:    e.workDir(runID),
+	}
+	if err := e.saveAttemptRow(ctx, row); err != nil {
+		return err
+	}
+	if e.onIntentRecorded != nil {
+		if err := e.onIntentRecorded(runID, attemptID); err != nil {
+			return err
+		}
+	}
+	if err := e.ensureRunning(ctx, runID); err != nil {
+		return err
+	}
+	if err := e.ensureLaunched(); err != nil {
+		return err
+	}
+
+	ch := e.registerWaiter(attemptID)
+	defer e.waiters.Delete(attemptID)
+
+	handle, err := tdbos.RunWorkflow(e.ctx, e.runAttempt, attemptInput{AttemptID: attemptID}, tdbos.WithWorkflowID(attemptID))
+	if err != nil {
+		return err
+	}
+
+	sig := <-ch
+	if sig.waitingApproval {
+		return nil
+	}
+	_, err = handle.GetResult()
+	return err
+}
+
+// WaitForEvent is both the harness-style "resume" call and this engine's
+// own crash-recovery path for one attempt: idempotent at every point the
+// attempt may have been interrupted. It is safe to call for an attempt
+// that is already mid-flight in this process (a Start that never
+// returned, because this is the same goroutine's later call) or fully
+// interrupted (a fresh process, after Recover's own Launch already
+// replayed it).
+func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID string) error {
+	if err := e.ensureLaunched(); err != nil {
+		return err
+	}
+	if done, err := e.reportIfTerminal(attemptID); err != nil {
+		return err
+	} else if done {
+		return nil
+	}
+
+	ch := e.registerWaiter(attemptID)
+	defer e.waiters.Delete(attemptID)
+
+	select {
+	case sig := <-ch:
+		if sig.waitingApproval {
+			return nil
+		}
+		return e.awaitTerminal(attemptID)
+	case <-time.After(2 * time.Second):
+		// Launch's own recovery goroutine has not reached a wait point or
+		// a terminal state yet within this bound; the caller (or a later
+		// WaitForEvent/Recover call) can observe the run's eventual state
+		// through core.Store instead of this call blocking indefinitely.
+		return fmt.Errorf("engine: wait for event on run %s attempt %s: timed out waiting for a durable checkpoint", runID, attemptID)
+	}
+}
+
+// Send delivers one approval/rejection for runID+gate+attemptID. It
+// returns ErrNoMatchingWait, without calling the underlying dbos.Send, if
+// runID is not currently waiting for approval at gate under attemptID —
+// including a run that has already been cancelled or reached a terminal
+// state: a late or mismatched decision is ignored, never resuming or
+// otherwise mutating that run.
+func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver string, approved bool) error {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		if isNoRows(err) {
+			return ErrNoMatchingWait
+		}
+		return err
+	}
+	if row.RunID != runID || row.Gate != gate {
+		return ErrNoMatchingWait
+	}
+
+	if row.Decided {
+		// Fix round 3 (S06): the exact same decision, delivered again
+		// (e.g. a redelivery), is idempotent and changes nothing. Any
+		// other decision for an attempt that has already decided is
+		// exactly the "different decision on a run that is no longer
+		// waiting" case ErrNoMatchingWait stays for.
+		if row.DecisionApprover != approver || row.DecisionApproved != approved {
+			return ErrNoMatchingWait
+		}
+		// Fix round 4 pass 2, issue 3: Delivered, not run state, is the
+		// single source of truth for "is there anything left to do."
+		// Once delivered is confirmed, this is a true no-op that never
+		// touches DBOS again — no matter how many more identical Sends
+		// arrive, sequentially or concurrently. Before it's confirmed
+		// (a crash between reserveDecision's commit and markDecisionDelivered's,
+		// or simply racing the reservation's own winner while it is
+		// still delivering), redeliver: deliverDecision's idempotency
+		// key makes that safe even if many callers race here at once.
+		if row.Delivered {
+			return nil
+		}
+		return e.deliverAndMarkDecision(ctx, attemptID, gate, approver, approved)
+	}
+
+	run, err := e.getRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.State != core.RunWaitingApproval {
+		return ErrNoMatchingWait
+	}
+
+	// Fix round 4, issue 3: reserve the decision atomically, conditioned
+	// on "not yet decided", before ever calling dbos.Send — this is what
+	// makes two concurrent or retried Sends for the same attempt resolve
+	// to exactly one winner instead of both being delivered.
+	reserved, err := e.reserveDecision(ctx, attemptID, approver, approved)
+	if err != nil {
+		return err
+	}
+	if !reserved {
+		// Lost the race: reread to see which decision actually won.
+		row, err := e.loadAttemptRow(ctx, attemptID)
+		if err != nil {
+			return err
+		}
+		if row.DecisionApprover != approver || row.DecisionApproved != approved {
+			return ErrNoMatchingWait
+		}
+		if row.Delivered {
+			return nil
+		}
+		return e.deliverAndMarkDecision(ctx, attemptID, gate, approver, approved)
+	}
+
+	return e.deliverAndMarkDecision(ctx, attemptID, gate, approver, approved)
+}
+
+// decisionIdempotencyKey derives a stable key for attemptID's one
+// decision, so dbos.Send's own idempotency (WithIdempotencyKey, DBOS
+// v1.11.0) deduplicates every delivery attempt for it down to at most
+// one notification row — the only thing that makes concurrent or
+// repeated calls into deliverDecision for the same decision safe (fix
+// round 4 pass 2, issue 3). attemptID alone would already be unique
+// per decision (only one is ever reserved per attempt), but the full
+// decision is folded in too so the key documents what it protects.
+func decisionIdempotencyKey(attemptID, gate, approver string, approved bool) string {
+	return fmt.Sprintf("%s:%s:%s:%t", attemptID, gate, approver, approved)
+}
+
+// deliverDecision sends attemptID's already-reserved decision to its
+// blocked DBOS workflow, keyed so DBOS delivers it at most once no
+// matter how many times this is called for the same decision. The
+// caller must have already reserved exactly this decision via
+// reserveDecision (or be redelivering one Recover or an earlier Send
+// already reserved) — this never reserves anything itself.
+func (e *Engine) deliverDecision(attemptID, gate, approver string, approved bool) error {
+	client, cleanup, err := e.newClient()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	decision := approvalDecision{Gate: gate, Approver: approver, Approved: approved}
+	key := decisionIdempotencyKey(attemptID, gate, approver, approved)
+	return tdbos.Send(client, attemptID, decision, approvalTopic, tdbos.WithIdempotencyKey(key))
+}
+
+// deliverAndMarkDecision delivers attemptID's reserved decision and then
+// records that delivery succeeded (markDecisionDelivered), so a later
+// Send or Recover for the same attempt can tell "nothing left to do"
+// apart from "still needs (re)delivering" without ever having to call
+// dbos.Send just to find out (fix round 4 pass 2, issue 3).
+func (e *Engine) deliverAndMarkDecision(ctx context.Context, attemptID, gate, approver string, approved bool) error {
+	if err := e.deliverDecision(attemptID, gate, approver, approved); err != nil {
+		return err
+	}
+	return e.markDecisionDelivered(ctx, attemptID)
+}
+
+// Cancel stops runID's attempt: a no-op returning nil if the run has
+// already reached a terminal state (fix round 3, S07; matches
+// harness.Engine.Cancel's contract). Otherwise it cancels the DBOS
+// workflow (which interrupts a Recv it may be blocked in), then moves
+// the run to core.RunCancelled via store.UpdateRunState keyed to
+// version.
+func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt, version int) error {
+	run, err := e.getRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.State.IsTerminal() {
+		return nil
+	}
+
+	// Fix round 4, issue 2: cancel this attempt's own, independent step
+	// context (beginStepExec/stepExecs) before touching DBOS at all, and
+	// wait for runStep to actually return. DBOS's own CancelWorkflow does
+	// not reliably propagate into an in-process, actively executing
+	// step's context when the workflow has no deadline configured (ours
+	// never do) — so this package tracks and cancels its own context for
+	// an in-flight step, never relying on DBOS to do it. This is
+	// in-process only: it has no effect on a step executing in a
+	// different process.
+	if v, ok := e.stepExecs.Load(string(attempt.ID)); ok {
+		if se, ok := v.(*stepExecution); ok {
+			se.cancel()
+			<-se.done
+		}
+	}
+
+	client, cleanup, err := e.newClient()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := tdbos.CancelWorkflow(client, string(attempt.ID)); err != nil && !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
+		return err
+	}
+
+	return e.store.WithTx(ctx, func(tx core.StoreTx) error {
+		return tx.UpdateRunState(ctx, runID, version, core.RunCancelled)
+	})
+}
+
+// Recover is called once at process startup, before serving any request:
+// it Launches DBOS (replaying every PENDING workflow for this process's
+// ApplicationVersion) and then starts a fresh workflow, with the same
+// WithWorkflowID dedup Start itself uses, for any attempt this package's
+// own bookkeeping still has a row for but that has no DBOS workflow at
+// all — the case where Start (or a prior Recover) recorded intent but was
+// killed before ever calling RunWorkflow. With zero unfinished attempts
+// recorded, this is just the Launch call, which returns in well under a
+// second (AC4).
+func (e *Engine) Recover(ctx context.Context) error {
+	if err := e.ensureLaunched(); err != nil {
+		return err
+	}
+
+	rows, err := e.listAttempts(ctx)
+	if err != nil {
+		return err
+	}
+	known := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		known[row.AttemptID] = true
+
+		if _, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID); err != nil {
+			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
+				return err
+			}
+			if err := e.ensureRunning(ctx, row.RunID); err != nil {
+				return err
+			}
+			if _, werr := tdbos.RunWorkflow(e.ctx, e.runAttempt, attemptInput{AttemptID: row.AttemptID}, tdbos.WithWorkflowID(row.AttemptID)); werr != nil {
+				return werr
+			}
+		}
+
+		// fix round 4, issue 3: a decision Send already reserved but
+		// never confirmed delivered to DBOS (a crash between the two)
+		// must be redelivered here, not left stranded — Launch (above)
+		// only replays a workflow's own last checkpoint; it does not
+		// resend a message nobody ever sent. deliverAndMarkDecision's
+		// idempotency key (fix round 4 pass 2) makes this safe even if
+		// the earlier, crashed call's own dbos.Send had actually landed
+		// moments before the crash: redelivering adds no second message.
+		if row.Decided && !row.Delivered {
+			run, err := e.getRun(ctx, row.RunID)
+			if err != nil {
+				return err
+			}
+			if run.State == core.RunWaitingApproval {
+				if err := e.deliverAndMarkDecision(ctx, row.AttemptID, row.Gate, row.DecisionApprover, row.DecisionApproved); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// fix round 4, issue 1: an attempt the Store knows was intended but
+	// this package's own bookkeeping never recorded (a crash between
+	// Start's two writes) cannot be safely resumed — only attemptRow
+	// carries the gate and worktree a resume needs — so the run is
+	// marked needs_reconcile instead of guessed at.
+	storeAttempts, err := e.listUnfinishedStoreAttempts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, sa := range storeAttempts {
+		if known[sa.AttemptID] {
+			continue
+		}
+		if err := e.markNeedsReconcile(ctx, sa.RunID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unfinishedStoreAttempt is one row read directly from
+// internal/store/sqlite's own runs+attempts tables (listUnfinishedStoreAttempts):
+// an attempt whose intent core.Store durably recorded, for a run that is
+// not yet terminal.
+type unfinishedStoreAttempt struct {
+	AttemptID string
+	RunID     string
+}
+
+// listUnfinishedStoreAttempts reads core.Store's own "runs" and
+// "attempts" tables directly off the shared onrise.db file: core.Store
+// exposes no method to list them, and a raw, read-only query against its
+// own already-known schema (internal/store/sqlite/migrations/0001_init.sql)
+// is the only way Recover can tell whether Start's first write
+// (RecordAttemptIntent) landed when its second (saveAttemptRow) did not
+// (fix round 4, issue 1). This never writes to either table: ownership of
+// them stays entirely with core.Store/internal/store/sqlite.
+func (e *Engine) listUnfinishedStoreAttempts(ctx context.Context) ([]unfinishedStoreAttempt, error) {
+	rows, err := e.db.QueryContext(ctx, `
+		SELECT a.id, a.run_id
+		FROM attempts a
+		JOIN runs r ON r.id = a.run_id
+		WHERE r.state IN ('queued', 'running', 'waiting_approval')
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("engine: list unfinished store attempts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []unfinishedStoreAttempt
+	for rows.Next() {
+		var sa unfinishedStoreAttempt
+		if err := rows.Scan(&sa.AttemptID, &sa.RunID); err != nil {
+			return nil, fmt.Errorf("engine: scan unfinished store attempt: %w", err)
+		}
+		out = append(out, sa)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("engine: list unfinished store attempts: %w", err)
+	}
+	return out, nil
+}
+
+// markNeedsReconcile moves runID to core.RunNeedsReconcile, idempotently
+// and regardless of which of RunQueued, RunRunning or RunWaitingApproval
+// it currently sits in: core's own transition table only allows
+// RunRunning -> RunNeedsReconcile directly, so this goes via RunRunning
+// first when the run isn't there already. A run already in
+// RunNeedsReconcile is left alone — routing it back through RunRunning
+// first, the way a naive "always ensureRunning then ensureState" would,
+// is itself a valid transition and would wrongly move it back out.
+func (e *Engine) markNeedsReconcile(ctx context.Context, runID string) error {
+	run, err := e.getRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.State == core.RunNeedsReconcile {
+		return nil
+	}
+	if run.State != core.RunRunning {
+		if err := e.ensureState(ctx, runID, core.RunRunning); err != nil {
+			return err
+		}
+	}
+	return e.ensureState(ctx, runID, core.RunNeedsReconcile)
+}
+
+// newClient opens a second *sql.DB against the same onrise.db file as a
+// DBOS Client, not the already-Launched Context: Send and Cancel need
+// only Send/CancelWorkflow, and a Client needs no Launch() at all. Reusing
+// e.ctx directly for these would be safe too (Context embeds Client), but
+// a dedicated short-lived handle keeps this package's one Launch call
+// (ensureLaunched) the only place that can ever trigger DBOS's recovery
+// pass, matching spike/dbos/engine.go's own newClient rationale.
+func (e *Engine) newClient() (tdbos.Client, func(), error) {
+	dbPath := filepath.Join(e.home, "onrise.db")
+	db, err := openSQLiteSystemDB(dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := tdbos.NewClient(context.Background(), tdbos.ClientConfig{AppName: appName, SQLiteSystemDB: db})
+	if err != nil {
+		_ = db.Close()
+		return nil, nil, fmt.Errorf("engine: dbos.NewClient: %w", err)
+	}
+	cleanup := func() {
+		_ = tdbos.Shutdown(client, 10*time.Second)
+		_ = db.Close()
+	}
+	return client, cleanup, nil
+}
+
+// workDir returns the worktree directory this package uses for runID's
+// attempts: one fixed directory per run, under this Engine's home.
+func (e *Engine) workDir(runID string) string {
+	return e.workDirFunc(runID)
+}
+
+func (e *Engine) defaultWorkDir(runID string) string {
+	return filepath.Join(e.home, "worktrees", runID)
+}
+
+// beginStepExec starts tracking attemptID's one in-flight step
+// execution, returning a context Cancel can cancel independently of
+// DBOS's own workflow context, plus a cleanup func the caller must defer
+// to stop tracking it and signal that the step has returned (fix round
+// 4, issue 2).
+func (e *Engine) beginStepExec(attemptID string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	se := &stepExecution{cancel: cancel, done: make(chan struct{})}
+	e.stepExecs.Store(attemptID, se)
+	return ctx, func() {
+		e.stepExecs.Delete(attemptID)
+		close(se.done)
+	}
+}
+
+func (e *Engine) registerWaiter(attemptID string) chan waitSignal {
+	ch := make(chan waitSignal, 2)
+	e.waiters.Store(attemptID, ch)
+	return ch
+}
+
+func (e *Engine) signalWaiter(attemptID string, s waitSignal) {
+	v, ok := e.waiters.Load(attemptID)
+	if !ok {
+		return
+	}
+	ch, ok := v.(chan waitSignal)
+	if !ok {
+		return
+	}
+	select {
+	case ch <- s:
+	default:
+	}
+}
+
+func (e *Engine) getRun(ctx context.Context, runID string) (core.Run, error) {
+	var run core.Run
+	err := e.store.WithTx(ctx, func(tx core.StoreTx) error {
+		var err error
+		run, err = tx.GetRun(ctx, runID)
+		return err
+	})
+	return run, err
+}
+
+func isNoRows(err error) bool {
+	return errors.Is(err, sql.ErrNoRows)
+}
+
+// ensureRunning moves runID to core.RunRunning, idempotently (see
+// ensureState). Used before a fresh RunWorkflow call, in Start and in
+// Recover's "intent recorded but no workflow yet" branch.
+func (e *Engine) ensureRunning(ctx context.Context, runID string) error {
+	return e.ensureState(ctx, runID, core.RunRunning)
+}
+
+// ensureState moves runID to to if it is not already there, and is a
+// no-op if it is. This is what makes a plain-code state transition
+// inside the workflow function (runAttempt, finishRun,
+// recordApprovalAndFinish) safe to re-execute on a DBOS replay: unlike a
+// RunAsStep closure, ordinary Go code between steps runs again every
+// time the workflow function itself is replayed (after a real process
+// restart, or DBOS's own internal retry), even though a step it already
+// checkpointed is not rerun. Without this idempotency, a second
+// identical UpdateRunState call — e.g. RunWaitingApproval again, once
+// the first call already landed — would fail on core's own "no
+// transition from a state to itself" rule, turning a successful replay
+// into a permanently errored workflow. It is never called with to equal
+// a state another writer might legitimately still move away from (e.g.
+// never called with to=RunRunning from inside a replay that is
+// genuinely waiting for approval): callers choose to to match exactly
+// what their own code path is about to make durable.
+func (e *Engine) ensureState(ctx context.Context, runID string, to core.RunState) error {
+	run, err := e.getRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.State == to {
+		return nil
+	}
+	return e.store.WithTx(ctx, func(tx core.StoreTx) error {
+		return tx.UpdateRunState(ctx, runID, run.Version, to)
+	})
+}
