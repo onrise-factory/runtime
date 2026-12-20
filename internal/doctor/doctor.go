@@ -6,8 +6,11 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -67,4 +70,70 @@ func runProbe(ctx context.Context, name string, args ...string) error {
 	cmd.Stdout = &bytes.Buffer{}
 	cmd.Stderr = &bytes.Buffer{}
 	return cmd.Run()
+}
+
+// resolveHome returns the ONRISE_HOME directory to inspect: the
+// ONRISE_HOME environment variable if set and non-empty, otherwise
+// "~/.onrise". It is read-only: it never creates or checks for the
+// directory's existence.
+func resolveHome() string {
+	if home := os.Getenv("ONRISE_HOME"); home != "" {
+		return home
+	}
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, ".onrise")
+}
+
+// Run performs every check and returns the assembled Report. The six
+// checks that shell out run concurrently, each owning one slot of a
+// pre-sized slice, so the worst case is one cmdTimeout window rather
+// than the sum of all six; onrise_home and server do only local
+// filesystem stats, so they run inline afterward.
+func Run(ctx context.Context) Report {
+	home := resolveHome()
+
+	jobs := []struct {
+		name string
+		fn   func(context.Context) Check
+	}{
+		{"git", checkGit},
+		{"github", checkGitHub},
+		{"claude", func(ctx context.Context) Check { return checkAgentCLI(ctx, claudeCLI) }},
+		{"codex", func(ctx context.Context) Check { return checkAgentCLI(ctx, codexCLI) }},
+		{"srt", checkSRT},
+		{"sbx", func(ctx context.Context) Check { return checkAgentCLI(ctx, sbxCLI) }},
+	}
+
+	checks := make([]Check, len(jobs)+2)
+	var wg sync.WaitGroup
+	for i, j := range jobs {
+		wg.Add(1)
+		go func(i int, fn func(context.Context) Check) {
+			defer wg.Done()
+			checks[i] = fn(ctx)
+		}(i, j.fn)
+	}
+	wg.Wait()
+
+	checks[len(jobs)] = checkOnriseHome(home)
+	checks[len(jobs)+1] = checkServer(home)
+
+	return Report{Checks: checks, Exit: computeExit(checks)}
+}
+
+// computeExit returns 0 when git, github and at least one of
+// claude/codex are OK, 1 otherwise. Every other check (srt, sbx,
+// server, and onrise_home's own level) never affects this result.
+func computeExit(checks []Check) int {
+	ok := map[string]bool{}
+	for _, c := range checks {
+		ok[c.Name] = c.Level == OK
+	}
+	if ok["git"] && ok["github"] && (ok["claude"] || ok["codex"]) {
+		return 0
+	}
+	return 1
 }
