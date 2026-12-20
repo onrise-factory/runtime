@@ -7,10 +7,41 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 )
+
+// Status is the state of a run's worktree.
+type Status int
+
+const (
+	StatusMissing Status = iota // runID was never created, or its directory no longer exists
+	StatusClean
+	StatusDirty
+)
+
+// String returns "missing", "clean" or "dirty".
+func (s Status) String() string {
+	switch s {
+	case StatusMissing:
+		return "missing"
+	case StatusClean:
+		return "clean"
+	case StatusDirty:
+		return "dirty"
+	default:
+		return fmt.Sprintf("worktree.Status(%d)", int(s))
+	}
+}
+
+// StatusInfo is Manager.Status's result.
+type StatusInfo struct {
+	Status    Status
+	Changed   []string // tracked-file paths with staged or unstaged changes (empty unless Dirty)
+	Untracked []string // untracked file paths, "??" entries (empty unless Dirty)
+}
 
 // ErrBaseMismatch is wrapped into Create's error when runID already has
 // a recorded worktree created from a different base commit.
@@ -159,4 +190,57 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 	}
 
 	return head, nil
+}
+
+// Status reports runID's worktree state: StatusMissing if it was never
+// created or its directory is gone, else the parsed result of
+// `git status --porcelain=v1 -z` run inside it.
+func (m *Manager) Status(ctx context.Context, runID string) (StatusInfo, error) {
+	if err := validateRunID(runID); err != nil {
+		return StatusInfo{}, err
+	}
+	if err := checkGitVersion(ctx); err != nil {
+		return StatusInfo{}, err
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, runID)
+	if _, err := os.Stat(runRoot); err != nil {
+		if os.IsNotExist(err) {
+			return StatusInfo{Status: StatusMissing}, nil
+		}
+		return StatusInfo{}, fmt.Errorf("worktree: stat %s: %w", runRoot, err)
+	}
+
+	out, err := runGit(ctx, runRoot, "status", "--porcelain=v1", "-z")
+	if err != nil {
+		return StatusInfo{}, err
+	}
+
+	changed, untracked := parsePorcelain(out)
+	status := StatusClean
+	if len(changed) > 0 || len(untracked) > 0 {
+		status = StatusDirty
+	}
+	return StatusInfo{Status: status, Changed: changed, Untracked: untracked}, nil
+}
+
+// parsePorcelain splits `git status --porcelain=v1 -z` output on its
+// NUL record separator. Each non-empty record's first two bytes are the
+// XY status code, and the path starts at byte 3 (porcelain v1's
+// fixed-width "XY path" prefix); "??" records are untracked, every
+// other record is a changed tracked file.
+func parsePorcelain(output string) (changed, untracked []string) {
+	for _, record := range strings.Split(output, "\x00") {
+		if record == "" {
+			continue
+		}
+		code := record[:2]
+		path := record[3:]
+		if code == "??" {
+			untracked = append(untracked, path)
+		} else {
+			changed = append(changed, path)
+		}
+	}
+	return changed, untracked
 }

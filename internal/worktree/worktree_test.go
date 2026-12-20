@@ -177,3 +177,108 @@ func TestCreate_DifferentBaseIsError(t *testing.T) {
 		t.Errorf("worktree HEAD = %s, want unchanged %s", strings.TrimSpace(head), baseCommit)
 	}
 }
+
+func TestStatus_CleanAfterCreate(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	info, err := m.Status(ctx, "run-1")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if info.Status != StatusClean {
+		t.Errorf("Status = %v, want %v", info.Status, StatusClean)
+	}
+	if len(info.Changed) != 0 || len(info.Untracked) != 0 {
+		t.Errorf("Status info = %+v, want both slices empty", info)
+	}
+}
+
+func TestStatus_DirtyListsChangedAndUntracked(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	readme := filepath.Join(runRoot, "README.md")
+	if err := os.WriteFile(readme, []byte("modified\n"), 0o600); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+	untracked := filepath.Join(runRoot, "new.txt")
+	if err := os.WriteFile(untracked, []byte("new\n"), 0o600); err != nil {
+		t.Fatalf("write new.txt: %v", err)
+	}
+
+	info, err := m.Status(ctx, "run-1")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if info.Status != StatusDirty {
+		t.Errorf("Status = %v, want %v", info.Status, StatusDirty)
+	}
+	if !containsString(info.Changed, "README.md") {
+		t.Errorf("Changed = %v, want to contain README.md", info.Changed)
+	}
+	if !containsString(info.Untracked, "new.txt") {
+		t.Errorf("Untracked = %v, want to contain new.txt", info.Untracked)
+	}
+}
+
+func TestStatus_MissingForNeverCreatedAndDeletedRun(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	t.Run("never created", func(t *testing.T) {
+		info, err := m.Status(ctx, "never-created")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if info.Status != StatusMissing {
+			t.Errorf("Status = %v, want %v", info.Status, StatusMissing)
+		}
+	})
+
+	t.Run("created then deleted externally", func(t *testing.T) {
+		if _, err := m.Create(ctx, "run-2", "main"); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		runRoot := filepath.Join(m.worktreeDir, "run-2")
+		if err := os.RemoveAll(runRoot); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+
+		info, err := m.Status(ctx, "run-2")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if info.Status != StatusMissing {
+			t.Errorf("Status = %v, want %v", info.Status, StatusMissing)
+		}
+	})
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
