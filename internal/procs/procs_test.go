@@ -82,52 +82,19 @@ func TestStart_ReadStartTimeFails_KillsAndReapsBeforeReturning(t *testing.T) {
 	}
 }
 
-func TestGroupIsEmpty_ZombieOnlyGroup_StrictDuringGraceAfterKillOnceSIGKILLed(t *testing.T) {
-	// A process this test never calls Wait on stays an unreaped zombie
-	// after it exits: still signalable (kill(pid, 0) and kill(-pgid, 0)
-	// both still succeed for it), but not alive.
-	cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
-	h, err := Start(cmd)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	pid := h.Identity().PID
-	pgid := h.Identity().GroupID
-
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		zombie, zerr := isZombie(pid)
-		if zerr == nil && zombie {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("process %d never became a zombie", pid)
-		}
-		time.Sleep(time.Millisecond)
-	}
+func TestGroupIsEmpty_ZombieOnlyGroup_StaysNotEmptyDuringGrace(t *testing.T) {
+	pgid, reap := startZombieProcess(t)
+	defer reap()
 
 	// groupIsEmpty is the strict, pre-SIGKILL check used during grace: a
 	// zombie still answers kill(-pgid, 0) successfully, so it must NOT
 	// treat this zombie-only group as empty. Scanning for zombies before
 	// SIGKILL has been sent is not safe (a live member could still fork
 	// a new child the scan would miss), which is exactly why that check
-	// stays strict.
+	// stays strict, on every platform.
 	if groupIsEmpty(pgid) {
 		t.Errorf("groupIsEmpty(%d) = true, want false during grace for a zombie-only group", pgid)
 	}
-
-	// groupIsEmptyAfterKill is used only once SIGKILL has already been
-	// sent to the whole group, and must treat a zombie-only group as
-	// empty -- that's the whole point of the fix -- rather than waiting
-	// for something else to reap it first, which this test deliberately
-	// never does until after the assertion.
-	if !groupIsEmptyAfterKill(pgid) {
-		t.Errorf("groupIsEmptyAfterKill(%d) = false, want true for a zombie-only group", pgid)
-	}
-
-	// Reap it now so this test does not leak a zombie into the rest of
-	// the run.
-	_, _ = h.Wait()
 }
 
 func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing.T) {

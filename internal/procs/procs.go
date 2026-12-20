@@ -128,6 +128,16 @@ func (h *Handle) Identity() Identity {
 // reported as alive, the same rule groupMembersAllZombieOrGone applies to
 // an unreadable group member, so that a caller never concludes a process
 // is gone when it simply could not be read.
+//
+// Unlike groupMembersAllZombieOrGone, this does not need the
+// procListingComplete fallback: it reads one already-known pid's own
+// /proc/<pid>/stat directly, rather than listing /proc to discover which
+// pids exist. hidepid=2's extra restriction, beyond hidepid=1's
+// permission denial on a read, is that it omits other users' entries
+// from the directory listing itself (getdents(2)) -- it does not change
+// what a direct, already-addressed read of a known pid returns, which
+// stays governed by ordinary read permissions and is already handled by
+// treating anything but a definite not-exist result as alive.
 func IsAlive(pid int) bool {
 	zombie, err := isZombie(pid)
 	if err != nil {

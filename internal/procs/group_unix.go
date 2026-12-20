@@ -34,37 +34,36 @@ func groupIsEmpty(pgid int) bool {
 // groupIsEmptyAfterKill reports whether no LIVE process remains in the
 // group led by pgid. Call this only once SIGKILL has already been sent to
 // the whole group (pollGroupEmptyNoDeadline's contract) -- unlike
-// groupIsEmpty, it also counts a group holding only zombies (already
-// exited, merely waiting for whoever is now their parent to reap them) as
-// empty, since a zombie still answers kill(-pgid, 0) successfully and
-// Stop's contract ("returns only when no member of the group is alive")
-// means such a group must count as empty too, or Stop can block for as
-// long as it takes some unrelated ancestor process to get around to
-// reaping an adopted zombie.
+// groupIsEmpty, on Linux it also counts a group holding only zombies
+// (already exited, merely waiting for whoever is now their parent to
+// reap them) as empty, since a zombie still answers kill(-pgid, 0)
+// successfully and Stop's contract ("returns only when no member of the
+// group is alive") means such a group must count as empty too, or Stop
+// can block for as long as it takes some unrelated ancestor process to
+// get around to reaping an adopted zombie.
 //
-// It is safe to use the zombie-aware scan here, after SIGKILL, because a
-// process that already has a pending fatal signal cannot go on to fork a
-// new, live child: on Linux, copy_process (kernel/fork.c) checks for a
+// It is safe to use the zombie-aware scan on Linux, after SIGKILL,
+// because a process that already has a pending fatal signal cannot go on
+// to fork a new, live child: copy_process (kernel/fork.c) checks for a
 // pending fatal signal and aborts the fork, and even without that check
 // fork() recalculates pending signals before returning to user space and
-// forces the exit anyway (this is also why the Go runtime's own
-// os/exec.Cmd.Start never races a SIGKILL against a child's own fork
-// calls). Every process that was a member of pgid when SIGKILL was sent
-// receives it atomically as part of that one kill(-pgid, SIGKILL) call,
-// so none of them can have completed a fork after that point and before
-// dying -- which is exactly the race groupIsEmpty avoids by not scanning
-// before SIGKILL. The author found no equivalent documented source for
-// Darwin's XNU kernel confirming this explicitly, only the general
-// POSIX/BSD signal-delivery model, which gives SIGKILL the same
-// uncatchable, undeferrable semantics; this is called out, not asserted
-// as independently verified for Darwin.
+// forces the exit anyway. Every process that was a member of pgid when
+// SIGKILL was sent receives it atomically as part of that one
+// kill(-pgid, SIGKILL) call, so none of them can have completed a fork
+// after that point and before dying -- which is exactly the race
+// groupIsEmpty avoids by not scanning before SIGKILL.
+//
+// Darwin's groupMembersAllZombieOrGone always reports ok=false, so on
+// that platform this is, deliberately, identical to groupIsEmpty: the
+// fork-safety argument above is Linux-specific (see that function's
+// comment for why it does not hold on XNU), and the flakes this package
+// was built to fix were observed on Linux, not Darwin.
 //
 // kill(-pgid, 0) returning EPERM means a member exists that this process
 // cannot signal; report not-empty without even trying to enumerate,
-// since a hidepid=2 policy could hide that same member from the scan
-// entirely. groupMembersAllZombieOrGone (platform-specific: it
-// enumerates by scanning /proc on Linux, by the kern.proc.pgrp sysctl on
-// Darwin) is itself conservative: if it cannot enumerate at all, or
+// since a hidepid=2 policy could hide that same member from a Linux scan
+// entirely. groupMembersAllZombieOrGone is itself conservative: if it
+// cannot enumerate at all, cannot trust the listing to be complete, or
 // cannot read a given member for any reason other than that member no
 // longer existing, it reports not-empty rather than guess.
 func groupIsEmptyAfterKill(pgid int) bool {
