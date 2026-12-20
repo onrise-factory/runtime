@@ -2,8 +2,33 @@ package csfs
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestLoad_UnsupportedHarnessAndBareModelValues(t *testing.T) {
+	tests := []struct{ name, fixture, file, field string }{
+		{"DefaultsHarness", "defaults-harness", "software-factory.yaml", "harness.type: unknown"},
+		{"AgentHarness", "agent-harness", "agents/other/agent.md", "harness.type: unknown"},
+		{"DefaultsModel", "defaults-model", "software-factory.yaml", "model: unknown"},
+		{"AgentModel", "agent-model", "agents/other/agent.md", "model: unknown"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, errs, unsupported, err := Load(filepath.Join("testdata", "unsupported", tt.fixture), t.TempDir())
+			if err != nil || len(errs) != 0 {
+				t.Fatalf("Load: err=%v, schema errors=%v", err, errs)
+			}
+			if len(unsupported) != 1 {
+				t.Fatalf("unsupported=%v, want one", unsupported)
+			}
+			got := unsupported[0]
+			if got.File != tt.file || got.Field != tt.field || !strings.HasPrefix(got.String(), "unsupported:") {
+				t.Errorf("unsupported=%+v (%s), want file=%q field=%q and unsupported: prefix", got, got.String(), tt.file, tt.field)
+			}
+		})
+	}
+}
 
 func TestUnsupportedIn_ReportsField(t *testing.T) {
 	tests := []struct {
