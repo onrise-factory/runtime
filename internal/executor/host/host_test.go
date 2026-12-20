@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
@@ -149,5 +151,89 @@ func TestRun_Argv(t *testing.T) {
 	wantArgv := []string{"-p", "--output-format", "stream-json", "--verbose"}
 	if string(got) != strings.Join(wantArgv, "\n") {
 		t.Errorf("argv = %q, want %q", strings.Split(string(got), "\n"), wantArgv)
+	}
+}
+
+func TestRun_TranscriptSurvivesKill(t *testing.T) {
+	lines := []string{
+		`{"type":"system","n":1}`,
+		`{"type":"system","n":2}`,
+		`{"type":"system","n":3}`,
+		`{"type":"system","n":4}`,
+		`{"type":"system","n":5}`,
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_EMIT_DELAY=60ms",
+		)),
+	)
+
+	const key = "runs/run-2/steps/step-2/attempts/attempt-2/transcript.jsonl"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var result core.StepResult
+	var runErr error
+	go func() {
+		defer close(done)
+		result, runErr = executor.Run(ctx, core.StepInput{
+			WorkDir:   t.TempDir(),
+			Prompt:    "go",
+			RunID:     "run-2",
+			StepID:    "step-2",
+			AttemptID: "attempt-2",
+		})
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, ok := blobs.get(key); ok && bytes.Count(b, []byte("\n")) >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for at least 2 persisted transcript lines")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+
+	if !errors.Is(runErr, context.Canceled) {
+		t.Errorf("Run() error = %v, want wrapping context.Canceled", runErr)
+	}
+	if result.Status != core.StepCancelled {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepCancelled)
+	}
+
+	b, ok := blobs.get(key)
+	if !ok {
+		t.Fatal("transcript blob was never written")
+	}
+	got := string(b)
+	if !strings.HasSuffix(got, "\n") {
+		t.Fatalf("transcript blob does not end with a complete line: %q", got)
+	}
+	gotLines := strings.Split(strings.TrimRight(got, "\n"), "\n")
+	if len(gotLines) < 2 {
+		t.Fatalf("transcript has %d lines, want at least 2", len(gotLines))
+	}
+	if len(gotLines) >= len(lines) {
+		t.Fatalf("transcript has all %d lines; test did not actually kill mid-stream", len(gotLines))
+	}
+	for i, l := range gotLines {
+		if l != lines[i] {
+			t.Errorf("transcript line %d = %q, want %q", i, l, lines[i])
+		}
 	}
 }

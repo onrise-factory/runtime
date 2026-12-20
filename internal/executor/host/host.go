@@ -4,7 +4,9 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -81,34 +83,163 @@ func New(blobs core.BlobStore, opts ...Option) *Executor {
 
 var _ core.Executor = (*Executor)(nil)
 
-// Run starts claude -p for input and blocks until it exits. See
-// core.Executor for its documented contract.
+// Run starts claude -p for input and blocks until it exits, is stopped by
+// ctx cancellation, or exceeds the executor's own timeout. See
+// core.Executor for its documented contract. A step-owned timeout (as
+// opposed to ctx cancellation) is reported as a StepResult with Status
+// StepTimeout and a nil error, once the process tree has fully exited.
 func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResult, error) {
 	claudePath, err := e.resolveClaudePath()
 	if err != nil {
 		return core.StepResult{}, err
 	}
 
+	cliVersion := e.captureVersion(ctx, claudePath)
+
+	metaKey := metadataKey(input)
+	metaBytes, err := json.Marshal(struct {
+		CLIVersion string `json:"cli_version"`
+	}{CLIVersion: cliVersion})
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: encoding metadata: %w", err)
+	}
+	if err := e.blobs.Put(ctx, metaKey, bytes.NewReader(metaBytes)); err != nil {
+		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
+	}
+
 	cmd := e.buildCmd(claudePath, input)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: stderr pipe: %w", err)
+	}
 
 	handle, err := procs.Start(cmd)
 	if err != nil {
 		return core.StepResult{}, fmt.Errorf("host: starting claude: %w", err)
 	}
 
-	state, waitErr := handle.Wait()
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(waitErr, &exitErr) {
-			return core.StepResult{}, fmt.Errorf("host: waiting for claude: %w", waitErr)
-		}
-	}
+	sink := newTranscriptSink(e.blobs, transcriptKey(input))
+	stdoutDone := make(chan struct{})
+	go func() {
+		defer close(stdoutDone)
+		sink.consume(stdout)
+	}()
 
+	tail := newStderrTail(stderrTailLines)
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		tail.consume(stderr)
+	}()
+
+	var state *os.ProcessState
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		state, _ = handle.Wait()
+	}()
+
+	timer := time.NewTimer(e.timeout)
+	defer timer.Stop()
+
+	select {
+	case <-waitDone:
+		<-stdoutDone
+		<-stderrDone
+		return e.finish(ctx, input, sink, tail, state, cliVersion)
+	case <-ctx.Done():
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		<-stdoutDone
+		<-stderrDone
+		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+	case <-timer.C:
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		<-stdoutDone
+		<-stderrDone
+		return core.StepResult{Status: core.StepTimeout}, nil
+	}
+}
+
+// finish builds the StepResult for a process that exited on its own
+// (not via cancellation or timeout): from the transcript sink's last seen
+// "result" event if there was one, or from the process's exit code plus
+// a persisted stderr tail if there wasn't (AC5).
+func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *transcriptSink, tail *stderrTail, state *os.ProcessState, cliVersion string) (core.StepResult, error) {
 	exitCode := 0
 	if state != nil {
 		exitCode = state.ExitCode()
 	}
-	return core.StepResult{Status: core.StepSucceeded, ExitCode: exitCode}, nil
+
+	if err := sink.err(); err != nil {
+		return core.StepResult{}, err
+	}
+
+	ev, ok := sink.resultEvent()
+	if !ok {
+		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+		}
+		return core.StepResult{Status: core.StepFailed, ExitCode: exitCode, CLIVersion: cliVersion}, nil
+	}
+
+	status := core.StepSucceeded
+	if ev.IsError {
+		status = core.StepFailed
+	}
+	cost := 0.0
+	if ev.TotalCostUSD != nil {
+		cost = *ev.TotalCostUSD
+	}
+	return core.StepResult{
+		Status:       status,
+		InputTokens:  ev.Usage.InputTokens,
+		OutputTokens: ev.Usage.OutputTokens,
+		CostUSD:      cost,
+		FinalText:    ev.Result,
+		SessionID:    ev.SessionID,
+		CLIVersion:   cliVersion,
+		ExitCode:     exitCode,
+	}, nil
+}
+
+// captureVersion runs claude --version on a context derived from ctx,
+// capped at versionCheckTimeout so it is cancelled together with the step
+// and never outlives Run. If it fails, CLIVersion is reported as
+// "unknown" and the step continues.
+func (e *Executor) captureVersion(ctx context.Context, claudePath string) string {
+	vctx, cancel := context.WithTimeout(ctx, versionCheckTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, claudePath, "--version") //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	cmd.Env = filterEnv(e.env)
+	out, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// transcriptKey, metadataKey and stderrTailKey are the per-attempt blob
+// keys this package writes to. <run>/<step>/<attempt> are input's
+// RunID/StepID/AttemptID verbatim: callers are internal, not untrusted
+// input (core.Executor's own doc comment already says callers are
+// trusted).
+func transcriptKey(input core.StepInput) string {
+	return fmt.Sprintf("runs/%s/steps/%s/attempts/%s/transcript.jsonl", input.RunID, input.StepID, input.AttemptID)
+}
+
+func metadataKey(input core.StepInput) string {
+	return fmt.Sprintf("runs/%s/steps/%s/attempts/%s/metadata.json", input.RunID, input.StepID, input.AttemptID)
+}
+
+func stderrTailKey(input core.StepInput) string {
+	return fmt.Sprintf("runs/%s/steps/%s/attempts/%s/stderr-tail.txt", input.RunID, input.StepID, input.AttemptID)
 }
 
 // buildCmd constructs the claude -p command for input, without starting
