@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +32,12 @@ type Client struct {
 	httpClient *http.Client
 	timeout    time.Duration
 	logger     *slog.Logger
+
+	// userOnce/userVal/userErr memoize authenticatedUser's GET /user call
+	// across every call on this *Client.
+	userOnce sync.Once
+	userVal  ghUser
+	userErr  error
 }
 
 // clientOptions holds New's configuration, built up by Option functions.
@@ -175,44 +183,68 @@ func (c *Client) sanitizeRequestErr(err error) error {
 	return &redactedError{msg: c.redact(err.Error()), original: err}
 }
 
-// do is the only place any Client method makes a request: it applies the
-// client's timeout to ctx, sets the auth header, issues the request, and
-// (when out is non-nil) decodes a 2xx JSON response into out.
-func (c *Client) do(ctx context.Context, method, path string, out any) error {
+// request is the only place any Client method makes a request: it applies
+// the client's timeout to ctx, sets the auth header, marshals body (when
+// non-nil) as the request's JSON payload, issues the request, and (when out
+// is non-nil) decodes a 2xx JSON response into out. It returns the
+// response's headers (cloned, since resp.Body closes before request
+// returns, and so must not be read from or referenced after) so a caller
+// that needs pagination (the Link header) can read them.
+func (c *Client) request(ctx context.Context, method, path string, body, out any) (http.Header, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
+	var reqBody io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("github: encode request body: %w", err)
+		}
+		reqBody = bytes.NewReader(encoded)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
 	if err != nil {
-		return fmt.Errorf("github: request failed: %w", err)
+		return nil, fmt.Errorf("github: request failed: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/vnd.github+json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("github: request failed: %w", c.sanitizeRequestErr(err))
+		return nil, fmt.Errorf("github: request failed: %w", c.sanitizeRequestErr(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if rl, ok := parseRateLimit(resp, time.Now()); ok {
-		return rl
+		return nil, rl
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &StatusError{StatusCode: resp.StatusCode, Status: resp.Status}
+		return nil, &StatusError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 
+	headers := resp.Header.Clone()
 	if out != nil {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 		if err != nil {
-			return fmt.Errorf("github: read response: %w", err)
+			return nil, fmt.Errorf("github: read response: %w", err)
 		}
-		if len(body) > maxResponseBodyBytes {
-			return fmt.Errorf("github: response body exceeds %d bytes", maxResponseBodyBytes)
+		if len(respBody) > maxResponseBodyBytes {
+			return nil, fmt.Errorf("github: response body exceeds %d bytes", maxResponseBodyBytes)
 		}
-		if err := json.Unmarshal(body, out); err != nil {
-			return fmt.Errorf("github: decode response: %w", err)
+		if err := json.Unmarshal(respBody, out); err != nil {
+			return nil, fmt.Errorf("github: decode response: %w", err)
 		}
 	}
-	return nil
+	return headers, nil
+}
+
+// do is a one-line wrapper around request for callers that need neither a
+// request body nor response headers.
+func (c *Client) do(ctx context.Context, method, path string, out any) error {
+	_, err := c.request(ctx, method, path, nil, out)
+	return err
 }
