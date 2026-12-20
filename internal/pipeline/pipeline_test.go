@@ -45,20 +45,19 @@ type blockingAgent struct {
 func (a *blockingAgent) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
 	a.entered <- input
 	<-a.release
-	return core.StepResult{Status: core.StepSucceeded}, nil
+	return core.StepResult{Status: core.StepFailed, ExitCode: 7}, nil
 }
 
 func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 	ctx := context.Background()
-	home := t.TempDir()
+	home, _, manager := repoFixture(t)
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 	agent := &blockingAgent{entered: make(chan core.StepInput, 1), release: make(chan struct{})}
-	spy := &worktreeSpy{}
-	p, err := New(Options{Home: home, Store: store, Worktrees: spy, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	p, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +90,7 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 	if err := db.QueryRow("SELECT base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&base); err != nil {
 		t.Fatal(err)
 	}
-	if base != "0123456789012345678901234567890123456789" {
+	if base != gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD") {
 		t.Fatalf("base commit = %q", base)
 	}
 	close(agent.release)
@@ -100,7 +99,7 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 		if got.err != nil {
 			t.Fatal(got.err)
 		}
-		if got.result.Run.State != core.RunSucceeded || got.result.Attempt.ID == "" {
+		if got.result.Run.State != core.RunFailed || got.result.Attempt.ID == "" {
 			t.Fatalf("result = %+v", got.result)
 		}
 	case <-time.After(10 * time.Second):
