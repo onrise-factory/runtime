@@ -1,6 +1,7 @@
 package csfs
 
 import (
+	"github.com/onrise-factory/runtime/internal/events"
 	"os"
 	"path/filepath"
 
@@ -116,8 +117,46 @@ func unsupportedIn(root string, doc *yaml.Node) []UnsupportedError {
 	}
 
 	out = append(out, unsupportedInAgents(root)...)
+	out = append(out, unsupportedInTriggers(root)...)
 	out = append(out, unsupportedDirs(root)...)
 
+	return out
+}
+
+func unsupportedInTriggers(root string) []UnsupportedError {
+	entries, err := os.ReadDir(filepath.Join(root, "triggers"))
+	if err != nil {
+		return nil
+	}
+	var out []UnsupportedError
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		rel := filepath.Join("triggers", entry.Name(), "trigger.md")
+		data, err := os.ReadFile(filepath.Join(root, rel)) //nolint:gosec // entry comes from root's directory
+		if err != nil {
+			continue
+		}
+		front, ok := splitFrontMatter(data)
+		if !ok {
+			continue
+		}
+		node, err := parseYAMLDocument(front)
+		if err != nil {
+			continue
+		}
+		on := mappingChild(node, "on")
+		if on == nil {
+			continue
+		}
+		for _, item := range on.Content {
+			source, event := decodeString(mappingChild(item, "source")), decodeString(mappingChild(item, "event"))
+			if !events.Supported(source, event) {
+				out = append(out, UnsupportedError{File: rel, Field: "on: source=" + source + " event=" + event})
+			}
+		}
+	}
 	return out
 }
 
