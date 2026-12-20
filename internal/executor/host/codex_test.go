@@ -208,7 +208,7 @@ func TestRun_CodexEnvironmentAndMissingBinary(t *testing.T) {
 	if err := os.Mkdir(config, 0o000); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(config, 0o700) })
+	t.Cleanup(func() { _ = os.Chmod(config, 0o700) }) //nolint:gosec // test directory needs execute permission for cleanup
 	envOut := filepath.Join(t.TempDir(), "env")
 	e := host.New(newFakeBlobStore(), host.WithCodex(), host.WithCodexPath(fakeCodexBin), host.WithEnv(baseEnv(
 		"HOME="+root, "CODEX_HOME=/chosen/codex-home", "GITHUB_TOKEN=secret1", "GH_TOKEN=secret2", "FAKECODEX_ENV_OUT="+envOut,
