@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/onrise-factory/runtime/internal/csfs"
+	yaml "go.yaml.in/yaml/v3"
 )
 
 // hashTree returns a sha256 digest per regular file under root, keyed
@@ -386,6 +387,36 @@ func TestRun_Init_SamplePipelineShape(t *testing.T) {
 			t.Errorf("to: line %q looks like a list/map form, want a bare string", trimmed)
 		}
 	}
+
+	// csfs.Load's Stages only ever holds the single chain it managed
+	// to walk (mapStagesInPathOrder stops silently at a cycle or a
+	// repeated name), so the stage-name check above alone cannot tell
+	// "start -> draft -> review -> end" apart from, say,
+	// "start -> draft -> review -> draft" (a cycle) or a chain that
+	// never reaches "end". Reading the raw to: edges directly closes
+	// that gap.
+	var doc struct {
+		Pipeline struct {
+			Start struct {
+				To string `yaml:"to"`
+			} `yaml:"start"`
+			Stages map[string]struct {
+				To string `yaml:"to"`
+			} `yaml:"stages"`
+		} `yaml:"pipeline"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if doc.Pipeline.Start.To != "draft" {
+		t.Errorf("pipeline.start.to = %q, want %q", doc.Pipeline.Start.To, "draft")
+	}
+	if got := doc.Pipeline.Stages["draft"].To; got != "review" {
+		t.Errorf("pipeline.stages.draft.to = %q, want %q", got, "review")
+	}
+	if got := doc.Pipeline.Stages["review"].To; got != "end" {
+		t.Errorf("pipeline.stages.review.to = %q, want %q", got, "end")
+	}
 }
 
 func TestRun_Init_FilesUseLFAndTrailingNewline(t *testing.T) {
@@ -485,6 +516,55 @@ func TestRun_Init_ExistingFileExitsOneNoChange(t *testing.T) {
 	want := "software-factory.yaml already exists (use --force to overwrite)\n"
 	if stderr.String() != want {
 		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+
+	after := hashTree(t, dir)
+	if len(before) != len(after) {
+		t.Fatalf("tree gained or lost files: before=%d after=%d", len(before), len(after))
+	}
+	for path, sum := range before {
+		if after[path] != sum {
+			t.Errorf("%s changed", path)
+		}
+	}
+}
+
+// TestRun_Init_ExistingLastTargetExitsOneNoChange puts the conflict on
+// the LAST target in write order (stages/review.md), not the first:
+// an implementation that writes targets as it goes, discovering a
+// conflict only when it reaches it, would have already created the
+// three earlier files by the time this one test runs; this proves
+// every target is checked before any of them is written.
+func TestRun_Init_ExistingLastTargetExitsOneNoChange(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	if err := os.MkdirAll(filepath.Join(dir, "stages"), 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "stages", "review.md"), []byte("pre-existing content\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Chdir(dir)
+
+	before := hashTree(t, dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q)", code, stdout.String())
+	}
+	want := "stages/review.md already exists (use --force to overwrite)\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+
+	for _, rel := range []string{"software-factory.yaml", "agents/lead/agent.md", "stages/draft.md"} {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err == nil {
+			t.Errorf("%s was created despite the later conflict on stages/review.md", rel)
+		} else if !os.IsNotExist(err) {
+			t.Errorf("stat %s: %v", rel, err)
+		}
 	}
 
 	after := hashTree(t, dir)
