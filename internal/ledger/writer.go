@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -218,73 +219,143 @@ func openOrCreateConfinedDir(root *os.Root, name string) (*os.Root, error) {
 	return sub, nil
 }
 
-// writeConfined creates "<seq>.dsse.json" within runRoot and writes data
-// to it.
+// writeConfined makes "<seq>.dsse.json" within runRoot hold exactly
+// data, crash-safely: data is written and fsynced to a temp file first,
+// which is then linked into the final name only once it is known
+// complete, so a kill at any point before that link can never leave a
+// partial file at the final path (see writeViaTempAndLink).
 //
-// Invariant: once this call has created the file (O_EXCL succeeded),
-// every failure path below either removes that file or returns an error
-// that says cleanup itself failed too (errors.Join of the original
-// cause and the cleanup error) — never one that silently leaves a
-// partial file in place or swallows a cleanup failure. That holds for
-// every failure after the create, Stat included, so a retry of the same
-// seq is never blocked by a partial file this call leaves behind.
+// If the final name already holds bytes exactly equal to data, this is
+// the ordinary idempotent case: it returns ErrExists without touching
+// anything. If it holds different bytes that are not a strict,
+// byte-for-byte prefix of data, it is a real, different record and is
+// never touched either (ErrExists again) — append-only immutability for
+// complete records holds unconditionally, because two distinct complete
+// JSON documents can never be a prefix of one another (a complete JSON
+// value's own closing bracket rules that out). Only when the existing
+// bytes are a strict prefix of data — meaning an earlier attempt to
+// write this *exact* record was killed before it completed — is the
+// leftover removed so the temp-file-then-link path below can complete
+// it, converging to exactly one correct file.
 func (w *Writer) writeConfined(runRoot *os.Root, seq int, data []byte) (string, error) {
 	name := fmt.Sprintf("%d.dsse.json", seq)
-	f, err := runRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+
+	existing, err := readFileIfExists(runRoot, name)
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
+		return "", fmt.Errorf("ledger: read %s under %s: %w", name, runRoot.Name(), err)
+	}
+	if existing != nil {
+		if bytes.Equal(existing, data) {
 			return "", fmt.Errorf("ledger: %s already exists under %s: %w", name, runRoot.Name(), ErrExists)
 		}
-		return "", fmt.Errorf("ledger: create %s under %s: %w", name, runRoot.Name(), err)
+		if len(existing) >= len(data) || !bytes.Equal(existing, data[:len(existing)]) {
+			return "", fmt.Errorf("ledger: %s already exists under %s: %w", name, runRoot.Name(), ErrExists)
+		}
+		if rerr := runRoot.Remove(name); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			return "", fmt.Errorf("ledger: remove partial leftover %s under %s: %w", name, runRoot.Name(), rerr)
+		}
+	}
+
+	return w.writeViaTempAndLink(runRoot, name, data)
+}
+
+// readFileIfExists reads name's full contents within root, returning
+// (nil, nil) if it does not exist.
+func readFileIfExists(root *os.Root, name string) ([]byte, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// writeViaTempAndLink writes data to a fixed-name temp file within
+// runRoot (truncating any leftover from an earlier attempt — its
+// content never matters once overwritten), fsyncs and closes it, and
+// only then links it to finalName. Root.Link fails outright if
+// finalName already exists, so finalName can never receive partial
+// content: it either gets the complete temp file's bytes in one atomic
+// step, or (on any failure before that link, including a simulated one
+// via the test-only hooks) it is never created at all.
+//
+// Invariant: once this call has created the temp file, every failure
+// path below either removes it or returns an error that says cleanup
+// itself failed too (errors.Join of the original cause and the cleanup
+// error) — never one that silently leaves it in place or swallows a
+// cleanup failure.
+func (w *Writer) writeViaTempAndLink(runRoot *os.Root, finalName string, data []byte) (string, error) {
+	tmpName := "." + finalName + ".tmp"
+	f, err := runRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("ledger: create %s under %s: %w", tmpName, runRoot.Name(), err)
 	}
 
 	// info is this file's identity, used by cleanupAfterFailure to
-	// guard its removal against a same-seq race; it stays nil when Stat
-	// itself is the failure, so cleanup for that one case removes by
-	// path instead (see cleanupAfterFailure).
+	// guard its removal against a same-name race; it stays nil when
+	// Stat itself is the failure, so cleanup for that one case removes
+	// by path instead (see cleanupAfterFailure).
 	var info os.FileInfo
 	fail := func(cause error) (string, error) {
 		_ = f.Close()
-		if cleanupErr := w.cleanupAfterFailure(runRoot, name, info); cleanupErr != nil {
-			return "", errors.Join(cause, fmt.Errorf("ledger: cleanup %s under %s: %w", name, runRoot.Name(), cleanupErr))
+		if cleanupErr := w.cleanupAfterFailure(runRoot, tmpName, info); cleanupErr != nil {
+			return "", errors.Join(cause, fmt.Errorf("ledger: cleanup %s under %s: %w", tmpName, runRoot.Name(), cleanupErr))
 		}
 		return "", cause
 	}
 
 	if w.statHook != nil {
 		if herr := w.statHook(); herr != nil {
-			return fail(fmt.Errorf("ledger: stat %s under %s: %w", name, runRoot.Name(), herr))
+			return fail(fmt.Errorf("ledger: stat %s under %s: %w", tmpName, runRoot.Name(), herr))
 		}
 	} else {
 		var statErr error
 		info, statErr = f.Stat()
 		if statErr != nil {
-			return fail(fmt.Errorf("ledger: stat %s under %s: %w", name, runRoot.Name(), statErr))
+			return fail(fmt.Errorf("ledger: stat %s under %s: %w", tmpName, runRoot.Name(), statErr))
 		}
 	}
 
 	if w.writeHook != nil {
 		if herr := w.writeHook(); herr != nil {
-			return fail(fmt.Errorf("ledger: write %s under %s: %w", name, runRoot.Name(), herr))
+			return fail(fmt.Errorf("ledger: write %s under %s: %w", tmpName, runRoot.Name(), herr))
 		}
 	}
 
 	if n, werr := f.Write(data); werr != nil {
-		return fail(fmt.Errorf("ledger: write %s under %s: %w", name, runRoot.Name(), werr))
+		return fail(fmt.Errorf("ledger: write %s under %s: %w", tmpName, runRoot.Name(), werr))
 	} else if n != len(data) {
-		return fail(fmt.Errorf("ledger: write %s under %s: wrote %d of %d bytes", name, runRoot.Name(), n, len(data)))
+		return fail(fmt.Errorf("ledger: write %s under %s: wrote %d of %d bytes", tmpName, runRoot.Name(), n, len(data)))
 	}
 	if serr := f.Sync(); serr != nil {
-		return fail(fmt.Errorf("ledger: sync %s under %s: %w", name, runRoot.Name(), serr))
+		return fail(fmt.Errorf("ledger: sync %s under %s: %w", tmpName, runRoot.Name(), serr))
 	}
 
 	if w.closeHook != nil {
 		if herr := w.closeHook(); herr != nil {
-			return fail(fmt.Errorf("ledger: close %s under %s: %w", name, runRoot.Name(), herr))
+			return fail(fmt.Errorf("ledger: close %s under %s: %w", tmpName, runRoot.Name(), herr))
 		}
 	}
 	if cerr := f.Close(); cerr != nil {
-		return fail(fmt.Errorf("ledger: close %s under %s: %w", name, runRoot.Name(), cerr))
+		return fail(fmt.Errorf("ledger: close %s under %s: %w", tmpName, runRoot.Name(), cerr))
+	}
+
+	if lerr := runRoot.Link(tmpName, finalName); lerr != nil {
+		_ = runRoot.Remove(tmpName)
+		if errors.Is(lerr, fs.ErrExist) {
+			return "", fmt.Errorf("ledger: %s already exists under %s: %w", finalName, runRoot.Name(), ErrExists)
+		}
+		return "", fmt.Errorf("ledger: link %s to %s under %s: %w", tmpName, finalName, runRoot.Name(), lerr)
+	}
+	if rerr := runRoot.Remove(tmpName); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		return "", fmt.Errorf("ledger: remove temp file %s under %s after link: %w", tmpName, runRoot.Name(), rerr)
 	}
 
 	sum := sha256.Sum256(data)
