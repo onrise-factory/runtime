@@ -51,9 +51,22 @@ func TestFileSigner_RefusesPathInsideWorktree(t *testing.T) {
 			if !errors.As(err, &forbiddenErr) {
 				t.Fatalf("error = %v, want *file.ForbiddenPathError", err)
 			}
+			assertExactForbiddenPathMessage(t, err, forbiddenErr)
 
 			assertNothingCreatedUnder(t, filepath.Join(home, forbidden, "run-1"))
 		})
+	}
+}
+
+// assertExactForbiddenPathMessage checks err's message against
+// spec.md's exact wording for AC8, using forbiddenErr.Path (the
+// resolved path New itself reported) as <path>.
+func assertExactForbiddenPathMessage(t *testing.T, err error, forbiddenErr *file.ForbiddenPathError) {
+	t.Helper()
+
+	want := "signer: key path " + forbiddenErr.Path + " resolves inside a worktree or scenarios directory, refusing to use it"
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
 	}
 }
 
@@ -70,6 +83,7 @@ func TestFileSigner_RefusesPathInsideScenarios(t *testing.T) {
 	if !errors.As(err, &forbiddenErr) {
 		t.Fatalf("error = %v, want *file.ForbiddenPathError", err)
 	}
+	assertExactForbiddenPathMessage(t, err, forbiddenErr)
 
 	assertNothingCreatedUnder(t, filepath.Join(home, "scenarios", "run-1"))
 }
