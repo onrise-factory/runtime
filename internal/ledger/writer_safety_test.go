@@ -124,7 +124,7 @@ func TestWriter_RejectsSymlinkedEvidenceDirectory(t *testing.T) {
 func TestWriter_FailedWriteLeavesNoPartialFileAndAllowsRetry(t *testing.T) {
 	home := t.TempDir()
 	injected := errors.New("boom: simulated write failure")
-	w, err := ledger.NewWriter(ledger.WithHome(home), ledger.WithWriteHook(func() error { return injected }))
+	w, err := ledger.NewWriter(ledger.WithHome(home), ledger.WithWriteHookForTest(func() error { return injected }))
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestWriter_FailedWriteLeavesNoPartialFileAndAllowsRetry(t *testing.T) {
 func TestWriter_SurfacesCloseErrorAndLeavesNoPartialFile(t *testing.T) {
 	home := t.TempDir()
 	injected := errors.New("boom: simulated close failure")
-	w, err := ledger.NewWriter(ledger.WithHome(home), ledger.WithCloseHook(func() error { return injected }))
+	w, err := ledger.NewWriter(ledger.WithHome(home), ledger.WithCloseHookForTest(func() error { return injected }))
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)
 	}
@@ -166,5 +166,63 @@ func TestWriter_SurfacesCloseErrorAndLeavesNoPartialFile(t *testing.T) {
 	path := filepath.Join(home, "evidence", runID, "0.dsse.json")
 	if _, statErr := os.Lstat(path); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Errorf("Lstat(%s) = %v, want fs.ErrNotExist: a failed close left a partial file behind", path, statErr)
+	}
+}
+
+func TestWriter_StatFailureRemovesFileByPathAndAllowsRetry(t *testing.T) {
+	home := t.TempDir()
+	injected := errors.New("boom: simulated stat failure")
+	w, err := ledger.NewWriter(ledger.WithHome(home), ledger.WithStatHookForTest(func() error { return injected }))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	const runID = "run-stat-fail"
+	env := signedEnvelope(t, runID)
+
+	if _, err := w.Write(runID, 0, env); !errors.Is(err, injected) {
+		t.Fatalf("Write: err = %v, want errors.Is(err, injected)", err)
+	}
+
+	// A Stat failure means Write never obtained the file's identity, so
+	// cleanup for this path has to remove the entry by name rather than
+	// by identity; confirm it still removes it.
+	path := filepath.Join(home, "evidence", runID, "0.dsse.json")
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("Lstat(%s) = %v, want fs.ErrNotExist: a failed stat left a partial file behind", path, statErr)
+	}
+
+	retryWriter, err := ledger.NewWriter(ledger.WithHome(home))
+	if err != nil {
+		t.Fatalf("NewWriter for retry: %v", err)
+	}
+	if _, err := retryWriter.Write(runID, 0, env); err != nil {
+		t.Fatalf("retry Write for the same seq after cleanup: %v", err)
+	}
+}
+
+func TestWriter_ReportsCleanupFailureJoinedWithOriginalError(t *testing.T) {
+	home := t.TempDir()
+	writeErr := errors.New("boom: simulated write failure")
+	removeErr := errors.New("boom: simulated removal failure")
+	w, err := ledger.NewWriter(
+		ledger.WithHome(home),
+		ledger.WithWriteHookForTest(func() error { return writeErr }),
+		ledger.WithRemoveHookForTest(func() error { return removeErr }),
+	)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	const runID = "run-cleanup-fail"
+	env := signedEnvelope(t, runID)
+
+	_, err = w.Write(runID, 0, env)
+	if err == nil {
+		t.Fatalf("Write: want error, got nil")
+	}
+	if !errors.Is(err, writeErr) {
+		t.Errorf("Write: err = %v, want errors.Is(err, writeErr)", err)
+	}
+	if !errors.Is(err, removeErr) {
+		t.Errorf("Write: err = %v, want errors.Is(err, removeErr): a cleanup failure must never be silently swallowed", err)
 	}
 }

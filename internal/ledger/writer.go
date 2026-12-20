@@ -23,17 +23,21 @@ var ErrInvalidRunID = errors.New("ledger: run ID is not a valid single path comp
 // Writer writes evidence envelopes append-only under
 // ONRISE_HOME/evidence/<run>/<seq>.dsse.json.
 type Writer struct {
-	home      string
-	writeHook func() error
-	closeHook func() error
+	home       string
+	writeHook  func() error
+	closeHook  func() error
+	statHook   func() error
+	removeHook func() error
 }
 
 // writerConfig holds NewWriter's configuration, built up by
 // WriterOption functions.
 type writerConfig struct {
-	home      string
-	writeHook func() error
-	closeHook func() error
+	home       string
+	writeHook  func() error
+	closeHook  func() error
+	statHook   func() error
+	removeHook func() error
 }
 
 // WriterOption configures NewWriter.
@@ -47,28 +51,48 @@ func WithHome(dir string) WriterOption {
 	return func(c *writerConfig) { c.home = dir }
 }
 
-// WithWriteHook installs hook, called with no arguments immediately
+// withWriteHook installs hook, called with no arguments immediately
 // before Write writes an envelope's bytes to the file it just created,
 // after the create but before any byte is written. A non-nil return
-// simulates a write failure: Write returns that error (wrapped) and
-// removes the file it just created, through the same identity-guarded
-// cleanup a real write failure uses. Tests use this to simulate a write
-// failure, which cannot otherwise be forced on a real file descriptor
-// from outside the package. Default: nil (no hook; every Write attempts
-// its real write).
-func WithWriteHook(hook func() error) WriterOption {
+// simulates a write failure: Write returns that error and cleans up the
+// file it just created, through the same path every write-time failure
+// uses. Unexported: only this package's own tests may run a callback
+// inside an append-only write; see export_test.go. Default: nil (no
+// hook; every Write attempts its real write).
+func withWriteHook(hook func() error) WriterOption {
 	return func(c *writerConfig) { c.writeHook = hook }
 }
 
-// WithCloseHook installs hook, called with no arguments immediately
+// withCloseHook installs hook, called with no arguments immediately
 // before Write closes the file it just wrote, after the data has been
-// fully written and synced. A non-nil return simulates a close failure:
-// Write returns that error (wrapped) and removes the file it just
-// created, through the same identity-guarded cleanup a real close
-// failure uses. The real Close still runs, so the descriptor is never
-// leaked. Default: nil (no hook; every Write closes normally).
-func WithCloseHook(hook func() error) WriterOption {
+// fully written and synced. A non-nil return simulates a close failure,
+// cleaned up the same way every write-time failure is. The real Close
+// still runs, so the descriptor is never leaked. Unexported: see
+// withWriteHook. Default: nil (no hook; every Write closes normally).
+func withCloseHook(hook func() error) WriterOption {
 	return func(c *writerConfig) { c.closeHook = hook }
+}
+
+// withStatHook installs hook, called with no arguments in place of the
+// real Stat Write makes on the file it just created. A non-nil return
+// simulates a Stat failure: Write never obtains that file's os.FileInfo,
+// so cleanup falls back to its no-identity path (see cleanupAfterFailure)
+// exactly as it would for a real Stat failure. Unexported: see
+// withWriteHook. Default: nil (no hook; every Write makes its real
+// Stat call).
+func withStatHook(hook func() error) WriterOption {
+	return func(c *writerConfig) { c.statHook = hook }
+}
+
+// withRemoveHook installs hook, called with no arguments in place of
+// the real removal cleanupAfterFailure would otherwise attempt (after
+// any identity check already run has passed). A non-nil return
+// simulates the cleanup attempt itself failing, which Write must then
+// report joined with the failure that triggered it rather than drop.
+// Unexported: see withWriteHook. Default: nil (no hook; every cleanup
+// removes for real).
+func withRemoveHook(hook func() error) WriterOption {
+	return func(c *writerConfig) { c.removeHook = hook }
 }
 
 // NewWriter resolves ONRISE_HOME with the same precedence
@@ -83,7 +107,13 @@ func NewWriter(opts ...WriterOption) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{home: home, writeHook: cfg.writeHook, closeHook: cfg.closeHook}, nil
+	return &Writer{
+		home:       home,
+		writeHook:  cfg.writeHook,
+		closeHook:  cfg.closeHook,
+		statHook:   cfg.statHook,
+		removeHook: cfg.removeHook,
+	}, nil
 }
 
 // validateRunID reports whether runID is safe to use as a single path
@@ -188,12 +218,15 @@ func openOrCreateConfinedDir(root *os.Root, name string) (*os.Root, error) {
 }
 
 // writeConfined creates "<seq>.dsse.json" within runRoot and writes data
-// to it. Any failure after the create — the injected writeHook, the real
-// write, sync or close — removes the file this call just created
-// (identity-guarded: removeConfinedOnFailure only removes it if nothing
-// else has replaced it in the meantime) and returns a wrapped error, so
-// a retry of the same seq is never blocked by a partial file and no
-// close error is swallowed.
+// to it.
+//
+// Invariant: once this call has created the file (O_EXCL succeeded),
+// every failure path below either removes that file or returns an error
+// that says cleanup itself failed too (errors.Join of the original
+// cause and the cleanup error) — never one that silently leaves a
+// partial file in place or swallows a cleanup failure. That holds for
+// every failure after the create, Stat included, so a retry of the same
+// seq is never blocked by a partial file this call leaves behind.
 func (w *Writer) writeConfined(runRoot *os.Root, seq int, data []byte) (string, error) {
 	name := fmt.Sprintf("%d.dsse.json", seq)
 	f, err := runRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -204,64 +237,87 @@ func (w *Writer) writeConfined(runRoot *os.Root, seq int, data []byte) (string, 
 		return "", fmt.Errorf("ledger: create %s under %s: %w", name, runRoot.Name(), err)
 	}
 
-	info, statErr := f.Stat()
-	if statErr != nil {
+	// info is this file's identity, used by cleanupAfterFailure to
+	// guard its removal against a same-seq race; it stays nil when Stat
+	// itself is the failure, so cleanup for that one case removes by
+	// path instead (see cleanupAfterFailure).
+	var info os.FileInfo
+	fail := func(cause error) (string, error) {
 		_ = f.Close()
-		return "", fmt.Errorf("ledger: stat %s: %w", f.Name(), statErr)
+		if cleanupErr := w.cleanupAfterFailure(runRoot, name, info); cleanupErr != nil {
+			return "", errors.Join(cause, fmt.Errorf("ledger: cleanup %s under %s: %w", name, runRoot.Name(), cleanupErr))
+		}
+		return "", cause
+	}
+
+	if w.statHook != nil {
+		if herr := w.statHook(); herr != nil {
+			return fail(fmt.Errorf("ledger: stat %s under %s: %w", name, runRoot.Name(), herr))
+		}
+	} else {
+		var statErr error
+		info, statErr = f.Stat()
+		if statErr != nil {
+			return fail(fmt.Errorf("ledger: stat %s under %s: %w", name, runRoot.Name(), statErr))
+		}
 	}
 
 	if w.writeHook != nil {
 		if herr := w.writeHook(); herr != nil {
-			_ = f.Close()
-			removeConfinedOnFailure(runRoot, info, name)
-			return "", fmt.Errorf("ledger: write %s: %w", f.Name(), herr)
+			return fail(fmt.Errorf("ledger: write %s under %s: %w", name, runRoot.Name(), herr))
 		}
 	}
 
 	if n, werr := f.Write(data); werr != nil {
-		_ = f.Close()
-		removeConfinedOnFailure(runRoot, info, name)
-		return "", fmt.Errorf("ledger: write %s: %w", f.Name(), werr)
+		return fail(fmt.Errorf("ledger: write %s under %s: %w", name, runRoot.Name(), werr))
 	} else if n != len(data) {
-		_ = f.Close()
-		removeConfinedOnFailure(runRoot, info, name)
-		return "", fmt.Errorf("ledger: write %s: wrote %d of %d bytes", f.Name(), n, len(data))
+		return fail(fmt.Errorf("ledger: write %s under %s: wrote %d of %d bytes", name, runRoot.Name(), n, len(data)))
 	}
 	if serr := f.Sync(); serr != nil {
-		_ = f.Close()
-		removeConfinedOnFailure(runRoot, info, name)
-		return "", fmt.Errorf("ledger: sync %s: %w", f.Name(), serr)
+		return fail(fmt.Errorf("ledger: sync %s under %s: %w", name, runRoot.Name(), serr))
 	}
 
 	if w.closeHook != nil {
 		if herr := w.closeHook(); herr != nil {
-			_ = f.Close()
-			removeConfinedOnFailure(runRoot, info, name)
-			return "", fmt.Errorf("ledger: close %s: %w", f.Name(), herr)
+			return fail(fmt.Errorf("ledger: close %s under %s: %w", name, runRoot.Name(), herr))
 		}
 	}
 	if cerr := f.Close(); cerr != nil {
-		removeConfinedOnFailure(runRoot, info, name)
-		return "", fmt.Errorf("ledger: close %s: %w", f.Name(), cerr)
+		return fail(fmt.Errorf("ledger: close %s under %s: %w", name, runRoot.Name(), cerr))
 	}
 
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// removeConfinedOnFailure removes name (within root) after a write,
-// sync or close on it failed, but only when the file still there by
-// that name is, by os.SameFile, the one info describes (the file this
-// call created, stat'd right after creation): a same-user process that
-// replaced it in the meantime is outside the threat model this check
-// defends against, and is left alone.
-func removeConfinedOnFailure(root *os.Root, info os.FileInfo, name string) {
-	current, err := root.Lstat(name)
-	if err != nil {
-		return
+// cleanupAfterFailure removes name (within root) after a failure on the
+// file this call just created, reporting whether removal itself
+// succeeded so the caller can report a cleanup failure rather than
+// silently swallow it. When info is non-nil, removal is
+// identity-guarded: it only removes the entry if it, by os.SameFile, is
+// still the file info describes, so a same-user process that replaced
+// it in the meantime is left alone. When info is nil (Stat itself
+// failed, so no identity was ever obtained), name is removed
+// unconditionally by path: O_EXCL guarantees this call alone created
+// it, so nothing else should yet hold that name.
+func (w *Writer) cleanupAfterFailure(root *os.Root, name string, info os.FileInfo) error {
+	if info != nil {
+		current, err := root.Lstat(name)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("lstat: %w", err)
+		}
+		if !os.SameFile(info, current) {
+			return nil
+		}
 	}
-	if !os.SameFile(info, current) {
-		return
+	if w.removeHook != nil {
+		return w.removeHook()
 	}
-	_ = root.Remove(name)
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove: %w", err)
+	}
+	return nil
 }
