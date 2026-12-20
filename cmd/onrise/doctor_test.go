@@ -108,11 +108,11 @@ func TestRun_Doctor_TextAndJSONAgree(t *testing.T) {
 	}
 }
 
-// TestRun_Doctor_MultiLineVersionOutputStaysOneLine proves a check
-// whose underlying CLI prints a multi-line --version (here, a second
-// line holding a token-like value) still produces exactly one report
-// line, in both output modes, with that second line never surfacing
-// in either.
+// TestRun_Doctor_MultiLineVersionOutputStaysOneLine proves that git,
+// claude and srt each still produce exactly one report line, in both
+// output modes, when their --version prints extra lines (here, a
+// second line holding a token-like value), with that token never
+// surfacing in either.
 func TestRun_Doctor_MultiLineVersionOutputStaysOneLine(t *testing.T) {
 	const secondLineToken = "sekrit-token-abc123" //nolint:gosec // test fixture: a token-like value that must never leak, not a real credential
 	t.Setenv("GITHUB_TOKEN", "x")
@@ -122,9 +122,11 @@ func TestRun_Doctor_MultiLineVersionOutputStaysOneLine(t *testing.T) {
 	for _, name := range allTools {
 		writeFakeTool(t, dir, name)
 	}
-	gitScript := "#!/bin/sh\nprintf 'git version 9.9.9\\n" + secondLineToken + "\\n'\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(gitScript), 0o700); err != nil { //nolint:gosec // test fixture, not a secret
-		t.Fatalf("write fake git: %v", err)
+	for _, name := range []string{"git", "claude", "srt"} {
+		script := "#!/bin/sh\nprintf '" + name + " version 9.9.9\\n" + secondLineToken + "\\n'\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil { //nolint:gosec // test fixture, not a secret
+			t.Fatalf("write fake %s: %v", name, err)
+		}
 	}
 	t.Setenv("PATH", dir)
 

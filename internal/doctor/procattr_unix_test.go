@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,5 +54,42 @@ func TestCheckGit_KillsOrphanedGrandchildEvenAfterWrapperExits(t *testing.T) {
 	// already been killed and holds no resources.
 	if alive, checked := isProcessAlive(pid); checked && alive {
 		t.Errorf("grandchild pid %d is still alive after the check returned", pid)
+	}
+}
+
+// TestCheckGit_CleanFastExitNeverSignalsTheGroup proves a command
+// that exits cleanly and fast never has its process group signaled:
+// an earlier, now-removed unconditional cleanup did this after every
+// call, which is wrong once Wait has reaped every member of a group —
+// the kernel is then free to reuse that pgid number for an unrelated
+// process group, and signaling it anyway could kill something this
+// check never started. The fake git here backgrounds a sibling
+// process that does not hold the output pipe open (its own output is
+// redirected away), so the main command still returns quickly and
+// cleanly; that sibling surviving afterward is the proof nothing
+// signaled the group.
+func TestCheckGit_CleanFastExitNeverSignalsTheGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "sibling.pid")
+	installFakeBinary(t, "git", "(sleep 5 >/dev/null 2>&1 & echo $! > "+pidFile+")\necho 'git version 9.9.9'\nexit 0\n")
+
+	check := checkGit(context.Background())
+
+	if check.Level != OK {
+		t.Fatalf("Level = %v, want OK (detail: %s)", check.Level, check.Detail)
+	}
+
+	raw, err := os.ReadFile(pidFile) //nolint:gosec // path is built from t.TempDir(), not external input
+	if err != nil {
+		t.Fatalf("read sibling pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("parse sibling pid %q: %v", raw, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	if alive, checked := isProcessAlive(pid); !checked || !alive {
+		t.Errorf("sibling pid %d was killed even though the command exited cleanly", pid)
 	}
 }

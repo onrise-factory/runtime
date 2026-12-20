@@ -46,10 +46,10 @@ func checkAgentCLI(ctx context.Context, cli agentCLI) Check {
 		return Check{cli.name, WARN, "login cannot be verified without running the CLI; run `" + cli.name + " login` if it is not logged in"}
 	}
 	if err != nil {
-		return Check{cli.name, cli.missingLevel, cli.name + " is installed but its version check failed: " + err.Error() + "; fix: run `" + cli.binary + " --version` directly"}
+		return Check{cli.name, cli.missingLevel, cli.name + " is installed but its version check failed; fix: run `" + cli.binary + " --version` directly"}
 	}
 	if err := runProbe(ctx, cli.binary, cli.statusArgs...); err != nil {
 		return Check{cli.name, FAIL, cli.name + " is installed but not logged in; fix: run `" + cli.binary + " " + strings.Join(cli.statusArgs, " ") + "`"}
 	}
-	return Check{cli.name, OK, sanitizeVersionOutput(version)}
+	return Check{cli.name, OK, extractVersionToken(version)}
 }

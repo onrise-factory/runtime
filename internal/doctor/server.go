@@ -4,9 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 )
 
@@ -20,32 +18,20 @@ const maxPidFileBytes = 4096
 // An absent file means the server is not running (OK); a stale,
 // corrupt, out-of-range or non-regular-file record never means FAIL,
 // only WARN, since the doctor is a read-only diagnostic and this is an
-// optional check.
+// optional check. openRegularPidFile decides the regular-file question
+// from the fd it opened, not a separate, racy stat by path.
 func checkServer(home string) Check {
 	path := filepath.Join(home, "onrise.pid")
 
-	info, err := os.Lstat(path)
+	data, regular, err := openRegularPidFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Check{"server", OK, "not running"}
 	}
 	if err != nil {
-		return Check{"server", WARN, "cannot stat onrise.pid: " + err.Error() + "; fix: remove it if stale"}
+		return Check{"server", WARN, "cannot read onrise.pid: " + err.Error() + "; fix: remove it if stale"}
 	}
-	// Anything other than a regular file (a FIFO with no writer,
-	// above all) is never opened: opening a FIFO for reading blocks
-	// until something writes to it, which could be forever.
-	if !info.Mode().IsRegular() {
+	if !regular {
 		return Check{"server", WARN, "onrise.pid is not a regular file; fix: remove it and run `onrise up` again"}
-	}
-
-	f, err := os.Open(path) //nolint:gosec // path is built from a resolved ONRISE_HOME, not external input
-	if err != nil {
-		return Check{"server", WARN, "cannot read onrise.pid: " + err.Error() + "; fix: remove it if stale"}
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxPidFileBytes))
-	_ = f.Close()
-	if err != nil {
-		return Check{"server", WARN, "cannot read onrise.pid: " + err.Error() + "; fix: remove it if stale"}
 	}
 
 	var rec struct {

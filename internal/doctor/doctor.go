@@ -6,9 +6,11 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -61,37 +63,27 @@ func prepareCmd(cmd *exec.Cmd) {
 	cmd.WaitDelay = cmdKillGrace
 }
 
-// maxVersionDetailLen caps a sanitized version string's length, so an
-// unexpectedly long line cannot inflate a Check's Detail.
-const maxVersionDetailLen = 80
+// versionTokenPattern matches a version number such as "2.39.2" or
+// "1.2.3-beta.1", never anything else in a command's output.
+var versionTokenPattern = regexp.MustCompile(`\d+(?:\.\d+)+(?:-[A-Za-z0-9.]+)?`)
 
-// sanitizeVersionOutput reduces raw version-command output to a
-// single line safe to put in a Check's Detail: the first non-empty
-// line, trimmed, with control characters stripped and length capped.
-// A CLI that prints several lines (banners, release notes, a
-// multi-line "logged in as ..." notice) must not split one check
-// across several report lines, and a line past the first could echo
-// something sensitive; callers that put version output into a Detail
-// always sanitize it first.
-func sanitizeVersionOutput(output string) string {
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var b strings.Builder
-		for _, r := range line {
-			if r >= 0x20 && r != 0x7f {
-				b.WriteRune(r)
-			}
-		}
-		line = b.String()
-		if len(line) > maxVersionDetailLen {
-			line = line[:maxVersionDetailLen]
-		}
-		return line
+// unknownVersion is what a Check reports in place of a version number
+// when none could be found, so a path with nothing to extract still
+// never puts any raw command output into a Detail.
+const unknownVersion = "version unknown"
+
+// extractVersionToken returns only the first version-number-shaped
+// token in output (e.g. "2.39.2" out of "git version 2.39.2 (Apple
+// Git-143)"), never any other byte of it: a CLI's banner, release
+// notes, a login notice, or anything else past the version number
+// itself must never reach a Check's Detail or the error text built
+// around one. Every path that puts a command's version into a Detail
+// goes through this, not the raw output.
+func extractVersionToken(output string) string {
+	if m := versionTokenPattern.FindString(output); m != "" {
+		return m
 	}
-	return ""
+	return unknownVersion
 }
 
 // runVersion runs name with args (typically "--version") under
@@ -103,24 +95,29 @@ func runVersion(ctx context.Context, name string, args ...string) (string, error
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // name/args are package-internal literals, never external input
 	prepareCmd(cmd)
 	out, err := cmd.CombinedOutput()
-	cleanupProcessGroup(cmd)
+	killIfGroupStillAlive(cmd, err)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
 }
 
-// cleanupProcessGroup runs after a command has returned from Wait or
-// CombinedOutput, for any reason, and kills whatever remains of its
-// process group. cmd.Cancel only runs when ctx itself is done; a
-// wrapper that exits well inside cmdTimeout after forking a
-// grandchild never cancels its context, yet that grandchild can still
-// be holding the output pipe open when WaitDelay gives up on it. This
-// unconditional cleanup is what actually ends that grandchild in that
-// case — cmd.Cancel's own call to the same kill only covers the
-// still-running-past-the-deadline case.
-func cleanupProcessGroup(cmd *exec.Cmd) {
-	_ = killProcessGroup(cmd)
+// killIfGroupStillAlive signals cmd's process group only while a
+// member of it is known to still be alive, never after Wait has
+// returned cleanly. cmd.Cancel already covers the one case where the
+// deadline fires before Wait reaps the leader. The other live case is
+// exec.ErrWaitDelay: Wait returns it only when the leader has exited
+// but WaitDelay still had to give up waiting for some process to
+// close the output pipe, meaning a group member is alive and its
+// pgid is still reserved. Once a clean Wait has reaped every member,
+// the pgid is free for the kernel to hand to an unrelated process
+// group, so signaling it then (as an earlier, now-removed
+// unconditional cleanup here did) could kill something this check
+// never started.
+func killIfGroupStillAlive(cmd *exec.Cmd, err error) {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		_ = killProcessGroup(cmd)
+	}
 }
 
 // runProbe runs name with args (typically a status/login subcommand)
@@ -138,7 +135,7 @@ func runProbe(ctx context.Context, name string, args ...string) error {
 	cmd.Stdout = &bytes.Buffer{}
 	cmd.Stderr = &bytes.Buffer{}
 	err := cmd.Run()
-	cleanupProcessGroup(cmd)
+	killIfGroupStillAlive(cmd, err)
 	return err
 }
 
