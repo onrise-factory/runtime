@@ -129,6 +129,17 @@ func (h *Handle) Identity() Identity {
 // an unreadable group member, so that a caller never concludes a process
 // is gone when it simply could not be read.
 //
+// kill(pid, 0) is checked first, ahead of isZombie, specifically because
+// isZombie's not-exist signal is not reliable on every platform: on
+// Darwin, isZombieDarwin's sysctl(kern.proc.pid) can return a plain I/O
+// error (EIO), not a recognizable not-exist error, for a pid that has
+// already been fully reaped, which would otherwise make the conservative
+// fallback below wrongly report it as still alive. kill(pid, 0)
+// returning ESRCH is a reliable not-exist signal on every platform this
+// package supports, so it settles the common case -- the process is
+// well and truly gone -- before isZombie's own, less uniform error
+// reporting is ever consulted.
+//
 // Unlike groupMembersAllZombieOrGone, this does not need the
 // procListingIsComplete fallback: it reads one already-known pid's own
 // /proc/<pid>/stat directly, rather than listing /proc to discover which
@@ -139,6 +150,9 @@ func (h *Handle) Identity() Identity {
 // stays governed by ordinary read permissions and is already handled by
 // treating anything but a definite not-exist result as alive.
 func IsAlive(pid int) bool {
+	if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		return false
+	}
 	zombie, err := isZombie(pid)
 	if err != nil {
 		return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ESRCH)

@@ -92,6 +92,15 @@ func TestGroupIsEmpty_ZombieOnlyGroup_StaysNotEmptyDuringGrace(t *testing.T) {
 	// SIGKILL has been sent is not safe (a live member could still fork
 	// a new child the scan would miss), which is exactly why that check
 	// stays strict, on every platform.
+	//
+	// This holds on Darwin too: although Darwin's kern.proc.pid sysctl
+	// (isZombieDarwin, used elsewhere by IsAlive and defaultLookup) can
+	// return an unrecognizable I/O error for an already-reaped pid, a
+	// zombie that has NOT been reaped yet is a different case --
+	// kill(pid, 0) and kill(-pgid, 0) are long established to return
+	// success, not ESRCH, for a not-yet-reaped zombie on BSD-derived
+	// kernels (the behavior FreeBSD's own 2004 fix for this was taken
+	// from Darwin), the same as on Linux.
 	if groupIsEmpty(pgid) {
 		t.Errorf("groupIsEmpty(%d) = true, want false during grace for a zombie-only group", pgid)
 	}
