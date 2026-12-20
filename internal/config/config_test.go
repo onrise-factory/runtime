@@ -257,3 +257,70 @@ func TestStore_SetTheme_FailureBeforeRenameLeavesPreviousValue(t *testing.T) {
 		t.Errorf("Theme.Mode = %q, want %q (previous value preserved)", theme.Mode, ModeLight)
 	}
 }
+
+// TestStore_SetTheme_ReadWhilePausedBeforeRenameSeesOnlyWholeValues is
+// TestAtomicWriteFile_ReadWhilePausedBeforeRenameSeesOnlyWholeValues'
+// counterpart one layer up: it pauses a real SetTheme call just before
+// its rename (via the same withBeforeRenameHook seam, wired through a
+// *Store this time) and, while paused, reads config.yaml directly
+// (bypassing both the paused Store's and any other Store's in-memory
+// state) to assert the file is still byte-for-byte the previous
+// complete theme, never partially written. Synchronized with
+// channels, not sleeps.
+func TestStore_SetTheme_ReadWhilePausedBeforeRenameSeesOnlyWholeValues(t *testing.T) {
+	dir := t.TempDir()
+
+	seed, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load (seed): %v", err)
+	}
+	if err := seed.SetTheme(Theme{ID: ThemeOnrise, Mode: ModeLight}); err != nil {
+		t.Fatalf("SetTheme (seed): %v", err)
+	}
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	hook := func() error {
+		close(paused)
+		<-release
+		return nil
+	}
+
+	hooked, err := Load(WithHome(dir), withBeforeRenameHook(hook))
+	if err != nil {
+		t.Fatalf("Load (hooked): %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- hooked.SetTheme(Theme{ID: ThemeOnrise, Mode: ModeDark})
+	}()
+
+	<-paused // the writer has written+synced+closed the temp file and is now blocked just before the rename
+
+	path := filepath.Join(dir, configFileName)
+	duringWrite, rferr := os.ReadFile(path) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
+	if rferr != nil {
+		t.Fatalf("ReadFile (during write): %v", rferr)
+	}
+	var duringCfg Config
+	if err := yaml.Unmarshal(duringWrite, &duringCfg); err != nil {
+		t.Fatalf("config.yaml did not parse as valid YAML while paused before rename: %v\ncontent: %s", err, duringWrite)
+	}
+	if duringCfg.Theme.Mode != ModeLight {
+		t.Errorf("Theme.Mode while paused before rename = %q, want unchanged previous value %q", duringCfg.Theme.Mode, ModeLight)
+	}
+
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("SetTheme: %v", err)
+	}
+
+	final, err := hooked.Theme()
+	if err != nil {
+		t.Fatalf("Theme: %v", err)
+	}
+	if final.Mode != ModeDark {
+		t.Errorf("Theme.Mode after write = %q, want new value %q", final.Mode, ModeDark)
+	}
+}

@@ -1,9 +1,12 @@
 package web_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,13 +15,31 @@ import (
 	"github.com/onrise-factory/runtime/internal/web"
 )
 
-func newTestStore(t *testing.T) *config.Store {
+// newTestStore builds a *config.Store over a fresh t.TempDir() and
+// returns that directory alongside it, so a test can read
+// config.yaml's raw bytes directly (bypassing the Store's own
+// parsing) to prove the on-disk file is untouched.
+func newTestStore(t *testing.T) (*config.Store, string) {
 	t.Helper()
-	store, err := config.Load(config.WithHome(t.TempDir()))
+	dir := t.TempDir()
+	store, err := config.Load(config.WithHome(dir))
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
 	}
-	return store
+	return store, dir
+}
+
+// readConfigBytes reads config.yaml's raw bytes from dir, for a
+// byte-for-byte unchanged assertion that doesn't go through the
+// Store's own YAML parsing (which could mask a corrupt write that
+// still happens to parse to the same Theme value).
+func readConfigBytes(t *testing.T, dir string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "config.yaml")) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
+	if err != nil {
+		t.Fatalf("ReadFile config.yaml: %v", err)
+	}
+	return data
 }
 
 type themeBody struct {
@@ -49,7 +70,7 @@ func decodeError(t *testing.T, rec *httptest.ResponseRecorder) errorBody {
 }
 
 func TestGetThemeHandler_ReturnsStoredTheme(t *testing.T) {
-	store := newTestStore(t)
+	store, _ := newTestStore(t)
 	handler := web.NewGetThemeHandler(store)
 
 	rec := httptest.NewRecorder()
@@ -66,7 +87,7 @@ func TestGetThemeHandler_ReturnsStoredTheme(t *testing.T) {
 }
 
 func TestGetThemeHandler_WrongMethodReturns405(t *testing.T) {
-	store := newTestStore(t)
+	store, _ := newTestStore(t)
 	handler := web.NewGetThemeHandler(store)
 
 	rec := httptest.NewRecorder()
@@ -86,7 +107,7 @@ func TestGetThemeHandler_WrongMethodReturns405(t *testing.T) {
 }
 
 func TestPutThemeHandler_KnownValueWritesAndEchoes(t *testing.T) {
-	store := newTestStore(t)
+	store, _ := newTestStore(t)
 	putHandler := web.NewPutThemeHandler(store)
 	getHandler := web.NewGetThemeHandler(store)
 
@@ -112,13 +133,14 @@ func TestPutThemeHandler_KnownValueWritesAndEchoes(t *testing.T) {
 }
 
 func TestPutThemeHandler_UnknownThemeReturns400(t *testing.T) {
-	store := newTestStore(t)
+	store, dir := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
 
 	before, err := store.Theme()
 	if err != nil {
 		t.Fatalf("Theme: %v", err)
 	}
+	beforeBytes := readConfigBytes(t, dir)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/theme", strings.NewReader(`{"theme":"nonexistent","mode":"dark"}`))
@@ -139,16 +161,20 @@ func TestPutThemeHandler_UnknownThemeReturns400(t *testing.T) {
 	if after != before {
 		t.Errorf("theme changed: before %+v, after %+v", before, after)
 	}
+	if afterBytes := readConfigBytes(t, dir); !bytes.Equal(afterBytes, beforeBytes) {
+		t.Errorf("config.yaml bytes changed: before %q, after %q", beforeBytes, afterBytes)
+	}
 }
 
 func TestPutThemeHandler_UnknownModeReturns400(t *testing.T) {
-	store := newTestStore(t)
+	store, dir := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
 
 	before, err := store.Theme()
 	if err != nil {
 		t.Fatalf("Theme: %v", err)
 	}
+	beforeBytes := readConfigBytes(t, dir)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/theme", strings.NewReader(`{"theme":"onrise","mode":"nonexistent"}`))
@@ -169,16 +195,20 @@ func TestPutThemeHandler_UnknownModeReturns400(t *testing.T) {
 	if after != before {
 		t.Errorf("theme changed: before %+v, after %+v", before, after)
 	}
+	if afterBytes := readConfigBytes(t, dir); !bytes.Equal(afterBytes, beforeBytes) {
+		t.Errorf("config.yaml bytes changed: before %q, after %q", beforeBytes, afterBytes)
+	}
 }
 
 func TestPutThemeHandler_MalformedJSONReturns400(t *testing.T) {
-	store := newTestStore(t)
+	store, dir := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
 
 	before, err := store.Theme()
 	if err != nil {
 		t.Fatalf("Theme: %v", err)
 	}
+	beforeBytes := readConfigBytes(t, dir)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/theme", strings.NewReader(`{"theme":`))
@@ -199,11 +229,15 @@ func TestPutThemeHandler_MalformedJSONReturns400(t *testing.T) {
 	if after != before {
 		t.Errorf("theme changed: before %+v, after %+v", before, after)
 	}
+	if afterBytes := readConfigBytes(t, dir); !bytes.Equal(afterBytes, beforeBytes) {
+		t.Errorf("config.yaml bytes changed: before %q, after %q", beforeBytes, afterBytes)
+	}
 }
 
 func TestPutThemeHandler_TrailingDataReturns400(t *testing.T) {
-	store := newTestStore(t)
+	store, dir := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
+	beforeBytes := readConfigBytes(t, dir)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/theme", strings.NewReader(`{"theme":"onrise","mode":"dark"}garbage`))
@@ -212,11 +246,15 @@ func TestPutThemeHandler_TrailingDataReturns400(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusBadRequest, rec.Body)
 	}
+	if afterBytes := readConfigBytes(t, dir); !bytes.Equal(afterBytes, beforeBytes) {
+		t.Errorf("config.yaml bytes changed: before %q, after %q", beforeBytes, afterBytes)
+	}
 }
 
 func TestPutThemeHandler_UnknownFieldReturns400(t *testing.T) {
-	store := newTestStore(t)
+	store, dir := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
+	beforeBytes := readConfigBytes(t, dir)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/theme", strings.NewReader(`{"theme":"onrise","mode":"dark","extra":"x"}`))
@@ -225,11 +263,15 @@ func TestPutThemeHandler_UnknownFieldReturns400(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusBadRequest, rec.Body)
 	}
+	if afterBytes := readConfigBytes(t, dir); !bytes.Equal(afterBytes, beforeBytes) {
+		t.Errorf("config.yaml bytes changed: before %q, after %q", beforeBytes, afterBytes)
+	}
 }
 
 func TestPutThemeHandler_OversizedBodyReturns400(t *testing.T) {
-	store := newTestStore(t)
+	store, dir := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
+	beforeBytes := readConfigBytes(t, dir)
 
 	huge := `{"theme":"onrise","mode":"` + strings.Repeat("x", 8192) + `"}`
 	rec := httptest.NewRecorder()
@@ -239,10 +281,13 @@ func TestPutThemeHandler_OversizedBodyReturns400(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusBadRequest, rec.Body)
 	}
+	if afterBytes := readConfigBytes(t, dir); !bytes.Equal(afterBytes, beforeBytes) {
+		t.Errorf("config.yaml bytes changed: before %q, after %q", beforeBytes, afterBytes)
+	}
 }
 
 func TestPutThemeHandler_WrongMethodReturns405(t *testing.T) {
-	store := newTestStore(t)
+	store, _ := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
 
 	rec := httptest.NewRecorder()
@@ -258,7 +303,7 @@ func TestPutThemeHandler_WrongMethodReturns405(t *testing.T) {
 }
 
 func TestPutThemeHandler_ConcurrentPUTs(t *testing.T) {
-	store := newTestStore(t)
+	store, _ := newTestStore(t)
 	handler := web.NewPutThemeHandler(store)
 
 	modes := []string{config.ModeLight, config.ModeDark, config.ModeSystem}
