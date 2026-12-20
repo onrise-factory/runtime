@@ -387,6 +387,47 @@ func TestRun_SettingsFileAllowsOnlyWorktree(t *testing.T) {
 	}
 }
 
+// TestRun_RejectsRunIDPathTraversal covers the review fix: a RunID
+// that could escape the settings root (a ".." component, a path
+// separator, or an absolute-looking value) is rejected before any
+// filesystem write, and the CLI itself is never started.
+func TestRun_RejectsRunIDPathTraversal(t *testing.T) {
+	badRunIDs := []string{"../worktrees/wt", "..", ".", "", "/etc/passwd", "a/b"}
+
+	for _, runID := range badRunIDs {
+		t.Run(runID, func(t *testing.T) {
+			scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}})
+			argvOut := filepath.Join(t.TempDir(), "argv.txt")
+			settingsRoot := t.TempDir()
+
+			blobs := newFakeBlobStore()
+			executor := host.New(blobs,
+				host.WithClaudePath(fakeClaudeBin),
+				host.WithSettingsRoot(settingsRoot),
+				host.WithEnv(baseEnv(
+					"FAKECLAUDE_SCRIPT="+scriptPath,
+					"FAKECLAUDE_ARGV_OUT="+argvOut,
+				)),
+			)
+
+			workDir := t.TempDir()
+			_, err := executor.Run(context.Background(), core.StepInput{
+				WorkDir:   workDir,
+				Prompt:    "do the thing",
+				RunID:     runID,
+				StepID:    "step-1",
+				AttemptID: "attempt-1",
+			})
+			if err == nil {
+				t.Fatalf("Run() error = nil, want non-nil for RunID %q", runID)
+			}
+			if _, statErr := os.Stat(argvOut); !os.IsNotExist(statErr) {
+				t.Errorf("fakeclaude ran (argv-out file exists) despite the invalid RunID %q", runID)
+			}
+		})
+	}
+}
+
 func TestRun_TranscriptSurvivesKill(t *testing.T) {
 	lines := []string{
 		`{"type":"system","n":1}`,

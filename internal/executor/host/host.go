@@ -767,7 +767,11 @@ func stderrTailKey(input core.StepInput) string {
 func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd, error) {
 	argv := e.cli.buildArgv(input)
 	if e.settingsRoot != "" {
-		settingsPath := filepath.Join(e.settingsRoot, input.RunID, "settings.json")
+		runDir, err := validateRunID(e.settingsRoot, input.RunID)
+		if err != nil {
+			return nil, err
+		}
+		settingsPath := filepath.Join(runDir, "settings.json")
 		if err := writeSettingsFile(settingsPath, input.WorkDir); err != nil {
 			return nil, fmt.Errorf("host: writing settings file: %w", err)
 		}
