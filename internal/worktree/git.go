@@ -74,10 +74,12 @@ func compareVersions(a, b [3]int) int {
 // returns when `git --version` parses below MinGitVersion.
 var ErrGitVersionTooOld = errors.New("worktree: installed git is older than the minimum supported version")
 
-// checkGitVersion runs `git --version` (no -C, since there is no repo yet
+// CheckGitVersion runs `git --version` (no -C, since there is no repo yet
 // to scope it to) and compares it against MinGitVersion. It returns an
-// error naming both versions when the installed git is too old.
-func checkGitVersion(ctx context.Context) error {
+// error naming both versions when the installed git is too old. Exported
+// so other packages (internal/doctor) can reuse this version gate instead
+// of re-implementing it.
+func CheckGitVersion(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "git", "--version") //nolint:gosec // fixed argument, not user input
 	out, err := cmd.CombinedOutput()
 	if err != nil {
