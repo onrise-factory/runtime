@@ -1,0 +1,25 @@
+csfsVersion: "0.1"
+name: sample-factory
+repositories:
+{{if .FromOrigin}}  - owner: {{.Owner}}
+    name: {{.Name}}
+{{else}}  # replace with your GitHub owner/repo
+  - owner: {{.Owner}}
+    name: {{.Name}}
+{{end}}agentDefaults:
+  model: claude-sonnet-4-6
+pipeline:
+  agent: lead
+  start:
+    to: draft
+  stages:
+    draft:
+      agent: lead
+      prompt:
+        file: stages/draft.md
+      to: review
+    review:
+      agent: lead
+      prompt:
+        file: stages/review.md
+      to: end
