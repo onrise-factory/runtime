@@ -51,7 +51,7 @@ func WriteSettings(home, runID, workDir string, domains []string) (string, error
 	if err := os.MkdirAll(runDir, 0700); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(runDir, 0700); err != nil {
+	if err := os.Chmod(runDir, 0700); err != nil { //nolint:gosec // run directory requires owner access
 		return "", err
 	}
 	resolvedRun, err := filepath.EvalSymlinks(runDir)
@@ -79,7 +79,11 @@ func WriteSettings(home, runID, workDir string, domains []string) (string, error
 	cfg.Filesystem.AllowRead = []string{work}
 	realHome := os.Getenv("ONRISE_HOME")
 	if realHome == "" {
-		realHome = root
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		realHome = filepath.Join(userHome, ".onrise")
 	}
 	if resolved, e := filepath.EvalSymlinks(realHome); e == nil {
 		realHome = resolved
@@ -94,13 +98,13 @@ func WriteSettings(home, runID, workDir string, domains []string) (string, error
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(file.Name())
+	defer func() { _ = os.Remove(file.Name()) }()
 	if err := file.Chmod(0600); err != nil {
-		file.Close()
+		_ = file.Close()
 		return "", err
 	}
 	if _, err := file.Write(data); err != nil {
-		file.Close()
+		_ = file.Close()
 		return "", err
 	}
 	if err := file.Close(); err != nil {

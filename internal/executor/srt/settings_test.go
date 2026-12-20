@@ -24,7 +24,7 @@ func TestWriteSettings_PathsAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // path came from WriteSettings in this test
 	if err != nil {
 		t.Fatal(err)
 	}

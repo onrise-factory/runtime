@@ -68,7 +68,7 @@ func selectTools(t *testing.T, missing string) {
 		if name == "node" {
 			body = "#!/bin/sh\necho v22.12.0\n"
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil { //nolint:gosec // test executable
 			t.Fatal(err)
 		}
 	}

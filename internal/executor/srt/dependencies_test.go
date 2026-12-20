@@ -21,7 +21,7 @@ func fakeTools(t *testing.T, missing, version string) {
 		if name == "node" {
 			body = "#!/bin/sh\necho '" + version + "'\n"
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil { //nolint:gosec // test executable
 			t.Fatal(err)
 		}
 	}

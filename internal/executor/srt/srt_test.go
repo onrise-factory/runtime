@@ -33,7 +33,7 @@ func runFixture(t *testing.T, envExtra ...string) (string, string, string, strin
 	}
 	bin := t.TempDir()
 	srtBin := filepath.Join(bin, "srt")
-	build := exec.Command("go", "build", "-o", srtBin, "./testdata/fakesrt")
+	build := exec.Command("go", "build", "-o", srtBin, "./testdata/fakesrt") //nolint:gosec // fixed test binary build
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build fake: %v %s", err, out)
 	}
@@ -42,14 +42,14 @@ func runFixture(t *testing.T, envExtra ...string) (string, string, string, strin
 		if name == "node" {
 			body = "#!/bin/sh\necho v22.12.0\n"
 		}
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0700); err != nil {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0700); err != nil { //nolint:gosec // test executable
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("PATH", bin)
 	claude := filepath.Join(bin, "claude")
 	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v1; exit 0; fi\nenv > \"$FAKECLAUDE_ENV_OUT\"\necho '{\"type\":\"result\",\"result\":\"done\"}'\n"
-	if err := os.WriteFile(claude, []byte(script), 0700); err != nil {
+	if err := os.WriteFile(claude, []byte(script), 0700); err != nil { //nolint:gosec // test executable
 		t.Fatal(err)
 	}
 	argvOut := filepath.Join(home, "argv.json")
@@ -69,7 +69,7 @@ func runFixture(t *testing.T, envExtra ...string) (string, string, string, strin
 
 func TestRun_WrapsClaudeAfterSettingsWrite(t *testing.T) {
 	home, claude, argvOut, _ := runFixture(t)
-	data, err := os.ReadFile(argvOut)
+	data, err := os.ReadFile(argvOut) //nolint:gosec // test-owned output
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestRun_WrapsClaudeAfterSettingsWrite(t *testing.T) {
 }
 func TestRun_StripsGitHubTokens(t *testing.T) {
 	_, _, _, out := runFixture(t, "GITHUB_TOKEN=secret", "GH_TOKEN=secret")
-	data, err := os.ReadFile(out)
+	data, err := os.ReadFile(out) //nolint:gosec // test-owned output
 	if err != nil {
 		t.Fatal(err)
 	}
