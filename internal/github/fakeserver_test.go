@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -89,6 +90,78 @@ func (s *commentFixtureStore) handleCreate(w http.ResponseWriter, r *http.Reques
 	s.mu.Lock()
 	rec := commentWire{ID: int64(len(s.comments) + 1), Body: in.Body}
 	s.comments = append(s.comments, rec)
+	s.posts++
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(rec)
+}
+
+// pullFixtureStore is a small in-test pull-request store, mounted at
+// GET/POST /repos/{owner}/{repo}/pulls, guarded by its own mutex.
+type pullFixtureStore struct {
+	mu    sync.Mutex
+	prs   []prWire
+	posts int
+}
+
+// PostCount returns how many POSTs handleCreate has served so far.
+func (s *pullFixtureStore) PostCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.posts
+}
+
+// handleList filters s.prs by the head ("owner:branch", GitHub's own
+// format — only the branch part is compared) and state query parameters,
+// the same filter OpenDraftPR's findOpenPR sends.
+func (s *pullFixtureStore) handleList(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	head := r.URL.Query().Get("head")
+	state := r.URL.Query().Get("state")
+
+	matched := make([]prWire, 0, len(s.prs))
+	for _, pr := range s.prs {
+		if head != "" {
+			parts := strings.SplitN(head, ":", 2)
+			if pr.Head.Ref != parts[len(parts)-1] {
+				continue
+			}
+		}
+		if state != "" && pr.State != state {
+			continue
+		}
+		matched = append(matched, pr)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(matched)
+}
+
+// handleCreate decodes a posted pull-request body, assigns an incrementing
+// Number and State "open", appends it and responds with the stored record.
+func (s *pullFixtureStore) handleCreate(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		Head  string `json:"head"`
+		Base  string `json:"base"`
+		Draft bool   `json:"draft"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	rec := prWire{Number: len(s.prs) + 1, State: "open", Draft: in.Draft}
+	rec.Head.Ref = in.Head
+	rec.HTMLURL = fmt.Sprintf("https://example.invalid/pull/%d", rec.Number)
+	s.prs = append(s.prs, rec)
 	s.posts++
 	s.mu.Unlock()
 
