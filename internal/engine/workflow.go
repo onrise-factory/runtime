@@ -1,0 +1,281 @@
+package engine
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"time"
+
+	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
+
+	"github.com/onrise-factory/runtime/internal/core"
+)
+
+// attemptInput is the workflow's checkpointed input: just the attempt ID.
+// Everything else the workflow needs is loaded from this package's own
+// attemptRow bookkeeping, so the same input works whether this is a fresh
+// Start in this process or a replay DBOS's own Launch() drives in a
+// different one.
+type attemptInput struct {
+	AttemptID string
+}
+
+// attemptResult is the workflow's checkpointed return value.
+type attemptResult struct {
+	Done bool
+}
+
+// approvalDecision is one approval or rejection delivered to an attempt
+// waiting at its gate.
+type approvalDecision struct {
+	Gate     string `json:"gate"`
+	Approver string `json:"approver"`
+	Approved bool   `json:"approved"`
+}
+
+// ensureEngineTables creates this package's own bookkeeping table in the
+// shared onrise.db file, independent of (and never conflicting with)
+// either DBOS's own dbos_*-prefixed system tables or the Store's
+// migration-tracked tables (AC7).
+func ensureEngineTables(db *sql.DB) error {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS engine_attempts (
+		attempt_id  TEXT PRIMARY KEY,
+		run_id      TEXT NOT NULL,
+		gate        TEXT NOT NULL,
+		base_commit TEXT NOT NULL,
+		work_dir    TEXT NOT NULL
+	)`)
+	if err != nil {
+		return fmt.Errorf("engine: create engine_attempts table: %w", err)
+	}
+	return nil
+}
+
+func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
+	_, err := e.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir) VALUES (?, ?, ?, ?, ?)`,
+		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir,
+	)
+	if err != nil {
+		return fmt.Errorf("engine: save attempt %s: %w", row.AttemptID, err)
+	}
+	return nil
+}
+
+func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptRow, error) {
+	row := attemptRow{AttemptID: attemptID}
+	err := e.db.QueryRowContext(ctx,
+		`SELECT run_id, gate, base_commit, work_dir FROM engine_attempts WHERE attempt_id = ?`, attemptID,
+	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir)
+	if err != nil {
+		if isNoRows(err) {
+			return attemptRow{}, err
+		}
+		return attemptRow{}, fmt.Errorf("engine: load attempt %s: %w", attemptID, err)
+	}
+	return row, nil
+}
+
+func (e *Engine) deleteAttemptRow(ctx context.Context, attemptID string) error {
+	_, err := e.db.ExecContext(ctx, `DELETE FROM engine_attempts WHERE attempt_id = ?`, attemptID)
+	if err != nil {
+		return fmt.Errorf("engine: delete attempt %s: %w", attemptID, err)
+	}
+	return nil
+}
+
+func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
+	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir FROM engine_attempts`)
+	if err != nil {
+		return nil, fmt.Errorf("engine: list attempts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []attemptRow
+	for rows.Next() {
+		var row attemptRow
+		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir); err != nil {
+			return nil, fmt.Errorf("engine: scan attempt row: %w", err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("engine: list attempts: %w", err)
+	}
+	return out, nil
+}
+
+// runAttempt is this package's one registered DBOS workflow function. It
+// runs on DBOS's own internal goroutine for a fresh Start, and is re-run
+// from its last checkpoint by Launch() on every attempt still PENDING
+// when this process's Recover (or a later WaitForEvent) runs — including
+// in a process that never called Start for this attempt itself, since
+// everything runAttempt needs beyond input.AttemptID is loaded fresh from
+// this package's own attemptRow bookkeeping, not from in-memory state.
+func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResult, error) {
+	defer e.signalWaiter(input.AttemptID, waitSignal{})
+
+	row, err := e.loadAttemptRow(context.Background(), input.AttemptID)
+	if err != nil {
+		return attemptResult{}, fmt.Errorf("engine: workflow for attempt %s: %w", input.AttemptID, err)
+	}
+
+	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {
+		return e.runStep(row)
+	})
+	if err != nil {
+		return attemptResult{}, err
+	}
+
+	if result.Status != core.StepSucceeded {
+		if err := e.finishRun(context.Background(), row, core.RunFailed); err != nil {
+			return attemptResult{}, err
+		}
+		return attemptResult{Done: true}, nil
+	}
+
+	if row.Gate == "" {
+		if err := e.finishRun(context.Background(), row, core.RunSucceeded); err != nil {
+			return attemptResult{}, err
+		}
+		return attemptResult{Done: true}, nil
+	}
+
+	if err := e.updateRunState(context.Background(), row.RunID, core.RunWaitingApproval); err != nil {
+		return attemptResult{}, err
+	}
+	e.signalWaiter(input.AttemptID, waitSignal{waitingApproval: true})
+
+	decision, err := tdbos.Recv[approvalDecision](ctx, approvalTopic, approvalRecvTimeout)
+	if err != nil {
+		return attemptResult{}, err
+	}
+
+	final := core.RunSucceeded
+	if !decision.Approved {
+		final = core.RunFailed
+	}
+	if err := e.recordApprovalAndFinish(context.Background(), row, decision, final); err != nil {
+		return attemptResult{}, err
+	}
+	return attemptResult{Done: true}, nil
+}
+
+// runStep runs row's one step: resetting its worktree to the recorded
+// base commit first, if a real git worktree is there to reset (a fake
+// Executor's plain temp-dir WorkDir in a unit test never is), then
+// calling core.Executor.Run and recording the resulting core.StepResult
+// via store.RecordCheckAttempt in the same durable step — matching the
+// design's "step result and Store write happen inside the same
+// RunAsStep closure" mapping, so a replay never re-runs the step without
+// also re-recording (idempotently) the check it produced.
+func (e *Engine) runStep(row attemptRow) (core.StepResult, error) {
+	if err := os.MkdirAll(row.WorkDir, 0o750); err != nil { //nolint:gosec // row.WorkDir is this package's own recorded worktree path, never external input
+		return core.StepResult{}, fmt.Errorf("engine: prepare worktree %s: %w", row.WorkDir, err)
+	}
+	if isGitWorktree(row.WorkDir) {
+		if err := resetWorktreeTo(row.WorkDir, row.BaseCommit); err != nil {
+			return core.StepResult{}, err
+		}
+	}
+
+	started := time.Now().UTC()
+	result, err := e.exec.Run(context.Background(), core.StepInput{
+		Kind:       core.StepRunAgent,
+		WorkDir:    row.WorkDir,
+		Transcript: nil,
+	})
+	if err != nil {
+		return core.StepResult{}, err
+	}
+
+	check := core.CheckAttempt{
+		Name:      runAgentCheckName,
+		Attempt:   core.AttemptID(row.AttemptID),
+		Passed:    result.Status == core.StepSucceeded,
+		StartedAt: started,
+		EndedAt:   time.Now().UTC(),
+	}
+	if err := e.store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		return tx.RecordCheckAttempt(context.Background(), row.RunID, check)
+	}); err != nil {
+		return core.StepResult{}, err
+	}
+	return result, nil
+}
+
+// finishRun moves row's run to its terminal state and drops this
+// package's own bookkeeping row for the attempt: once terminal, the
+// attempt is no longer "unfinished" for Recover's purposes.
+func (e *Engine) finishRun(ctx context.Context, row attemptRow, to core.RunState) error {
+	if err := e.updateRunState(ctx, row.RunID, to); err != nil {
+		return err
+	}
+	return e.deleteAttemptRow(ctx, row.AttemptID)
+}
+
+// recordApprovalAndFinish records the delivered decision as a counted
+// check (RecordCheckAttempt overwrites by (Name, Attempt), so redelivery
+// of the identical decision — e.g. a retried Send — never double-counts
+// it), moves the run back to RunRunning (the only state RunWaitingApproval
+// may transition to before a terminal state) and then to its terminal
+// state, and drops the bookkeeping row.
+func (e *Engine) recordApprovalAndFinish(ctx context.Context, row attemptRow, decision approvalDecision, to core.RunState) error {
+	check := core.CheckAttempt{
+		Name:      "approval:" + decision.Gate,
+		Attempt:   core.AttemptID(row.AttemptID),
+		Passed:    decision.Approved,
+		StartedAt: time.Now().UTC(),
+		EndedAt:   time.Now().UTC(),
+	}
+	if err := e.store.WithTx(ctx, func(tx core.StoreTx) error {
+		return tx.RecordCheckAttempt(ctx, row.RunID, check)
+	}); err != nil {
+		return err
+	}
+	if err := e.updateRunState(ctx, row.RunID, core.RunRunning); err != nil {
+		return err
+	}
+	return e.finishRun(ctx, row, to)
+}
+
+// reportIfTerminal checks attemptID's current DBOS status and reports
+// whether it is one of the three terminal states.
+func (e *Engine) reportIfTerminal(attemptID string) (bool, error) {
+	handle, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, attemptID)
+	if err != nil {
+		return false, err
+	}
+	st, err := handle.GetStatus()
+	if err != nil {
+		return false, err
+	}
+	switch st.Status {
+	case tdbos.WorkflowStatusSuccess, tdbos.WorkflowStatusError, tdbos.WorkflowStatusCancelled:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+// awaitTerminal polls reportIfTerminal briefly for DBOS's own bookkeeping
+// to catch up with a workflow this process just watched finish, rather
+// than assuming it already has the instant the workflow function
+// returned.
+func (e *Engine) awaitTerminal(attemptID string) error {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		done, err := e.reportIfTerminal(attemptID)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("engine: workflow %s did not reach a terminal status after completing", attemptID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
