@@ -8,6 +8,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
@@ -65,10 +66,28 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				if committed {
 					continue
 				}
-				result, err := e.options.Agent.Run(ctx, core.StepInput{
+				agentCtx, cancel := context.WithCancel(ctx)
+				var saveErr error
+				result, err := e.options.Agent.Run(agentCtx, core.StepInput{
 					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
 					RunID: e.runID, StepID: strconv.Itoa(i) + "/" + string(kind), AttemptID: string(e.attempt.ID),
-				}, nil)
+				}, func(id procs.Identity) {
+					saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
+					if saveErr != nil {
+						cancel()
+					}
+				})
+				cancel()
+				identityPath, pathErr := attemptFile(e.options.Home, e.runID, string(e.attempt.ID), identitiesFile)
+				if pathErr != nil {
+					return core.StepResult{}, pathErr
+				}
+				if removeErr := os.Remove(identityPath); removeErr != nil && !os.IsNotExist(removeErr) {
+					return core.StepResult{}, removeErr
+				}
+				if saveErr != nil {
+					return core.StepResult{}, saveErr
+				}
 				if err != nil {
 					return core.StepResult{}, err
 				}

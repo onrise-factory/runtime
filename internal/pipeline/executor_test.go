@@ -207,3 +207,54 @@ func TestExecutor_PushAndEnsureDraftPROnce(t *testing.T) {
 		t.Fatal("stale zero-OID lease was accepted")
 	}
 }
+
+type identityAgent struct {
+	started chan procs.Identity
+	release chan struct{}
+}
+
+func (a *identityAgent) Run(ctx context.Context, _ core.StepInput, onStart func(procs.Identity)) (core.StepResult, error) {
+	cmd := exec.CommandContext(ctx, "sleep", "30") //nolint:gosec // fixed test command
+	h, err := procs.Start(cmd)
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	defer func() { _ = h.Stop(context.Background(), procs.StopOptions{}) }()
+	id := h.Identity()
+	onStart(id)
+	a.started <- id
+	<-a.release
+	return core.StepResult{Status: core.StepFailed}, nil
+}
+
+func TestExecutor_AgentIdentityFileLifecycle(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	agent := &identityAgent{started: make(chan procs.Identity, 1), release: make(chan struct{})}
+	e := &compositeExecutor{options: Options{Home: home, Worktrees: manager, Agent: agent}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Run(context.Background(), core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1")})
+		done <- err
+	}()
+	id := <-agent.started
+	path, err := attemptFile(home, "run1", "attempt1", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := procs.LoadIdentities(file)
+	_ = file.Close()
+	if err != nil || len(ids) != 1 || ids[0] != id {
+		t.Fatalf("identities = %+v, %v", ids, err)
+	}
+	close(agent.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("identity file remains: %v", err)
+	}
+}
