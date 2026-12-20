@@ -13,7 +13,7 @@ func checkGit(ctx context.Context) Check {
 	gitCtx, cancel := context.WithTimeout(ctx, cmdTimeout)
 	defer cancel()
 	if err := worktree.CheckGitVersion(gitCtx); err != nil {
-		return Check{"git", FAIL, err.Error() + "; fix: install git " + worktree.MinGitVersion + " or newer"}
+		return Check{"git", FAIL, err.Error() + "; fix: upgrade git to " + worktree.MinGitVersion + " or newer, or install it if missing"}
 	}
 
 	version, _ := runVersion(ctx, "git", "--version")
