@@ -130,7 +130,7 @@ func (h *Handle) Identity() Identity {
 // is gone when it simply could not be read.
 //
 // Unlike groupMembersAllZombieOrGone, this does not need the
-// procListingComplete fallback: it reads one already-known pid's own
+// procListingIsComplete fallback: it reads one already-known pid's own
 // /proc/<pid>/stat directly, rather than listing /proc to discover which
 // pids exist. hidepid=2's extra restriction, beyond hidepid=1's
 // permission denial on a read, is that it omits other users' entries

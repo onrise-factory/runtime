@@ -5,6 +5,7 @@ package procs
 import (
 	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -34,18 +35,22 @@ func TestStatErrMeansGone_OnlyNotExistCountsAsGone(t *testing.T) {
 	}
 }
 
-// TestGroupIsEmptyAfterKill_ZombieOnlyGroupCountsAsEmpty proves that, on
-// Linux, the post-SIGKILL check still treats a zombie-only group as
-// empty -- the whole point of the zombie-aware scan -- in the ordinary
-// case this test environment is assumed to run in: /proc listed without
-// a restrictive hidepid or subset=pid option, so procListingComplete is
-// true and the scan actually runs instead of falling back to strict.
+// TestGroupIsEmptyAfterKill_ZombieOnlyGroupCountsAsEmpty proves that the
+// post-SIGKILL check's result for a zombie-only group tracks
+// procListingIsComplete exactly: true (the scan runs and finds only a
+// zombie) when the listing can be trusted, false (falls back to the
+// strict check, which never treats a zombie as gone) when it can't.
+// This holds either way the runner's /proc happens to be mounted, so the
+// test passes whether or not a restrictive hidepid or subset=pid option
+// is in effect.
 func TestGroupIsEmptyAfterKill_ZombieOnlyGroupCountsAsEmpty(t *testing.T) {
 	pgid, reap := startZombieProcess(t)
 	defer reap()
 
-	if !groupIsEmptyAfterKill(pgid) {
-		t.Errorf("groupIsEmptyAfterKill(%d) = false, want true for a zombie-only group", pgid)
+	got := groupIsEmptyAfterKill(pgid)
+	want := procListingIsComplete()
+	if got != want {
+		t.Errorf("groupIsEmptyAfterKill(%d) = %v, want %v (procListingIsComplete())", pgid, got, want)
 	}
 }
 
@@ -115,6 +120,65 @@ func TestParseMountinfoLine(t *testing.T) {
 			}
 			if superOpts != c.wantSuperOpt {
 				t.Errorf("parseMountinfoLine(%q) superOpts = %q, want %q", c.line, superOpts, c.wantSuperOpt)
+			}
+		})
+	}
+}
+
+// TestMountinfoProcListingComplete proves mountinfoProcListingComplete's
+// decision over a full mountinfo body, not just one line: a single
+// unrestricted /proc record is complete, a single restrictive one is
+// not, and -- the case stacked mounts make possible -- an unrestricted
+// /proc record alongside a restrictive one is not complete regardless
+// of which one comes first, since mountinfo's content alone does not
+// say which stacked record is in effect.
+func TestMountinfoProcListingComplete(t *testing.T) {
+	const unrestrictedProc = "25 24 0:22 / /proc rw,relatime shared:12 - proc proc rw"
+	const restrictiveProc = "30 25 0:23 / /proc rw,relatime shared:13 - proc proc rw,hidepid=2"
+	const nonProcMount = "22 25 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw"
+
+	cases := []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{
+			name:  "single unrestricted /proc record",
+			lines: []string{nonProcMount, unrestrictedProc},
+			want:  true,
+		},
+		{
+			name:  "single restrictive /proc record",
+			lines: []string{nonProcMount, restrictiveProc},
+			want:  false,
+		},
+		{
+			name:  "unrestricted record followed by a restrictive one",
+			lines: []string{unrestrictedProc, restrictiveProc},
+			want:  false,
+		},
+		{
+			name:  "restrictive record followed by an unrestricted one",
+			lines: []string{restrictiveProc, unrestrictedProc},
+			want:  false,
+		},
+		{
+			name:  "no /proc record at all",
+			lines: []string{nonProcMount},
+			want:  false,
+		},
+		{
+			name:  "empty mountinfo",
+			lines: nil,
+			want:  false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mountinfo := strings.Join(c.lines, "\n")
+			if got := mountinfoProcListingComplete(mountinfo); got != c.want {
+				t.Errorf("mountinfoProcListingComplete(%q) = %v, want %v", mountinfo, got, c.want)
 			}
 		})
 	}
