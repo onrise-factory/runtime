@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/signer/file"
 )
 
 type failingWriter struct{}
@@ -75,6 +79,134 @@ func TestRun_UnknownArgs(t *testing.T) {
 	}
 	if stderr.String() != usage {
 		t.Errorf("stderr = %q, want usage message", stderr.String())
+	}
+}
+
+// loadKeyIndependently loads the key under home through the signer
+// package directly, independently of whatever the CLI itself printed,
+// so a test can assert the CLI's output against the real key rather
+// than against a value derived from that same output.
+func loadKeyIndependently(t *testing.T, home string) (keyID string, pub []byte) {
+	t.Helper()
+
+	signer, err := file.New(file.WithHome(home))
+	if err != nil {
+		t.Fatalf("independently load key: %v", err)
+	}
+	keyID, pub, err = signer.KeyID(context.Background())
+	if err != nil {
+		t.Fatalf("independently load key: KeyID: %v", err)
+	}
+	return keyID, pub
+}
+
+func TestRun_KeyPublic(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"key", "public"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	wantKeyID, wantPub := loadKeyIndependently(t, home)
+	want := "public key: " + hex.EncodeToString(wantPub) + "\nkey id: " + wantKeyID + "\n"
+	if stdout.String() != want {
+		t.Errorf("stdout = %q, want %q (the real key, loaded independently)", stdout.String(), want)
+	}
+}
+
+func TestRun_KeyPublicJSON(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"key", "public", "--json"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	wantKeyID, wantPub := loadKeyIndependently(t, home)
+	want := `{"publicKey":"` + hex.EncodeToString(wantPub) + `","keyId":"` + wantKeyID + `"}` + "\n"
+	if stdout.String() != want {
+		t.Errorf("stdout = %q, want %q (the real key, loaded independently, fields publicKey then keyId)", stdout.String(), want)
+	}
+}
+
+func TestRun_KeyPublic_RefusesWideMode(t *testing.T) {
+	home := t.TempDir()
+	keysDir := filepath.Join(home, "keys")
+	if err := os.MkdirAll(keysDir, 0o700); err != nil {
+		t.Fatalf("mkdir keys dir: %v", err)
+	}
+	keyPath := filepath.Join(keysDir, "ed25519")
+	privKey := make([]byte, 64)
+	if _, err := rand.Read(privKey); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if err := os.WriteFile(keyPath, privKey, 0o644); err != nil { //nolint:gosec // test-only: deliberately wide mode, this test asserts the CLI refuses it
+		t.Fatalf("write key file: %v", err)
+	}
+
+	t.Setenv("ONRISE_HOME", home)
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"key", "public"}, &stdout, &stderr)
+
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2", code)
+	}
+	if stdout.String() != "" {
+		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+
+	resolved, err := filepath.EvalSymlinks(keyPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wantStderr := "signer: key file " + resolved + " has mode 0644, want 0600 or narrower; fix it with: chmod 0600 " + resolved + "\n"
+	if stderr.String() != wantStderr {
+		t.Errorf("stderr = %q, want %q", stderr.String(), wantStderr)
+	}
+}
+
+func TestRun_KeyPublic_CorruptKeyExitsOne(t *testing.T) {
+	home := t.TempDir()
+	keysDir := filepath.Join(home, "keys")
+	if err := os.MkdirAll(keysDir, 0o700); err != nil {
+		t.Fatalf("mkdir keys dir: %v", err)
+	}
+	keyPath := filepath.Join(keysDir, "ed25519")
+	malformed := make([]byte, 64)
+	if _, err := rand.Read(malformed); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if err := os.WriteFile(keyPath, malformed, 0o600); err != nil {
+		t.Fatalf("write malformed key file: %v", err)
+	}
+
+	t.Setenv("ONRISE_HOME", home)
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"key", "public"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
+	}
+	if stdout.String() != "" {
+		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+	if stderr.String() == "" {
+		t.Error("stderr = empty, want the corrupt-key refusal message")
 	}
 }
 
