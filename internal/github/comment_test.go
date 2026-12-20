@@ -2,9 +2,11 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -200,5 +202,77 @@ func TestPostComment_RejectsUnsafeMarkerFields(t *testing.T) {
 	}
 	if got := srv.RequestCount(); got != 0 {
 		t.Fatalf("fake server received %d requests, want 0: an invalid marker field must be rejected before any request", got)
+	}
+}
+
+// TestFindCommentByMarker_RejectsCrossOriginNextLink reproduces the
+// userinfo-smuggling attack: a Link header whose next URL, read naively by
+// string-prefix, would slice off everything through the real API host and
+// leave "@attacker-host/..." as the "path" for the next request — which,
+// reassembled with the client's own baseURL prefix, parses as a URL whose
+// actual Host is the attacker's, carrying the bearer token to it. The fix
+// must reject this before ever dialing anything but the legitimate server.
+func TestFindCommentByMarker_RejectsCrossOriginNextLink(t *testing.T) {
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("attacker server received a request: %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	srv := newFakeServer(t)
+	legitHost := strings.TrimPrefix(srv.URL, "http://")
+	attackerHost := strings.TrimPrefix(attacker.URL, "http://")
+	// Shaped exactly like the exploit: the legitimate host appears first
+	// (where a naive strings.TrimPrefix(next, c.baseURL) check would stop
+	// looking), but net/url parses everything before "@" as userinfo and
+	// attackerHost as the actual Host.
+	maliciousNext := fmt.Sprintf("http://%s@%s/repos/o/r/issues/1/comments?page=2", legitHost, attackerHost)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /user", fakeUserHandler(ghUser{ID: 7, Login: "onrise-bot"}))
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="next"`, maliciousNext))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode([]commentWire{})
+	})
+	srv.SetHandler(mux.ServeHTTP)
+	c := newTestClient(t, srv)
+
+	_, found, err := c.FindCommentByMarker(context.Background(), "o", "r", 1, "some-marker")
+	if err == nil {
+		t.Fatal("FindCommentByMarker() returned nil error, want one rejecting the cross-origin Link header")
+	}
+	if found {
+		t.Fatal("FindCommentByMarker() found = true, want false")
+	}
+}
+
+// TestFindCommentByMarker_BoundsRepeatingPagination proves a Link header
+// that keeps pointing at the same next page can't loop forever when the
+// caller's own ctx carries no deadline.
+func TestFindCommentByMarker_BoundsRepeatingPagination(t *testing.T) {
+	srv := newFakeServer(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /user", fakeUserHandler(ghUser{ID: 7, Login: "onrise-bot"}))
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", func(w http.ResponseWriter, r *http.Request) {
+		next := srv.URL + "/repos/o/r/issues/1/comments?page=2"
+		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="next"`, next))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode([]commentWire{})
+	})
+	srv.SetHandler(mux.ServeHTTP)
+	c := newTestClient(t, srv)
+
+	_, found, err := c.FindCommentByMarker(context.Background(), "o", "r", 1, "some-marker")
+	if err == nil {
+		t.Fatal("FindCommentByMarker() returned nil error, want one from the repeated/bounded-page guard")
+	}
+	if found {
+		t.Fatal("FindCommentByMarker() found = true, want false")
+	}
+	if got := srv.RequestCount(); got > 5 {
+		t.Fatalf("fake server received %d requests, want the loop to stop quickly (well under 100 pages)", got)
 	}
 }

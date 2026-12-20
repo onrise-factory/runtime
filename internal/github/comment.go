@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -84,6 +85,46 @@ func parseLinkHeader(h string) (next string, ok bool) {
 	return "", false
 }
 
+// maxCommentPages bounds how many pages FindCommentByMarker will follow
+// via the Link header before giving up with an error, so a repeating (or
+// merely very long) chain of next links can never loop forever when the
+// caller's own ctx carries no deadline of its own.
+const maxCommentPages = 100
+
+// sameOriginPath reports whether next (an absolute URL, as the Link
+// header's rel="next" entry must be) has the same scheme and host
+// (hostname plus port) as base, and carries no userinfo component. If so,
+// it returns next's path (and query, if any) — the only part safe to
+// combine with the client's own baseURL for the next request. Rejecting
+// any other shape guards against a malicious or buggy Link header
+// redirecting a follow-up request — bearer token included — to a
+// different host: naive prefix-matching (for example
+// strings.TrimPrefix(next, base)) is fooled by a URL of the form
+// "http://<base-host>@attacker-host/...", where everything before "@" is
+// merely userinfo and attacker-host is net/url's actual parsed Host.
+func sameOriginPath(base, next string) (path string, ok bool) {
+	baseURL, err := url.Parse(base)
+	if err != nil {
+		return "", false
+	}
+	nextURL, err := url.Parse(next)
+	if err != nil {
+		return "", false
+	}
+	if nextURL.User != nil {
+		return "", false
+	}
+	if nextURL.Scheme != baseURL.Scheme || nextURL.Host != baseURL.Host {
+		return "", false
+	}
+
+	path = nextURL.Path
+	if nextURL.RawQuery != "" {
+		path += "?" + nextURL.RawQuery
+	}
+	return path, true
+}
+
 // FindCommentByMarker searches every page of owner/repo's issue #number
 // conversation comments (paginating via the Link response header) for a
 // body containing marker whose author's numeric ID matches the token's own
@@ -97,14 +138,24 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 	}
 
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=100", owner, repo, number)
-	for {
-		var page []commentWire
-		headers, err := c.request(ctx, http.MethodGet, path, nil, &page)
+	seen := make(map[string]bool)
+
+	for pages := 0; ; pages++ {
+		if pages >= maxCommentPages {
+			return Comment{}, false, fmt.Errorf("github: comment search exceeded %d pages without finding the marker", maxCommentPages)
+		}
+		if seen[path] {
+			return Comment{}, false, fmt.Errorf("github: comment search Link header repeated page %q", path)
+		}
+		seen[path] = true
+
+		var entries []commentWire
+		headers, err := c.request(ctx, http.MethodGet, path, nil, &entries)
 		if err != nil {
 			return Comment{}, false, err
 		}
 
-		for _, entry := range page {
+		for _, entry := range entries {
 			if strings.Contains(entry.Body, marker) && entry.User.ID == me.ID {
 				return Comment{
 					ID:          entry.ID,
@@ -119,7 +170,11 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 		if !ok {
 			return Comment{}, false, nil
 		}
-		path = strings.TrimPrefix(next, c.baseURL)
+		nextPath, ok := sameOriginPath(c.baseURL, next)
+		if !ok {
+			return Comment{}, false, fmt.Errorf("github: Link header next URL %q is not same-origin with the API host", next)
+		}
+		path = nextPath
 	}
 }
 
