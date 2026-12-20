@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -80,4 +81,23 @@ func TestClient_DoAppliesAuthContextAndTimeout(t *testing.T) {
 			t.Fatalf("do() error = %v, want errors.Is(err, context.DeadlineExceeded)", err)
 		}
 	})
+}
+
+func TestClient_DoLimitsResponseBodySize(t *testing.T) {
+	srv := newFakeServer(t)
+	oversized := strings.Repeat("a", maxResponseBodyBytes+10)
+	srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"value":"` + oversized + `"}`))
+	})
+	c := newTestClient(t, srv)
+
+	var out struct {
+		Value string `json:"value"`
+	}
+	err := c.do(context.Background(), http.MethodGet, "/big", &out)
+	if err == nil {
+		t.Fatal("do() returned nil error, want one for a response body over the size limit")
+	}
 }

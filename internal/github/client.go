@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -14,6 +15,11 @@ import (
 const (
 	defaultBaseURL = "https://api.github.com"
 	defaultTimeout = 30 * time.Second
+
+	// maxResponseBodyBytes bounds how much of a 2xx response body do will
+	// decode, so a misbehaving or malicious server can't exhaust memory
+	// by sending an unbounded body.
+	maxResponseBodyBytes = 4 * 1024 * 1024 // 4 MiB
 )
 
 // Client reads GitHub issues over the REST API.
@@ -175,7 +181,14 @@ func (c *Client) do(ctx context.Context, method, path string, out any) error {
 	}
 
 	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+		if err != nil {
+			return fmt.Errorf("github: read response: %w", err)
+		}
+		if len(body) > maxResponseBodyBytes {
+			return fmt.Errorf("github: response body exceeds %d bytes", maxResponseBodyBytes)
+		}
+		if err := json.Unmarshal(body, out); err != nil {
 			return fmt.Errorf("github: decode response: %w", err)
 		}
 	}
