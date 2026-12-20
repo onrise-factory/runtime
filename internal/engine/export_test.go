@@ -33,3 +33,11 @@ func RunIDForAttemptForTest(ctx context.Context, e *Engine, attemptID string) (s
 	}
 	return row.RunID, nil
 }
+
+// ReserveDecisionForTest calls this package's own reserveDecision
+// directly, letting a test simulate the crash gap between Send's
+// atomic reservation commit and its later DBOS delivery (fix round 4,
+// issue 3), without ever calling Send itself.
+func ReserveDecisionForTest(ctx context.Context, e *Engine, attemptID, approver string, approved bool) (bool, error) {
+	return e.reserveDecision(ctx, attemptID, approver, approved)
+}

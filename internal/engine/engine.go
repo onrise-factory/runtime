@@ -103,9 +103,12 @@ type attemptRow struct {
 	WorkDir    string
 
 	// Decided, DecisionApprover and DecisionApproved record the one
-	// approval/rejection Send has delivered for this attempt, if any
-	// (saveDecision). They let a later, exactly-repeated Send recognize
-	// itself as a duplicate instead of erroring (fix round 3, S06).
+	// approval/rejection Send has reserved for this attempt, if any
+	// (reserveDecision), atomically and before ever calling dbos.Send.
+	// They let a later, exactly-repeated Send recognize itself as a
+	// duplicate instead of erroring (fix round 3, S06), and let a
+	// concurrent, conflicting Send lose instead of also being delivered
+	// (fix round 4, issue 3).
 	Decided          bool
 	DecisionApprover string
 	DecisionApproved bool
@@ -300,10 +303,24 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 		// other decision for an attempt that has already decided is
 		// exactly the "different decision on a run that is no longer
 		// waiting" case ErrNoMatchingWait stays for.
-		if row.DecisionApprover == approver && row.DecisionApproved == approved {
+		if row.DecisionApprover != approver || row.DecisionApproved != approved {
+			return ErrNoMatchingWait
+		}
+		// Fix round 4, issue 3: this exact decision was reserved before
+		// (by this call racing another, or by an earlier call that
+		// crashed before ever reaching dbos.Send). If the run already
+		// left RunWaitingApproval, that reservation was already
+		// delivered and applied: a true no-op. Otherwise redeliver it —
+		// Recv has not consumed anything yet, so there is nothing to
+		// lose by sending it again.
+		run, err := e.getRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if run.State != core.RunWaitingApproval {
 			return nil
 		}
-		return ErrNoMatchingWait
+		return e.deliverDecision(attemptID, gate, approver, approved)
 	}
 
 	run, err := e.getRun(ctx, runID)
@@ -314,6 +331,35 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 		return ErrNoMatchingWait
 	}
 
+	// Fix round 4, issue 3: reserve the decision atomically, conditioned
+	// on "not yet decided", before ever calling dbos.Send — this is what
+	// makes two concurrent or retried Sends for the same attempt resolve
+	// to exactly one winner instead of both being delivered.
+	reserved, err := e.reserveDecision(ctx, attemptID, approver, approved)
+	if err != nil {
+		return err
+	}
+	if !reserved {
+		// Lost the race: reread to see which decision actually won.
+		row, err := e.loadAttemptRow(ctx, attemptID)
+		if err != nil {
+			return err
+		}
+		if row.DecisionApprover != approver || row.DecisionApproved != approved {
+			return ErrNoMatchingWait
+		}
+		return nil
+	}
+
+	return e.deliverDecision(attemptID, gate, approver, approved)
+}
+
+// deliverDecision sends attemptID's already-reserved decision to its
+// blocked DBOS workflow. The caller must have already reserved exactly
+// this decision via reserveDecision (or be redelivering one Recover or
+// an earlier Send already reserved) — this never reserves anything
+// itself.
+func (e *Engine) deliverDecision(attemptID, gate, approver string, approved bool) error {
 	client, cleanup, err := e.newClient()
 	if err != nil {
 		return err
@@ -392,18 +438,33 @@ func (e *Engine) Recover(ctx context.Context) error {
 	for _, row := range rows {
 		known[row.AttemptID] = true
 
-		_, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID)
-		if err == nil {
-			continue
+		if _, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID); err != nil {
+			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
+				return err
+			}
+			if err := e.ensureRunning(ctx, row.RunID); err != nil {
+				return err
+			}
+			if _, werr := tdbos.RunWorkflow(e.ctx, e.runAttempt, attemptInput{AttemptID: row.AttemptID}, tdbos.WithWorkflowID(row.AttemptID)); werr != nil {
+				return werr
+			}
 		}
-		if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
-			return err
-		}
-		if err := e.ensureRunning(ctx, row.RunID); err != nil {
-			return err
-		}
-		if _, werr := tdbos.RunWorkflow(e.ctx, e.runAttempt, attemptInput{AttemptID: row.AttemptID}, tdbos.WithWorkflowID(row.AttemptID)); werr != nil {
-			return werr
+
+		// fix round 4, issue 3: a decision Send already reserved but
+		// never delivered to DBOS (a crash between the two) must be
+		// redelivered here, not left stranded — Launch (above) only
+		// replays a workflow's own last checkpoint; it does not resend
+		// a message nobody ever sent.
+		if row.Decided {
+			run, err := e.getRun(ctx, row.RunID)
+			if err != nil {
+				return err
+			}
+			if run.State == core.RunWaitingApproval {
+				if err := e.deliverDecision(row.AttemptID, row.Gate, row.DecisionApprover, row.DecisionApproved); err != nil {
+					return err
+				}
+			}
 		}
 	}
 

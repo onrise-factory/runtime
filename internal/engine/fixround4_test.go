@@ -2,6 +2,8 @@ package engine_test
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,5 +118,191 @@ func TestCancel_ExecutingStep_CancelsContextAndStopsWithin1s(t *testing.T) {
 
 	if err := <-startDone; err == nil {
 		t.Error("Start returned nil, want an error reflecting the cancelled step")
+	}
+}
+
+// TestSend_ConcurrentDifferentDecisions_ExactlyOneWins is a cross-review
+// regression test (fix round 4, issue 3): two different decisions sent
+// concurrently for the same run/gate/attempt must resolve to exactly
+// one winner, never both being delivered.
+func TestSend_ConcurrentDifferentDecisions_ExactlyOneWins(t *testing.T) {
+	eng, store := newTestEngine(t, &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}})
+	run := createRun(t, store, "run-concurrent-conflict")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	results := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		results[0] = eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true)
+	}()
+	go func() {
+		defer wg.Done()
+		results[1] = eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "bob", false)
+	}()
+	wg.Wait()
+
+	wins, losses := 0, 0
+	for _, err := range results {
+		switch {
+		case err == nil:
+			wins++
+		case errors.Is(err, engine.ErrNoMatchingWait):
+			losses++
+		default:
+			t.Fatalf("Send: unexpected error %v", err)
+		}
+	}
+	if wins != 1 || losses != 1 {
+		t.Fatalf("wins=%d losses=%d, want exactly one of each", wins, losses)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var final core.Run
+	for {
+		final = getRun(t, store, run.ID)
+		if final.State.IsTerminal() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run state = %q, want a terminal state", final.State)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestSend_ConcurrentExactDuplicates_OneCounted is a cross-review
+// regression test (fix round 4, issue 3): two calls to Send with the
+// exact same decision, racing, must both succeed (nil), and the
+// decision must be counted exactly once.
+func TestSend_ConcurrentExactDuplicates_OneCounted(t *testing.T) {
+	root := t.TempDir()
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	eng, err := engine.Open(context.Background(), root, store, &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}})
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	run := createRun(t, store, "run-concurrent-duplicate")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	results := make([]error, 2)
+	wg.Add(2)
+	for i := range 2 {
+		go func(i int) {
+			defer wg.Done()
+			results[i] = eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range results {
+		if err != nil {
+			t.Errorf("Send[%d]: err = %v, want nil", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := getRun(t, store, run.ID)
+		if got.State == core.RunSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run state = %q, want %q", got.State, core.RunSucceeded)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if n := countCheckAttempts(t, root, run.ID, "approval:g1", string(attempt.ID)); n != 1 {
+		t.Errorf("check_attempts rows for approval:g1 = %d, want 1", n)
+	}
+}
+
+// TestSend_ReservedButUndelivered_RecoveredOnRecover is a cross-review
+// regression test (fix round 4, issue 3): a decision reserved (Send's
+// first, atomic write) but never actually delivered to DBOS -- the
+// crash gap between reserving and sending -- must be redelivered by a
+// later Recover, not silently lost.
+func TestSend_ReservedButUndelivered_RecoveredOnRecover(t *testing.T) {
+	root := t.TempDir()
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+
+	eng1, err := engine.Open(context.Background(), root, store, &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}})
+	if err != nil {
+		t.Fatalf("engine.Open (eng1): %v", err)
+	}
+	run := createRun(t, store, "run-reserved-undelivered")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- eng1.Start(context.Background(), run.ID, attempt, "g1") }()
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waiting := getRun(t, store, run.ID)
+	if waiting.State != core.RunWaitingApproval {
+		t.Fatalf("run state = %q, want %q", waiting.State, core.RunWaitingApproval)
+	}
+
+	// Simulate a crash between Send's reservation commit and its DBOS
+	// delivery: reserve the decision directly, without ever delivering
+	// it.
+	reserved, err := engine.ReserveDecisionForTest(context.Background(), eng1, string(attempt.ID), "alice", true)
+	if err != nil {
+		t.Fatalf("ReserveDecisionForTest: %v", err)
+	}
+	if !reserved {
+		t.Fatal("ReserveDecisionForTest: reserved = false, want true")
+	}
+	if err := eng1.Close(); err != nil {
+		t.Fatalf("Close (eng1): %v", err)
+	}
+
+	eng2, err := engine.Open(context.Background(), root, store, &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}})
+	if err != nil {
+		t.Fatalf("engine.Open (eng2): %v", err)
+	}
+	defer func() { _ = eng2.Close() }()
+
+	if err := eng2.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := getRun(t, store, run.ID)
+		if got.State == core.RunSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run state = %q, want %q", got.State, core.RunSucceeded)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if n := countCheckAttempts(t, root, run.ID, "approval:g1", string(attempt.ID)); n != 1 {
+		t.Errorf("check_attempts rows for approval:g1 = %d, want 1", n)
 	}
 }

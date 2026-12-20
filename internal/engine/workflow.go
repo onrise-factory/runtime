@@ -88,21 +88,30 @@ func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptR
 	return row, nil
 }
 
-// saveDecision records the exact decision delivered for attemptID, so a
-// later, identical Send can recognize it as a duplicate instead of
-// erroring with ErrNoMatchingWait (S06). Calling it again with the same
-// approver/approved is idempotent (plain overwrite); the one
-// RecordCheckAttempt call it accompanies is itself idempotent by
-// (Name, Attempt).
-func (e *Engine) saveDecision(ctx context.Context, attemptID, approver string, approved bool) error {
-	_, err := e.db.ExecContext(ctx,
-		`UPDATE engine_attempts SET decided = 1, decision_approver = ?, decision_approved = ? WHERE attempt_id = ?`,
+// reserveDecision atomically records approver/approved as attemptID's
+// one decision, but only if no decision has been reserved for it yet.
+// The single conditional UPDATE is its own SQLite transaction,
+// serialized by the database against any concurrent reserveDecision for
+// the same row: that is what makes two racing Sends for the same
+// attempt -- identical or conflicting -- resolve to exactly one winner
+// (fix round 4, issue 3), rather than both independently reading
+// Decided=false from a stale snapshot and both calling dbos.Send with
+// different decisions. ok is false if another call already reserved
+// first (including this exact same decision, racing itself); the
+// caller must reread the row with loadAttemptRow to learn what won.
+func (e *Engine) reserveDecision(ctx context.Context, attemptID, approver string, approved bool) (ok bool, err error) {
+	result, err := e.db.ExecContext(ctx,
+		`UPDATE engine_attempts SET decided = 1, decision_approver = ?, decision_approved = ? WHERE attempt_id = ? AND decided = 0`,
 		approver, approved, attemptID,
 	)
 	if err != nil {
-		return fmt.Errorf("engine: save decision for attempt %s: %w", attemptID, err)
+		return false, fmt.Errorf("engine: reserve decision for attempt %s: %w", attemptID, err)
 	}
-	return nil
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("engine: reserve decision for attempt %s: %w", attemptID, err)
+	}
+	return n == 1, nil
 }
 
 func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
@@ -259,18 +268,18 @@ func (e *Engine) finishRun(ctx context.Context, row attemptRow, to core.RunState
 	return e.ensureState(ctx, row.RunID, to)
 }
 
-// recordApprovalAndFinish records the delivered decision — both as a
-// counted check (RecordCheckAttempt overwrites by (Name, Attempt), so
-// redelivery of the identical decision never double-counts it) and, via
-// saveDecision, in this package's own bookkeeping, so a later identical
-// Send recognizes the duplicate instead of erroring (S06) — then moves
+// recordApprovalAndFinish records the delivered decision as a counted
+// check (RecordCheckAttempt overwrites by (Name, Attempt), so
+// redelivery of the identical decision never double-counts it) — the
+// decision itself is already durably reserved in this package's own
+// bookkeeping by the time Recv ever returns it (Send's reserveDecision
+// call, fix round 4 issue 3, always runs before dbos.Send) — then moves
 // the run back to RunRunning (the only state RunWaitingApproval may
 // transition to before a terminal state) and on to its terminal state.
 // If the run is already terminal — an earlier execution of this same
 // decision already finished it, and only its own DBOS checkpoint never
-// landed before a crash (the documented atomicity gap, AC9) — the
-// decision is still saved (idempotent), but no further state transition
-// is attempted.
+// landed before a crash (the documented atomicity gap, AC9) — no
+// further state transition is attempted.
 func (e *Engine) recordApprovalAndFinish(ctx context.Context, row attemptRow, decision approvalDecision, to core.RunState) error {
 	check := core.CheckAttempt{
 		Name:      "approval:" + decision.Gate,
@@ -282,9 +291,6 @@ func (e *Engine) recordApprovalAndFinish(ctx context.Context, row attemptRow, de
 	if err := e.store.WithTx(ctx, func(tx core.StoreTx) error {
 		return tx.RecordCheckAttempt(ctx, row.RunID, check)
 	}); err != nil {
-		return err
-	}
-	if err := e.saveDecision(ctx, row.AttemptID, decision.Approver, decision.Approved); err != nil {
 		return err
 	}
 
