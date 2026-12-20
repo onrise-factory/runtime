@@ -7,11 +7,42 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 )
+
+func TestBuildCmd_CommandWrapper(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	if err := os.Mkdir(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var gotPath string
+	var gotArgv []string
+	e := New(nil, WithSettingsRoot(filepath.Join(root, "runs")), WithEnv([]string{"GITHUB_TOKEN=secret", "GH_TOKEN=secret", "OK=yes"}), WithCommandWrapper(func(path string, argv []string) (string, []string) {
+		gotPath = path
+		gotArgv = append([]string(nil), argv...)
+		return "/bin/echo", append([]string{"wrapped"}, argv...)
+	}))
+	cmd, err := e.buildCmd("/tmp/claude", core.StepInput{RunID: "r1", WorkDir: work, Prompt: "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/tmp/claude" || cmd.Path != "/bin/echo" || !strings.Contains(strings.Join(gotArgv, " "), "--settings "+filepath.Join(root, "runs", "r1", "settings.json")) {
+		t.Fatalf("wrapper got %q %v; cmd %q", gotPath, gotArgv, cmd.Path)
+	}
+	if cmd.Dir != work || !strings.Contains(strings.Join(cmd.Env, " "), "OK=yes") || strings.Contains(strings.Join(cmd.Env, " "), "TOKEN=") {
+		t.Fatalf("lost command attributes: %+v", cmd)
+	}
+	plain := New(nil)
+	c, err := plain.buildCmd("/bin/echo", core.StepInput{WorkDir: work, Prompt: "hello"})
+	if err != nil || c.Path != "/bin/echo" {
+		t.Fatalf("nil wrapper: %v %v", c, err)
+	}
+}
 
 // TestRun_MaxTokensPerStepDefaultsAndFloors covers AC4: zero or any
 // negative value leaves the 2,000,000-token default in place rather
