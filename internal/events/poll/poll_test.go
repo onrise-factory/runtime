@@ -1,0 +1,191 @@
+package poll
+
+import (
+	"context"
+	"errors"
+	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/events"
+	"github.com/onrise-factory/runtime/internal/github"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestPollCatchesUpAfter24Hours(t *testing.T) {
+	home := t.TempDir()
+	store, err := events.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	since := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	if err := store.SaveCursor("issues:acme/repo", since, "old"); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("since") != since.Format(time.RFC3339) || r.Header.Get("If-None-Match") != "old" {
+			t.Errorf("cursor request = %s, %q", r.URL.String(), r.Header.Get("If-None-Match"))
+		}
+		_, _ = w.Write([]byte(`[{"number":7,"title":"fix","updated_at":"2026-12-20T00:00:00Z"}]`))
+	}))
+	defer server.Close()
+	client, err := github.New(context.Background(), github.WithBaseURL(server.URL), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(client, store, Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueOpened}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	event, _, err := p.Next(ctx)
+	if err != nil || event.Kind != events.IssueOpened || event.ID != "7" {
+		t.Fatalf("Next = %+v, %v", event, err)
+	}
+}
+
+func TestPollIssueOnlyOnceAcrossLabels(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		label := "bug"
+		if calls > 1 {
+			label = "urgent"
+		}
+		_, _ = w.Write([]byte(`[{"number":7,"title":"fix","labels":[{"name":"` + label + `"}],"updated_at":"2026-12-20T00:00:00Z"}]`))
+	}))
+	defer server.Close()
+	s, err := events.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	c, err := github.New(context.Background(), github.WithBaseURL(server.URL), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(c, s, Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueOpened}, {Event: events.IssueLabeled}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := s.Pending(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Ack(context.Background(), token); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Pending(context.Background()); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("second issue delivery = %v", err)
+	}
+}
+
+func TestPollRestartMidBatch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/repo/issues" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`[{"number":1,"updated_at":"2026-12-20T00:00:00Z"},{"number":2,"updated_at":"2026-12-20T00:00:00Z"}]`))
+	}))
+	defer server.Close()
+	home := t.TempDir()
+	ctx := context.Background()
+	client, err := github.New(ctx, github.WithBaseURL(server.URL), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := events.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueOpened}}}
+	p, err := New(client, store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, token, err := p.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Ack(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := events.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	p, err = New(client, reopened, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, secondToken, err := p.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID == first.ID || secondToken == token {
+		t.Fatalf("replayed acked issue: %+v", second)
+	}
+	if err := p.Ack(ctx, secondToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reopened.Pending(ctx); err == nil {
+		t.Fatal("duplicate delivery after re-poll")
+	}
+}
+
+func TestPollTrackedPRCommentsAfterReopen(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/repo/issues":
+			_, _ = w.Write([]byte(`[]`))
+		case "/repos/acme/repo/issues/7/comments":
+			_, _ = w.Write([]byte(`[{"id":9,"body":"please fix","user":{"login":"alice"},"created_at":"2026-12-20T00:00:00Z"}]`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	home := t.TempDir()
+	s, err := events.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Track(events.PR{Owner: "acme", Repo: "repo", Number: 7}, "run-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = events.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	c, err := github.New(context.Background(), github.WithBaseURL(server.URL), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(c, s, Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueCommentCreated, Filter: map[string]string{"author": "alice"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _, err := p.Next(context.Background())
+	if err != nil || e.Kind != events.IssueCommentCreated || e.ID != "9" {
+		t.Fatalf("Next = %+v, %v", e, err)
+	}
+}
