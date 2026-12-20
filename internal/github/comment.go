@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Comment is the subset of a GitHub issue/PR conversation comment this
@@ -93,15 +94,16 @@ func parseLinkHeader(h string) (next string, ok bool) {
 	return "", false
 }
 
-// maxCommentPages bounds how many pages FindCommentByMarker will follow
-// via the Link header before giving up with an error, so a repeating chain
-// of next links can never loop forever when the caller's own ctx carries
-// no deadline of its own. It is set far beyond any realistic issue or PR
-// (1000 pages of 100 comments each is 100,000 comments) so it never cuts
-// off a legitimate search — AC2 requires searching every page, not just
-// the first 100 — while the repeated-page guard below is what actually
-// catches a cyclic or self-referencing Link header quickly.
-const maxCommentPages = 1000
+// commentSearchTimeout bounds FindCommentByMarker's whole paginated search
+// when the caller's own ctx carries no deadline of its own, so an endless
+// (and never-repeating, so the cycle guard below wouldn't catch it) chain
+// of next links still can't run forever. There is deliberately no
+// page-count limit: AC2 requires searching every page a legitimate issue
+// or PR might have, however many that is — only a repeated page (a cycle)
+// or running out of time ends the search early. If ctx already carries a
+// deadline, that deadline is used instead and this var has no effect. A
+// test shortens this var for the duration of its run.
+var commentSearchTimeout = 5 * time.Minute
 
 // sameOriginPath reports whether next (an absolute URL, as the Link
 // header's rel="next" entry must be) has the same scheme and host
@@ -144,6 +146,12 @@ func sameOriginPath(base, next string) (path string, ok bool) {
 // when a comment with that marker text exists but was authored by someone
 // else.
 func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, number int, marker string) (Comment, bool, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, commentSearchTimeout)
+		defer cancel()
+	}
+
 	me, err := c.authenticatedUser(ctx)
 	if err != nil {
 		return Comment{}, false, err
@@ -152,9 +160,9 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=100", owner, repo, number)
 	seen := make(map[string]bool)
 
-	for pages := 0; ; pages++ {
-		if pages >= maxCommentPages {
-			return Comment{}, false, fmt.Errorf("github: comment search exceeded %d pages without finding the marker", maxCommentPages)
+	for {
+		if err := ctx.Err(); err != nil {
+			return Comment{}, false, fmt.Errorf("github: comment search timed out: %w", c.sanitizeRequestErr(err))
 		}
 		if seen[path] {
 			return Comment{}, false, fmt.Errorf("github: comment search Link header repeated page %q", c.redact(path))

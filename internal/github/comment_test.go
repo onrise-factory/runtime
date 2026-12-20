@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // buildCommentFixture returns total comments, each authored by a filler
@@ -272,18 +275,54 @@ func TestFindCommentByMarker_BoundsRepeatingPagination(t *testing.T) {
 	}
 }
 
-// TestFindCommentByMarker_FindsMarkerBeyondOldPageCap proves AC2's "search
-// all pages" holds even past the old, too-low 100-page bound: the marker
-// sits on page 101 of commentFixturePageSize-sized pages, which the old
-// cap would have rejected with an error before ever reading that page.
-func TestFindCommentByMarker_FindsMarkerBeyondOldPageCap(t *testing.T) {
-	const targetPage = 101 // 1-indexed
-	const total = commentFixturePageSize*targetPage + 10
-	const markerIndex = commentFixturePageSize*(targetPage-1) + 5
+// lazyPagedCommentsHandler returns a handler that generates perPage
+// comments per page on the fly from the requested page number, rather
+// than storing every page's comments up front — so a test can reach a
+// page number in the thousands without allocating that many fixtures.
+// Every page but targetPage is filler with no marker; targetPage's first
+// entry carries marker, authored by markerAuthorID. The handler always
+// emits a next link, so the chain has no natural end of its own.
+func lazyPagedCommentsHandler(marker string, markerAuthorID int64, targetPage, perPage int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			if parsed, err := strconv.Atoi(p); err == nil && parsed > 0 {
+				page = parsed
+			}
+		}
 
+		entries := make([]commentWire, perPage)
+		for i := range entries {
+			id := int64((page-1)*perPage + i + 1)
+			entries[i] = commentWire{ID: id, Body: fmt.Sprintf("comment %d", id), User: ghUser{ID: 111, Login: "someone-else"}}
+		}
+		if page == targetPage {
+			entries[0].Body = marker + "\nfound"
+			entries[0].User = ghUser{ID: markerAuthorID, Login: "onrise-bot"}
+		}
+
+		next := fmt.Sprintf("http://%s%s?page=%d", r.Host, r.URL.Path, page+1)
+		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="next"`, next))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(entries)
+	}
+}
+
+// TestFindCommentByMarker_HasNoPageCountLimit proves AC2's "search all
+// pages" holds with no fixed page-count ceiling at all: the marker sits on
+// page 1200, well past any page-count cap this package has ever had (the
+// since-removed 100 and 1000 bounds alike).
+func TestFindCommentByMarker_HasNoPageCountLimit(t *testing.T) {
+	const targetPage = 1200
+	const perPage = 2
 	marker := Marker("run-1", "step-1", "1")
-	store := &commentFixtureStore{comments: buildCommentFixture(total, markerIndex, marker, 7)}
-	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
+
+	srv := newFakeServer(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /user", fakeUserHandler(ghUser{ID: 7, Login: "onrise-bot"}))
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", lazyPagedCommentsHandler(marker, 7, targetPage, perPage))
+	srv.SetHandler(mux.ServeHTTP)
 	c := newTestClient(t, srv)
 
 	comment, found, err := c.FindCommentByMarker(context.Background(), "o", "r", 1, marker)
@@ -291,25 +330,33 @@ func TestFindCommentByMarker_FindsMarkerBeyondOldPageCap(t *testing.T) {
 		t.Fatalf("FindCommentByMarker() unexpected error: %v", err)
 	}
 	if !found {
-		t.Fatal("FindCommentByMarker() found = false, want true: the marker is on page 101, beyond the old 100-page cap")
+		t.Fatal("FindCommentByMarker() found = false, want true: the marker is on page 1200, there is no page-count limit")
 	}
-	if comment.ID != int64(markerIndex+1) {
-		t.Fatalf("comment.ID = %d, want %d", comment.ID, markerIndex+1)
+	wantID := int64((targetPage-1)*perPage + 1)
+	if comment.ID != wantID {
+		t.Fatalf("comment.ID = %d, want %d", comment.ID, wantID)
 	}
 }
 
-// TestPostComment_SkipsIfMarkerFoundBeyondOldPageCap is the same scenario
-// through PostComment: the existing marker on page 101 must still be
-// found, and no POST made.
-func TestPostComment_SkipsIfMarkerFoundBeyondOldPageCap(t *testing.T) {
-	const targetPage = 101
-	const total = commentFixturePageSize*targetPage + 10
-	const markerIndex = commentFixturePageSize*(targetPage-1) + 5
+// TestPostComment_SkipsWithNoPageCountLimit is the same scenario through
+// PostComment: the existing marker, however many pages deep, must still
+// be found, and no POST made.
+func TestPostComment_SkipsWithNoPageCountLimit(t *testing.T) {
+	const targetPage = 1200
+	const perPage = 2
 	run, step, attempt := "run-1", "step-1", "1"
 	marker := Marker(run, step, attempt)
 
-	store := &commentFixtureStore{comments: buildCommentFixture(total, markerIndex, marker, 7)}
-	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
+	var postCount int32
+	srv := newFakeServer(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /user", fakeUserHandler(ghUser{ID: 7, Login: "onrise-bot"}))
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", lazyPagedCommentsHandler(marker, 7, targetPage, perPage))
+	mux.HandleFunc("POST /repos/{owner}/{repo}/issues/{number}/comments", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&postCount, 1)
+		w.WriteHeader(http.StatusCreated)
+	})
+	srv.SetHandler(mux.ServeHTTP)
 	c := newTestClient(t, srv)
 
 	comment, created, err := c.PostComment(context.Background(), "o", "r", 1, run, step, attempt, "hello")
@@ -317,13 +364,82 @@ func TestPostComment_SkipsIfMarkerFoundBeyondOldPageCap(t *testing.T) {
 		t.Fatalf("PostComment() unexpected error: %v", err)
 	}
 	if created {
-		t.Fatal("PostComment() created = true, want false: the marker exists on page 101, beyond the old 100-page cap")
+		t.Fatal("PostComment() created = true, want false: the marker exists many pages deep, with no page-count limit")
 	}
-	if comment.ID != int64(markerIndex+1) {
-		t.Fatalf("comment.ID = %d, want %d", comment.ID, markerIndex+1)
+	wantID := int64((targetPage-1)*perPage + 1)
+	if comment.ID != wantID {
+		t.Fatalf("comment.ID = %d, want %d", comment.ID, wantID)
 	}
-	if got := store.PostCount(); got != 0 {
-		t.Fatalf("store.PostCount() = %d, want 0", got)
+	if got := atomic.LoadInt32(&postCount); got != 0 {
+		t.Fatalf("postCount = %d, want 0", got)
+	}
+}
+
+// TestFindCommentByMarker_RespectsDefaultSearchTimeout proves an endless,
+// never-repeating Link chain (so the cycle guard never fires) still stops,
+// via commentSearchTimeout, when the caller's own ctx carries no deadline.
+func TestFindCommentByMarker_RespectsDefaultSearchTimeout(t *testing.T) {
+	srv := newFakeServer(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /user", fakeUserHandler(ghUser{ID: 7, Login: "onrise-bot"}))
+	// targetPage far beyond anything this test could reach in its shortened
+	// timeout: the marker is effectively never found, exercising the
+	// "endless chain" path rather than a lucky early match.
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", lazyPagedCommentsHandler("unused-marker", 7, 1<<30, 1))
+	srv.SetHandler(mux.ServeHTTP)
+	c := newTestClient(t, srv)
+
+	original := commentSearchTimeout
+	commentSearchTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { commentSearchTimeout = original })
+
+	start := time.Now()
+	_, found, err := c.FindCommentByMarker(context.Background(), "o", "r", 1, "some-marker")
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("FindCommentByMarker() returned nil error, want one from the default search timeout")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("FindCommentByMarker() error = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+	if found {
+		t.Fatal("FindCommentByMarker() found = true, want false")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("FindCommentByMarker() took %v, want it bounded well under 2s", elapsed)
+	}
+}
+
+// TestPostComment_DoesNotPostWhenSearchTimesOut is the same endless-chain
+// timeout scenario through PostComment: on timeout, it must fail closed
+// and never POST.
+func TestPostComment_DoesNotPostWhenSearchTimesOut(t *testing.T) {
+	var postCount int32
+	srv := newFakeServer(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /user", fakeUserHandler(ghUser{ID: 7, Login: "onrise-bot"}))
+	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}/comments", lazyPagedCommentsHandler("unused-marker", 7, 1<<30, 1))
+	mux.HandleFunc("POST /repos/{owner}/{repo}/issues/{number}/comments", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&postCount, 1)
+		w.WriteHeader(http.StatusCreated)
+	})
+	srv.SetHandler(mux.ServeHTTP)
+	c := newTestClient(t, srv)
+
+	original := commentSearchTimeout
+	commentSearchTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { commentSearchTimeout = original })
+
+	_, created, err := c.PostComment(context.Background(), "o", "r", 1, "run-1", "step-1", "1", "hello")
+	if err == nil {
+		t.Fatal("PostComment() returned nil error, want one from the default search timeout")
+	}
+	if created {
+		t.Fatal("PostComment() created = true, want false: must fail closed on timeout")
+	}
+	if got := atomic.LoadInt32(&postCount); got != 0 {
+		t.Fatalf("postCount = %d, want 0: PostComment must never POST when the search itself failed", got)
 	}
 }
 
