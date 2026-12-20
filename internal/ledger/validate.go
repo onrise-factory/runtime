@@ -97,27 +97,50 @@ func validateStatementJSON(data []byte) error {
 // transparentKinds are *jsonschema.ValidationError wrapper nodes with no
 // keyword of their own: the compiled-schema-failed wrapper, a plain
 // oneOf/anyOf branch group, and a $ref traversal marker. deepestCause
-// never returns one of these; it always returns the concrete, leaf
-// keyword failure that caused them, mirroring the csfs module's own
-// ajv-parity error walk (validator/mapping.go).
+// never returns one of these; it always returns a concrete, leaf keyword
+// failure, mirroring the csfs module's own ajv-parity error walk
+// (validator/mapping.go).
 var transparentKinds = map[reflect.Type]bool{
 	reflect.TypeOf(&kind.Schema{}):    true,
 	reflect.TypeOf(&kind.Group{}):     true,
 	reflect.TypeOf(&kind.Reference{}): true,
 }
 
-// deepestCause walks ve's Causes tree and returns the first leaf node
-// whose ErrorKind is not one of transparentKinds. A removed required
-// field or a wrong-type value produces exactly one such leaf under the
-// cases this package's tests construct.
+// deepestCause walks ve's whole Causes tree, collects every leaf node
+// whose ErrorKind is not one of transparentKinds, and returns the one
+// whose instance path sorts first lexicographically. A single removed
+// required field or a single wrong-type value produces exactly one such
+// leaf; an input invalid in more than one place at once (for example, a
+// commit value that fails both the subject digest's lowercase-only
+// pattern and changeRefs.commit's own pattern) can produce several —
+// jsonschema/v6 does not order Causes deterministically across runs
+// (object properties are validated by walking a Go map), so picking by
+// sorted path, rather than "the first one found", keeps the reported
+// Pointer the same from run to run.
 func deepestCause(ve *jsonschema.ValidationError) *jsonschema.ValidationError {
-	if !transparentKinds[reflect.TypeOf(ve.ErrorKind)] {
+	var leaves []*jsonschema.ValidationError
+	collectLeaves(ve, &leaves)
+	if len(leaves) == 0 {
 		return ve
 	}
-	for _, cause := range ve.Causes {
-		return deepestCause(cause)
+	best := leaves[0]
+	bestPath := ajvInstancePath(best.InstanceLocation)
+	for _, leaf := range leaves[1:] {
+		if path := ajvInstancePath(leaf.InstanceLocation); path < bestPath {
+			best, bestPath = leaf, path
+		}
 	}
-	return ve
+	return best
+}
+
+func collectLeaves(ve *jsonschema.ValidationError, out *[]*jsonschema.ValidationError) {
+	if !transparentKinds[reflect.TypeOf(ve.ErrorKind)] {
+		*out = append(*out, ve)
+		return
+	}
+	for _, cause := range ve.Causes {
+		collectLeaves(cause, out)
+	}
 }
 
 // ajvInstancePath renders a *jsonschema.ValidationError's InstanceLocation

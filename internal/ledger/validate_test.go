@@ -46,16 +46,19 @@ func TestBuild_RejectsInvalidTypedInput(t *testing.T) {
 		pointer string
 	}{
 		{
-			// Lowercased, this still fails the subject digest's
-			// lowercase-only gitCommit pattern.
+			// Invalid in both the subject digest (lowercased from this
+			// same value) and changeRefs.commit; deepestCause's
+			// lexicographic tie-break always picks
+			// "/predicate/changeRefs/commit" over
+			// "/subject/0/digest/gitCommit".
 			name:    "non-hex commit",
 			mutate:  func(in *ledger.Input) { in.ChangeRefs.Commit = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" },
-			pointer: "/subject/0/digest/gitCommit",
+			pointer: "/predicate/changeRefs/commit",
 		},
 		{
 			name:    "short commit",
 			mutate:  func(in *ledger.Input) { in.ChangeRefs.Commit = "abc123" },
-			pointer: "/subject/0/digest/gitCommit",
+			pointer: "/predicate/changeRefs/commit",
 		},
 		{
 			name:    "empty required string",
@@ -76,19 +79,24 @@ func TestBuild_RejectsInvalidTypedInput(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			in := baseValidInput()
-			tc.mutate(&in)
+			// Run several times: deepestCause's tie-break must be
+			// stable even though jsonschema/v6 does not order Causes
+			// deterministically across runs.
+			for i := 0; i < 20; i++ {
+				in := baseValidInput()
+				tc.mutate(&in)
 
-			_, err := ledger.Build(in)
-			if err == nil {
-				t.Fatalf("Build: want error, got nil")
-			}
-			var ve *ledger.ValidationError
-			if !errors.As(err, &ve) {
-				t.Fatalf("Build: want *ValidationError, got %T: %v", err, err)
-			}
-			if ve.Pointer != tc.pointer {
-				t.Errorf("Pointer = %q, want %q", ve.Pointer, tc.pointer)
+				_, err := ledger.Build(in)
+				if err == nil {
+					t.Fatalf("Build: want error, got nil")
+				}
+				var ve *ledger.ValidationError
+				if !errors.As(err, &ve) {
+					t.Fatalf("Build: want *ValidationError, got %T: %v", err, err)
+				}
+				if ve.Pointer != tc.pointer {
+					t.Fatalf("Pointer = %q, want %q", ve.Pointer, tc.pointer)
+				}
 			}
 		})
 	}
