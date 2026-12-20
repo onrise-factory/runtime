@@ -118,6 +118,120 @@ func TestComputedStyle_SidebarPersists(t *testing.T) {
 	}
 }
 
+// TestComputedStyle_DataTableHeader checks AC3: .data-table thead th is
+// 40px tall and sticky, on /g/data.
+func TestComputedStyle_DataTableHeader(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+"/g/data")); err != nil {
+		t.Fatalf("navigate to /g/data: %v", err)
+	}
+	height, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".data-table thead th")).height`))
+	if err != nil {
+		t.Fatalf("read data table header height: %v", err)
+	}
+	if height != "40px" {
+		t.Errorf(".data-table thead th height = %q, want %q", height, "40px")
+	}
+	position, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".data-table thead th")).position`))
+	if err != nil {
+		t.Fatalf("read data table header position: %v", err)
+	}
+	if position != "sticky" {
+		t.Errorf(".data-table thead th position = %q, want %q", position, "sticky")
+	}
+}
+
+// TestComputedStyle_DataTableDensity checks AC4: .data-table tbody td is
+// 32px by default and 28px once html[data-density="compact"] is set, and
+// that the density preference persists across a reload.
+//
+// /g/data (the only gallery page with a .data-table) has no AppShell/
+// density-toggle entry registered, and /g/layout (the only page with the
+// toggle, registry.go's AppShell entry) has no .data-table — no single
+// gallery page carries both. app.js's own initDensityToggle only reads
+// and applies the stored "onrise-density" value when
+// `[data-action="toggle-density"]` exists on the current page
+// (app.js:85-98: it returns immediately otherwise), so navigating or
+// reloading /g/data never picks up a density stored on another page —
+// confirmed live. This splits the check into its two independently
+// meaningful parts: the CSS contract (html[data-density="compact"]
+// drives .data-table tbody td's height, set directly here rather than
+// through a control this page doesn't have) on /g/data, and that the
+// same toggle-driven state survives a reload (the mechanism AC2 already
+// checks for the sidebar) on /g/layout, the page that actually has it.
+func TestComputedStyle_DataTableDensity(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+"/g/data")); err != nil {
+		t.Fatalf("navigate to /g/data: %v", err)
+	}
+	height, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".data-table tbody td")).height`))
+	if err != nil {
+		t.Fatalf("read default row height: %v", err)
+	}
+	if height != "32px" {
+		t.Errorf("default .data-table tbody td height = %q, want %q", height, "32px")
+	}
+
+	if _, err := chromedp.Run(ctx, chromedp.Evaluate[any](`document.documentElement.setAttribute("data-density", "compact")`)); err != nil {
+		t.Fatalf("set data-density=compact: %v", err)
+	}
+	height, err = chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".data-table tbody td")).height`))
+	if err != nil {
+		t.Fatalf("read compact row height: %v", err)
+	}
+	if height != "28px" {
+		t.Errorf("compact .data-table tbody td height = %q, want %q", height, "28px")
+	}
+
+	// Persistence: the same toggle-driven mechanism AC2 checks for the
+	// sidebar, observed on /g/layout, the page that actually has the
+	// density-toggle control.
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+"/g/layout")); err != nil {
+		t.Fatalf("navigate to /g/layout: %v", err)
+	}
+	if err := chromedp.Do(ctx, chromedp.Click(chromedp.CSS(`[data-action="toggle-density"]`))); err != nil {
+		t.Fatalf("click density toggle: %v", err)
+	}
+	if err := chromedp.Do(ctx, chromedp.Reload()); err != nil {
+		t.Fatalf("reload after setting compact: %v", err)
+	}
+	density, err := chromedp.Run(ctx, chromedp.Evaluate[string](`document.documentElement.getAttribute("data-density")`))
+	if err != nil {
+		t.Fatalf("read data-density after reload: %v", err)
+	}
+	if density != "compact" {
+		t.Errorf("after compact + reload, html data-density = %q, want %q", density, "compact")
+	}
+
+	if err := chromedp.Do(ctx, chromedp.Click(chromedp.CSS(`[data-action="toggle-density"]`))); err != nil {
+		t.Fatalf("click density toggle again: %v", err)
+	}
+	if err := chromedp.Do(ctx, chromedp.Reload()); err != nil {
+		t.Fatalf("reload after reverting to comfortable: %v", err)
+	}
+	density, err = chromedp.Run(ctx, chromedp.Evaluate[string](`document.documentElement.getAttribute("data-density")`))
+	if err != nil {
+		t.Fatalf("read data-density after second reload: %v", err)
+	}
+	if density != "comfortable" {
+		t.Errorf("after reverting + reload, html data-density = %q, want %q", density, "comfortable")
+	}
+}
+
 // galleryPages is the fixed list of every gallery page, duplicated from
 // csp_browser_test.go's own pages slice (csp_browser_test.go:83) rather
 // than extracted to a shared non-test symbol, since the allowed-files list
