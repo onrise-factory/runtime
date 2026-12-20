@@ -1,0 +1,37 @@
+package components
+
+import "strconv"
+
+// Tabs renders a self-contained, keyboard-operable tab set (WAI-ARIA
+// Tabs pattern, automatic activation), hand-driven by app.js's
+// initTabs: Tab/Enter/Space/arrow keys alone switch the visible panel.
+// The first tab is selected by default; only the selected tab carries
+// tabindex="0" (roving tabindex).
+templ Tabs(props TabsProps) {
+	<div class="tabs" id={ props.ID }>
+		<div role="tablist">
+			for i, tab := range props.Tabs {
+				<button
+					type="button"
+					role="tab"
+					id={ props.ID + "-tab-" + tab.ID }
+					aria-controls={ props.ID + "-panel-" + tab.ID }
+					aria-selected={ strconv.FormatBool(i == 0) }
+					tabindex={ tabIndexAttr(i == 0) }
+				>
+					{ tab.Label }
+				</button>
+			}
+		</div>
+		for i, tab := range props.Tabs {
+			<div
+				role="tabpanel"
+				id={ props.ID + "-panel-" + tab.ID }
+				aria-labelledby={ props.ID + "-tab-" + tab.ID }
+				hidden?={ i != 0 }
+			>
+				{ tab.Body }
+			</div>
+		}
+	</div>
+}

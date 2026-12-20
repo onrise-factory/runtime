@@ -98,9 +98,104 @@
 		});
 	}
 
+	// Opens/closes every native <dialog> wired with data-action="open-dialog"
+	// / data-dialog-target, and returns keyboard focus to the element that
+	// had it when the dialog opened. Escape closes a native <dialog> by
+	// itself (browser default) and still fires "close", so no separate key
+	// handler is needed for that path.
+	function initDialogs() {
+		var openers = document.querySelectorAll('[data-action="open-dialog"]');
+		for (var i = 0; i < openers.length; i++) {
+			(function (opener) {
+				opener.addEventListener("click", function () {
+					var dialog = document.getElementById(opener.getAttribute("data-dialog-target"));
+					if (!dialog) {
+						return;
+					}
+					dialog.__opener = document.activeElement;
+					dialog.showModal();
+				});
+			})(openers[i]);
+		}
+
+		var dialogs = document.querySelectorAll("dialog");
+		for (var j = 0; j < dialogs.length; j++) {
+			(function (dialog) {
+				dialog.addEventListener("close", function () {
+					if (dialog.__opener) {
+						dialog.__opener.focus();
+					}
+				});
+				var closers = dialog.querySelectorAll('[data-action="close-dialog"]');
+				for (var k = 0; k < closers.length; k++) {
+					closers[k].addEventListener("click", function () {
+						dialog.close();
+					});
+				}
+			})(dialogs[j]);
+		}
+	}
+
+	// selectTab makes tab the only selected, focused tab within container
+	// (a .tabs element) and shows only its panel — the WAI-ARIA Tabs
+	// pattern's automatic-activation behaviour.
+	function selectTab(container, tab) {
+		var tabs = container.querySelectorAll('[role="tab"]');
+		for (var i = 0; i < tabs.length; i++) {
+			var selected = tabs[i] === tab;
+			tabs[i].setAttribute("aria-selected", selected ? "true" : "false");
+			tabs[i].setAttribute("tabindex", selected ? "0" : "-1");
+			var panel = document.getElementById(tabs[i].getAttribute("aria-controls"));
+			if (panel) {
+				panel.hidden = !selected;
+			}
+		}
+	}
+
+	// Drives every .tabs container: a focused tab's native click (fired by
+	// both Enter and Space on a <button>) selects it, and ArrowLeft/
+	// ArrowRight move focus among tabs, wrapping at the ends, and select
+	// the newly focused tab too (automatic activation).
+	function initTabs() {
+		var containers = document.querySelectorAll(".tabs");
+		for (var c = 0; c < containers.length; c++) {
+			(function (container) {
+				var tabs = container.querySelectorAll('[role="tab"]');
+				for (var i = 0; i < tabs.length; i++) {
+					(function (tab) {
+						tab.addEventListener("click", function () {
+							selectTab(container, tab);
+						});
+					})(tabs[i]);
+				}
+
+				var tablist = container.querySelector('[role="tablist"]');
+				if (!tablist) {
+					return;
+				}
+				tablist.addEventListener("keydown", function (event) {
+					if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+						return;
+					}
+					event.preventDefault();
+					var current = Array.prototype.indexOf.call(tabs, document.activeElement);
+					if (current === -1) {
+						return;
+					}
+					var delta = event.key === "ArrowRight" ? 1 : -1;
+					var next = tabs[(current + delta + tabs.length) % tabs.length];
+					next.focus();
+					selectTab(container, next);
+				});
+			})(containers[c]);
+		}
+	}
+
 	document.addEventListener("DOMContentLoaded", function () {
 		initSidebar();
 		initThemeToggle();
 		initDensityToggle();
+		initDialogs();
+		initTabs();
 	});
 })();

@@ -1,0 +1,16 @@
+package components
+
+// TranscriptTailProps is TranscriptTail's plain-value configuration.
+type TranscriptTailProps struct {
+	Lines []string
+}
+
+// TranscriptTail renders a scrollable, wrapping transcript view with one
+// line of output per element.
+templ TranscriptTail(props TranscriptTailProps) {
+	<pre class="transcript-tail">
+		for _, line := range props.Lines {
+			<div class="transcript-line">{ line }</div>
+		}
+	</pre>
+}

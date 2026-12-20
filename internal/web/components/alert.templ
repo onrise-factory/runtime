@@ -1,0 +1,12 @@
+package components
+
+// Alert renders a Basecoat-styled inline message with a severity-coded
+// icon: "warning" shows triangle-alert, anything else shows circle-alert.
+templ Alert(props AlertProps) {
+	<div class="alert" data-severity={ props.Severity }>
+		<svg class="icon" aria-hidden="true">
+			<use href={ iconHref(alertIcon(props.Severity)) }></use>
+		</svg>
+		<span>{ props.Message }</span>
+	</div>
+}

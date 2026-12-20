@@ -1,0 +1,25 @@
+package components
+
+// DialogProps is Dialog's plain-value configuration.
+type DialogProps struct {
+	ID, Title, Body, ConfirmLabel, CancelLabel string
+}
+
+// Dialog renders a native <dialog>, opened and closed by app.js. Its
+// close controls carry data-action="close-dialog" only — no inline
+// handler — matching the existing data-action convention app.js already
+// reads for the theme and density toggles.
+templ Dialog(props DialogProps) {
+	<dialog id={ props.ID } class="dialog">
+		<h2>{ props.Title }</h2>
+		<p>{ props.Body }</p>
+		<div class="dialog-actions">
+			<button type="button" class="btn" data-variant="outline" data-action="close-dialog">
+				{ props.CancelLabel }
+			</button>
+			<button type="button" class="btn" data-variant="destructive" data-action="close-dialog">
+				{ props.ConfirmLabel }
+			</button>
+		</div>
+	</dialog>
+}

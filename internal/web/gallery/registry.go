@@ -145,6 +145,54 @@ var Entries = []Entry{
 	{Group: "data", Name: "ErrorState/github-unreachable", Render: func() templ.Component {
 		return components.ErrorState("triangle-alert", "GitHub unreachable", "We could not reach GitHub. Check your connection and try again.")
 	}},
+	{Group: "run-detail", Name: "Alert/info", Render: func() templ.Component {
+		return components.Alert(components.AlertProps{Severity: "info", Message: "Deployment succeeded."})
+	}},
+	{Group: "run-detail", Name: "Alert/warning", Render: func() templ.Component {
+		return components.Alert(components.AlertProps{Severity: "warning", Message: "Disk usage is high."})
+	}},
+	{Group: "run-detail", Name: "CostBar/quarter", Render: func() templ.Component {
+		return components.CostBar(components.CostBarProps{Label: "Run cost", Value: 25, Max: 100})
+	}},
+	{Group: "run-detail", Name: "CostBar/full", Render: func() templ.Component {
+		return components.CostBar(components.CostBarProps{Label: "Run cost", Value: 100, Max: 100})
+	}},
+	{Group: "run-detail", Name: "StageTimeline", Render: func() templ.Component {
+		return components.StageTimeline(components.StageTimelineProps{Stages: []components.Stage{
+			{Name: "Plan", State: "succeeded"},
+			{Name: "Build", State: "running"},
+			{Name: "Review", State: "waiting_approval"},
+			{Name: "Security scan", State: "blocked"},
+			{Name: "Reconcile", State: "needs_reconcile"},
+			{Name: "Deploy", State: "failed"},
+		}})
+	}},
+	{Group: "run-detail", Name: "Tabs", Render: func() templ.Component {
+		return components.Tabs(components.TabsProps{ID: "run-tabs", Tabs: []components.Tab{
+			{ID: "logs", Label: "Logs", Body: "Log output goes here."},
+			{ID: "cost", Label: "Cost", Body: "Cost breakdown goes here."},
+			{ID: "gates", Label: "Gates", Body: "Approval gates go here."},
+		}})
+	}},
+	{Group: "actions", Name: "Dialog", Render: func() templ.Component {
+		return dialogDemo(components.DialogProps{
+			ID:           "demo-reject",
+			Title:        "Reject run?",
+			Body:         "This cannot be undone.",
+			ConfirmLabel: "Reject",
+			CancelLabel:  "Cancel",
+		}, "Open dialog")
+	}},
+	{Group: "actions", Name: "GateCard", Render: func() templ.Component {
+		return components.GateCard(components.GateCardProps{
+			RunID:        "123",
+			ApproveLabel: "Approve",
+			RejectLabel:  "Reject",
+		})
+	}},
+	{Group: "run-detail", Name: "TranscriptTail", Render: func() templ.Component {
+		return components.TranscriptTail(components.TranscriptTailProps{Lines: transcriptTailFixture()})
+	}},
 }
 
 // filterBarSelects returns the FilterBar/empty and FilterBar/with-values

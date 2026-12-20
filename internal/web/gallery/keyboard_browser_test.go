@@ -5,9 +5,26 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/chromedp/chromedp"
+	"github.com/chromedp/chromedp/kb"
 )
+
+// waitForCobaltFocusRing polls, rather than sleeping a fixed duration,
+// until the focused element's computed outline colour is Cobalt.
+// Basecoat gives .btn and [role="tab"] elements a "transition-property:
+// all" rule, so their outline colour animates in over the CSS
+// transition's duration rather than snapping instantly; how long that
+// takes to settle depends on how loaded the machine running the test is
+// (a fixed sleep tuned for a local run was too short on a slower CI
+// runner). Plain elements with no such transition (the sidebar/theme/
+// density toggles above) settle immediately and don't need this.
+func waitForCobaltFocusRing(ctx context.Context) error {
+	predicate := fmt.Sprintf(`getComputedStyle(document.activeElement).outlineColor === %q`, cobaltOutlineRGB)
+	_, err := chromedp.Run(ctx, chromedp.Poll[bool](predicate, chromedp.WithPollingTimeout(5*time.Second)))
+	return err
+}
 
 // maxTabStops bounds how many Tab key presses tabToElement will try before
 // giving up, so a broken tab order fails the test instead of looping
@@ -272,5 +289,248 @@ func TestPaginationAndDensityToggle_KeyboardOperable(t *testing.T) {
 		t.Fatalf("read focus ring colour: %v", err)
 	} else if !isCobalt {
 		t.Error("density toggle: focus ring is not Cobalt")
+	}
+}
+
+func TestGateCard_KeyboardOperable(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	actionsURL := srv.URL + "/g/actions"
+	if err := chromedp.Do(ctx, chromedp.Navigate(actionsURL)); err != nil {
+		t.Fatalf("navigate to %s: %v", actionsURL, err)
+	}
+
+	if err := tabToElement(ctx, `.gate-card .btn[data-variant="primary"]`); err != nil {
+		t.Fatalf("approve button: %v", err)
+	}
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("GateCard approve button: focus ring is not Cobalt: %v", err)
+	}
+
+	if err := tabToElement(ctx, `.gate-card [data-dialog-target="gate-123-reject"]`); err != nil {
+		t.Fatalf("reject opener: %v", err)
+	}
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("GateCard reject opener: focus ring is not Cobalt: %v", err)
+	}
+
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
+		t.Fatalf("press Enter: %v", err)
+	}
+	open, err := evalBool(ctx, `document.getElementById("gate-123-reject").open`)
+	if err != nil {
+		t.Fatalf("read dialog.open: %v", err)
+	}
+	if !open {
+		t.Error("GateCard reject opener: Enter did not open the confirmation dialog")
+	}
+}
+
+func TestDialog_KeyboardOperableWithFocusReturn(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	actionsURL := srv.URL + "/g/actions"
+	if err := chromedp.Do(ctx, chromedp.Navigate(actionsURL)); err != nil {
+		t.Fatalf("navigate to %s: %v", actionsURL, err)
+	}
+
+	if err := tabToElement(ctx, `[data-dialog-target="demo-reject"]`); err != nil {
+		t.Fatalf("dialog opener: %v", err)
+	}
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
+		t.Fatalf("press Enter: %v", err)
+	}
+	open, err := evalBool(ctx, `document.getElementById("demo-reject").open`)
+	if err != nil {
+		t.Fatalf("read dialog.open: %v", err)
+	}
+	if !open {
+		t.Fatal("dialog opener: Enter did not open the dialog")
+	}
+
+	if err := tabToElement(ctx, `#demo-reject [data-action="close-dialog"]`); err != nil {
+		t.Fatalf("dialog close control: %v", err)
+	}
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("dialog close control: focus ring is not Cobalt: %v", err)
+	}
+
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
+		t.Fatalf("press Enter on close control: %v", err)
+	}
+	open, err = evalBool(ctx, `document.getElementById("demo-reject").open`)
+	if err != nil {
+		t.Fatalf("read dialog.open after close: %v", err)
+	}
+	if open {
+		t.Error("dialog close control: dialog still open after Enter")
+	}
+
+	returned, err := evalBool(ctx, `document.activeElement.matches('[data-dialog-target="demo-reject"]')`)
+	if err != nil {
+		t.Fatalf("read active element: %v", err)
+	}
+	if !returned {
+		t.Error("dialog: focus did not return to the opener after closing")
+	}
+
+	// Escape closes a native <dialog> by itself (browser default) and
+	// still fires "close" — the opener already has focus here, so this
+	// proves that path returns focus too, not just the explicit
+	// close-dialog controls above.
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
+		t.Fatalf("press Enter to reopen: %v", err)
+	}
+	open, err = evalBool(ctx, `document.getElementById("demo-reject").open`)
+	if err != nil {
+		t.Fatalf("read dialog.open after reopen: %v", err)
+	}
+	if !open {
+		t.Fatal("dialog opener: Enter did not reopen the dialog")
+	}
+
+	if err := chromedp.Do(ctx, chromedp.KeyEvent(kb.Escape)); err != nil {
+		t.Fatalf("press Escape: %v", err)
+	}
+	open, err = evalBool(ctx, `document.getElementById("demo-reject").open`)
+	if err != nil {
+		t.Fatalf("read dialog.open after Escape: %v", err)
+	}
+	if open {
+		t.Error("dialog: Escape did not close the dialog")
+	}
+
+	returnedAfterEscape, err := evalBool(ctx, `document.activeElement.matches('[data-dialog-target="demo-reject"]')`)
+	if err != nil {
+		t.Fatalf("read active element after Escape: %v", err)
+	}
+	if !returnedAfterEscape {
+		t.Error("dialog: focus did not return to the opener after Escape")
+	}
+}
+
+func TestTabs_KeyboardOperable(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	runDetailURL := srv.URL + "/g/run-detail"
+	if err := chromedp.Do(ctx, chromedp.Navigate(runDetailURL)); err != nil {
+		t.Fatalf("navigate to %s: %v", runDetailURL, err)
+	}
+
+	if err := tabToElement(ctx, "#run-tabs-tab-logs"); err != nil {
+		t.Fatalf("first tab: %v", err)
+	}
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("Tabs: first tab's focus ring is not Cobalt: %v", err)
+	}
+	if selected, err := activeElementAttr(ctx, "aria-selected"); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "true" {
+		t.Errorf("Tabs: first tab aria-selected = %q, want \"true\"", selected)
+	}
+
+	if err := chromedp.Do(ctx, chromedp.KeyEvent(kb.ArrowRight)); err != nil {
+		t.Fatalf("press ArrowRight: %v", err)
+	}
+	matches, err := evalBool(ctx, `document.activeElement.matches("#run-tabs-tab-cost")`)
+	if err != nil {
+		t.Fatalf("read active element: %v", err)
+	}
+	if !matches {
+		t.Fatal("Tabs: ArrowRight did not move focus to the second tab")
+	}
+	if selected, err := activeElementAttr(ctx, "aria-selected"); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "true" {
+		t.Errorf("Tabs: second tab aria-selected = %q, want \"true\" after ArrowRight", selected)
+	}
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("Tabs: second tab's focus ring is not Cobalt after ArrowRight: %v", err)
+	}
+	panelHidden, err := evalBool(ctx, `document.getElementById("run-tabs-panel-cost").hidden`)
+	if err != nil {
+		t.Fatalf("read cost panel hidden: %v", err)
+	}
+	if panelHidden {
+		t.Error("Tabs: cost panel still hidden after ArrowRight selected its tab")
+	}
+
+	if err := chromedp.Do(ctx, chromedp.KeyEvent(kb.ArrowLeft)); err != nil {
+		t.Fatalf("press ArrowLeft: %v", err)
+	}
+	matches, err = evalBool(ctx, `document.activeElement.matches("#run-tabs-tab-logs")`)
+	if err != nil {
+		t.Fatalf("read active element: %v", err)
+	}
+	if !matches {
+		t.Error("Tabs: ArrowLeft did not move focus back to the first tab")
+	}
+
+	// Enter and Space must activate a focused tab too, not just the
+	// arrow keys' automatic activation. Roving tabindex keeps an
+	// unselected tab out of the normal Tab order (tabindex="-1"), so it
+	// is focused directly here, the way a screen reader's virtual cursor
+	// or browse mode would, rather than via tabToElement or ArrowRight
+	// (which would select it itself and defeat the point of the check).
+	if _, err := evalString(ctx, `document.getElementById("run-tabs-tab-cost").focus(); "ok"`); err != nil {
+		t.Fatalf("focus second tab directly: %v", err)
+	}
+	if selected, err := activeElementAttr(ctx, "aria-selected"); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "false" {
+		t.Fatalf("Tabs: second tab aria-selected = %q before activating it, want \"false\"", selected)
+	}
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
+		t.Fatalf("press Enter: %v", err)
+	}
+	if selected, err := evalString(ctx, `document.getElementById("run-tabs-tab-cost").getAttribute("aria-selected")`); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "true" {
+		t.Errorf("Tabs: second tab aria-selected = %q after Enter, want \"true\"", selected)
+	}
+	if panelHidden, err := evalBool(ctx, `document.getElementById("run-tabs-panel-cost").hidden`); err != nil {
+		t.Fatalf("read cost panel hidden: %v", err)
+	} else if panelHidden {
+		t.Error("Tabs: cost panel still hidden after Enter activated its tab")
+	}
+
+	if _, err := evalString(ctx, `document.getElementById("run-tabs-tab-gates").focus(); "ok"`); err != nil {
+		t.Fatalf("focus third tab directly: %v", err)
+	}
+	if selected, err := activeElementAttr(ctx, "aria-selected"); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "false" {
+		t.Fatalf("Tabs: third tab aria-selected = %q before activating it, want \"false\"", selected)
+	}
+	if err := chromedp.Do(ctx, chromedp.KeyEvent(" ")); err != nil {
+		t.Fatalf("press Space: %v", err)
+	}
+	if selected, err := evalString(ctx, `document.getElementById("run-tabs-tab-gates").getAttribute("aria-selected")`); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "true" {
+		t.Errorf("Tabs: third tab aria-selected = %q after Space, want \"true\"", selected)
+	}
+	if panelHidden, err := evalBool(ctx, `document.getElementById("run-tabs-panel-gates").hidden`); err != nil {
+		t.Fatalf("read gates panel hidden: %v", err)
+	} else if panelHidden {
+		t.Error("Tabs: gates panel still hidden after Space activated its tab")
 	}
 }
