@@ -217,33 +217,38 @@ func resolveLeadAgent(root string, doc, pipelineNode *yaml.Node) (Agent, error) 
 }
 
 // resolveAgent resolves one agent's model/harness against its defaults
-// (SPEC.md 3.1): an agent-level model or harness replaces the default's
-// choice outright, since the two are mutually exclusive at each level.
+// (SPEC.md 3.1). An agent-level model or harness (set to a non-null
+// value) replaces the default's choice outright, since the two are
+// mutually exclusive at each level; otherwise the agent inherits
+// whichever the default used.
 func resolveAgent(defaults, override *yaml.Node) Agent {
 	a := Agent{
 		Role: decodeString(mappingChild(override, "role")),
 		X:    xValues(override),
 	}
 
-	if m := mappingChild(defaults, "model"); m != nil {
-		a.Model = decodeString(m)
-	}
-	if h := mappingChild(defaults, "harness"); h != nil {
-		a.Harness = mapHarness(h)
-	}
+	overrideModel := mappingChild(override, "model")
+	overrideHarness := mappingChild(override, "harness")
 
-	if m := mappingChild(override, "model"); m != nil {
-		a.Model = decodeString(m)
-		a.Harness = Harness{}
-	}
-	if h := mappingChild(override, "harness"); h != nil {
-		a.Model = ""
-		a.Harness = mapHarness(h)
+	switch {
+	case overrideHarness != nil && !isExplicitNull(overrideHarness):
+		a.Harness = mergeHarness(mappingChild(defaults, "harness"), overrideHarness)
+	case overrideModel != nil && !isExplicitNull(overrideModel):
+		a.Model = decodeString(overrideModel)
+	default:
+		if defaultModel := mappingChild(defaults, "model"); defaultModel != nil {
+			a.Model = decodeString(defaultModel)
+		} else {
+			a.Harness = mapHarness(mappingChild(defaults, "harness"))
+		}
 	}
 
 	return a
 }
 
+// mapHarness maps a harness object wholesale, with no parent to merge
+// against (used for a default harness, or an override that replaces the
+// default outright).
 func mapHarness(n *yaml.Node) Harness {
 	return Harness{
 		Type:           decodeString(mappingChild(n, "type")),
@@ -252,6 +257,45 @@ func mapHarness(n *yaml.Node) Harness {
 		Auth:           decodeString(mappingChild(mappingChild(n, "auth"), "source")),
 		X:              xValues(n),
 	}
+}
+
+// mergeHarness merges override field-by-field onto defaultHarness
+// (SPEC.md 3.4, read across to 3.1 for harness sub-fields): a field left
+// out or set to null inherits the parent's value, except
+// reasoningLevel and auth, where an explicit null wipes the inherited
+// value instead of carrying it forward.
+func mergeHarness(defaultHarness, override *yaml.Node) Harness {
+	h := Harness{X: xValues(override)}
+
+	if t := mappingChild(override, "type"); t != nil && !isExplicitNull(t) {
+		h.Type = decodeString(t)
+	} else {
+		h.Type = decodeString(mappingChild(defaultHarness, "type"))
+	}
+
+	if m := mappingChild(override, "model"); m != nil && !isExplicitNull(m) {
+		h.Model = decodeString(m)
+	} else {
+		h.Model = decodeString(mappingChild(defaultHarness, "model"))
+	}
+
+	if rl := mappingChild(override, "reasoningLevel"); rl != nil {
+		if !isExplicitNull(rl) {
+			h.ReasoningLevel = decodeString(rl)
+		}
+	} else {
+		h.ReasoningLevel = decodeString(mappingChild(defaultHarness, "reasoningLevel"))
+	}
+
+	if auth := mappingChild(override, "auth"); auth != nil {
+		if !isExplicitNull(auth) {
+			h.Auth = decodeString(mappingChild(auth, "source"))
+		}
+	} else {
+		h.Auth = decodeString(mappingChild(mappingChild(defaultHarness, "auth"), "source"))
+	}
+
+	return h
 }
 
 // splitFrontMatter returns the YAML bytes between a Markdown file's

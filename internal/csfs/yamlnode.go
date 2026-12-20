@@ -55,6 +55,14 @@ func isScalarString(n *yaml.Node) bool {
 	return n != nil && n.Kind == yaml.ScalarNode
 }
 
+// isExplicitNull reports whether n is an explicit YAML null (`null` or
+// `~`), as opposed to the key being absent. Inheritance (SPEC.md 3.1)
+// treats these two cases differently for harness.reasoningLevel and
+// harness.auth.
+func isExplicitNull(n *yaml.Node) bool {
+	return n != nil && n.Tag == "!!null"
+}
+
 // decodeString returns n's scalar value, or "" if n is nil or not a
 // scalar.
 func decodeString(n *yaml.Node) string {

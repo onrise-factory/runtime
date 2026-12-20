@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -63,5 +64,71 @@ func TestLoad_LinearPipeline_MapsStagesInPathOrder(t *testing.T) {
 	}
 	if !bytes.Equal(gotJSON, wantJSON) {
 		t.Errorf("factory JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+}
+
+func TestResolveAgent_AgentLevelModelOverridesDefaultHarness(t *testing.T) {
+	defaults, err := parseYAMLDocument([]byte("harness:\n  type: claude-code\n  model: claude-opus-4-6\n"))
+	if err != nil {
+		t.Fatalf("parseYAMLDocument defaults: %v", err)
+	}
+	override, err := parseYAMLDocument([]byte("role: lead\nmodel: gpt-5\n"))
+	if err != nil {
+		t.Fatalf("parseYAMLDocument override: %v", err)
+	}
+
+	agent := resolveAgent(defaults, override)
+
+	if agent.Model != "gpt-5" {
+		t.Errorf("Model = %q, want %q", agent.Model, "gpt-5")
+	}
+	if !reflect.DeepEqual(agent.Harness, Harness{}) {
+		t.Errorf("Harness = %+v, want zero value", agent.Harness)
+	}
+}
+
+func TestResolveAgent_HarnessReasoningLevelNullWipesInherited(t *testing.T) {
+	defaults, err := parseYAMLDocument([]byte(
+		"harness:\n  type: claude-code\n  model: claude-opus-4-6\n  reasoningLevel: high\n  auth:\n    source: environment\n",
+	))
+	if err != nil {
+		t.Fatalf("parseYAMLDocument defaults: %v", err)
+	}
+	override, err := parseYAMLDocument([]byte("role: lead\nharness:\n  reasoningLevel: null\n"))
+	if err != nil {
+		t.Fatalf("parseYAMLDocument override: %v", err)
+	}
+
+	agent := resolveAgent(defaults, override)
+
+	want := Harness{Type: "claude-code", Model: "claude-opus-4-6", ReasoningLevel: "", Auth: "environment"}
+	if agent.Harness.Type != want.Type || agent.Harness.Model != want.Model ||
+		agent.Harness.ReasoningLevel != want.ReasoningLevel || agent.Harness.Auth != want.Auth {
+		t.Errorf("Harness = %+v, want %+v", agent.Harness, want)
+	}
+}
+
+func TestLoad_XKeysSurviveAtRootAndNestedObject(t *testing.T) {
+	dir := filepath.Join("testdata", "valid", "x-keys")
+
+	factory, errs, unsupported, err := Load(dir, t.TempDir())
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 0 {
+		t.Fatalf("Load unsupported = %v, want empty", unsupported)
+	}
+
+	if got := factory.X["x-acme"]; got != "root-value" {
+		t.Errorf("Factory.X[x-acme] = %v, want %q", got, "root-value")
+	}
+	if len(factory.Pipeline.Stages) != 1 {
+		t.Fatalf("Stages = %v, want exactly one", factory.Pipeline.Stages)
+	}
+	if got := factory.Pipeline.Stages[0].X["x-acme"]; got != "stage-value" {
+		t.Errorf("Stages[0].X[x-acme] = %v, want %q", got, "stage-value")
 	}
 }
