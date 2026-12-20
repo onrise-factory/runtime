@@ -2,16 +2,129 @@ package poll
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/events"
 	"github.com/onrise-factory/runtime/internal/github"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestPollRetriesIssueAfterEnqueueFailure(t *testing.T) {
+	home := t.TempDir()
+	store, err := events.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(home, "events.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER fail_delivery BEFORE INSERT ON deliveries BEGIN SELECT RAISE(FAIL, 'injected enqueue failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"number":7,"title":"fix","updated_at":"2026-12-20T00:00:00Z"}]`))
+	}))
+	defer server.Close()
+	client, err := github.New(context.Background(), github.WithBaseURL(server.URL), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueOpened}}}
+	p, err := New(client, store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(context.Background()); err == nil {
+		t.Fatal("poll succeeded despite injected enqueue failure")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = sql.Open("sqlite", filepath.Join(home, "events.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail_delivery`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = events.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	p, err = New(client, store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e, token, err := store.Pending(context.Background())
+	if err != nil || e.Kind != events.IssueOpened || e.ID != "7" {
+		t.Fatalf("pending after restart = %+v, %q, %v", e, token, err)
+	}
+	if err := p.Ack(context.Background(), token); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Pending(context.Background()); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("duplicate delivery: %v", err)
+	}
+}
+
+func TestPollUnmatchedIssueStillRecordsObservation(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls == 1 {
+			_, _ = w.Write([]byte(`[{"number":7,"labels":[],"updated_at":"2026-12-20T00:00:00Z"}]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"number":7,"labels":[{"name":"ready"}],"updated_at":"2026-12-20T00:01:00Z"}]`))
+	}))
+	defer server.Close()
+	store, err := events.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	client, err := github.New(context.Background(), github.WithBaseURL(server.URL), github.WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(client, store, Config{Owner: "acme", Repo: "repo", Triggers: []events.Trigger{{Event: events.IssueLabeled, Filter: map[string]string{"label": "ready"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Pending(context.Background()); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("unmatched first sighting queued: %v", err)
+	}
+	if err := p.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e, _, err := store.Pending(context.Background())
+	if err != nil || e.Kind != events.IssueLabeled {
+		t.Fatalf("new label delivery = %+v, %v", e, err)
+	}
+}
 
 func TestPollCatchesUpAfter24Hours(t *testing.T) {
 	home := t.TempDir()

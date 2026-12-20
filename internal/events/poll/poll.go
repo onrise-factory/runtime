@@ -154,30 +154,23 @@ func (p *Poller) poll(ctx context.Context) error {
 			if issue.IsPullRequest {
 				continue
 			}
-			first, newLabels, err := p.store.ObserveIssue(repo, issue.Number, issue.Labels)
-			if err != nil {
-				return err
-			}
-			fields := map[string]string{"label": strings.Join(issue.Labels, "\n"), "title": issue.Title, "author": issue.Author}
-			kind := events.IssueOpened
-			if !first {
-				kind = events.IssueLabeled
-			}
-			matched := first && p.matches(kind, fields)
-			if !first {
+			updated := issue.UpdatedAt.UTC().Format(time.RFC3339Nano)
+			if err := p.store.ProcessIssue(repo, issue.Number, issue.Labels, updated, func(first bool, newLabels []string) string {
+				fields := map[string]string{"label": strings.Join(issue.Labels, "\n"), "title": issue.Title, "author": issue.Author}
+				if first {
+					if p.matches(events.IssueOpened, fields) {
+						return events.IssueOpened
+					}
+					return ""
+				}
 				for _, label := range newLabels {
 					fields["label"] = label
-					if p.matches(kind, fields) {
-						matched = true
-						break
+					if p.matches(events.IssueLabeled, fields) {
+						return events.IssueLabeled
 					}
 				}
-			}
-			if !matched {
-				continue
-			}
-			updated := issue.UpdatedAt.UTC().Format(time.RFC3339Nano)
-			if _, err := p.store.Enqueue(core.Event{Kind: kind, Repo: repo, ID: strconv.Itoa(issue.Number)}, events.SourceGitHub, fmt.Sprintf("%s#%d", repo, issue.Number), kind, updated, true); err != nil {
+				return ""
+			}); err != nil {
 				return err
 			}
 		}

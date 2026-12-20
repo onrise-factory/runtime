@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+func TestEmptyEventsDefaultsPollInterval(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("events:\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load empty events: %v", err)
+	}
+	got, err := store.PollInterval()
+	if err != nil || got != 45*time.Second {
+		t.Fatalf("PollInterval = %v, %v; want 45s", got, err)
+	}
+}
+
 func TestPollIntervalValidation(t *testing.T) {
 	for _, tc := range []struct {
 		value   string

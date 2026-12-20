@@ -39,6 +39,9 @@ func Open(home string) (*Store, error) {
 		return nil, err
 	}
 	path := filepath.Join(home, "events.sqlite")
+	if err := prepareDatabaseFile(path); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
@@ -60,11 +63,19 @@ func Open(home string) (*Store, error) {
 			return nil, fmt.Errorf("events: migrate: %w", err)
 		}
 	}
-	if err := os.Chmod(path, 0600); err != nil { //nolint:gosec // path is the resolved ONRISE_HOME database
-		_ = db.Close()
-		return nil, err
-	}
 	return &Store{db: db}, nil
+}
+
+func prepareDatabaseFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600) //nolint:gosec // resolved ONRISE_HOME database path
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -215,40 +226,56 @@ func (s *Store) Ack(ctx context.Context, token core.DeliveryToken) error {
 }
 func (s *Store) ack(ctx context.Context, token core.DeliveryToken) error { return s.Ack(ctx, token) }
 
-// ObserveIssue reports whether this is its first sighting and which labels
-// are new since its last sighting, recording the observation durably.
-func (s *Store) ObserveIssue(repo string, number int, labels []string) (bool, []string, error) {
+// ProcessIssue records a sighting and any matching delivery in one transaction.
+// decide returns an event kind, or empty when the observation matches no trigger.
+func (s *Store) ProcessIssue(repo string, number int, labels []string, updated string, decide func(first bool, freshLabels []string) string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, nil, err
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(`INSERT OR IGNORE INTO observed_issues(repo,issue_number) VALUES(?,?)`, repo, number)
 	if err != nil {
-		return false, nil, err
+		return err
 	}
 	count, err := res.RowsAffected()
 	if err != nil {
-		return false, nil, err
+		return err
 	}
 	var fresh []string
 	for _, label := range labels {
 		res, err := tx.Exec(`INSERT OR IGNORE INTO issue_labels(repo,issue_number,label) VALUES(?,?,?)`, repo, number, label)
 		if err != nil {
-			return false, nil, err
+			return err
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return false, nil, err
+			return err
 		}
 		if n > 0 {
 			fresh = append(fresh, label)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return false, nil, err
+	kind := decide(count > 0, fresh)
+	if kind != "" {
+		res, err := tx.Exec(`INSERT OR IGNORE INTO issued_issues(repo,issue_number) VALUES(?,?)`, repo, number)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			id := fmt.Sprintf("%s#%d", repo, number)
+			token := tokenFor(SourceGitHub, id, kind, updated)
+			_, err = tx.Exec(`INSERT OR IGNORE INTO deliveries(token,source,object_id,event_type,updated_at,repo,state,event_id) VALUES(?,?,?,?,?,?,?,?)`, token, SourceGitHub, id, kind, updated, repo, "pending", fmt.Sprint(number))
+			if err != nil {
+				return err
+			}
+		}
 	}
-	return count > 0, fresh, nil
+	return tx.Commit()
 }

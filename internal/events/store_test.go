@@ -4,8 +4,24 @@ import (
 	"context"
 	"errors"
 	"github.com/onrise-factory/runtime/internal/core"
+	"os"
+	"path/filepath"
 	"testing"
 )
+
+func TestPrepareDatabaseFilePrivateBeforeOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.sqlite")
+	if err := prepareDatabaseFile(path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("created mode = %04o, want 0600", info.Mode().Perm())
+	}
+}
 
 func TestStorePendingSurvivesReopen(t *testing.T) {
 	home := t.TempDir()
