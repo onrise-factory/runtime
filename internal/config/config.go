@@ -173,3 +173,40 @@ func (s *Store) Theme() (Theme, error) {
 	}
 	return cfg.Theme, nil
 }
+
+// SetTheme validates t, then atomically persists it as the new theme.
+// Validation happens before s.mu is taken or any file is touched: an
+// invalid t never reads or writes config.yaml (acceptance criterion
+// 4). On valid input, SetTheme locks s.mu, re-reads the current
+// Config, overwrites its Theme, and writes it back. Concurrent
+// SetTheme calls against the same *Store are mutually exclusive.
+func (s *Store) SetTheme(t Theme) error {
+	if err := validateTheme(t); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := s.readConfig()
+	if err != nil {
+		return err
+	}
+	cfg.Theme = t
+	return s.writeConfig(cfg)
+}
+
+// validateTheme reports ErrUnknownTheme or ErrUnknownMode (wrapped
+// with the offending value) if t names a theme ID or mode other than
+// the known ones.
+func validateTheme(t Theme) error {
+	if t.ID != ThemeOnrise {
+		return fmt.Errorf("%w: %q", ErrUnknownTheme, t.ID)
+	}
+	switch t.Mode {
+	case ModeLight, ModeDark, ModeSystem:
+		return nil
+	default:
+		return fmt.Errorf("%w: %q", ErrUnknownMode, t.Mode)
+	}
+}

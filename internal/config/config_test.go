@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func TestLoad_CreatesDefaultsWhenMissing(t *testing.T) {
@@ -98,5 +101,159 @@ func TestConfigFile_Permissions(t *testing.T) {
 	}
 	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
 		t.Errorf("config.yaml perm = %o, want %o", perm, 0o600)
+	}
+}
+
+func TestStore_SetTheme_RejectsUnknownThemeID(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	path := filepath.Join(dir, "config.yaml")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	err = store.SetTheme(Theme{ID: "nonexistent", Mode: ModeDark})
+	if !errors.Is(err, ErrUnknownTheme) {
+		t.Fatalf("SetTheme error = %v, want wrapping %v", err, ErrUnknownTheme)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("config.yaml changed: before %q, after %q", before, after)
+	}
+}
+
+func TestStore_SetTheme_RejectsUnknownMode(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	path := filepath.Join(dir, "config.yaml")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	err = store.SetTheme(Theme{ID: ThemeOnrise, Mode: "nonexistent"})
+	if !errors.Is(err, ErrUnknownMode) {
+		t.Fatalf("SetTheme error = %v, want wrapping %v", err, ErrUnknownMode)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("config.yaml changed: before %q, after %q", before, after)
+	}
+}
+
+func TestStore_SetTheme_PersistsAndTheme_ReadsItBack(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	want := Theme{ID: ThemeOnrise, Mode: ModeDark}
+	if err := store.SetTheme(want); err != nil {
+		t.Fatalf("SetTheme: %v", err)
+	}
+
+	got, err := store.Theme()
+	if err != nil {
+		t.Fatalf("Theme: %v", err)
+	}
+	if got != want {
+		t.Errorf("Theme = %+v, want %+v", got, want)
+	}
+}
+
+func TestStore_ConcurrentSetTheme_RaceSafe(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	modes := []string{ModeLight, ModeDark, ModeSystem}
+	const n = 20
+
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(mode string) {
+			defer wg.Done()
+			if err := store.SetTheme(Theme{ID: ThemeOnrise, Mode: mode}); err != nil {
+				t.Errorf("SetTheme: %v", err)
+			}
+		}(modes[i%len(modes)])
+	}
+	wg.Wait()
+
+	data, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("config.yaml did not parse as valid YAML: %v\ncontent: %s", err, data)
+	}
+	if cfg.Theme.ID != ThemeOnrise {
+		t.Errorf("Theme.ID = %q, want %q", cfg.Theme.ID, ThemeOnrise)
+	}
+	found := false
+	for _, m := range modes {
+		if cfg.Theme.Mode == m {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Theme.Mode = %q, want one of %v", cfg.Theme.Mode, modes)
+	}
+}
+
+func TestStore_SetTheme_FailureBeforeRenameLeavesPreviousValue(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := store.SetTheme(Theme{ID: ThemeOnrise, Mode: ModeLight}); err != nil {
+		t.Fatalf("SetTheme (seed): %v", err)
+	}
+
+	hookErr := errors.New("injected rename failure")
+	failing, err := Load(WithHome(dir), withBeforeRenameHook(func() error { return hookErr }))
+	if err != nil {
+		t.Fatalf("Load (failing): %v", err)
+	}
+
+	err = failing.SetTheme(Theme{ID: ThemeOnrise, Mode: ModeDark})
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("SetTheme error = %v, want wrapping %v", err, hookErr)
+	}
+
+	fresh, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load (fresh): %v", err)
+	}
+	theme, err := fresh.Theme()
+	if err != nil {
+		t.Fatalf("Theme: %v", err)
+	}
+	if theme.Mode != ModeLight {
+		t.Errorf("Theme.Mode = %q, want %q (previous value preserved)", theme.Mode, ModeLight)
 	}
 }
