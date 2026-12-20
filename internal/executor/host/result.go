@@ -79,13 +79,12 @@ func (claudeCLI) parseLine(data []byte) (lineEvent, bool) {
 		cost = *ev.TotalCostUSD
 	}
 	return lineEvent{result: &runResult{
-		Failed:      ev.IsError || strings.HasPrefix(ev.Subtype, "error"),
-		FinalText:   ev.Result,
-		SessionID:   ev.SessionID,
-		CostUSD:     cost,
-		InputTokens: ev.Usage.InputTokens,
-		// CachedTokens left at zero here (resultEvent's usage decoding
-		// gains the cache fields in a later slice).
+		Failed:       ev.IsError || strings.HasPrefix(ev.Subtype, "error"),
+		FinalText:    ev.Result,
+		SessionID:    ev.SessionID,
+		CostUSD:      cost,
+		InputTokens:  ev.Usage.InputTokens,
+		CachedTokens: ev.Usage.CacheCreationInputTokens + ev.Usage.CacheReadInputTokens,
 		OutputTokens: ev.Usage.OutputTokens,
 	}}, true
 }
@@ -103,8 +102,10 @@ type resultEvent struct {
 	SessionID    string   `json:"session_id"`
 	TotalCostUSD *float64 `json:"total_cost_usd,omitempty"`
 	Usage        struct {
-		InputTokens  int64 `json:"input_tokens"`
-		OutputTokens int64 `json:"output_tokens"`
+		InputTokens              int64 `json:"input_tokens"`
+		OutputTokens             int64 `json:"output_tokens"`
+		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 	} `json:"usage"`
 }
 

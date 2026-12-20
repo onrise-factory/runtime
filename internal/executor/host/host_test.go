@@ -368,6 +368,51 @@ func TestRun_ParsesResultEvent(t *testing.T) {
 	}
 }
 
+// TestRun_ParsesCachedTokens covers the result event's cache-creation and
+// cache-read token fields, which StepResult.CachedTokens sums (AC2).
+func TestRun_ParsesCachedTokens(t *testing.T) {
+	lines := []string{
+		resultLine(t, map[string]any{
+			"is_error":   false,
+			"result":     "done",
+			"session_id": "sess-cached",
+			"usage": map[string]any{
+				"input_tokens":                10,
+				"output_tokens":               20,
+				"cache_creation_input_tokens": 7,
+				"cache_read_input_tokens":     3,
+			},
+		}),
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-cached",
+		StepID:    "step-cached",
+		AttemptID: "attempt-cached",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.CachedTokens != 10 {
+		t.Errorf("CachedTokens = %d, want 10 (7 creation + 3 read)", result.CachedTokens)
+	}
+	if result.InputTokens != 10 {
+		t.Errorf("InputTokens = %d, want 10, unaffected by the cache fields", result.InputTokens)
+	}
+	if result.OutputTokens != 20 {
+		t.Errorf("OutputTokens = %d, want 20, unaffected by the cache fields", result.OutputTokens)
+	}
+}
+
 func TestRun_RecordsCLIVersion(t *testing.T) {
 	scriptPath := writeScript(t, fakeScript{Lines: []string{
 		resultLine(t, map[string]any{"is_error": false, "result": "ok", "session_id": "sess-2"}),
