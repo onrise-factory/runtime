@@ -69,13 +69,19 @@ type Store struct {
 
 // New resolves the root directory (WithRoot, else ONRISE_HOME, else
 // ~/.onrise), creates "<root>/blobs" at mode 0700 if missing or tightens
-// an existing, wider ONRISE_HOME/root to 0700 with one warning if wider,
-// confines all further filesystem access to "<root>/blobs" via os.Root,
-// and returns a Store ready to use. New fails if "<root>/blobs" already
-// exists as a symlink (see ensureBlobsDir): os.OpenRoot resolves its own
-// argument with an ordinary path lookup, so a pre-existing symlink there
-// would let it establish the Store's entire confinement boundary on
-// whatever directory the symlink points to instead.
+// an existing, wider ONRISE_HOME/root or blobs directory to 0700 with
+// one warning if wider, confines all further filesystem access to
+// "<root>/blobs" via os.Root, and returns a Store ready to use.
+//
+// Opening that confinement is itself two os.Root calls, not one: New
+// first opens root (following a symlink there, same as plain os.Open
+// would — root itself is not confined to anywhere, unlike blobs), then
+// resolves "blobs" through that *os.Root rather than by path. Looked up
+// this way, "blobs" cannot be swapped for a symlink pointing outside
+// root between a separate check and this call, because there is no
+// separate call: the lookup and the escape check are the same
+// kernel-level operation os.Root always performs, the same as for an
+// ordinary key.
 func New(opts ...Option) (*Store, error) {
 	o := &options{logger: slog.Default()}
 	for _, opt := range opts {
@@ -90,17 +96,22 @@ func New(opts ...Option) (*Store, error) {
 		return nil, err
 	}
 
-	blobsDir := filepath.Join(root, blobsDirName)
-	if err := ensureBlobsDir(blobsDir, o.logger); err != nil {
+	homeRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("fs: open root directory %s: %w", root, err)
+	}
+	defer func() { _ = homeRoot.Close() }()
+
+	if err := ensureBlobsDir(homeRoot, o.logger); err != nil {
 		return nil, err
 	}
 
-	r, err := os.OpenRoot(blobsDir)
+	blobsRoot, err := homeRoot.OpenRoot(blobsDirName)
 	if err != nil {
-		return nil, fmt.Errorf("fs: open blobs directory %s: %w", blobsDir, err)
+		return nil, fmt.Errorf("fs: open %s under %s: %w", blobsDirName, root, err)
 	}
 
-	return &Store{root: r, renameHook: o.renameHook}, nil
+	return &Store{root: blobsRoot, renameHook: o.renameHook}, nil
 }
 
 // Close releases the directory handle New opened on the blobs

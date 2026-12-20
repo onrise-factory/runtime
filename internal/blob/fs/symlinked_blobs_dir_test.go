@@ -12,7 +12,10 @@ import (
 // "<root>/blobs" that is itself a symlink to somewhere outside root
 // cannot be used to escape root: New must fail (rather than quietly
 // confining every later Put/Get/Exists to whatever the symlink points
-// at), and nothing may be written under the symlink's target.
+// at), and nothing may be written under the symlink's target. New
+// resolves "blobs" through the *os.Root it opens on root, the same way
+// it resolves an ordinary key, rather than by path, so this is the
+// os.Root-level refusal itself, not just ensureBlobsDir's Lstat.
 func TestNew_RejectsSymlinkedBlobsDirectory(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
