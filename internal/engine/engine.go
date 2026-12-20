@@ -92,6 +92,14 @@ type attemptRow struct {
 	Gate       string
 	BaseCommit string
 	WorkDir    string
+
+	// Decided, DecisionApprover and DecisionApproved record the one
+	// approval/rejection Send has delivered for this attempt, if any
+	// (saveDecision). They let a later, exactly-repeated Send recognize
+	// itself as a duplicate instead of erroring (fix round 3, S06).
+	Decided          bool
+	DecisionApprover string
+	DecisionApproved bool
 }
 
 // Open builds (but does not Launch) an Engine sharing home's onrise.db
@@ -254,10 +262,6 @@ func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID strin
 // state: a late or mismatched decision is ignored, never resuming or
 // otherwise mutating that run.
 func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver string, approved bool) error {
-	run, err := e.getRun(ctx, runID)
-	if err != nil {
-		return err
-	}
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
 		if isNoRows(err) {
@@ -265,7 +269,27 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 		}
 		return err
 	}
-	if run.State != core.RunWaitingApproval || row.RunID != runID || row.Gate != gate {
+	if row.RunID != runID || row.Gate != gate {
+		return ErrNoMatchingWait
+	}
+
+	if row.Decided {
+		// Fix round 3 (S06): the exact same decision, delivered again
+		// (e.g. a redelivery), is idempotent and changes nothing. Any
+		// other decision for an attempt that has already decided is
+		// exactly the "different decision on a run that is no longer
+		// waiting" case ErrNoMatchingWait stays for.
+		if row.DecisionApprover == approver && row.DecisionApproved == approved {
+			return nil
+		}
+		return ErrNoMatchingWait
+	}
+
+	run, err := e.getRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.State != core.RunWaitingApproval {
 		return ErrNoMatchingWait
 	}
 
@@ -279,11 +303,21 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 	return tdbos.Send(client, attemptID, decision, approvalTopic)
 }
 
-// Cancel stops runID's attempt: cancels the DBOS workflow (which
-// interrupts a Recv it may be blocked in), then moves the run to
-// core.RunCancelled via store.UpdateRunState keyed to version, then drops
-// this package's own bookkeeping row for the attempt.
+// Cancel stops runID's attempt: a no-op returning nil if the run has
+// already reached a terminal state (fix round 3, S07; matches
+// harness.Engine.Cancel's contract). Otherwise it cancels the DBOS
+// workflow (which interrupts a Recv it may be blocked in), then moves
+// the run to core.RunCancelled via store.UpdateRunState keyed to
+// version.
 func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt, version int) error {
+	run, err := e.getRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.State.IsTerminal() {
+		return nil
+	}
+
 	client, cleanup, err := e.newClient()
 	if err != nil {
 		return err
@@ -294,13 +328,9 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 		return err
 	}
 
-	if err := e.store.WithTx(ctx, func(tx core.StoreTx) error {
+	return e.store.WithTx(ctx, func(tx core.StoreTx) error {
 		return tx.UpdateRunState(ctx, runID, version, core.RunCancelled)
-	}); err != nil {
-		return err
-	}
-
-	return e.deleteAttemptRow(ctx, string(attempt.ID))
+	})
 }
 
 // Recover is called once at process startup, before serving any request:

@@ -37,14 +37,24 @@ type approvalDecision struct {
 // ensureEngineTables creates this package's own bookkeeping table in the
 // shared onrise.db file, independent of (and never conflicting with)
 // either DBOS's own dbos_*-prefixed system tables or the Store's
-// migration-tracked tables (AC7).
+// migration-tracked tables (AC7). A row is never deleted once written:
+// Send's idempotent-duplicate check (fix round 3, S06) and Cancel's
+// terminal-run no-op (S07) both need to tell, after a run has already
+// reached a terminal state, whether a given decision was the one that
+// got it there — information that is gone the moment the row is. An
+// already-finished attempt's row is harmless for Recover to see again:
+// tdbos.RetrieveWorkflow already finds its (terminal) DBOS workflow and
+// Recover does nothing further for it.
 func ensureEngineTables(db *sql.DB) error {
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS engine_attempts (
-		attempt_id  TEXT PRIMARY KEY,
-		run_id      TEXT NOT NULL,
-		gate        TEXT NOT NULL,
-		base_commit TEXT NOT NULL,
-		work_dir    TEXT NOT NULL
+		attempt_id        TEXT PRIMARY KEY,
+		run_id            TEXT NOT NULL,
+		gate              TEXT NOT NULL,
+		base_commit       TEXT NOT NULL,
+		work_dir          TEXT NOT NULL,
+		decided           INTEGER NOT NULL DEFAULT 0,
+		decision_approver TEXT NOT NULL DEFAULT '',
+		decision_approved INTEGER NOT NULL DEFAULT 0
 	)`)
 	if err != nil {
 		return fmt.Errorf("engine: create engine_attempts table: %w", err)
@@ -54,7 +64,8 @@ func ensureEngineTables(db *sql.DB) error {
 
 func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
 	_, err := e.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir) VALUES (?, ?, ?, ?, ?)`,
+		`INSERT OR REPLACE INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved)
+		 VALUES (?, ?, ?, ?, ?, 0, '', 0)`,
 		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir,
 	)
 	if err != nil {
@@ -66,8 +77,8 @@ func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
 func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptRow, error) {
 	row := attemptRow{AttemptID: attemptID}
 	err := e.db.QueryRowContext(ctx,
-		`SELECT run_id, gate, base_commit, work_dir FROM engine_attempts WHERE attempt_id = ?`, attemptID,
-	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir)
+		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved FROM engine_attempts WHERE attempt_id = ?`, attemptID,
+	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved)
 	if err != nil {
 		if isNoRows(err) {
 			return attemptRow{}, err
@@ -77,16 +88,25 @@ func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptR
 	return row, nil
 }
 
-func (e *Engine) deleteAttemptRow(ctx context.Context, attemptID string) error {
-	_, err := e.db.ExecContext(ctx, `DELETE FROM engine_attempts WHERE attempt_id = ?`, attemptID)
+// saveDecision records the exact decision delivered for attemptID, so a
+// later, identical Send can recognize it as a duplicate instead of
+// erroring with ErrNoMatchingWait (S06). Calling it again with the same
+// approver/approved is idempotent (plain overwrite); the one
+// RecordCheckAttempt call it accompanies is itself idempotent by
+// (Name, Attempt).
+func (e *Engine) saveDecision(ctx context.Context, attemptID, approver string, approved bool) error {
+	_, err := e.db.ExecContext(ctx,
+		`UPDATE engine_attempts SET decided = 1, decision_approver = ?, decision_approved = ? WHERE attempt_id = ?`,
+		approver, approved, attemptID,
+	)
 	if err != nil {
-		return fmt.Errorf("engine: delete attempt %s: %w", attemptID, err)
+		return fmt.Errorf("engine: save decision for attempt %s: %w", attemptID, err)
 	}
 	return nil
 }
 
 func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
-	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir FROM engine_attempts`)
+	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved FROM engine_attempts`)
 	if err != nil {
 		return nil, fmt.Errorf("engine: list attempts: %w", err)
 	}
@@ -95,7 +115,7 @@ func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
 	var out []attemptRow
 	for rows.Next() {
 		var row attemptRow
-		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir); err != nil {
+		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved); err != nil {
 			return nil, fmt.Errorf("engine: scan attempt row: %w", err)
 		}
 		out = append(out, row)
@@ -221,28 +241,28 @@ func (e *Engine) runStep(row attemptRow) (core.StepResult, error) {
 	return result, nil
 }
 
-// finishRun moves row's run to its terminal state (idempotently: see
-// ensureState) and drops this package's own bookkeeping row for the
-// attempt: once terminal, the attempt is no longer "unfinished" for
-// Recover's purposes. deleteAttemptRow is itself a no-op if the row is
-// already gone.
+// finishRun moves row's run to its terminal state, idempotently (see
+// ensureState). The bookkeeping row itself is kept, not deleted: Send's
+// duplicate-decision check (S06) and Cancel's terminal-run no-op (S07)
+// both need it to stay readable after the run is terminal, and a
+// terminal attempt's row is harmless for Recover to see again — it
+// finds the DBOS workflow already exists and does nothing further.
 func (e *Engine) finishRun(ctx context.Context, row attemptRow, to core.RunState) error {
-	if err := e.ensureState(ctx, row.RunID, to); err != nil {
-		return err
-	}
-	return e.deleteAttemptRow(ctx, row.AttemptID)
+	return e.ensureState(ctx, row.RunID, to)
 }
 
-// recordApprovalAndFinish records the delivered decision as a counted
-// check (RecordCheckAttempt overwrites by (Name, Attempt), so redelivery
-// of the identical decision — e.g. a retried Send, or this same line
-// re-executing on a DBOS replay — never double-counts it), then moves
+// recordApprovalAndFinish records the delivered decision — both as a
+// counted check (RecordCheckAttempt overwrites by (Name, Attempt), so
+// redelivery of the identical decision never double-counts it) and, via
+// saveDecision, in this package's own bookkeeping, so a later identical
+// Send recognizes the duplicate instead of erroring (S06) — then moves
 // the run back to RunRunning (the only state RunWaitingApproval may
 // transition to before a terminal state) and on to its terminal state.
 // If the run is already terminal — an earlier execution of this same
 // decision already finished it, and only its own DBOS checkpoint never
-// landed before a crash (the documented atomicity gap, AC9) — this
-// skips straight to dropping the bookkeeping row.
+// landed before a crash (the documented atomicity gap, AC9) — the
+// decision is still saved (idempotent), but no further state transition
+// is attempted.
 func (e *Engine) recordApprovalAndFinish(ctx context.Context, row attemptRow, decision approvalDecision, to core.RunState) error {
 	check := core.CheckAttempt{
 		Name:      "approval:" + decision.Gate,
@@ -256,13 +276,16 @@ func (e *Engine) recordApprovalAndFinish(ctx context.Context, row attemptRow, de
 	}); err != nil {
 		return err
 	}
+	if err := e.saveDecision(ctx, row.AttemptID, decision.Approver, decision.Approved); err != nil {
+		return err
+	}
 
 	run, err := e.getRun(ctx, row.RunID)
 	if err != nil {
 		return err
 	}
 	if run.State.IsTerminal() {
-		return e.deleteAttemptRow(ctx, row.AttemptID)
+		return nil
 	}
 
 	if err := e.ensureState(ctx, row.RunID, core.RunRunning); err != nil {
