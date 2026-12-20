@@ -23,7 +23,7 @@ func TestCommitFile_WritesFileAndTrailer(t *testing.T) {
 		t.Fatal("CommitFile returned the same sha as the pre-existing commit, want a new one")
 	}
 
-	written, err := os.ReadFile(filepath.Join(cloneDir, "evidence", "run-1", "0.dsse.json"))
+	written, err := os.ReadFile(filepath.Join(cloneDir, "evidence", "run-1", "0.dsse.json")) //nolint:gosec // cloneDir is this test's own setupPushFixture clone under t.TempDir()
 	if err != nil {
 		t.Fatalf("read committed file: %v", err)
 	}

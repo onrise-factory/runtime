@@ -75,7 +75,6 @@ type fakePublishServer struct {
 	mu       sync.Mutex
 	comments []commentRecord
 	posts    int
-	pushes   int
 }
 
 func newFakePublishServer(t *testing.T) *fakePublishServer {
@@ -256,7 +255,7 @@ func TestPublish_HappyPathCommitsPushesAndComments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal envelope: %v", err)
 	}
-	gotFile, err := os.ReadFile(filepath.Join(cloneDir, "evidence", "run-1", "0.dsse.json"))
+	gotFile, err := os.ReadFile(filepath.Join(cloneDir, "evidence", "run-1", "0.dsse.json")) //nolint:gosec // cloneDir is this test's own setupWorktreeFixture clone under t.TempDir()
 	if err != nil {
 		t.Fatalf("read evidence file: %v", err)
 	}

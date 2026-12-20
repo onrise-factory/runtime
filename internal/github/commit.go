@@ -69,7 +69,7 @@ func hasTrailer(body, key, value string) bool {
 // general trailer-folding logic. It returns the new commit's SHA.
 func CommitFile(worktreeDir, relPath string, data []byte, subject, trailerKey, trailerValue string) (sha string, err error) {
 	fullPath := filepath.Join(worktreeDir, relPath)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o750); err != nil {
 		return "", fmt.Errorf("github: mkdir %s: %w", filepath.Dir(fullPath), err)
 	}
 	if err := os.WriteFile(fullPath, data, 0o644); err != nil { //nolint:gosec // evidence/** is published on the pull request; it carries no secret and is meant to be world-readable once pushed
@@ -87,7 +87,7 @@ func CommitFile(worktreeDir, relPath string, data []byte, subject, trailerKey, t
 		return "", fmt.Errorf("github: git commit in %s: %w: %s", worktreeDir, err, out)
 	}
 
-	revCmd := exec.Command("git", "-C", worktreeDir, "rev-parse", "HEAD")
+	revCmd := exec.Command("git", "-C", worktreeDir, "rev-parse", "HEAD") //nolint:gosec // worktreeDir is a caller-controlled value, never shell-interpreted
 	out, err := revCmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("github: git rev-parse HEAD in %s: %w", worktreeDir, err)

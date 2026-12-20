@@ -35,6 +35,13 @@ jobs:
           git diff --exit-code -- internal/web
       - name: verify vendored checksums
         run: go test ./internal/web/static/... -run TestVendorChecksums -v
+      - name: evidence record verifies with the independent dsse tool
+        run: |
+          go build -o /tmp/evidence-fixture ./spike/dsse/cmd/evidence-fixture
+          go build -o /tmp/dsse-demo ./spike/dsse/cmd/dsse-demo
+          /tmp/evidence-fixture --out-dir /tmp/evidence-fixture-out
+          out=$(/tmp/dsse-demo --verify --envelope /tmp/evidence-fixture-out/envelope.json --public-key /tmp/evidence-fixture-out/public-key.hex)
+          test "$out" = "valid: accepted"
 
   cross-build:
     runs-on: ubuntu-latest

@@ -99,7 +99,7 @@ func TestRunVerify_ExitCodesAndStdout(t *testing.T) {
 	})
 
 	t.Run("tampered envelope", func(t *testing.T) {
-		data, err := os.ReadFile(envelopePath)
+		data, err := os.ReadFile(envelopePath) //nolint:gosec // envelopePath is this test's own writeVerifyFixture output under t.TempDir()
 		if err != nil {
 			t.Fatalf("read envelope: %v", err)
 		}
