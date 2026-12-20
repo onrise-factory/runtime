@@ -111,7 +111,7 @@ func newContainerBrowserContext(t *testing.T) (context.Context, context.CancelFu
 //
 //	docker run -d --rm --network host --name onrise-screenshot-rewrite \
 //	  chromedp/headless-shell@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0 \
-//	  --no-sandbox --remote-debugging-address=0.0.0.0 --remote-debugging-port=9333
+//	  --no-sandbox --remote-debugging-address=127.0.0.1 --remote-debugging-port=9333
 //	ONRISE_SCREENSHOT_ADDR=localhost:9333 \
 //	  mise x go@1.27.5 -- go test ./internal/web/gallery/... -run TestScreenshot -update
 //	docker stop onrise-screenshot-rewrite

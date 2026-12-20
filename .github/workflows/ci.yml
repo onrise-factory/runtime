@@ -50,7 +50,7 @@ jobs:
         run: |
           docker run -d --rm --network host --name headless-shell \
             chromedp/headless-shell@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0 \
-            --no-sandbox --remote-debugging-address=0.0.0.0 --remote-debugging-port=9333
+            --no-sandbox --remote-debugging-address=127.0.0.1 --remote-debugging-port=9333
           for i in $(seq 1 30); do curl -sf http://localhost:9333/json/version && break; sleep 1; done
       - run: go test ./internal/web/gallery/... -run TestScreenshot -v
       - name: stop headless-shell
