@@ -372,4 +372,5 @@ html.dark .icon-moon {
 .transcript-line {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }

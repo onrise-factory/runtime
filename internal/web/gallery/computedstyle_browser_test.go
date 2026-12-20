@@ -1,7 +1,9 @@
 package gallery
 
 import (
+	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/chromedp/chromedp"
@@ -61,5 +63,37 @@ func TestComputedStyle_MetadataFontSize(t *testing.T) {
 	}
 	if fontSize != "12px" {
 		t.Errorf(".text-muted-foreground font-size = %q, want %q", fontSize, "12px")
+	}
+}
+
+// TestComputedStyle_Monospace checks AC7: .cost-bar-value and
+// .transcript-line, both on /g/run-detail, compute a font-family whose
+// first entry is ui-monospace. Chrome returns the full authored
+// font-family list, not the resolved physical font, so this is a string
+// prefix check against the stack as authored.
+func TestComputedStyle_Monospace(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+"/g/run-detail")); err != nil {
+		t.Fatalf("navigate to /g/run-detail: %v", err)
+	}
+
+	for _, selector := range []string{".cost-bar-value", ".transcript-line"} {
+		t.Run(selector, func(t *testing.T) {
+			script := fmt.Sprintf(`getComputedStyle(document.querySelector(%q)).fontFamily`, selector)
+			fontFamily, err := chromedp.Run(ctx, chromedp.Evaluate[string](script))
+			if err != nil {
+				t.Fatalf("read font-family for %s: %v", selector, err)
+			}
+			if !strings.HasPrefix(fontFamily, "ui-monospace") {
+				t.Errorf("%s font-family = %q, want it to start with %q", selector, fontFamily, "ui-monospace")
+			}
+		})
 	}
 }
