@@ -11,7 +11,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: onrise --version | onrise validate [path] [--json] [--supported] | onrise key public [--json]\n"
+const usage = "usage: onrise --version | onrise validate [path] [--json] [--supported] | onrise init [--force] | onrise key public [--json]\n"
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == "--version" {
@@ -22,6 +22,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) >= 1 && args[0] == "validate" {
 		return runValidate(args[1:], stdout, stderr)
+	}
+	if len(args) >= 1 && args[0] == "init" {
+		return runInit(args[1:], stdout, stderr)
 	}
 	if len(args) >= 2 && args[0] == "key" && args[1] == "public" {
 		return runKeyPublic(stdout, stderr, args[2:])
