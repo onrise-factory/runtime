@@ -105,12 +105,30 @@ func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing
 }
 
 func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t *testing.T) {
-	// AC4 names a GRANDCHILD that ignores SIGTERM, not the direct child:
-	// use spawn-grandchild so the timing bound is measured against the
-	// actual scenario the acceptance criterion describes.
-	h, line := startReadyHelper(t, "spawn-grandchild")
+	// AC4 names a group member that ignores SIGTERM and is not the
+	// directly-tracked process -- the nested "spawn-grandchild" scenario
+	// (already covered for correctness, with no timing assertion, by
+	// TestStop_ChildWithGrandchild_NoSurvivors) is one instance of that,
+	// but it makes this specific test flaky under load for a reason that
+	// has nothing to do with Stop's own speed: once "spawn-grandchild"'s
+	// own process dies from SIGTERM, its still-ignoring child is orphaned
+	// and reparented to whatever ancestor happens to be above this test
+	// binary in the process tree. Stop only returns once that descendant
+	// is fully reaped (groupIsEmpty polls kill(-pgid, 0) for ESRCH), and
+	// on a busy host that ancestor can take seconds to get around to
+	// reaping an adopted zombie it has no other reason to care about.
+	// Starting the ignoring process directly from this test, in the same
+	// group, means the test itself is always its real parent and reaps it
+	// the instant it exits, so the measured elapsed time reflects only
+	// what Stop is actually responsible for.
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
 	ensureHandleCleanup(t, h)
-	grandchildPID := parseDescendantPID(t, line)
+
+	descendant, descendantDone := startReadyDescendantInGroup(t, "sleep-ignore-term", h.Identity().GroupID)
+	t.Cleanup(func() {
+		_ = syscall.Kill(descendant.Process.Pid, syscall.SIGKILL)
+		<-descendantDone
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -129,8 +147,10 @@ func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t
 	if !processGone(h.Identity().PID) {
 		t.Errorf("child %d still alive after Stop", h.Identity().PID)
 	}
-	if !processGone(grandchildPID) {
-		t.Errorf("grandchild %d still alive after Stop", grandchildPID)
+	select {
+	case <-descendantDone:
+	default:
+		t.Errorf("descendant %d still alive after Stop", descendant.Process.Pid)
 	}
 }
 

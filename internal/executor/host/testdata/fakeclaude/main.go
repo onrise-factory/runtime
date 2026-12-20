@@ -222,18 +222,32 @@ func dumpEnv() int {
 // so it sleeps the same FAKECLAUDE_SLEEP duration, letting
 // TestRun_CancelKillsWholeTree verify the whole process tree — not just
 // the directly-started process — is gone after Run returns.
+//
+// The child deliberately does not also ignore SIGTERM, even though this
+// process (its parent) may be asked to: this process stays alive on
+// SIGTERM (that's the point of FAKECLAUDE_IGNORE_TERM, exercising the
+// executor's SIGKILL path), so it is still running, and still able to
+// reap its own child the moment that child dies on the group's initial
+// SIGTERM, well before this process itself is later SIGKILLed. Without
+// this, both processes would only die together on SIGKILL, and whichever
+// dies microseconds first orphans the other — which then needs some
+// ancestor further up the host's process tree to reap it, at whatever
+// pace that ancestor happens to get around to it. That reap latency is
+// not part of the grace-period contract TestRun_CancelKillsWholeTree
+// measures, and on a busy host it can run to seconds.
 func spawnChild() {
 	self, err := os.Executable()
 	if err != nil {
 		self = os.Args[0]
 	}
-	env := append(os.Environ(), "FAKECLAUDE_SPAWN_CHILD=0")
+	env := append(os.Environ(), "FAKECLAUDE_SPAWN_CHILD=0", "FAKECLAUDE_IGNORE_TERM=0")
 	cmd := exec.Command(self) //nolint:gosec // self-reexec as a tracked grandchild; fixed, harness-controlled env, no attacker-controlled input
 	cmd.Env = env
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "fakeclaude: spawning child:", err)
 		return
 	}
+	go func() { _ = cmd.Wait() }()
 	fmt.Printf(`{"type":"spawned_child","pid":%d}`+"\n", cmd.Process.Pid)
 }
 

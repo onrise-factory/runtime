@@ -68,6 +68,37 @@ func startReadyHelper(t *testing.T, mode string) (*Handle, string) {
 	return h, strings.TrimSpace(line)
 }
 
+// startReadyDescendantInGroup starts a helper in mode as a direct child of
+// the test binary itself, joining pgid's already-running process group, and
+// blocks until it reports ready. Unlike a helper spawned by another helper
+// (e.g. "spawn-grandchild"), this process is never orphaned: the test
+// process is its real parent for its whole life, so the returned done
+// channel closes as soon as this process actually exits, with no dependency
+// on some other, unrelated ancestor process eventually reaping it once it
+// is reparented away. That reap latency is outside procs' own control and
+// is not part of the grace-period contract a timing test needs to measure.
+func startReadyDescendantInGroup(t *testing.T, mode string, pgid int) (*exec.Cmd, <-chan struct{}) {
+	t.Helper()
+	cmd := helperCommand(mode)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting descendant: %v", err)
+	}
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		t.Fatalf("waiting for descendant ready signal: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	return cmd, done
+}
+
 // startReadyHelperJoiningGroup starts a "join-other-group" helper that
 // moves itself into targetPgid, blocking until it reports ready (meaning
 // the Setpgid call already completed).
