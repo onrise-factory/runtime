@@ -28,6 +28,15 @@ func TestStepStatus_TimeoutString(t *testing.T) {
 	}
 }
 
+func TestStepStatus_TokenLimitAndIdleTimeoutStrings(t *testing.T) {
+	if string(StepTokenLimit) != "token_limit" {
+		t.Fatalf("string(StepTokenLimit) = %q, want %q", string(StepTokenLimit), "token_limit")
+	}
+	if string(StepIdleTimeout) != "idle_timeout" {
+		t.Fatalf("string(StepIdleTimeout) = %q, want %q", string(StepIdleTimeout), "idle_timeout")
+	}
+}
+
 func TestSentinelErrors_WrapAndUnwrap(t *testing.T) {
 	notFound := fmt.Errorf("get run %q: %w", "run-1", ErrNotFound)
 	if !errors.Is(notFound, ErrNotFound) {

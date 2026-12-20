@@ -131,7 +131,12 @@ type Executor interface {
 	// exit Run returns a StepResult with Status StepSucceeded or
 	// StepFailed and a nil error. A step-owned timeout (distinct from ctx
 	// cancellation) is reported as Status StepTimeout with a nil error,
-	// once the process tree has fully exited. An error Run cannot
+	// once the process tree has fully exited. A step stopped because its
+	// reported token usage exceeded the executor's configured limit is
+	// reported as Status StepTokenLimit with a nil error; a step stopped
+	// because it produced no stream output for the executor's configured
+	// idle timeout is reported as Status StepIdleTimeout with a nil
+	// error. An error Run cannot
 	// attribute to ctx (for example, it could not start the process at
 	// all) is returned unwrapped, with a zero StepResult. Calling Run
 	// twice for the same StepInput starts two independent processes: Run
@@ -164,6 +169,14 @@ const (
 	// configured timeout and its process tree was stopped as a result,
 	// distinct from StepCancelled (external ctx cancellation).
 	StepTimeout StepStatus = "timeout"
+	// StepTokenLimit means the step's token usage, as reported mid-stream,
+	// exceeded the executor's configured per-step limit and its process
+	// tree was stopped as a result.
+	StepTokenLimit StepStatus = "token_limit"
+	// StepIdleTimeout means the step produced no stream output for the
+	// executor's configured idle timeout and its process tree was stopped
+	// as a result.
+	StepIdleTimeout StepStatus = "idle_timeout"
 )
 
 // StepResult is what an Executor reports after a step finishes or is
