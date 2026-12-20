@@ -25,8 +25,16 @@ func ParseIssueURL(raw string) (owner, repo string, number int, err error) {
 	if u.Scheme != "https" || u.Host != "github.com" {
 		return "", "", 0, fmt.Errorf("%w: %q: not a github.com URL", ErrInvalidIssueURL, raw)
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", "", 0, fmt.Errorf("%w: %q: must not carry a query string or fragment", ErrInvalidIssueURL, raw)
+	}
 
-	segments := strings.Split(strings.Trim(u.Path, "/"), "/")
+	path := strings.TrimPrefix(u.Path, "/")
+	if path == "" || strings.HasSuffix(path, "/") {
+		return "", "", 0, fmt.Errorf("%w: %q: not an issue URL", ErrInvalidIssueURL, raw)
+	}
+
+	segments := strings.Split(path, "/")
 	if len(segments) != 4 || segments[2] != "issues" {
 		return "", "", 0, fmt.Errorf("%w: %q: not an issue URL", ErrInvalidIssueURL, raw)
 	}

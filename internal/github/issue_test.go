@@ -39,6 +39,46 @@ func TestParseIssueURL_Cases(t *testing.T) {
 			raw:     "not a url",
 			wantErr: true,
 		},
+		{
+			name:    "http scheme instead of https",
+			raw:     "http://github.com/acme/widget/issues/42",
+			wantErr: true,
+		},
+		{
+			name:    "trailing slash",
+			raw:     "https://github.com/acme/widget/issues/42/",
+			wantErr: true,
+		},
+		{
+			name:    "query string",
+			raw:     "https://github.com/acme/widget/issues/42?tab=comments",
+			wantErr: true,
+		},
+		{
+			name:    "fragment",
+			raw:     "https://github.com/acme/widget/issues/42#issuecomment-1",
+			wantErr: true,
+		},
+		{
+			name:    "extra path segment",
+			raw:     "https://github.com/acme/widget/issues/42/comments",
+			wantErr: true,
+		},
+		{
+			name:    "zero issue number",
+			raw:     "https://github.com/acme/widget/issues/0",
+			wantErr: true,
+		},
+		{
+			name:    "negative issue number",
+			raw:     "https://github.com/acme/widget/issues/-1",
+			wantErr: true,
+		},
+		{
+			name:    "non-numeric issue number",
+			raw:     "https://github.com/acme/widget/issues/abc",
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range cases {
