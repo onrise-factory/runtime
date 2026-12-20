@@ -1517,6 +1517,97 @@ func TestParseWorktreeList_HandlesLockedPrunableDetachedBareRecords(t *testing.T
 	}
 }
 
+// --- CI fix round 1 ---
+
+// Issue: addWorktree compared `git worktree list --porcelain`'s
+// entries (which git reports in canonical, symlink-resolved form)
+// against the unresolved runRoot, so a configured root reached through
+// a symlink — e.g. macOS's t.TempDir() under /var/folders, itself a
+// symlink to /private/var/folders — made this run's own registration
+// look like a different path. This is reproducible on Linux too, via
+// an explicit symlinked root, without needing macOS's particular
+// temp-dir layout.
+
+func TestCreate_RetryAfterManualDeletionThroughSymlinkedRootSucceeds(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatalf("mkdir real root: %v", err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink root: %v", err)
+	}
+
+	m, err := New(repoDir, WithRoot(link))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if err := os.RemoveAll(runRoot); err != nil {
+		t.Fatalf("remove run-1 dir: %v", err)
+	}
+
+	commit, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create (retry through symlinked root): %v", err)
+	}
+	if commit != baseCommit {
+		t.Errorf("commit = %s, want %s", commit, baseCommit)
+	}
+	if _, err := os.Stat(runRoot); err != nil {
+		t.Errorf("run-1 directory not recreated: %v", err)
+	}
+}
+
+func TestCreate_RefusesForceOverDifferentBranchAtSamePathThroughSymlinkedRoot(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatalf("mkdir real root: %v", err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink root: %v", err)
+	}
+
+	m, err := New(repoDir, WithRoot(link))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := runGit(ctx, repoDir, "branch", "other-branch", "main"); err != nil {
+		t.Fatalf("create other-branch: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if _, err := runGit(ctx, repoDir, "worktree", "add", runRoot, "other-branch"); err != nil {
+		t.Fatalf("register run-1's path to a different branch: %v", err)
+	}
+	if err := os.RemoveAll(runRoot); err != nil {
+		t.Fatalf("remove run-1 dir: %v", err)
+	}
+
+	if _, err := m.Create(ctx, "run-1", "main"); err == nil {
+		t.Fatal("Create with its path registered to a different branch, through a symlinked root: want error, got nil")
+	}
+
+	listing, err := runGit(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("worktree list: %v", err)
+	}
+	if !strings.Contains(listing, "branch refs/heads/other-branch") {
+		t.Errorf("other-branch's registration was removed:\n%s", listing)
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {

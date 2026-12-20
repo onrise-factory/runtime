@@ -473,7 +473,19 @@ func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef, reso
 	if err != nil {
 		return false, false, err
 	}
-	cleanRunRoot := filepath.Clean(runRoot)
+	// git reports each entry's path in canonical (symlink-resolved)
+	// form, so runRoot must be resolved the same way before comparing —
+	// otherwise a configured root reached through a symlink (observed
+	// in CI: macOS's t.TempDir() under /var/folders, itself a symlink
+	// to /private/var/folders) makes this run's own registration look
+	// like a different path. runRoot's directory may not exist (the
+	// "record present, worktree missing" repair path), so resolve via
+	// its deepest existing ancestor rather than requiring it to exist.
+	canonicalRunRoot, err := resolveDeepExisting(runRoot)
+	if err != nil {
+		return false, false, err
+	}
+	cleanRunRoot := filepath.Clean(canonicalRunRoot)
 	ownEntryExists := false
 	for _, e := range parseWorktreeList(listing) {
 		switch {
