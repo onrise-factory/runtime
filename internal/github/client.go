@@ -159,6 +159,13 @@ func (c *Client) do(ctx context.Context, method, path string, out any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if rl, ok := parseRateLimit(resp, time.Now()); ok {
+		return rl
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &StatusError{StatusCode: resp.StatusCode, Status: resp.Status}
+	}
+
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 			return fmt.Errorf("github: decode response: %w", err)
