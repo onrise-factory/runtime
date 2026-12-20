@@ -93,6 +93,23 @@ func readTokenFileNames(t *testing.T, dir string) []string {
 	return names
 }
 
+// assertNoStrayFiles fails the test if dir holds any entry other than
+// tokenFileName and tokenLockFileName — in particular, a leftover
+// writeAndPublishToken temp file (token.tmp-<pid>-<nanos>) that a
+// failed cleanup left behind.
+func assertNoStrayFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir %s: %v", dir, err)
+	}
+	for _, e := range entries {
+		if e.Name() != tokenFileName && e.Name() != tokenLockFileName {
+			t.Errorf("unexpected entry in %s: %q (want only %q and %q)", dir, e.Name(), tokenFileName, tokenLockFileName)
+		}
+	}
+}
+
 func TestTokenStore_Token_ConcurrentFirstUseRace(t *testing.T) {
 	dir := t.TempDir()
 	const n = 8
@@ -125,6 +142,7 @@ func TestTokenStore_Token_ConcurrentFirstUseRace(t *testing.T) {
 	if len(names) != 1 {
 		t.Fatalf("token files in %s = %v, want exactly one", dir, names)
 	}
+	assertNoStrayFiles(t, dir)
 
 	onDisk, err := os.ReadFile(filepath.Join(dir, tokenFileName)) //nolint:gosec // test-only: path built from t.TempDir()
 	if err != nil {
@@ -174,6 +192,7 @@ func TestTokenStore_Token_ConcurrentCorruptContentRace(t *testing.T) {
 	if len(names) != 1 {
 		t.Fatalf("token files in %s = %v, want exactly one", dir, names)
 	}
+	assertNoStrayFiles(t, dir)
 
 	onDisk, err := os.ReadFile(filepath.Join(dir, tokenFileName)) //nolint:gosec // test-only: path built from t.TempDir()
 	if err != nil {
