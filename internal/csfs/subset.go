@@ -63,6 +63,20 @@ func fieldFor(name string) string {
 	return ""
 }
 
+// isRejected reports whether SupportedSubset marks the item named name
+// as unsupported. Every detector below gates on this instead of
+// hardcoding which constructs are rejected, so SupportedSubset is the
+// single table driving both --supported and the rejection walk:
+// flipping an entry's Supported here changes what the walk rejects.
+func isRejected(name string) bool {
+	for _, item := range SupportedSubset {
+		if item.Name == name {
+			return !item.Supported
+		}
+	}
+	return false
+}
+
 const rootDocFile = "software-factory.yaml"
 
 // unsupportedIn walks the decoded software-factory.yaml document (doc)
@@ -72,27 +86,27 @@ const rootDocFile = "software-factory.yaml"
 func unsupportedIn(root string, doc *yaml.Node) []UnsupportedError {
 	var out []UnsupportedError
 
-	if mappingChild(doc, "secrets") != nil {
+	if isRejected("secrets") && mappingChild(doc, "secrets") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("secrets")})
 	}
-	if mappingChild(doc, "mcpServers") != nil {
+	if isRejected("mcpServers") && mappingChild(doc, "mcpServers") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("mcpServers")})
 	}
-	if mappingChild(doc, "policyHooks") != nil {
+	if isRejected("policyHooks") && mappingChild(doc, "policyHooks") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("policyHooks")})
 	}
-	if mappingChild(doc, "networkPolicy") != nil {
+	if isRejected("networkPolicy") && mappingChild(doc, "networkPolicy") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("networkPolicy")})
 	}
 
 	if defaults := mappingChild(doc, "agentDefaults"); defaults != nil {
-		if mappingChild(defaults, "secrets") != nil {
+		if isRejected("secrets") && mappingChild(defaults, "secrets") != nil {
 			out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("secrets")})
 		}
-		if mappingChild(defaults, "mcpServers") != nil {
+		if isRejected("mcpServers") && mappingChild(defaults, "mcpServers") != nil {
 			out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("mcpServers")})
 		}
-		if mappingChild(defaults, "policyHooks") != nil {
+		if isRejected("policyHooks") && mappingChild(defaults, "policyHooks") != nil {
 			out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("policyHooks")})
 		}
 	}
@@ -109,11 +123,15 @@ func unsupportedIn(root string, doc *yaml.Node) []UnsupportedError {
 func unsupportedInPipeline(pipeline *yaml.Node) []UnsupportedError {
 	var out []UnsupportedError
 
-	if mappingChild(pipeline, "import") != nil {
+	if isRejected("import") && mappingChild(pipeline, "import") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("import")})
 	}
-	if mappingChild(pipeline, "closesOn") != nil {
+	if isRejected("closesOn") && mappingChild(pipeline, "closesOn") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("closesOn")})
+	}
+
+	if e := unsupportedToEdge(mappingChild(mappingChild(pipeline, "start"), "to"), "pipeline/start/to"); e != nil {
+		out = append(out, *e)
 	}
 
 	stages := mappingChild(pipeline, "stages")
@@ -127,23 +145,23 @@ func unsupportedInPipeline(pipeline *yaml.Node) []UnsupportedError {
 func unsupportedInStage(name string, stage *yaml.Node) []UnsupportedError {
 	var out []UnsupportedError
 
-	if mappingChild(stage, "stages") != nil {
+	if isRejected("compound stages") && mappingChild(stage, "stages") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: "stages/" + name + "/stages"})
 	}
-	if mappingChild(stage, "import") != nil {
+	if isRejected("import") && mappingChild(stage, "import") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("import")})
 	}
-	if mappingChild(stage, "agentFrom") != nil {
+	if isRejected("agentFrom") && mappingChild(stage, "agentFrom") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: "stages/" + name + "/agentFrom"})
 	}
-	if to := mappingChild(stage, "to"); to != nil && !isScalarString(to) {
-		out = append(out, UnsupportedError{File: rootDocFile, Field: "stages/" + name + "/to"})
+	if e := unsupportedToEdge(mappingChild(stage, "to"), "stages/"+name+"/to"); e != nil {
+		out = append(out, *e)
 	}
 
 	approvals := mappingChild(stage, "approvals")
 	for _, gateName := range mappingKeys(approvals) {
 		gate := mappingChild(approvals, gateName)
-		if mappingChild(gate, "when") != nil {
+		if isRejected("approval gates with when") && mappingChild(gate, "when") != nil {
 			out = append(out, UnsupportedError{
 				File:  rootDocFile,
 				Field: "stages/" + name + "/approvals/" + gateName + "/when",
@@ -154,12 +172,52 @@ func unsupportedInStage(name string, stage *yaml.Node) []UnsupportedError {
 	return out
 }
 
+// edgeCategories maps each of the four non-bare-string `to` edge forms
+// to the SupportedSubset item that governs it and the edgeTarget key
+// that identifies it, so a `to` edge's category decides which single
+// table entry gates its rejection instead of one blanket check for
+// every non-scalar form.
+var edgeCategories = []struct {
+	tableName string
+	key       string
+}{
+	{"fan-out edges", "stages"},
+	{"join edges", "join"},
+	{"external-event edges", "on"},
+	{"conditional to edges", "when"},
+}
+
+// unsupportedToEdge reports an UnsupportedError for to (a stage's or the
+// pipeline start's `to`) if it is a non-bare-string edge form whose
+// matching SupportedSubset entry is still rejected.
+func unsupportedToEdge(to *yaml.Node, field string) *UnsupportedError {
+	if to == nil || isScalarString(to) {
+		return nil
+	}
+	if to.Kind == yaml.SequenceNode {
+		for _, cat := range edgeCategories {
+			for _, item := range to.Content {
+				if mappingChild(item, cat.key) != nil {
+					if isRejected(cat.tableName) {
+						return &UnsupportedError{File: rootDocFile, Field: field}
+					}
+					return nil
+				}
+			}
+		}
+	}
+	return &UnsupportedError{File: rootDocFile, Field: field}
+}
+
 // unsupportedDirs reports the MVP-unsupported resource directories
 // (environments/, webhooks/, evaluators/, trials/) when present directly
 // under root.
 func unsupportedDirs(root string) []UnsupportedError {
 	var out []UnsupportedError
 	for _, dir := range []string{"environments", "webhooks", "evaluators", "trials"} {
+		if !isRejected(dir + "/") {
+			continue
+		}
 		info, err := os.Stat(filepath.Join(root, dir))
 		if err == nil && info.IsDir() {
 			out = append(out, UnsupportedError{File: dir, Field: fieldFor(dir + "/")})

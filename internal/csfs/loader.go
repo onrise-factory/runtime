@@ -82,7 +82,7 @@ func Load(path, onriseHome string) (Factory, Errors, []UnsupportedError, error) 
 	factoryName := decodeString(mappingChild(doc, "name"))
 
 	var unsupported []UnsupportedError
-	if scenariosDirExists(root) {
+	if isRejected("in-repo scenarios/ directory") && scenariosDirExists(root) {
 		unsupported = append(unsupported, scenariosInRepoError(factoryName))
 	}
 	unsupported = append(unsupported, unsupportedIn(root, doc)...)
