@@ -2,12 +2,61 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestRequest_SendsJSONBodyAndReturnsHeaders(t *testing.T) {
+	srv := newFakeServer(t)
+	type echoBody struct {
+		Name string `json:"name"`
+	}
+	srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+		var in echoBody
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		w.Header().Set("X-Custom-Header", "custom-value")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(in)
+	})
+	c := newTestClient(t, srv)
+
+	var out echoBody
+	headers, err := c.request(context.Background(), http.MethodPost, "/echo", echoBody{Name: "hello"}, &out)
+	if err != nil {
+		t.Fatalf("request() unexpected error: %v", err)
+	}
+	if out.Name != "hello" {
+		t.Fatalf("out.Name = %q, want %q", out.Name, "hello")
+	}
+	if got := headers.Get("X-Custom-Header"); got != "custom-value" {
+		t.Fatalf("headers.Get(X-Custom-Header) = %q, want %q", got, "custom-value")
+	}
+}
+
+func TestDo_StillWorksThroughRequest(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"number":42,"title":"hi","body":"b","state":"open","html_url":"u"}`))
+	})
+	c := newTestClient(t, srv)
+
+	issue, err := c.GetIssue(context.Background(), "o", "r", 42)
+	if err != nil {
+		t.Fatalf("GetIssue() unexpected error: %v", err)
+	}
+	if issue.Number != 42 || issue.Title != "hi" {
+		t.Fatalf("GetIssue() = %+v, want Number=42 Title=hi", issue)
+	}
+}
 
 // deadlineCapture records the deadline present on the outgoing request's
 // context, then performs the real round trip via http.DefaultTransport.

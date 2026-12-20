@@ -2,12 +2,23 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 )
+
+// fakeUserHandler always responds 200 with user as JSON, for mounting at
+// GET /user.
+func fakeUserHandler(user ghUser) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(user)
+	}
+}
 
 // fakeServer is a small httptest-based GitHub stand-in shared by this
 // package's own tests. Tests install a handler with SetHandler before
