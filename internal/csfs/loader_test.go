@@ -3,6 +3,8 @@ package csfs
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -54,5 +56,56 @@ func TestFindRoot_NoRootReturnsRootNotFoundError(t *testing.T) {
 	want := "no software-factory.yaml at " + tmp
 	if err.Error() != want {
 		t.Errorf("Error() = %q, want %q", err.Error(), want)
+	}
+}
+
+func TestLoad_ScenariosDirInRepo_RejectedPointingAtOnriseHome(t *testing.T) {
+	dir := filepath.Join("testdata", "scenarios-in-repo")
+
+	_, errs, unsupported, err := Load(dir, t.TempDir())
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+	}
+
+	got := unsupported[0]
+	if got.File != "scenarios" {
+		t.Errorf("unsupported[0].File = %q, want %q", got.File, "scenarios")
+	}
+	wantSubstr := "ONRISE_HOME/scenarios/scenarios-in-repo-factory/"
+	if !strings.Contains(got.Field, wantSubstr) {
+		t.Errorf("unsupported[0].Field = %q, want it to contain %q", got.Field, wantSubstr)
+	}
+}
+
+func TestLoad_HoldoutSuiteMissing_RejectedBeforeAnyStageRuns(t *testing.T) {
+	dir := filepath.Join("testdata", "holdout-missing-suite")
+
+	factory, errs, unsupported, err := Load(dir, t.TempDir())
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+	}
+	if !reflect.DeepEqual(factory, Factory{}) {
+		t.Errorf("Load factory = %+v, want zero value: no stage should run when the holdout suite is missing", factory)
+	}
+
+	got := unsupported[0]
+	if got.File != "software-factory.yaml" {
+		t.Errorf("unsupported[0].File = %q, want %q", got.File, "software-factory.yaml")
+	}
+	want := `stages/work/holdout/suite: holdout suite "nope" not found in ONRISE_HOME/scenarios/holdout-missing-suite-factory/`
+	if got.Field != want {
+		t.Errorf("unsupported[0].Field = %q, want %q", got.Field, want)
 	}
 }
