@@ -1547,3 +1547,120 @@ func TestRun_TimeoutPrecedesTokenLimit(t *testing.T) {
 		t.Fatalf("Status = %q, want %q (the wall-clock timeout must take precedence over an already-tripped token watchdog)", result.Status, core.StepTimeout)
 	}
 }
+
+// TestRun_TranscriptSurvivesTokenLimit covers AC7 for the token
+// watchdog: every complete line received up through the line that
+// tripped the limit is persisted, and a line the fake CLI never got to
+// emit (because the process was stopped first) is not.
+func TestRun_TranscriptSurvivesTokenLimit(t *testing.T) {
+	lines := []string{
+		`{"type":"system","n":1}`,
+		`{"type":"system","n":2}`,
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+		`{"type":"system","n":3}`,
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_EMIT_DELAY=100ms",
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	const key = "runs/run-transcript-token-limit/steps/step-transcript-token-limit/attempts/attempt-transcript-token-limit/transcript.jsonl"
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-transcript-token-limit",
+		StepID:    "step-transcript-token-limit",
+		AttemptID: "attempt-transcript-token-limit",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepTokenLimit {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepTokenLimit)
+	}
+
+	b, ok := blobs.get(key)
+	if !ok {
+		t.Fatal("transcript blob was never written")
+	}
+	got := string(b)
+	if !strings.HasSuffix(got, "\n") {
+		t.Fatalf("transcript blob does not end with a complete line: %q", got)
+	}
+	gotLines := strings.Split(strings.TrimRight(got, "\n"), "\n")
+	if len(gotLines) != 3 {
+		t.Fatalf("transcript has %d lines, want 3 (every complete line through the tripping line): %v", len(gotLines), gotLines)
+	}
+	for i := 0; i < 3; i++ {
+		if gotLines[i] != lines[i] {
+			t.Errorf("transcript line %d = %q, want %q", i, gotLines[i], lines[i])
+		}
+	}
+	if strings.Contains(got, `"n":3`) {
+		t.Error("transcript contains the line emitted after the stop; the process should have been stopped before it was ever written")
+	}
+}
+
+// TestRun_TranscriptSurvivesIdleTimeout covers AC7 for the idle
+// watchdog: every complete line received before the process went
+// silent is persisted.
+func TestRun_TranscriptSurvivesIdleTimeout(t *testing.T) {
+	lines := []string{
+		`{"type":"system","n":1}`,
+		`{"type":"system","n":2}`,
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithIdleTimeout(30*time.Millisecond),
+		host.WithGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	const key = "runs/run-transcript-idle-timeout/steps/step-transcript-idle-timeout/attempts/attempt-transcript-idle-timeout/transcript.jsonl"
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-transcript-idle-timeout",
+		StepID:    "step-transcript-idle-timeout",
+		AttemptID: "attempt-transcript-idle-timeout",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepIdleTimeout {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepIdleTimeout)
+	}
+
+	b, ok := blobs.get(key)
+	if !ok {
+		t.Fatal("transcript blob was never written")
+	}
+	got := string(b)
+	if !strings.HasSuffix(got, "\n") {
+		t.Fatalf("transcript blob does not end with a complete line: %q", got)
+	}
+	gotLines := strings.Split(strings.TrimRight(got, "\n"), "\n")
+	if len(gotLines) != len(lines) {
+		t.Fatalf("transcript has %d lines, want %d: %v", len(gotLines), len(lines), gotLines)
+	}
+	for i, l := range lines {
+		if gotLines[i] != l {
+			t.Errorf("transcript line %d = %q, want %q", i, gotLines[i], l)
+		}
+	}
+}
