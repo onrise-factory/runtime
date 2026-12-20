@@ -43,3 +43,12 @@ func writeRecordedBase(worktreesDir, runID, commit string) error {
 	}
 	return nil
 }
+
+// removeRecordedBase deletes runID's recorded-base metadata file, if
+// any. A missing file is not an error.
+func removeRecordedBase(worktreesDir, runID string) error {
+	if err := os.Remove(metaPath(worktreesDir, runID)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("worktree: remove recorded base for %s: %w", runID, err)
+	}
+	return nil
+}

@@ -24,7 +24,11 @@ func initTestRepo(t *testing.T) (repoDir, baseCommit string) {
 	if err := os.WriteFile(readme, []byte("test repo\n"), 0o600); err != nil {
 		t.Fatalf("write README: %v", err)
 	}
-	if _, err := runGit(ctx, repoDir, "add", "README.md"); err != nil {
+	gitignore := filepath.Join(repoDir, ".gitignore")
+	if err := os.WriteFile(gitignore, []byte("ignored.txt\n"), 0o600); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "add", "README.md", ".gitignore"); err != nil {
 		t.Fatalf("git add: %v", err)
 	}
 	if _, err := runGit(ctx, repoDir, "commit", "-m", "initial commit"); err != nil {
@@ -272,6 +276,118 @@ func TestStatus_MissingForNeverCreatedAndDeletedRun(t *testing.T) {
 			t.Errorf("Status = %v, want %v", info.Status, StatusMissing)
 		}
 	})
+}
+
+func TestReset_RestoresCleanAtBase(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	commit, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if commit != baseCommit {
+		t.Fatalf("commit = %s, want %s", commit, baseCommit)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+
+	// Modified tracked file.
+	if err := os.WriteFile(filepath.Join(runRoot, "README.md"), []byte("modified\n"), 0o600); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+	// New untracked file.
+	if err := os.WriteFile(filepath.Join(runRoot, "new.txt"), []byte("new\n"), 0o600); err != nil {
+		t.Fatalf("write new.txt: %v", err)
+	}
+	// New git-ignored file.
+	ignored := filepath.Join(runRoot, "ignored.txt")
+	if err := os.WriteFile(ignored, []byte("ignored\n"), 0o600); err != nil {
+		t.Fatalf("write ignored.txt: %v", err)
+	}
+	// One extra commit past the base.
+	if _, err := runGit(ctx, runRoot, "commit", "--allow-empty", "-m", "extra"); err != nil {
+		t.Fatalf("commit extra: %v", err)
+	}
+
+	if err := m.Reset(ctx, "run-1"); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+
+	info, err := m.Status(ctx, "run-1")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if info.Status != StatusClean {
+		t.Errorf("Status after Reset = %v, want %v (%+v)", info.Status, StatusClean, info)
+	}
+
+	head, err := runGit(ctx, runRoot, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("rev-parse HEAD: %v", err)
+	}
+	if strings.TrimSpace(head) != baseCommit {
+		t.Errorf("HEAD after Reset = %s, want %s", strings.TrimSpace(head), baseCommit)
+	}
+
+	if _, err := os.Stat(ignored); !os.IsNotExist(err) {
+		t.Errorf("ignored.txt still exists after Reset (stat err = %v), want removed", err)
+	}
+}
+
+func TestRemove_DeletesDirectoryAndPrunes(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := m.Remove(ctx, "run-1"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if _, err := os.Stat(runRoot); !os.IsNotExist(err) {
+		t.Errorf("stat %s after Remove: err = %v, want os.IsNotExist", runRoot, err)
+	}
+
+	list, err := runGit(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("worktree list: %v", err)
+	}
+	if strings.Contains(list, runRoot) {
+		t.Errorf("worktree list still mentions %s: %s", runRoot, list)
+	}
+
+	if _, err := os.Stat(filepath.Join(m.worktreeDir, metaDirName, "run-1.base")); !os.IsNotExist(err) {
+		t.Errorf("recorded base still exists after Remove: err = %v", err)
+	}
+}
+
+func TestRemove_SecondCallIsNotAnError(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, "run-1", "main"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := m.Remove(ctx, "run-1"); err != nil {
+		t.Fatalf("Remove (first): %v", err)
+	}
+	if err := m.Remove(ctx, "run-1"); err != nil {
+		t.Fatalf("Remove (second): %v, want nil", err)
+	}
 }
 
 func containsString(list []string, want string) bool {

@@ -224,6 +224,68 @@ func (m *Manager) Status(ctx context.Context, runID string) (StatusInfo, error) 
 	return StatusInfo{Status: status, Changed: changed, Untracked: untracked}, nil
 }
 
+// Reset runs `git reset --hard <base>` then `git clean -ffdx` inside
+// runID's worktree, where <base> is the commit Create recorded for
+// runID. Afterward Status(ctx, runID) reports StatusClean and the
+// worktree's HEAD equals that base commit. Returns an error if runID has
+// no recorded worktree.
+func (m *Manager) Reset(ctx context.Context, runID string) error {
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+	if err := checkGitVersion(ctx); err != nil {
+		return err
+	}
+
+	base, ok, err := readRecordedBase(m.worktreeDir, runID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("worktree: run %s has no recorded worktree to reset", runID)
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, runID)
+	if _, err := runGit(ctx, runRoot, "reset", "--hard", base); err != nil {
+		return err
+	}
+	if _, err := runGit(ctx, runRoot, "clean", "-ffdx"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Remove deletes "<root>/worktrees/<runID>" (os.RemoveAll) and its
+// recorded-base metadata, then runs `git -C sourceRepo worktree prune`.
+// A runID with no recorded worktree, or whose directory is already gone,
+// is not an error: Remove still runs `worktree prune` and returns nil.
+func (m *Manager) Remove(ctx context.Context, runID string) error {
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+
+	runRoot := filepath.Join(m.worktreeDir, runID)
+	if _, err := os.Stat(runRoot); err == nil {
+		if err := os.RemoveAll(runRoot); err != nil {
+			return fmt.Errorf("worktree: remove %s: %w", runRoot, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("worktree: stat %s: %w", runRoot, err)
+	}
+
+	if err := removeRecordedBase(m.worktreeDir, runID); err != nil {
+		return err
+	}
+
+	if err := checkGitVersion(ctx); err != nil {
+		return err
+	}
+	if _, err := runGit(ctx, m.sourceRepo, "worktree", "prune"); err != nil {
+		return err
+	}
+	return nil
+}
+
 // parsePorcelain splits `git status --porcelain=v1 -z` output on its
 // NUL record separator. Each non-empty record's first two bytes are the
 // XY status code, and the path starts at byte 3 (porcelain v1's
