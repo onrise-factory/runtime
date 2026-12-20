@@ -55,9 +55,17 @@ func AuthMiddleware(store *config.TokenStore) func(http.Handler) http.Handler {
 // per AuthMiddleware's documented no-fallback rule: a present
 // Authorization header is the only form considered when present at
 // all, whether or not it is valid.
+//
+// Presence is checked via the canonicalized header map directly
+// (len(r.Header["Authorization"]) > 0), not r.Header.Get(...) != "":
+// Get returns "" both when the header is absent and when it is
+// present with an empty value, which would otherwise let a
+// present-but-empty Authorization header silently fall through to the
+// query parameter — exactly the no-fallback rule this function exists
+// to enforce.
 func credentialValid(r *http.Request, current string) bool {
-	if header := r.Header.Get("Authorization"); header != "" {
-		presented, ok := strings.CutPrefix(header, bearerPrefix)
+	if values := r.Header[http.CanonicalHeaderKey("Authorization")]; len(values) > 0 {
+		presented, ok := strings.CutPrefix(values[0], bearerPrefix)
 		if !ok {
 			return false
 		}

@@ -237,3 +237,31 @@ func assertNoTokenLeakWeb(t *testing.T, label, tokenHex string, err error, captu
 		t.Errorf("%s: error message contains the token", label)
 	}
 }
+
+func TestAuthMiddleware_RejectsEmptyAuthorizationHeaderDoesNotFallBackToQuery(t *testing.T) {
+	store := newTokenStore(t)
+	tok, err := store.Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+	srv, called := newAuthServer(t, store)
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/?"+web.TokenQueryParam+"="+tok, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want %d (a present-but-empty Authorization header must not fall back to a valid query param)", resp.StatusCode, http.StatusUnauthorized)
+	}
+	if *called {
+		t.Error("next was called, want it never reached")
+	}
+}
