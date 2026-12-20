@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -25,9 +26,44 @@ type commentWire struct {
 	User ghUser `json:"user"`
 }
 
-// Marker returns the hidden marker this package's comments carry.
-func Marker(run, step, attempt string) string {
-	return fmt.Sprintf("<!-- onrise:run=%s;step=%s;attempt=%s -->", run, step, attempt)
+// ErrInvalidMarkerField is wrapped into the error Marker (and, through it,
+// PostComment) returns when run, step or attempt contains a character
+// sequence that would corrupt the marker's own
+// "<!-- onrise:run=...;step=...;attempt=... -->" syntax: "--" or ">" would
+// close the HTML comment early (exposing whatever follows as rendered
+// Markdown instead of a hidden marker), and ";"/"="/a newline would be
+// mistaken for one of the marker's own field separators.
+var ErrInvalidMarkerField = errors.New("github: invalid marker field")
+
+// markerFieldDisallowed lists substrings that would corrupt the marker
+// comment's own syntax if present in run, step or attempt.
+var markerFieldDisallowed = []string{"--", ">", ";", "=", "\n", "\r"}
+
+// validateMarkerField returns an error wrapping ErrInvalidMarkerField if
+// value contains any of markerFieldDisallowed.
+func validateMarkerField(name, value string) error {
+	for _, bad := range markerFieldDisallowed {
+		if strings.Contains(value, bad) {
+			return fmt.Errorf("%w: %s %q contains %q", ErrInvalidMarkerField, name, value, bad)
+		}
+	}
+	return nil
+}
+
+// Marker returns the hidden marker this package's comments carry, or an
+// error wrapping ErrInvalidMarkerField if run, step or attempt would
+// corrupt the marker's own syntax.
+func Marker(run, step, attempt string) (string, error) {
+	if err := validateMarkerField("run", run); err != nil {
+		return "", err
+	}
+	if err := validateMarkerField("step", step); err != nil {
+		return "", err
+	}
+	if err := validateMarkerField("attempt", attempt); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("<!-- onrise:run=%s;step=%s;attempt=%s -->", run, step, attempt), nil
 }
 
 // linkNextRe extracts the URL of a "rel=\"next\"" entry from an HTTP Link
@@ -93,7 +129,10 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 // case it returns the existing comment and created=false without making a
 // POST.
 func (c *Client) PostComment(ctx context.Context, owner, repo string, number int, run, step, attempt, body string) (Comment, bool, error) {
-	marker := Marker(run, step, attempt)
+	marker, err := Marker(run, step, attempt)
+	if err != nil {
+		return Comment{}, false, err
+	}
 
 	existing, found, err := c.FindCommentByMarker(ctx, owner, repo, number, marker)
 	if err != nil {
