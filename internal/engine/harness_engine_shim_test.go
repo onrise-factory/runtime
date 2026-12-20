@@ -60,7 +60,13 @@ type shimEngine struct{}
 // openShim opens home's core.Store and this package's Engine, wiring a
 // shimExecutor so the one step Start/Recover will run acts out
 // Start's godoc (spawn the agent, edit+commit the worktree, post the
-// GitHub comment, announce K2/K3/K4) from inside it.
+// GitHub comment, announce K2/K3/K4) from inside it. It also points
+// this package's own step execution at env.WorktreeDir — the fixed
+// path spike/harness's own orchestrator inspects for CheckI2 — instead
+// of this package's default "<home>/worktrees/<runID>" scratch path,
+// so the shim's core.Executor genuinely operates on core.StepInput.WorkDir
+// rather than a second, harness-side path the adapter never sees (fix
+// round 4, issue 4).
 func openShim(ctx context.Context, env *harness.Env, run harness.RunSpec) (*engine.Engine, core.Store, error) {
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(env.Home))
 	if err != nil {
@@ -70,6 +76,7 @@ func openShim(ctx context.Context, env *harness.Env, run harness.RunSpec) (*engi
 	if err != nil {
 		return nil, nil, err
 	}
+	engine.SetWorkDirForTest(eng, func(string) string { return env.WorktreeDir })
 	return eng, store, nil
 }
 
@@ -116,7 +123,10 @@ func awaitSettled(ctx context.Context, store core.Store, runID string, timeout t
 // otherwise. core.RunState's own string values ("succeeded", "failed",
 // "cancelled", "running", "waiting_approval") already match
 // spike/harness's recoveredStatuses vocabulary, so no translation is
-// needed.
+// needed. awaitSettled's own timeout-bound poll is this call's
+// per-iteration assertion on core.Store's run state (fix round 4,
+// issue 4) for Start and Resume: it already fails loudly if the run is
+// left anywhere but RunWaitingApproval or a terminal state.
 func reportSettled(ctx context.Context, env *harness.Env, store core.Store, runID string) error {
 	run, err := awaitSettled(ctx, store, runID, harness.I4Timeout)
 	if err != nil {
@@ -132,20 +142,20 @@ func reportSettled(ctx context.Context, env *harness.Env, store core.Store, runI
 }
 
 // Start begins a new run: see harness.Engine.Start's godoc. The
-// worktree-init and base-commit recording happen, and K1 is announced,
-// before this package's own Engine is even opened — mirroring
-// spike/dbos's own Start, K1 is never something this package's adapter
-// itself knows about, only harness-level bookkeeping (RecordCommits)
-// engine-neutral across every Engine implementation.
+// worktree-init and base-commit recording are harness-level bookkeeping,
+// engine-neutral across every Engine implementation, and happen first.
+// K1 itself, though, is announced from inside eng.Start, via the
+// intent-recorded hook, at the exact instant the adapter's own two
+// writes — the Store run's attempt intent and this package's own
+// attemptRow — are durably committed (fix round 4, issue 4): K1 must
+// mean "the adapter has recorded this attempt", not merely "the harness
+// has set up a worktree for it".
 func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
 	baseCommit, err := shimInitWorktreeRepo(env.WorktreeDir)
 	if err != nil {
 		return err
 	}
 	if err := harness.RecordCommits(env.Home, baseCommit, ""); err != nil {
-		return err
-	}
-	if err := env.Announce(harness.KillPoint("K1")); err != nil {
 		return err
 	}
 
@@ -158,6 +168,10 @@ func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.Ru
 	if err := shimCreateRun(ctx, store, run.RunID); err != nil {
 		return err
 	}
+	engine.SetIntentRecordedHookForTest(eng, func(string, string) error {
+		return env.Announce(harness.KillPoint("K1"))
+	})
+
 	attempt := core.Attempt{ID: core.AttemptID(run.AttemptID), BaseCommit: baseCommit, StartedAt: time.Now().UTC()}
 	if err := eng.Start(ctx, run.RunID, attempt, harnessGate); err != nil {
 		return err
@@ -225,16 +239,20 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 }
 
 // Approve delivers one approval decision: see harness.Engine.Approve's
-// godoc. Send (this package's own) durably persists the decision
-// (saveDecision) before it ever attempts to resume the waiting
-// workflow, so by the time this returns the decision is recorded
-// regardless of whether the workflow itself ever runs again in this
-// process — it does not here: the process that was blocked in Recv
-// already exited once Start returned, so nothing actually resumes the
-// workflow until the Resume call that always follows an approve/cancel
-// in spike/harness's own matrix (run.go's runOneAttempt) drives it the
-// rest of the way via Engine.Recover. Approve itself only has to
-// persist, count once, and announce K6.
+// godoc. Send (this package's own) atomically reserves the decision
+// before it ever attempts to deliver it, so by the time this returns
+// the decision is recorded regardless of whether the workflow itself
+// ever runs again in this process — it does not here: the process that
+// was blocked in Recv already exited once Start returned, so nothing
+// actually resumes the workflow until the Resume call that always
+// follows an approve/cancel in spike/harness's own matrix (run.go's
+// runOneAttempt) drives it the rest of the way via Engine.Recover.
+// Approve itself only has to persist, count once, and announce K6 — and
+// the "counted" record it writes is read back from what the adapter
+// actually persisted (DecidedDecisionForTest), never from this call's
+// own decision parameter, so a bug that let Send apply something other
+// than what was asked would show up here instead of being masked (fix
+// round 4, issue 4).
 func (s *shimEngine) Approve(ctx context.Context, env *harness.Env, decision harness.ApprovalDecision) error {
 	eng, _, err := openShim(ctx, env, harness.RunSpec{AttemptID: decision.Attempt})
 	if err != nil {
@@ -250,12 +268,21 @@ func (s *shimEngine) Approve(ctx context.Context, env *harness.Env, decision har
 		return err
 	}
 
-	counted, err := harness.ApprovalCounted(env.Home, decision.Gate, decision.Attempt, decision.Approver)
+	approver, approved, decided, err := engine.DecidedDecisionForTest(ctx, eng, decision.Attempt)
+	if err != nil {
+		return err
+	}
+	if !decided {
+		return fmt.Errorf("harness shim: attempt %s has no reserved decision after a successful Send", decision.Attempt)
+	}
+	persisted := harness.ApprovalDecision{Gate: decision.Gate, Attempt: decision.Attempt, Approver: approver, Approved: approved}
+
+	counted, err := harness.ApprovalCounted(env.Home, persisted.Gate, persisted.Attempt, persisted.Approver)
 	if err != nil {
 		return err
 	}
 	if !counted {
-		if err := harness.RecordApprovalCounted(env.Home, decision); err != nil {
+		if err := harness.RecordApprovalCounted(env.Home, persisted); err != nil {
 			return err
 		}
 	}
@@ -264,7 +291,12 @@ func (s *shimEngine) Approve(ctx context.Context, env *harness.Env, decision har
 
 // Cancel stops an in-progress run: see harness.Engine.Cancel's godoc. A
 // run already terminal is a no-op returning nil, without announcing K7
-// at all — nothing is "in progress" to announce.
+// at all — nothing is "in progress" to announce. After eng.Cancel
+// returns, this reads the run's own state back from core.Store and
+// requires it to already be terminal — this package's Cancel is
+// documented to record the run cancelled before returning, so a bug
+// that left it anywhere else would fail the matrix here instead of only
+// showing up as a stray process later (fix round 4, issue 4).
 func (s *shimEngine) Cancel(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
 	eng, store, err := openShim(ctx, env, run)
 	if err != nil {
@@ -287,6 +319,15 @@ func (s *shimEngine) Cancel(ctx context.Context, env *harness.Env, run harness.R
 	if err := eng.Cancel(ctx, run.RunID, core.Attempt{ID: core.AttemptID(run.AttemptID)}, curr.Version); err != nil {
 		return err
 	}
+
+	after, err := shimGetRun(ctx, store, run.RunID)
+	if err != nil {
+		return err
+	}
+	if !after.State.IsTerminal() {
+		return fmt.Errorf("harness shim: run %s state = %q after Cancel, want a terminal state", run.RunID, after.State)
+	}
+
 	return harness.KillLeftoverProcesses(harness.ProcsPath(env.Home), 5*time.Second)
 }
 
@@ -295,18 +336,19 @@ func (s *shimEngine) Cancel(ctx context.Context, env *harness.Env, run harness.R
 // core.Executor.Run call per attempt, so everything harness.Engine.Start's
 // godoc asks for between K2 and K4 — spawning the agent, editing and
 // committing the worktree, posting the result comment — runs inside this
-// one call. It does its real work against env.WorktreeDir, the fixed
-// path spike/harness's own orchestrator inspects for CheckI2, not
-// input.WorkDir (this package's own, adapter-computed scratch path under
-// env.Home): the two are deliberately different directories, since this
-// package's Engine has no concept of harness.Env at all.
+// one call. It operates on exactly input.WorkDir, the one directory the
+// adapter told it to use (fix round 4, issue 4) — openShim's
+// SetWorkDirForTest override makes that literally equal env.WorktreeDir,
+// the fixed path spike/harness's own orchestrator inspects for CheckI2,
+// so the two are no longer two separate directories the adapter never
+// connects.
 type shimExecutor struct {
 	env *harness.Env
 	run harness.RunSpec
 }
 
-func (s *shimExecutor) Run(context.Context, core.StepInput) (core.StepResult, error) {
-	resultCommit, err := shimRunAgent(s.env)
+func (s *shimExecutor) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+	resultCommit, err := shimRunAgent(s.env, input.WorkDir)
 	if err != nil {
 		return core.StepResult{}, err
 	}
@@ -331,9 +373,9 @@ func (s *shimExecutor) Run(context.Context, core.StepInput) (core.StepResult, er
 // is alive (I5), with no dependency on racing a short natural timeout.
 const harnessAgentChildSleep = "24h"
 
-func shimStartAgent(env *harness.Env) (*exec.Cmd, *bufio.Scanner, error) {
+func shimStartAgent(env *harness.Env, workDir string) (*exec.Cmd, *bufio.Scanner, error) {
 	cmd := exec.Command(env.AgentBinary, //nolint:gosec // env.AgentBinary is the harness-built fakeagent binary path, never external input
-		"-worktree="+env.WorktreeDir,
+		"-worktree="+workDir,
 		"-sleep=1ms",
 		"-child-sleep="+harnessAgentChildSleep,
 		"-child-exit=0",
@@ -379,8 +421,11 @@ func shimDrainAndReap(cmd *exec.Cmd, scanner *bufio.Scanner) {
 // for one attempt: spawn it, persist its PID to procs.json (I5) before
 // announcing K2, wait for its edit and commit it, wait for it to
 // report spawning its own child, then stop its whole process group.
-func shimRunAgent(env *harness.Env) (string, error) {
-	cmd, scanner, err := shimStartAgent(env)
+// workDir is the adapter's own core.StepInput.WorkDir (fix round 4,
+// issue 4) — SetWorkDirForTest makes it equal env.WorktreeDir, but this
+// never reaches past input to env.WorktreeDir directly.
+func shimRunAgent(env *harness.Env, workDir string) (string, error) {
+	cmd, scanner, err := shimStartAgent(env, workDir)
 	if err != nil {
 		return "", err
 	}
@@ -398,7 +443,7 @@ func shimRunAgent(env *harness.Env) (string, error) {
 	if err := shimAwaitAction(scanner, "edit_file"); err != nil {
 		return "", fmt.Errorf("awaiting edit_file: %w", err)
 	}
-	resultCommit, err := shimCommitWorktree(env.WorktreeDir, "result")
+	resultCommit, err := shimCommitWorktree(workDir, "result")
 	if err != nil {
 		return "", err
 	}

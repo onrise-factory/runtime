@@ -41,3 +41,40 @@ func RunIDForAttemptForTest(ctx context.Context, e *Engine, attemptID string) (s
 func ReserveDecisionForTest(ctx context.Context, e *Engine, attemptID, approver string, approved bool) (bool, error) {
 	return e.reserveDecision(ctx, attemptID, approver, approved)
 }
+
+// DecidedDecisionForTest returns the decision this package's own
+// bookkeeping has durably reserved for attemptID (approver, approved,
+// ok — ok is false if none has been reserved yet). The harness shim's
+// Approve uses this to record the harness-neutral "counted approval"
+// file from what the adapter actually persisted, never from its own
+// input parameters (fix round 4, issue 4).
+func DecidedDecisionForTest(ctx context.Context, e *Engine, attemptID string) (approver string, approved bool, ok bool, err error) {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		return "", false, false, err
+	}
+	return row.DecisionApprover, row.DecisionApproved, row.Decided, nil
+}
+
+// SetWorkDirForTest overrides the worktree directory Start/Recover
+// compute for an attempt's one step, letting the harness shim point
+// this package's own step execution at the harness's fixed
+// per-iteration worktree (harness.Env.WorktreeDir) instead of this
+// package's own default "<home>/worktrees/<runID>" path — so the
+// shim's core.Executor can operate on exactly core.StepInput.WorkDir
+// (fix round 4, issue 4), the same path the rest of the adapter
+// resets and records against, rather than a second, harness-side path
+// of its own that the adapter never even sees.
+func SetWorkDirForTest(e *Engine, fn func(runID string) string) {
+	e.workDirFunc = fn
+}
+
+// SetIntentRecordedHookForTest registers a hook Start calls the instant
+// both of its own writes — the Store's attempt intent and this
+// package's own attemptRow — are durably committed, before it does
+// anything else (launching DBOS, running the step). The harness shim
+// uses this to announce K1 at exactly that moment (fix round 4, issue
+// 4), rather than before the adapter has recorded anything at all.
+func SetIntentRecordedHookForTest(e *Engine, fn func(runID, attemptID string) error) {
+	e.onIntentRecorded = fn
+}

@@ -79,6 +79,18 @@ type Engine struct {
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
+
+	// workDirFunc computes the worktree directory for one run's attempt.
+	// Always e.defaultWorkDir in production; the harness shim overrides
+	// it (SetWorkDirForTest) to point this package's own step execution
+	// at harness.Env.WorktreeDir instead (fix round 4, issue 4).
+	workDirFunc func(runID string) string
+
+	// onIntentRecorded, if set, is called by Start the instant both of
+	// its own writes are durably committed, before anything else. Always
+	// nil in production; the harness shim sets it (SetIntentRecordedHookForTest)
+	// to announce K1 at exactly that moment (fix round 4, issue 4).
+	onIntentRecorded func(runID, attemptID string) error
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -149,6 +161,7 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor) 
 	}
 
 	e := &Engine{store: store, exec: exec, home: home, db: db, ctx: dctx}
+	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
 
 	e.cleanup = func() {
@@ -220,6 +233,11 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 	}
 	if err := e.saveAttemptRow(ctx, row); err != nil {
 		return err
+	}
+	if e.onIntentRecorded != nil {
+		if err := e.onIntentRecorded(runID, attemptID); err != nil {
+			return err
+		}
 	}
 	if err := e.ensureRunning(ctx, runID); err != nil {
 		return err
@@ -583,6 +601,10 @@ func (e *Engine) newClient() (tdbos.Client, func(), error) {
 // workDir returns the worktree directory this package uses for runID's
 // attempts: one fixed directory per run, under this Engine's home.
 func (e *Engine) workDir(runID string) string {
+	return e.workDirFunc(runID)
+}
+
+func (e *Engine) defaultWorkDir(runID string) string {
 	return filepath.Join(e.home, "worktrees", runID)
 }
 
