@@ -3,6 +3,7 @@ package csfs
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -105,6 +106,90 @@ func TestResolveAgent_HarnessReasoningLevelNullWipesInherited(t *testing.T) {
 	if agent.Harness.Type != want.Type || agent.Harness.Model != want.Model ||
 		agent.Harness.ReasoningLevel != want.ReasoningLevel || agent.Harness.Auth != want.Auth {
 		t.Errorf("Harness = %+v, want %+v", agent.Harness, want)
+	}
+}
+
+const minimalFactoryYAML = `csfsVersion: "0.1"
+name: test-factory
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
+pipeline:
+  agent: lead
+  start:
+    to: work
+  stages:
+    work:
+      agent: lead
+      prompt:
+        file: ` + "%s" + `
+      to: end
+`
+
+func TestLoad_PromptFileTraversal_Rejected(t *testing.T) {
+	base := t.TempDir()
+	writeFile(t, filepath.Join(base, "outside.md"), "outside secret")
+
+	root := filepath.Join(base, "factory")
+	writeFile(t, filepath.Join(root, "software-factory.yaml"), fmt.Sprintf(minimalFactoryYAML, "../outside.md"))
+	writeFile(t, filepath.Join(root, "agents", "lead", "agent.md"), "---\nrole: lead\n---\nBody.\n")
+
+	_, errs, unsupported, err := Load(root, t.TempDir())
+	if err == nil {
+		t.Fatalf("Load: want error for a prompt file escaping the CSFS root, got errs=%v unsupported=%v", errs, unsupported)
+	}
+}
+
+func TestLoad_PromptFileSymlinkEscape_Rejected(t *testing.T) {
+	base := t.TempDir()
+	outsideDir := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outsideDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.md")
+	writeFile(t, outsideFile, "outside secret")
+
+	root := filepath.Join(base, "factory")
+	writeFile(t, filepath.Join(root, "software-factory.yaml"), fmt.Sprintf(minimalFactoryYAML, "link.md"))
+	writeFile(t, filepath.Join(root, "agents", "lead", "agent.md"), "---\nrole: lead\n---\nBody.\n")
+	if err := os.Symlink(outsideFile, filepath.Join(root, "link.md")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	factory, errs, unsupported, err := Load(root, t.TempDir())
+	if err == nil && len(errs) == 0 && len(unsupported) == 0 {
+		t.Fatalf("Load: want a prompt file symlink escaping the CSFS root to be rejected, got factory=%+v", factory)
+	}
+}
+
+func TestLoad_LeadAgentNameTraversal_Rejected(t *testing.T) {
+	base := t.TempDir()
+	writeFile(t, filepath.Join(base, "outside", "agent.md"), "---\nrole: lead\n---\nBody.\n")
+
+	root := filepath.Join(base, "factory")
+	writeFile(t, filepath.Join(root, "software-factory.yaml"), `csfsVersion: "0.1"
+name: test-factory
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
+pipeline:
+  agent: ../../outside
+  start:
+    to: work
+  stages:
+    work:
+      agent: lead
+      prompt: Do the work.
+      to: end
+`)
+
+	_, errs, unsupported, err := Load(root, t.TempDir())
+	if err == nil {
+		t.Fatalf("Load: want error for a lead agent name escaping the CSFS root, got errs=%v unsupported=%v", errs, unsupported)
 	}
 }
 

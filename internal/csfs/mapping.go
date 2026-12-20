@@ -5,9 +5,50 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	yaml "go.yaml.in/yaml/v3"
 )
+
+// safeJoin resolves rel against root and returns the result only if it
+// stays inside root, both lexically (rejecting a "../" escape before
+// touching the filesystem) and after resolving symlinks (rejecting one
+// that points outside root). rel comes from the CSFS tree's own YAML
+// content (a stage's prompt.file, or the pipeline's agent name used to
+// build an agents/<name>/agent.md path) and is not otherwise
+// constrained by the schema, so it must never be trusted outright.
+func safeJoin(root, rel string) (string, error) {
+	if filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%s: must be a relative path", rel)
+	}
+
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	joined := filepath.Join(absRoot, rel)
+
+	if joined != absRoot && !strings.HasPrefix(joined, absRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s: resolves outside the CSFS root", rel)
+	}
+
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return joined, nil
+		}
+		return "", err
+	}
+	if resolved != resolvedRoot && !strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s: resolves outside the CSFS root via a symlink", rel)
+	}
+
+	return resolved, nil
+}
 
 // mapFactory maps an in-subset, CSFS-valid document rooted at root into a
 // Factory.
@@ -112,8 +153,11 @@ func mapPrompt(root string, n *yaml.Node) (string, error) {
 		return n.Value, nil
 	}
 	if file := mappingChild(n, "file"); file != nil {
-		path := filepath.Join(root, decodeString(file))
-		data, err := os.ReadFile(path) //nolint:gosec // path is joined from the CSFS root FindRoot resolved, not external input
+		path, err := safeJoin(root, decodeString(file))
+		if err != nil {
+			return "", err
+		}
+		data, err := os.ReadFile(path) //nolint:gosec // path is checked by safeJoin to stay inside the CSFS root
 		if err != nil {
 			return "", err
 		}
@@ -196,8 +240,11 @@ func resolveLeadAgent(root string, doc, pipelineNode *yaml.Node) (Agent, error) 
 	name := decodeString(mappingChild(pipelineNode, "agent"))
 	defaults := mappingChild(doc, "agentDefaults")
 
-	agentPath := filepath.Join(root, "agents", name, "agent.md")
-	data, err := os.ReadFile(agentPath) //nolint:gosec // path is joined from the CSFS root FindRoot resolved, not external input
+	agentPath, err := safeJoin(root, filepath.Join("agents", name, "agent.md"))
+	if err != nil {
+		return Agent{}, err
+	}
+	data, err := os.ReadFile(agentPath) //nolint:gosec // path is checked by safeJoin to stay inside the CSFS root
 	if err != nil {
 		return Agent{}, err
 	}
