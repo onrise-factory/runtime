@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,44 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/csfs"
 )
+
+// hashTree returns a sha256 digest per regular file under root, keyed
+// by its path relative to root, so a test can assert that a set of
+// files is byte-for-byte unchanged across an operation.
+func hashTree(t *testing.T, root string) map[string][32]byte {
+	t.Helper()
+	sums := map[string][32]byte{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			sums[path] = sha256.Sum256([]byte("symlink:" + target))
+			return nil
+		}
+		data, err := os.ReadFile(path) //nolint:gosec // path comes from this test's own WalkDir over a t.TempDir() tree
+		if err != nil {
+			return err
+		}
+		sums[path] = sha256.Sum256(data)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("hashTree: %v", err)
+	}
+	return sums
+}
 
 func initGitRepo(t *testing.T, dir string) {
 	t.Helper()
@@ -250,7 +290,7 @@ func TestRun_Init_RepositoriesWrittenAndValid(t *testing.T) {
 				t.Fatalf("init exit code = %d, want 0 (stderr=%q)", code, stderr.String())
 			}
 
-			factory, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml"))
+			factory, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml")) //nolint:gosec // dir is this test's own t.TempDir() tree, not external input
 			if err != nil {
 				t.Fatalf("ReadFile: %v", err)
 			}
@@ -333,7 +373,7 @@ func TestRun_Init_SamplePipelineShape(t *testing.T) {
 		t.Errorf("LeadAgent.Harness.Type = %q, want %q", factory.Pipeline.LeadAgent.Harness.Type, "claude-code")
 	}
 
-	raw, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml"))
+	raw, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml")) //nolint:gosec // dir is this test's own t.TempDir() tree, not external input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -359,7 +399,7 @@ func TestRun_Init_FilesUseLFAndTrailingNewline(t *testing.T) {
 	}
 
 	for _, rel := range wantInitStdout {
-		data, err := os.ReadFile(filepath.Join(dir, rel))
+		data, err := os.ReadFile(filepath.Join(dir, rel)) //nolint:gosec // dir is this test's own t.TempDir() tree, rel is one of wantInitStdout's fixed entries
 		if err != nil {
 			t.Fatalf("ReadFile %s: %v", rel, err)
 		}
@@ -397,5 +437,183 @@ func TestRun_Init_PrintsScenarioLocationNoScenariosDir(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("WalkDir: %v", err)
+	}
+}
+
+func TestRun_Init_OutsideGitRepoExitsTwo(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init"}, &stdout, &stderr)
+
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2", code)
+	}
+	if stderr.String() != "not inside a git repository\n" {
+		t.Errorf("stderr = %q, want %q", stderr.String(), "not inside a git repository\n")
+	}
+	if stdout.String() != "" {
+		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("dir = %v, want no file written", entries)
+	}
+}
+
+func TestRun_Init_ExistingFileExitsOneNoChange(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "software-factory.yaml"), []byte("pre-existing content\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Chdir(dir)
+
+	before := hashTree(t, dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q)", code, stdout.String())
+	}
+	want := "software-factory.yaml already exists (use --force to overwrite)\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+
+	after := hashTree(t, dir)
+	if len(before) != len(after) {
+		t.Fatalf("tree gained or lost files: before=%d after=%d", len(before), len(after))
+	}
+	for path, sum := range before {
+		if after[path] != sum {
+			t.Errorf("%s changed", path)
+		}
+	}
+}
+
+func TestRun_Init_ForceOverwritesOnlyTemplateFiles(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "software-factory.yaml"), []byte("pre-existing content\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	readmePath := filepath.Join(dir, "README.md")
+	if err := os.WriteFile(readmePath, []byte("unrelated readme\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Chdir(dir)
+
+	readmeBefore := hashTree(t, dir)[readmePath]
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--force"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+
+	factory, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml")) //nolint:gosec // dir is this test's own t.TempDir() tree, not external input
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Contains(string(factory), "pre-existing content") {
+		t.Errorf("software-factory.yaml was not overwritten: %q", string(factory))
+	}
+
+	readmeAfter := hashTree(t, dir)[readmePath]
+	if readmeAfter != readmeBefore {
+		t.Error("README.md changed, want it untouched")
+	}
+}
+
+func TestRun_Init_RefusesSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	outside := filepath.Join(t.TempDir(), "elsewhere.yaml")
+	if err := os.WriteFile(outside, []byte("elsewhere\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	linkPath := filepath.Join(dir, "software-factory.yaml")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	t.Chdir(dir)
+
+	want := "software-factory.yaml is a symlink or a directory, refusing to write through it\n"
+
+	for _, args := range [][]string{{"init"}, {"init", "--force"}} {
+		before := hashTree(t, dir)
+
+		var stdout, stderr bytes.Buffer
+		code := run(args, &stdout, &stderr)
+
+		if code != 1 {
+			t.Fatalf("args=%v: exit code = %d, want 1", args, code)
+		}
+		if stderr.String() != want {
+			t.Errorf("args=%v: stderr = %q, want %q", args, stderr.String(), want)
+		}
+
+		target, err := os.Readlink(linkPath)
+		if err != nil {
+			t.Fatalf("args=%v: Readlink: %v", args, err)
+		}
+		if target != outside {
+			t.Errorf("args=%v: symlink target = %q, want %q", args, target, outside)
+		}
+
+		after := hashTree(t, dir)
+		if len(before) != len(after) {
+			t.Fatalf("args=%v: tree gained or lost files: before=%d after=%d", args, len(before), len(after))
+		}
+		for path, sum := range before {
+			if after[path] != sum {
+				t.Errorf("args=%v: %s changed", args, path)
+			}
+		}
+	}
+}
+
+func TestRun_Init_RefusesDirectoryTarget(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	stageDir := filepath.Join(dir, "stages", "draft.md")
+	if err := os.MkdirAll(stageDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	innerFile := filepath.Join(stageDir, "inner.txt")
+	if err := os.WriteFile(innerFile, []byte("inner\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Chdir(dir)
+
+	before := hashTree(t, dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--force"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q)", code, stdout.String())
+	}
+	want := "stages/draft.md is a symlink or a directory, refusing to write through it\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+
+	after := hashTree(t, dir)
+	if len(before) != len(after) {
+		t.Fatalf("tree gained or lost files: before=%d after=%d", len(before), len(after))
+	}
+	for path, sum := range before {
+		if after[path] != sum {
+			t.Errorf("%s changed", path)
+		}
 	}
 }

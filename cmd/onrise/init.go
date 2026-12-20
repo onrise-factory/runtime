@@ -92,7 +92,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	// check above.
 	for _, item := range items {
 		target := filepath.Join(root, item.dest)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
