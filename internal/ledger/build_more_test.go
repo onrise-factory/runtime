@@ -1,6 +1,7 @@
 package ledger_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -35,6 +36,48 @@ func TestBuild_PreservesFailedCheckAndRejectedApproval(t *testing.T) {
 	}
 	if len(p.Checks[0].Attempts) != 1 || p.Checks[0].Attempts[0].ExitCode != 1 {
 		t.Errorf("checks[0].attempts = %+v", p.Checks[0].Attempts)
+	}
+
+	// AC7 requires both to survive on the decoded *signed* payload, not
+	// only on the Go value Build returned before signing.
+	env, err := ledger.Sign(context.Background(), deterministicSigner("failed-check-key"), stmt)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	tree := decodeStatementTree(t, env)
+	predicate, _ := tree["predicate"].(map[string]any)
+	if predicate == nil {
+		t.Fatalf("decoded predicate is missing or not an object")
+	}
+
+	decodedApprovals, _ := predicate["approvals"].([]any)
+	if len(decodedApprovals) != 1 {
+		t.Fatalf("decoded approvals length = %d", len(decodedApprovals))
+	}
+	decodedApprovers, _ := decodedApprovals[0].(map[string]any)["approvers"].([]any)
+	if len(decodedApprovers) != 1 {
+		t.Fatalf("decoded approvers length = %d", len(decodedApprovers))
+	}
+	decodedApprover0, _ := decodedApprovers[0].(map[string]any)
+	if got, _ := decodedApprover0["decision"].(string); got != "rejected" {
+		t.Errorf("decoded approvers[0].decision = %q, want %q", got, "rejected")
+	}
+
+	decodedChecks, _ := predicate["checks"].([]any)
+	if len(decodedChecks) != 1 {
+		t.Fatalf("decoded checks length = %d", len(decodedChecks))
+	}
+	decodedCheck0, _ := decodedChecks[0].(map[string]any)
+	if got, _ := decodedCheck0["outcome"].(string); got != "failed" {
+		t.Errorf("decoded checks[0].outcome = %q, want %q", got, "failed")
+	}
+	decodedAttempts, _ := decodedCheck0["attempts"].([]any)
+	if len(decodedAttempts) != 1 {
+		t.Fatalf("decoded checks[0].attempts length = %d", len(decodedAttempts))
+	}
+	decodedAttempt0, _ := decodedAttempts[0].(map[string]any)
+	if got, _ := decodedAttempt0["exitCode"].(float64); got != 1 {
+		t.Errorf("decoded checks[0].attempts[0].exitCode = %v, want 1", decodedAttempt0["exitCode"])
 	}
 }
 
