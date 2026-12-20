@@ -60,3 +60,30 @@ func TestOpenDraftPR_CreatesWhenAbsent(t *testing.T) {
 		t.Fatalf("store.PostCount() = %d, want 1", got)
 	}
 }
+
+// TestOpenDraftPR_TwoCallsFromNoExistingPRMakeOnePOST is AC1's own literal
+// wording: starting with no PR at all (not seeded, unlike
+// TestOpenDraftPR_Idempotent), two calls for the same head make exactly
+// one POST /pulls in total — the first creates it, the second finds the
+// one the first call just created and returns it unchanged.
+func TestOpenDraftPR_TwoCallsFromNoExistingPRMakeOnePOST(t *testing.T) {
+	store := &pullFixtureStore{}
+	srv := newPullFixtureServer(t, store)
+	c := newTestClient(t, srv)
+
+	first, err := c.OpenDraftPR(context.Background(), "o", "r", "onrise/run-3", "main", "title", "body")
+	if err != nil {
+		t.Fatalf("OpenDraftPR() first call unexpected error: %v", err)
+	}
+	second, err := c.OpenDraftPR(context.Background(), "o", "r", "onrise/run-3", "main", "title", "body")
+	if err != nil {
+		t.Fatalf("OpenDraftPR() second call unexpected error: %v", err)
+	}
+
+	if first.Number != second.Number {
+		t.Fatalf("OpenDraftPR() returned Number %d then %d, want the same PR both times", first.Number, second.Number)
+	}
+	if got := store.PostCount(); got != 1 {
+		t.Fatalf("store.PostCount() = %d, want exactly 1 POST /pulls across both calls", got)
+	}
+}
