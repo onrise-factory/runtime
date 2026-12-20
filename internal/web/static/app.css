@@ -263,6 +263,11 @@ html.dark .icon-moon {
 	font-size: 0.8125rem;
 }
 
+/* Mockup-specified metadata/secondary text size. */
+.text-muted-foreground {
+	font-size: 12px;
+}
+
 /* Pagination: prev/next controls plus a page-position label. */
 .pagination-footer {
 	display: flex;

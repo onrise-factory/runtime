@@ -40,3 +40,26 @@ func TestComputedStyle_BodyFontSize(t *testing.T) {
 		})
 	}
 }
+
+// TestComputedStyle_MetadataFontSize checks AC6: .text-muted-foreground,
+// rendered by /g/layout's PageHeader entry, has computed font-size 12px.
+func TestComputedStyle_MetadataFontSize(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+"/g/layout")); err != nil {
+		t.Fatalf("navigate to /g/layout: %v", err)
+	}
+	fontSize, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".text-muted-foreground")).fontSize`))
+	if err != nil {
+		t.Fatalf("read metadata font-size: %v", err)
+	}
+	if fontSize != "12px" {
+		t.Errorf(".text-muted-foreground font-size = %q, want %q", fontSize, "12px")
+	}
+}
