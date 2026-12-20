@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -130,5 +132,142 @@ func TestFindGitRoot_NoGitReturnsFalse(t *testing.T) {
 	}
 	if root != "" {
 		t.Errorf("root = %q, want empty", root)
+	}
+}
+
+var wantInitStdout = []string{
+	"software-factory.yaml",
+	"agents/lead/agent.md",
+	"stages/draft.md",
+	"stages/review.md",
+}
+
+func TestRun_Init_WritesFilesAndPrintsThem(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	t.Chdir(dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	wantRoot, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(stdout.String(), "\n"), "\n")
+	wantLines := append([]string{wantRoot}, wantInitStdout...)
+	wantLines = append(wantLines, "holdout suites go in ONRISE_HOME/scenarios/sample-factory/")
+	if len(lines) != len(wantLines) {
+		t.Fatalf("stdout lines = %v, want %v", lines, wantLines)
+	}
+	for i, want := range wantLines {
+		if lines[i] != want {
+			t.Errorf("stdout line %d = %q, want %q", i, lines[i], want)
+		}
+	}
+
+	for _, rel := range wantInitStdout {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
+			t.Errorf("stat %s: %v", rel, err)
+		}
+	}
+}
+
+func TestRun_Init_FromSubdirectoryWritesAtRoot(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o750); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	t.Chdir(sub)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+
+	wantRoot, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(stdout.String(), "\n"), "\n")
+	if len(lines) == 0 || lines[0] != wantRoot {
+		t.Fatalf("stdout root line = %v, want first line %q", lines, wantRoot)
+	}
+
+	for _, rel := range wantInitStdout {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
+			t.Errorf("stat %s at root: %v", rel, err)
+		}
+		if _, err := os.Stat(filepath.Join(sub, rel)); err == nil {
+			t.Errorf("%s unexpectedly written under subdirectory", rel)
+		}
+	}
+}
+
+func TestRun_Init_RepositoriesWrittenAndValid(t *testing.T) {
+	tests := []struct {
+		name       string
+		originURL  string
+		noOrigin   bool
+		wantOwner  string
+		wantName   string
+		wantGithub bool
+	}{
+		{name: "SSHWithGit", originURL: "git@github.com:acme/repo.git", wantOwner: "acme", wantName: "repo", wantGithub: true},
+		{name: "SSHWithoutGit", originURL: "git@github.com:acme/repo", wantOwner: "acme", wantName: "repo", wantGithub: true},
+		{name: "HTTPSWithGit", originURL: "https://github.com/acme/repo.git", wantOwner: "acme", wantName: "repo", wantGithub: true},
+		{name: "HTTPSWithoutGit", originURL: "https://github.com/acme/repo", wantOwner: "acme", wantName: "repo", wantGithub: true},
+		{name: "NoOrigin", noOrigin: true, wantOwner: "your-org", wantName: "your-repo"},
+		{name: "NonGitHubHost", originURL: "git@gitlab.com:acme/repo.git", wantOwner: "your-org", wantName: "your-repo"},
+		{name: "InvalidOwnerCharacters", originURL: "git@github.com:ac me/repo.git", wantOwner: "your-org", wantName: "your-repo"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			initGitRepo(t, dir)
+			if !tt.noOrigin {
+				setOrigin(t, dir, tt.originURL)
+			}
+			t.Chdir(dir)
+			t.Setenv("ONRISE_HOME", t.TempDir())
+
+			var stdout, stderr bytes.Buffer
+			if code := run([]string{"init"}, &stdout, &stderr); code != 0 {
+				t.Fatalf("init exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+
+			factory, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml"))
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			got := string(factory)
+			if !strings.Contains(got, "owner: "+tt.wantOwner) || !strings.Contains(got, "name: "+tt.wantName) {
+				t.Errorf("software-factory.yaml = %q, want owner %q and name %q", got, tt.wantOwner, tt.wantName)
+			}
+			if !tt.wantGithub && !strings.Contains(got, "# replace with your GitHub owner/repo") {
+				t.Errorf("software-factory.yaml = %q, want replace-me comment", got)
+			}
+			if tt.wantGithub && strings.Contains(got, "# replace with your GitHub owner/repo") {
+				t.Errorf("software-factory.yaml = %q, want no replace-me comment", got)
+			}
+
+			stdout.Reset()
+			stderr.Reset()
+			if code := run([]string{"validate", dir}, &stdout, &stderr); code != 0 {
+				t.Errorf("validate exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+		})
 	}
 }

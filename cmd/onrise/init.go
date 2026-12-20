@@ -1,12 +1,139 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"text/template"
+
+	"github.com/onrise-factory/runtime/internal/csfs/templates"
 )
+
+const sampleFactoryName = "sample-factory"
+
+// runInit implements onrise init: it writes the embedded sample CSFS
+// tree at the current git repository's root, refusing to overwrite any
+// existing target file unless --force is given.
+func runInit(args []string, stdout, stderr io.Writer) int {
+	force := false
+	for _, a := range args {
+		if a != "--force" {
+			_, _ = fmt.Fprint(stderr, usage)
+			return 2
+		}
+		force = true
+	}
+
+	root, found, err := findGitRoot(".")
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+	if !found {
+		_, _ = fmt.Fprintln(stderr, "not inside a git repository")
+		return 2
+	}
+
+	owner, name, ok := repoFromOrigin(root)
+	if !ok {
+		owner, name = "your-org", "your-repo"
+	}
+	factoryYAML, err := renderFactory(owner, name, ok)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+
+	type writeItem struct {
+		dest string
+		data []byte
+	}
+	items := make([]writeItem, len(templates.Files))
+	for i, f := range templates.Files {
+		if f.Dest == "software-factory.yaml" {
+			items[i] = writeItem{dest: f.Dest, data: factoryYAML}
+			continue
+		}
+		data, err := templates.FS.ReadFile(f.Src)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		items[i] = writeItem{dest: f.Dest, data: data}
+	}
+
+	// Check phase: every target is validated before anything is
+	// written, so the first failing target aborts with nothing
+	// written so far or after.
+	for _, item := range items {
+		target := filepath.Join(root, item.dest)
+		info, statErr := os.Lstat(target)
+		switch {
+		case statErr != nil && os.IsNotExist(statErr):
+			continue
+		case statErr != nil:
+			_, _ = fmt.Fprintln(stderr, statErr.Error())
+			return 1
+		case info.Mode()&os.ModeSymlink != 0 || info.IsDir():
+			_, _ = fmt.Fprintf(stderr, "%s is a symlink or a directory, refusing to write through it\n", item.dest)
+			return 1
+		case !force:
+			_, _ = fmt.Fprintf(stderr, "%s already exists (use --force to overwrite)\n", item.dest)
+			return 1
+		}
+	}
+
+	// Write phase: only entered once every target has passed its
+	// check above.
+	for _, item := range items {
+		target := filepath.Join(root, item.dest)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := os.WriteFile(target, item.data, 0o644); err != nil { //nolint:gosec // target is validated by the check phase above to be inside root, a plain template-owned path
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+
+	_, _ = fmt.Fprintln(stdout, root)
+	for _, item := range items {
+		_, _ = fmt.Fprintln(stdout, item.dest)
+	}
+	_, _ = fmt.Fprintln(stdout, "holdout suites go in ONRISE_HOME/scenarios/"+sampleFactoryName+"/")
+	return 0
+}
+
+// renderFactory renders software-factory.yaml.tmpl with the given
+// owner/name, showing the replace-me comment only when fromOrigin is
+// false (owner/name came from the your-org/your-repo placeholder, not
+// a real GitHub origin remote).
+func renderFactory(owner, name string, fromOrigin bool) ([]byte, error) {
+	data, err := templates.FS.ReadFile("software-factory.yaml.tmpl")
+	if err != nil {
+		return nil, err
+	}
+	tmpl, err := template.New("software-factory.yaml").Parse(string(data))
+	if err != nil {
+		return nil, err
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, struct {
+		Owner      string
+		Name       string
+		FromOrigin bool
+	}{Owner: owner, Name: name, FromOrigin: fromOrigin}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
 
 var (
 	sshOriginRe   = regexp.MustCompile(`^git@github\.com:([^/]+)/(.+?)(\.git)?$`)
