@@ -237,3 +237,114 @@ func TestRun_TranscriptSurvivesKill(t *testing.T) {
 		}
 	}
 }
+
+// resultLine returns a JSON-encoded stream-json "result" line matching
+// the fake CLI's own result event shape.
+func resultLine(t *testing.T, fields map[string]any) string {
+	t.Helper()
+	merged := map[string]any{"type": "result"}
+	for k, v := range fields {
+		merged[k] = v
+	}
+	b, err := json.Marshal(merged)
+	if err != nil {
+		t.Fatalf("marshal result line: %v", err)
+	}
+	return string(b)
+}
+
+func TestRun_ParsesResultEvent(t *testing.T) {
+	cost := 0.05
+	lines := []string{
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"assistant","text":"working"}`,
+		resultLine(t, map[string]any{
+			"subtype":        "success",
+			"is_error":       false,
+			"result":         "done",
+			"session_id":     "sess-1",
+			"total_cost_usd": cost,
+			"usage":          map[string]any{"input_tokens": 10, "output_tokens": 20},
+		}),
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-3",
+		StepID:    "step-3",
+		AttemptID: "attempt-3",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	if result.Status != core.StepSucceeded {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepSucceeded)
+	}
+	if result.FinalText != "done" {
+		t.Errorf("FinalText = %q, want %q", result.FinalText, "done")
+	}
+	if result.SessionID != "sess-1" {
+		t.Errorf("SessionID = %q, want %q", result.SessionID, "sess-1")
+	}
+	if result.InputTokens != 10 {
+		t.Errorf("InputTokens = %d, want 10", result.InputTokens)
+	}
+	if result.OutputTokens != 20 {
+		t.Errorf("OutputTokens = %d, want 20", result.OutputTokens)
+	}
+	if result.CostUSD != cost {
+		t.Errorf("CostUSD = %v, want %v", result.CostUSD, cost)
+	}
+}
+
+func TestRun_RecordsCLIVersion(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		resultLine(t, map[string]any{"is_error": false, "result": "ok", "session_id": "sess-2"}),
+	}})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_VERSION_STRING=9.9.9 (fakeclaude)",
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-4",
+		StepID:    "step-4",
+		AttemptID: "attempt-4",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.CLIVersion != "9.9.9 (fakeclaude)" {
+		t.Errorf("StepResult.CLIVersion = %q, want %q", result.CLIVersion, "9.9.9 (fakeclaude)")
+	}
+
+	b, ok := blobs.get("runs/run-4/steps/step-4/attempts/attempt-4/metadata.json")
+	if !ok {
+		t.Fatal("metadata blob was never written")
+	}
+	var meta struct {
+		CLIVersion string `json:"cli_version"`
+	}
+	if err := json.Unmarshal(b, &meta); err != nil {
+		t.Fatalf("unmarshal metadata blob: %v", err)
+	}
+	if meta.CLIVersion != "9.9.9 (fakeclaude)" {
+		t.Errorf("metadata cli_version = %q, want %q", meta.CLIVersion, "9.9.9 (fakeclaude)")
+	}
+}
