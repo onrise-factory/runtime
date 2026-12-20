@@ -368,15 +368,23 @@ func TestLoad_ExecutorSandboxAcceptsZeroOneTwo(t *testing.T) {
 	}
 }
 
-func TestLoad_InvalidExecutorSandbox_NamesFileKeyAndAllowedValues(t *testing.T) {
-	badValues := map[string]string{
-		"quoted string": "executor:\n  sandbox: \"1\"\n",
-		"float":         "executor:\n  sandbox: 1.5\n",
-		"negative":      "executor:\n  sandbox: -1\n",
-		"out of range":  "executor:\n  sandbox: 3\n",
-	}
+// badSandboxYAMLs are the executor.sandbox shapes AC2 (and the
+// explicit-null/empty follow-up) name as invalid: a quoted string, a
+// float, an out-of-range int, and an explicitly present null or empty
+// value. An absent executor.sandbox key is handled separately (it
+// means 0, not an error) by TestLoad_ExecutorSandboxDefaultsToZero.
+var badSandboxYAMLs = map[string]string{
+	"quoted string": "executor:\n  sandbox: \"1\"\n",
+	"float":         "executor:\n  sandbox: 1.5\n",
+	"negative":      "executor:\n  sandbox: -1\n",
+	"out of range":  "executor:\n  sandbox: 3\n",
+	"explicit null": "executor:\n  sandbox: null\n",
+	"tilde null":    "executor:\n  sandbox: ~\n",
+	"empty value":   "executor:\n  sandbox:\n",
+}
 
-	for name, seed := range badValues {
+func TestLoad_InvalidExecutorSandbox_NamesFileKeyAndAllowedValues(t *testing.T) {
+	for name, seed := range badSandboxYAMLs {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "config.yaml")
@@ -402,14 +410,7 @@ func TestLoad_InvalidExecutorSandbox_NamesFileKeyAndAllowedValues(t *testing.T) 
 }
 
 func TestLoad_CheckExecutorSandbox_InvalidValueNamesFileKeyAndAllowedValues(t *testing.T) {
-	badValues := map[string]string{
-		"quoted string": "executor:\n  sandbox: \"1\"\n",
-		"float":         "executor:\n  sandbox: 1.5\n",
-		"negative":      "executor:\n  sandbox: -1\n",
-		"out of range":  "executor:\n  sandbox: 3\n",
-	}
-
-	for name, seed := range badValues {
+	for name, seed := range badSandboxYAMLs {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "config.yaml")

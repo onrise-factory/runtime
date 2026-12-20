@@ -210,13 +210,17 @@ func TestRun_KeyPublic_CorruptKeyExitsOne(t *testing.T) {
 	}
 }
 
-// badSandboxConfigs are the four executor.sandbox shapes AC2 names as
-// invalid, each written as config.yaml under a fresh ONRISE_HOME.
+// badSandboxConfigs are the executor.sandbox shapes AC2 (and the
+// explicit-null/empty follow-up) name as invalid, each written as
+// config.yaml under a fresh ONRISE_HOME.
 var badSandboxConfigs = map[string]string{
 	"quoted string": "executor:\n  sandbox: \"1\"\n",
 	"float":         "executor:\n  sandbox: 1.5\n",
 	"negative":      "executor:\n  sandbox: -1\n",
 	"out of range":  "executor:\n  sandbox: 3\n",
+	"explicit null": "executor:\n  sandbox: null\n",
+	"tilde null":    "executor:\n  sandbox: ~\n",
+	"empty value":   "executor:\n  sandbox:\n",
 }
 
 func TestRun_Validate_InvalidSandboxExitsTwo(t *testing.T) {

@@ -63,6 +63,31 @@ type ExecutorConfig struct {
 	Sandbox SandboxLevel `yaml:"sandbox"`
 }
 
+// UnmarshalYAML rejects an executor.sandbox key that is explicitly
+// present but null or empty (e.g. "sandbox: null", "sandbox: ~", or a
+// bare "sandbox:"). yaml.v3 does not call SandboxLevel's own
+// UnmarshalYAML for a !!null node at all -- it leaves the field at its
+// Go zero value -- so without this check, an explicit null would be
+// silently indistinguishable from an absent key (which is the one
+// shape that is supposed to mean 0). A key that is genuinely absent
+// from the mapping is untouched here and keeps its zero value.
+func (e *ExecutorConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value != "sandbox" {
+			continue
+		}
+		value := node.Content[i+1]
+		if value.Tag == "!!null" {
+			return fmt.Errorf("%w (got null)", ErrInvalidSandbox)
+		}
+		return value.Decode(&e.Sandbox)
+	}
+	return nil
+}
+
 // SandboxLevel is executor.sandbox: 0, 1 or 2, default 0 (Go's own zero
 // value, so an absent key already means 0 with no extra code).
 type SandboxLevel int
