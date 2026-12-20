@@ -289,3 +289,213 @@ func TestPublish_HappyPathCommitsPushesAndComments(t *testing.T) {
 		}
 	}
 }
+
+// TestPublish_CalledTwiceLeavesOneFileOneCommitOneComment proves AC4's
+// first half (owner decision 3A): calling Publish twice with identical
+// input never repeats any of its three repo-visible effects.
+func TestPublish_CalledTwiceLeavesOneFileOneCommitOneComment(t *testing.T) {
+	_, cloneDir, changeCommit := setupWorktreeFixture(t, "onrise/run-2")
+	signer := realKeyIDSigner(t)
+	env := signedEnvelopeForCommit(t, signer, changeCommit)
+
+	srv := newFakePublishServer(t)
+	gh := newTestGithubClient(t, srv)
+	w, err := ledger.NewWriter(ledger.WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+
+	in := basePublishInput("run-2", 0, env, cloneDir, "onrise/run-2", changeCommit)
+
+	first, err := ledger.Publish(context.Background(), w, gh, in)
+	if err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	second, err := ledger.Publish(context.Background(), w, gh, in)
+	if err != nil {
+		t.Fatalf("second Publish: %v", err)
+	}
+
+	if second.LocalFileWritten {
+		t.Error("second call: LocalFileWritten = true, want false")
+	}
+	if second.CommitCreated {
+		t.Error("second call: CommitCreated = true, want false")
+	}
+	if second.CommentPosted {
+		t.Error("second call: CommentPosted = true, want false")
+	}
+	if second.CommitSHA != first.CommitSHA {
+		t.Errorf("CommitSHA changed between calls: %q vs %q", first.CommitSHA, second.CommitSHA)
+	}
+
+	log := mustRunGit(t, cloneDir, "log", "--format=%H", changeCommit+".."+second.CommitSHA)
+	if commits := strings.Fields(log); len(commits) != 1 {
+		t.Fatalf("commits on top of the change commit = %v, want exactly 1", commits)
+	}
+	if got := srv.PostCount(); got != 1 {
+		t.Fatalf("PostCount = %d, want 1 (idempotent across two Publish calls)", got)
+	}
+
+	remoteTip := strings.TrimSpace(mustRunGit(t, cloneDir, "ls-remote", "origin", "refs/heads/onrise/run-2"))
+	if !strings.HasPrefix(remoteTip, second.CommitSHA) {
+		t.Errorf("remote tip = %q, want it to start with %q", remoteTip, second.CommitSHA)
+	}
+}
+
+// TestPublish_KillAfterPushConvergesOnRerun proves AC4's second half: a
+// kill between the push and recording it is simulated by running
+// Publish's own three steps one short of a full call — write, commit,
+// push — then calling Publish in full with the same input, which must
+// converge without repeating anything already done.
+func TestPublish_KillAfterPushConvergesOnRerun(t *testing.T) {
+	_, cloneDir, changeCommit := setupWorktreeFixture(t, "onrise/run-3")
+	signer := realKeyIDSigner(t)
+	env := signedEnvelopeForCommit(t, signer, changeCommit)
+	envelopeData, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	srv := newFakePublishServer(t)
+	gh := newTestGithubClient(t, srv)
+	w, err := ledger.NewWriter(ledger.WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+
+	if _, err := w.Write("run-3", 0, env); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	evidenceSHA, err := github.CommitFile(cloneDir, "evidence/run-3/0.dsse.json", envelopeData, "chore(evidence): publish run-3 seq 0", "Onrise-Evidence", "run-3/0")
+	if err != nil {
+		t.Fatalf("CommitFile: %v", err)
+	}
+	if err := gh.Push(context.Background(), cloneDir, "onrise/run-3", changeCommit); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	in := basePublishInput("run-3", 0, env, cloneDir, "onrise/run-3", changeCommit)
+	result, err := ledger.Publish(context.Background(), w, gh, in)
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	if result.LocalFileWritten {
+		t.Error("LocalFileWritten = true, want false (already written before the simulated kill)")
+	}
+	if result.CommitCreated {
+		t.Error("CommitCreated = true, want false (already committed before the simulated kill)")
+	}
+	if result.CommitSHA != evidenceSHA {
+		t.Errorf("CommitSHA = %q, want %q", result.CommitSHA, evidenceSHA)
+	}
+	if !result.CommentPosted {
+		t.Error("CommentPosted = false, want true (the one effect not yet done before the simulated kill)")
+	}
+	if got := srv.PostCount(); got != 1 {
+		t.Fatalf("PostCount = %d, want 1", got)
+	}
+}
+
+// TestPublish_RefusesUnknownRemoteTip proves that Publish never pushes
+// or comments over a remote branch tip it does not recognize as either
+// the evidence commit or the change commit (design.md's Gate-2 lease
+// fix): another actor advances the branch past the change commit, and
+// Publish must abort before pushing or commenting.
+func TestPublish_RefusesUnknownRemoteTip(t *testing.T) {
+	bareDir, cloneDir, changeCommit := setupWorktreeFixture(t, "onrise/run-4")
+	signer := realKeyIDSigner(t)
+	env := signedEnvelopeForCommit(t, signer, changeCommit)
+
+	other := t.TempDir()
+	mustRunGit(t, "", "clone", "--branch", "onrise/run-4", bareDir, other)
+	mustRunGit(t, other, "config", "user.email", "test@example.com")
+	mustRunGit(t, other, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(other, "file.txt"), []byte("two\n"), 0o600); err != nil {
+		t.Fatalf("write file.txt: %v", err)
+	}
+	mustRunGit(t, other, "commit", "-am", "someone else's change")
+	mustRunGit(t, other, "push", "origin", "onrise/run-4")
+	advancedTip := strings.TrimSpace(mustRunGit(t, other, "rev-parse", "HEAD"))
+
+	srv := newFakePublishServer(t)
+	gh := newTestGithubClient(t, srv)
+	w, err := ledger.NewWriter(ledger.WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+
+	in := basePublishInput("run-4", 0, env, cloneDir, "onrise/run-4", changeCommit)
+	if _, err := ledger.Publish(context.Background(), w, gh, in); err == nil {
+		t.Fatal("Publish: want error, got nil")
+	}
+
+	remoteTip := strings.TrimSpace(mustRunGit(t, cloneDir, "ls-remote", "origin", "refs/heads/onrise/run-4"))
+	if !strings.HasPrefix(remoteTip, advancedTip) {
+		t.Errorf("remote tip = %q, want unchanged %q", remoteTip, advancedTip)
+	}
+	if got := srv.PostCount(); got != 0 {
+		t.Errorf("PostCount = %d, want 0 (no comment should be posted)", got)
+	}
+}
+
+// TestPublish_RejectsMismatchedExistingEvidence proves Publish never
+// treats a same-named effect as "already done" just because it exists:
+// an existing local file or evidence commit with different bytes than
+// this call's envelope must make Publish fail rather than silently
+// accept the mismatch.
+func TestPublish_RejectsMismatchedExistingEvidence(t *testing.T) {
+	t.Run("local file bytes differ", func(t *testing.T) {
+		_, cloneDir, changeCommit := setupWorktreeFixture(t, "onrise/run-5")
+		signer := realKeyIDSigner(t)
+		env := signedEnvelopeForCommit(t, signer, changeCommit)
+
+		srv := newFakePublishServer(t)
+		gh := newTestGithubClient(t, srv)
+		w, err := ledger.NewWriter(ledger.WithHome(t.TempDir()))
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+
+		other := realKeyIDSigner(t)
+		otherEnv := signedEnvelopeForCommit(t, other, changeCommit)
+		if _, err := w.Write("run-5", 0, otherEnv); err != nil {
+			t.Fatalf("Write (pre-seed): %v", err)
+		}
+
+		in := basePublishInput("run-5", 0, env, cloneDir, "onrise/run-5", changeCommit)
+		if _, err := ledger.Publish(context.Background(), w, gh, in); err == nil {
+			t.Fatal("Publish: want error, got nil")
+		}
+		if got := srv.PostCount(); got != 0 {
+			t.Errorf("PostCount = %d, want 0", got)
+		}
+	})
+
+	t.Run("existing commit trailer has mismatched bytes", func(t *testing.T) {
+		_, cloneDir, changeCommit := setupWorktreeFixture(t, "onrise/run-6")
+		signer := realKeyIDSigner(t)
+		env := signedEnvelopeForCommit(t, signer, changeCommit)
+
+		srv := newFakePublishServer(t)
+		gh := newTestGithubClient(t, srv)
+		w, err := ledger.NewWriter(ledger.WithHome(t.TempDir()))
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+
+		wrongData := []byte(`{"different":"bytes"}`)
+		if _, err := github.CommitFile(cloneDir, "evidence/run-6/0.dsse.json", wrongData, "chore(evidence): publish run-6 seq 0", "Onrise-Evidence", "run-6/0"); err != nil {
+			t.Fatalf("CommitFile (pre-seed): %v", err)
+		}
+
+		in := basePublishInput("run-6", 0, env, cloneDir, "onrise/run-6", changeCommit)
+		if _, err := ledger.Publish(context.Background(), w, gh, in); err == nil {
+			t.Fatal("Publish: want error, got nil")
+		}
+		if got := srv.PostCount(); got != 0 {
+			t.Errorf("PostCount = %d, want 0", got)
+		}
+	})
+}
