@@ -2,6 +2,7 @@ package ledger_test
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -74,6 +75,26 @@ func TestBuild_RejectsInvalidTypedInput(t *testing.T) {
 			name:    "negative token count",
 			mutate:  func(in *ledger.Input) { in.Cost.InputTokens = -1 },
 			pointer: "/predicate/cost/inputTokens",
+		},
+		{
+			name: "NaN usdEstimate",
+			mutate: func(in *ledger.Input) {
+				nan := math.NaN()
+				in.Cost.USDEstimate = &nan
+			},
+			pointer: "/predicate/cost/usdEstimate",
+		},
+		{
+			name: "+Inf scenario satisfaction",
+			mutate: func(in *ledger.Input) {
+				in.Scenarios = &ledger.ScenariosInput{Suite: "acceptance-holdout", Satisfaction: math.Inf(1)}
+			},
+			pointer: "/predicate/scenarios/satisfaction",
+		},
+		{
+			name:    "NaN check duration",
+			mutate:  func(in *ledger.Input) { in.Checks[0].Attempts[0].DurationSeconds = math.NaN() },
+			pointer: "/predicate/checks/0/attempts/0/durationSeconds",
 		},
 	}
 

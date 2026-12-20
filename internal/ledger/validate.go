@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -55,16 +56,63 @@ func compiledStatementSchema() (*jsonschema.Schema, error) {
 	return statementSchema, statementSchemaErr
 }
 
-// validateStatement marshals stmt with encoding/json (the same canonical
-// bytes Sign later signs), re-decodes it into an any tree the same way
-// the csfs module's own validator does, and validates that tree against
-// the compiled $defs/statement schema.
-func validateStatement(stmt Statement) error {
+// validateStatement checks stmt for a NaN or infinite float — which
+// would otherwise make json.Marshal fail with an error carrying no
+// JSON Pointer, before schema validation even runs — then marshals it
+// with encoding/json (the same canonical bytes Sign later signs),
+// re-decodes it into an any tree the same way the csfs module's own
+// validator does, and validates that tree against the compiled
+// $defs/statement schema. On success it returns the marshaled bytes,
+// so a caller that also needs to sign them (Sign) does not marshal
+// stmt a second time.
+func validateStatement(stmt Statement) ([]byte, error) {
+	if err := checkFiniteFloats(stmt); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(stmt)
 	if err != nil {
-		return fmt.Errorf("ledger: marshal statement: %w", err)
+		return nil, fmt.Errorf("ledger: marshal statement: %w", err)
 	}
-	return validateStatementJSON(data)
+	if err := validateStatementJSON(data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// checkFiniteFloats rejects a NaN or infinite value in any of a
+// Statement's float fields, naming the same JSON Pointer the schema
+// would use for that field. encoding/json has no way to encode such a
+// value at all (json.Marshal returns an *UnsupportedValueError with no
+// field path), so this check must run before marshaling, not be left
+// to schema validation.
+func checkFiniteFloats(stmt Statement) error {
+	p := stmt.Predicate
+	if p.Cost.USDEstimate != nil {
+		if err := requireFinite(*p.Cost.USDEstimate, "/predicate/cost/usdEstimate"); err != nil {
+			return err
+		}
+	}
+	if p.Scenarios != nil {
+		if err := requireFinite(p.Scenarios.Satisfaction, "/predicate/scenarios/satisfaction"); err != nil {
+			return err
+		}
+	}
+	for i, c := range p.Checks {
+		for j, a := range c.Attempts {
+			pointer := fmt.Sprintf("/predicate/checks/%d/attempts/%d/durationSeconds", i, j)
+			if err := requireFinite(a.DurationSeconds, pointer); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func requireFinite(v float64, pointer string) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return &ValidationError{Pointer: pointer, Err: fmt.Errorf("value %v is not a finite number", v)}
+	}
+	return nil
 }
 
 // validateStatementJSON validates already-marshaled Statement JSON bytes

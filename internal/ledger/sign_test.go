@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"math"
 	"strconv"
 	"testing"
 
@@ -92,6 +93,31 @@ func TestSign_PAEVerifiesIndependently(t *testing.T) {
 	}
 	if !ed25519.Verify(signer.pub, pae, sig) {
 		t.Errorf("signature does not verify over the independently recomputed PAE")
+	}
+}
+
+func TestSign_RejectsNonfiniteFloat_SignerNotCalled(t *testing.T) {
+	stmt, err := ledger.Build(baseValidInput())
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	nan := math.NaN()
+	stmt.Predicate.Cost.USDEstimate = &nan
+
+	signer := newFakeSigner(t)
+	_, err = ledger.Sign(context.Background(), signer, stmt)
+	if err == nil {
+		t.Fatalf("Sign: want error, got nil")
+	}
+	var ve *ledger.ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("Sign: want *ValidationError, got %T: %v", err, err)
+	}
+	if ve.Pointer != "/predicate/cost/usdEstimate" {
+		t.Errorf("Pointer = %q, want /predicate/cost/usdEstimate", ve.Pointer)
+	}
+	if signer.keyIDCalls != 0 || signer.signCalls != 0 {
+		t.Errorf("signer called: keyIDCalls=%d signCalls=%d, want 0, 0", signer.keyIDCalls, signer.signCalls)
 	}
 }
 

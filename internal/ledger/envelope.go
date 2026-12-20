@@ -3,7 +3,6 @@ package ledger
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"strconv"
 
@@ -27,17 +26,16 @@ type Signature struct {
 	Sig   string `json:"sig"`
 }
 
-// Sign validates stmt against the CSFS evidence schema's $defs/statement,
-// then wraps its canonical JSON encoding in a DSSE envelope signed by
-// signer. This holds even for a Statement built by hand rather than by
-// Build: an invalid Statement is never signed, and signer is never
-// called, regardless of how the Statement was produced.
+// Sign validates stmt — including that every float field is a finite
+// number, which json.Marshal itself cannot report with a JSON Pointer —
+// against the CSFS evidence schema's $defs/statement, then wraps its
+// canonical JSON encoding in a DSSE envelope signed by signer. This
+// holds even for a Statement built by hand rather than by Build: an
+// invalid Statement is never signed, and signer is never called,
+// regardless of how the Statement was produced.
 func Sign(ctx context.Context, signer core.Signer, stmt Statement) (Envelope, error) {
-	body, err := json.Marshal(stmt)
+	body, err := validateStatement(stmt)
 	if err != nil {
-		return Envelope{}, fmt.Errorf("ledger: marshal statement: %w", err)
-	}
-	if err := validateStatementJSON(body); err != nil {
 		return Envelope{}, err
 	}
 

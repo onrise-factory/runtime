@@ -56,7 +56,7 @@ func Build(in Input) (Statement, error) {
 		},
 	}
 
-	if err := validateStatement(stmt); err != nil {
+	if _, err := validateStatement(stmt); err != nil {
 		return Statement{}, err
 	}
 	return stmt, nil
