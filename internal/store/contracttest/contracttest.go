@@ -1,0 +1,271 @@
+// Package contracttest exports a portable test suite any core.Store
+// implementation can run against itself.
+package contracttest
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/onrise-factory/runtime/internal/core"
+)
+
+// StoreFactory returns a fresh, empty core.Store for one subtest. Called
+// once per subtest RunStore registers; the returned Store (and anything
+// it owns) is torn down via t.Cleanup registered inside the factory
+// itself, not by RunStore.
+type StoreFactory func(t *testing.T) core.Store
+
+func newTestRun(id string) core.Run {
+	return core.Run{
+		ID:        id,
+		Factory:   "example-factory",
+		State:     core.RunQueued,
+		CreatedAt: time.Now().UTC().Truncate(time.Second),
+		Version:   1,
+	}
+}
+
+// RunStore runs the Store/StoreTx contract as subtests of t, using t.Run,
+// against stores newStore constructs.
+func RunStore(t *testing.T, newStore StoreFactory) {
+	t.Helper()
+
+	t.Run("CreateRun_GetRun_RoundTrip", func(t *testing.T) {
+		store := newStore(t)
+		run := newTestRun("run-round-trip")
+
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.CreateRun(context.Background(), run)
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		var got core.Run
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			var err error
+			got, err = tx.GetRun(context.Background(), run.ID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if got != run {
+			t.Errorf("GetRun = %+v, want %+v", got, run)
+		}
+	})
+
+	t.Run("CreateRun_Twice_ReturnsAlreadyExists", func(t *testing.T) {
+		store := newStore(t)
+		run := newTestRun("run-duplicate")
+
+		create := func() error {
+			return store.WithTx(context.Background(), func(tx core.StoreTx) error {
+				return tx.CreateRun(context.Background(), run)
+			})
+		}
+		if err := create(); err != nil {
+			t.Fatalf("CreateRun (first): %v", err)
+		}
+		err := create()
+		if err == nil || !errors.Is(err, core.ErrAlreadyExists) {
+			t.Fatalf("CreateRun (second) = %v, want errors.Is(err, core.ErrAlreadyExists)", err)
+		}
+
+		var got core.Run
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			var err error
+			got, err = tx.GetRun(context.Background(), run.ID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if got != run {
+			t.Errorf("after rejected duplicate CreateRun, run = %+v, want unchanged %+v", got, run)
+		}
+	})
+
+	t.Run("GetRun_UnknownID_ReturnsNotFound", func(t *testing.T) {
+		store := newStore(t)
+
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			_, err := tx.GetRun(context.Background(), "unknown-run")
+			return err
+		})
+		if err == nil || !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("GetRun = %v, want errors.Is(err, core.ErrNotFound)", err)
+		}
+	})
+
+	t.Run("UpdateRunState_InvalidTransition_ReturnsTypedErrorAndLeavesRunUnchanged", func(t *testing.T) {
+		store := newStore(t)
+		run := newTestRun("run-invalid-transition")
+
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.CreateRun(context.Background(), run)
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.UpdateRunState(context.Background(), run.ID, run.Version, core.RunSucceeded)
+		})
+		var invalidErr *core.InvalidTransitionError
+		if err == nil || !errors.As(err, &invalidErr) {
+			t.Fatalf("UpdateRunState = %v, want *core.InvalidTransitionError", err)
+		}
+		if invalidErr.From != core.RunQueued || invalidErr.To != core.RunSucceeded {
+			t.Errorf("InvalidTransitionError = %+v, want From=%s To=%s", invalidErr, core.RunQueued, core.RunSucceeded)
+		}
+
+		var got core.Run
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			var err error
+			got, err = tx.GetRun(context.Background(), run.ID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if got != run {
+			t.Errorf("after invalid UpdateRunState, run = %+v, want unchanged %+v", got, run)
+		}
+	})
+
+	t.Run("WithTx_RollbackOnError_LeavesNoPartialWrite", func(t *testing.T) {
+		store := newStore(t)
+		run := newTestRun("run-rollback")
+		sentinel := errors.New("contracttest: deliberate rollback")
+
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			if err := tx.CreateRun(context.Background(), run); err != nil {
+				return err
+			}
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("WithTx = %v, want sentinel error unchanged", err)
+		}
+
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			_, err := tx.GetRun(context.Background(), run.ID)
+			return err
+		})
+		if err == nil || !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("GetRun after rollback = %v, want errors.Is(err, core.ErrNotFound)", err)
+		}
+	})
+
+	t.Run("RecordAttemptIntent_Twice_BothReturnNil", func(t *testing.T) {
+		store := newStore(t)
+		run := newTestRun("run-attempt-intent")
+
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.CreateRun(context.Background(), run)
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		attempt := core.Attempt{
+			ID:         core.NewAttemptID(),
+			BaseCommit: "0123456789012345678901234567890123456789",
+			StartedAt:  time.Now().UTC().Truncate(time.Second),
+		}
+
+		for i := 0; i < 2; i++ {
+			err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+				return tx.RecordAttemptIntent(context.Background(), run.ID, attempt)
+			})
+			if err != nil {
+				t.Fatalf("RecordAttemptIntent (call %d): %v", i+1, err)
+			}
+		}
+
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			_, err := tx.GetRun(context.Background(), run.ID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("GetRun after RecordAttemptIntent: %v", err)
+		}
+	})
+
+	t.Run("UpdateRunState_TwentyConcurrentWriters_OneWinsNineteenConflict", func(t *testing.T) {
+		store := newStore(t)
+		run := newTestRun("run-conflict")
+
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.CreateRun(context.Background(), run)
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		const writers = 20
+		var (
+			wg          sync.WaitGroup
+			mu          sync.Mutex
+			nilCount    int
+			conflicts   int
+			otherErrors []error
+		)
+		wg.Add(writers)
+		for i := 0; i < writers; i++ {
+			go func() {
+				defer wg.Done()
+				err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+					return tx.UpdateRunState(context.Background(), run.ID, run.Version, core.RunRunning)
+				})
+
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case err == nil:
+					nilCount++
+				case isConflictError(err):
+					conflicts++
+				default:
+					otherErrors = append(otherErrors, err)
+				}
+			}()
+		}
+		wg.Wait()
+
+		if len(otherErrors) > 0 {
+			t.Fatalf("unexpected errors: %v", otherErrors)
+		}
+		if nilCount != 1 {
+			t.Errorf("nil results = %d, want 1", nilCount)
+		}
+		if conflicts != writers-1 {
+			t.Errorf("*core.ConflictError results = %d, want %d", conflicts, writers-1)
+		}
+
+		var got core.Run
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			var err error
+			got, err = tx.GetRun(context.Background(), run.ID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if got.Version != run.Version+1 {
+			t.Errorf("Version = %d, want %d", got.Version, run.Version+1)
+		}
+		if got.State != core.RunRunning {
+			t.Errorf("State = %s, want %s", got.State, core.RunRunning)
+		}
+	})
+}
+
+func isConflictError(err error) bool {
+	var conflictErr *core.ConflictError
+	return errors.As(err, &conflictErr)
+}
