@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
@@ -125,4 +127,49 @@ func TestRun_CodexCumulativeTokens(t *testing.T) {
 	if claudeResult.InputTokens != 6 || claudeResult.OutputTokens != 8 {
 		t.Errorf("Claude result = %+v", claudeResult)
 	}
+}
+
+func TestRun_CodexTokenLimitStopsTree(t *testing.T) {
+	root := t.TempDir()
+	pidPath := filepath.Join(root, "child-pid")
+	trigger := `{"type":"token_count","info":{"total_token_usage":{"input_tokens":8,"cached_input_tokens":3,"output_tokens":6}}}`
+	lines := []string{`{"type":"token_count","info":{"total_token_usage":{"input_tokens":2,"cached_input_tokens":1,"output_tokens":3}}}`, trigger}
+	blobs := newFakeBlobStore()
+	e := host.New(blobs, host.WithCodex(), host.WithCodexPath(fakeCodexBin), host.WithMaxTokensPerStep(10), host.WithGrace(100*time.Millisecond), host.WithEnv(baseEnv(
+		"FAKECODEX_SCRIPT="+writeScript(t, fakeScript{Lines: lines}), "FAKECODEX_SLEEP=5s", "FAKECODEX_SPAWN_CHILD=1", "FAKECODEX_CHILD_PID_OUT="+pidPath,
+	)))
+	start := time.Now()
+	got, err := e.Run(context.Background(), codexInput(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 2100*time.Millisecond {
+		t.Errorf("stop took %s", time.Since(start))
+	}
+	if got.Status != core.StepTokenLimit || got.InputTokens != 8 || got.CachedTokens != 3 || got.OutputTokens != 6 {
+		t.Errorf("result = %+v", got)
+	}
+	pid, err := strconv.Atoi(readCapture(t, pidPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if processRunning(pid) {
+		t.Errorf("child %d still running", pid)
+	}
+	b, _ := blobs.get("runs/codex/steps/step/attempts/attempt/transcript.jsonl")
+	if !strings.Contains(string(b), trigger+"\n") {
+		t.Errorf("trigger not persisted: %q", b)
+	}
+}
+
+func processRunning(pid int) bool {
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat")) //nolint:gosec // test inspects its own child
+	if os.IsNotExist(err) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	parts := strings.SplitN(string(b), ") ", 2)
+	return len(parts) != 2 || !strings.HasPrefix(parts[1], "Z ")
 }

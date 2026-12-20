@@ -38,6 +38,9 @@ func main() {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Start(); err == nil {
+			if path := os.Getenv("FAKECODEX_CHILD_PID_OUT"); path != "" {
+				_ = os.WriteFile(path, []byte(fmt.Sprint(cmd.Process.Pid)), 0o600)
+			}
 			fmt.Printf("{\"type\":\"spawned_child\",\"pid\":%d}\n", cmd.Process.Pid)
 		}
 	}
