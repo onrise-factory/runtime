@@ -441,3 +441,38 @@ func TestRun_NonJSONLineTolerated(t *testing.T) {
 		t.Errorf("transcript line 1 = %q, want %q", got[1], "this is not json")
 	}
 }
+
+func TestRun_Timeout(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithTimeout(30*time.Millisecond),
+		host.WithGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	start := time.Now()
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-7",
+		StepID:    "step-7",
+		AttemptID: "attempt-7",
+	})
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Errorf("Run() error = %v, want nil (a step-owned timeout returns a nil error)", err)
+	}
+	if result.Status != core.StepTimeout {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepTimeout)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Run() took %s, want well under the fake's 2s sleep (timeout should have stopped it early)", elapsed)
+	}
+}
