@@ -30,27 +30,28 @@ import (
 // every line it received before the process was stopped, so persistence
 // cannot itself be cut short by the same cancellation that stops claude.
 type transcriptSink struct {
-	blobs core.BlobStore
-	key   string
+	blobs       core.BlobStore
+	key         string
+	maxLineSize int
 
-	mu     sync.Mutex
-	buf    []byte
-	result *resultEvent
-	putErr error
+	mu       sync.Mutex
+	buf      []byte
+	result   *resultEvent
+	firstErr error
 }
 
-func newTranscriptSink(blobs core.BlobStore, key string) *transcriptSink {
-	return &transcriptSink{blobs: blobs, key: key}
+func newTranscriptSink(blobs core.BlobStore, key string, maxLineSize int) *transcriptSink {
+	return &transcriptSink{blobs: blobs, key: key, maxLineSize: maxLineSize}
 }
 
-// consume reads r line by line until EOF or a read error. A line that is
-// not valid JSON, or that decodes but is not a "result" event, is still
-// appended to the transcript; only a line over the configured maximum
-// size is dropped (transcript.Reader's own behavior). consume returns
-// once reading stops; any Put error encountered along the way is recorded
-// and surfaced later via err().
+// consume reads r line by line until EOF, a read error, or a line over
+// the configured maximum size. A line that is not valid JSON, or that
+// decodes but is not a "result" event, is still appended to the
+// transcript. consume returns once reading stops; the first error
+// encountered along the way (a Put failure, or an oversized line) is
+// recorded and surfaced later via err().
 func (s *transcriptSink) consume(r io.Reader) {
-	tr := transcript.NewReader(r, transcript.Options{})
+	tr := transcript.NewReader(r, transcript.Options{MaxLineSize: s.maxLineSize})
 	for {
 		line, err := tr.Next()
 		if line.Truncated {
@@ -75,7 +76,16 @@ func (s *transcriptSink) consume(r io.Reader) {
 		}
 		var tooLong *transcript.LineTooLongError
 		if errors.As(err, &tooLong) {
-			continue
+			// transcript.Reader discards an oversized line's bytes
+			// entirely (by design, to bound memory), so there is
+			// nothing left to persist for this line -- and it could be
+			// the final result event. AC2 is satisfied by failing the
+			// run explicitly and loudly here, rather than silently
+			// continuing past lost data; stop consuming, since anything
+			// read after this point can no longer be trusted to be
+			// positioned correctly relative to what was dropped.
+			s.recordErr(fmt.Errorf("host: transcript line %d exceeds the %d-byte limit and was not persisted: %w", tooLong.Number, tooLong.Max, err))
+			return
 		}
 		return
 	}
@@ -92,12 +102,18 @@ func (s *transcriptSink) appendLine(data []byte) {
 	s.mu.Unlock()
 
 	if err := s.blobs.Put(context.Background(), s.key, bytes.NewReader(buf)); err != nil {
-		s.mu.Lock()
-		if s.putErr == nil {
-			s.putErr = fmt.Errorf("host: writing transcript blob: %w", err)
-		}
-		s.mu.Unlock()
+		s.recordErr(fmt.Errorf("host: writing transcript blob: %w", err))
 	}
+}
+
+// recordErr keeps only the first error reported, since later ones are
+// often just consequences of it.
+func (s *transcriptSink) recordErr(err error) {
+	s.mu.Lock()
+	if s.firstErr == nil {
+		s.firstErr = err
+	}
+	s.mu.Unlock()
 }
 
 // resultEvent returns the last "result" event seen, if any.
@@ -110,11 +126,12 @@ func (s *transcriptSink) resultEvent() (resultEvent, bool) {
 	return *s.result, true
 }
 
-// err returns the first error any Put call returned, if any.
+// err returns the first error recorded, if any (a Put failure, or an
+// oversized line).
 func (s *transcriptSink) err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.putErr
+	return s.firstErr
 }
 
 // stderrTail keeps only the last max lines written to it.

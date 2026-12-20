@@ -901,3 +901,34 @@ func TestRun_ErrorSubtypeWithoutIsErrorFlagged(t *testing.T) {
 		t.Errorf("Status = %q, want %q", result.Status, core.StepFailed)
 	}
 }
+
+// TestRun_OversizedLineFailsExplicitly uses a small configured
+// transcript.MaxLineSize and a single stdout line one byte over it.
+// transcript.Reader discards an oversized line's bytes entirely (by
+// design, to bound memory), so there is no line left to persist;
+// AC2 is instead satisfied by failing the run explicitly, loudly,
+// rather than silently continuing past lost data (which could include
+// the final result event).
+func TestRun_OversizedLineFailsExplicitly(t *testing.T) {
+	const maxLineSize = 64
+	oversized := strings.Repeat("x", maxLineSize+1)
+	scriptPath := writeScript(t, fakeScript{Lines: []string{oversized}})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxLineSize(maxLineSize),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	_, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir: t.TempDir(), Prompt: "go",
+		RunID: "run-19", StepID: "step-19", AttemptID: "attempt-19",
+	})
+	if err == nil {
+		t.Fatal("Run() error = nil, want an error reporting the oversized line")
+	}
+	if !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("Run() error = %v, want it to mention the line exceeding the limit", err)
+	}
+}

@@ -32,11 +32,12 @@ const (
 // Executor runs claude -p with streaming JSON output and persists its
 // transcript through a core.BlobStore.
 type Executor struct {
-	blobs      core.BlobStore
-	timeout    time.Duration
-	grace      time.Duration
-	claudePath string
-	env        []string
+	blobs       core.BlobStore
+	timeout     time.Duration
+	grace       time.Duration
+	claudePath  string
+	env         []string
+	maxLineSize int
 }
 
 // Option configures an Executor.
@@ -58,6 +59,14 @@ func WithGrace(d time.Duration) Option {
 // the PATH lookup. Tests use this to point at the fake binary.
 func WithClaudePath(path string) Option {
 	return func(e *Executor) { e.claudePath = path }
+}
+
+// WithMaxLineSize overrides the maximum size, in bytes, of a single
+// transcript stdout line. Zero (the default) means
+// transcript.DefaultMaxLineSize. Tests use a small value to exercise
+// the oversized-line path without constructing a multi-megabyte line.
+func WithMaxLineSize(n int) Option {
+	return func(e *Executor) { e.maxLineSize = n }
 }
 
 // WithEnv overrides the base environment passed to the claude process.
@@ -150,7 +159,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, fmt.Errorf("host: starting claude: %w", err)
 	}
 
-	sink := newTranscriptSink(e.blobs, transcriptKey(input))
+	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize)
 	stdoutDone := make(chan struct{})
 	go func() {
 		defer close(stdoutDone)
