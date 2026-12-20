@@ -18,6 +18,11 @@ import (
 // itself, not by RunStore.
 type StoreFactory func(t *testing.T) core.Store
 
+// raceWorkerKey distinguishes each of the 20 concurrent writers'
+// contexts in the race subtest below from one another and from
+// context.Background() itself.
+type raceWorkerKey struct{}
+
 func newTestRun(id string) core.Run {
 	return core.Run{
 		ID:        id,
@@ -217,10 +222,17 @@ func RunStore(t *testing.T, newStore StoreFactory) {
 		)
 		wg.Add(writers)
 		for i := 0; i < writers; i++ {
-			go func() {
+			go func(workerID int) {
 				defer wg.Done()
-				err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
-					return tx.UpdateRunState(context.Background(), run.ID, run.Version, core.RunRunning)
+				// Each concurrent, unrelated top-level call uses its own
+				// ctx value (as real request-scoped contexts normally
+				// are), not the literal context.Background() singleton
+				// shared across all 20 goroutines: an implementation
+				// that detects a nested WithTx call by ctx identity must
+				// not mistake these for nested calls on each other.
+				ctx := context.WithValue(context.Background(), raceWorkerKey{}, workerID)
+				err := store.WithTx(ctx, func(tx core.StoreTx) error {
+					return tx.UpdateRunState(ctx, run.ID, run.Version, core.RunRunning)
 				})
 
 				mu.Lock()
@@ -233,7 +245,7 @@ func RunStore(t *testing.T, newStore StoreFactory) {
 				default:
 					otherErrors = append(otherErrors, err)
 				}
-			}()
+			}(i)
 		}
 		wg.Wait()
 

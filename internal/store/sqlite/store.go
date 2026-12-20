@@ -5,10 +5,12 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	_ "modernc.org/sqlite"
@@ -16,6 +18,20 @@ import (
 
 // dbFileName is the database file Open creates under the resolved root.
 const dbFileName = "onrise.db"
+
+// ErrNestedTx is returned by WithTx when ctx is already in the middle of
+// an in-progress WithTx call on this Store: calling WithTx again with
+// that same ctx value, from inside fn, would otherwise block forever
+// waiting for this Store's single connection, which the outer call
+// already holds. core.StoreTx's methods take the ctx the caller already
+// has, with no way for WithTx to hand fn a distinguishable derived
+// context (fn's signature carries no ctx parameter), so detection keys
+// on ctx's own identity rather than a context.Value marker: callers that
+// make unrelated, concurrent top-level WithTx calls should each use
+// their own ctx (as real request-scoped contexts normally are), not a
+// single shared value such as context.Background() reused unchanged
+// across goroutines.
+var ErrNestedTx = errors.New("sqlite: nested WithTx call on the same context")
 
 // options holds Open's configuration, built up by Option functions.
 type options struct {
@@ -41,6 +57,11 @@ func WithLogger(logger *slog.Logger) Option {
 // Store implements core.Store on a modernc.org/sqlite-backed database file.
 type Store struct {
 	db *sql.DB
+
+	// inTx tracks, by ctx identity, which contexts currently have an
+	// open WithTx call on this Store, so WithTx can detect and reject a
+	// nested call per ErrNestedTx.
+	inTx sync.Map // map[context.Context]struct{}
 }
 
 // dsn builds the DSN Open uses: WAL journal mode, a 5000ms busy_timeout,
@@ -103,7 +124,18 @@ func (s *Store) Close() error {
 // WithTx implements core.Store. If fn panics, the transaction is rolled
 // back before the panic propagates, so the connection WithTx holds (this
 // Store has at most one, per SetMaxOpenConns(1)) is always released.
+//
+// Calling WithTx again with the same ctx value, from inside fn — a
+// nested call on the same goroutine's call chain — returns ErrNestedTx
+// immediately instead of blocking: the outer call already holds this
+// Store's one connection, so a nested BeginTx would otherwise wait for
+// it forever.
 func (s *Store) WithTx(ctx context.Context, fn func(tx core.StoreTx) error) (err error) {
+	if _, nested := s.inTx.LoadOrStore(ctx, struct{}{}); nested {
+		return ErrNestedTx
+	}
+	defer s.inTx.Delete(ctx)
+
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: begin transaction: %w", err)
