@@ -17,6 +17,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	if len(args) >= 2 && args[0] == "key" && args[1] == "public" {
+		return runKeyPublic(stdout, stderr, args[2:])
+	}
 	_, _ = fmt.Fprint(stderr, usage)
 	return 2
 }

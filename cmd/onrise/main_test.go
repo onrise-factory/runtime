@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"testing"
 )
 
@@ -69,6 +71,55 @@ func TestRun_UnknownArgs(t *testing.T) {
 	}
 	if stderr.String() != "usage: onrise --version\n" {
 		t.Errorf("stderr = %q, want usage message", stderr.String())
+	}
+}
+
+var keyPublicLinePattern = regexp.MustCompile(`^public key: [0-9a-f]{64}\nkey id: [0-9a-f]{64}\n$`)
+
+func TestRun_KeyPublic(t *testing.T) {
+	t.Setenv("ONRISE_HOME", t.TempDir())
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"key", "public"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	if !keyPublicLinePattern.MatchString(stdout.String()) {
+		t.Errorf("stdout = %q, want it to match %q", stdout.String(), keyPublicLinePattern.String())
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestRun_KeyPublicJSON(t *testing.T) {
+	t.Setenv("ONRISE_HOME", t.TempDir())
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"key", "public", "--json"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	var out struct {
+		PublicKey string `json:"publicKey"`
+		KeyID     string `json:"keyId"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout = %q is not valid JSON: %v", stdout.String(), err)
+	}
+
+	wantBytes, err := json.Marshal(out)
+	if err != nil {
+		t.Fatalf("remarshal: %v", err)
+	}
+	if got := stdout.String(); got != string(wantBytes)+"\n" {
+		t.Errorf("stdout = %q, want %q (fields publicKey then keyId)", got, string(wantBytes)+"\n")
 	}
 }
 
