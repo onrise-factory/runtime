@@ -94,6 +94,7 @@ func WithLogger(logger *slog.Logger) Option {
 type Manager struct {
 	sourceRepo  string
 	root        string
+	envHome     string
 	worktreeDir string
 	logger      *slog.Logger
 }
@@ -118,6 +119,16 @@ func New(sourceRepo string, opts ...Option) (*Manager, error) {
 		return nil, err
 	}
 
+	// envHome is resolved independently of WithRoot: it is always
+	// $ONRISE_HOME (or ~/.onrise) as the environment defines it, so
+	// Create can refuse a configured root that reaches the *real*
+	// ONRISE_HOME's protected directories even when WithRoot points
+	// somewhere else entirely.
+	envHome, err := resolveRoot("")
+	if err != nil {
+		return nil, err
+	}
+
 	worktreeDir := filepath.Join(root, "worktrees")
 	if err := ensureDir(worktreeDir, o.logger); err != nil {
 		return nil, err
@@ -126,9 +137,24 @@ func New(sourceRepo string, opts ...Option) (*Manager, error) {
 	return &Manager{
 		sourceRepo:  sourceRepo,
 		root:        root,
+		envHome:     envHome,
 		worktreeDir: worktreeDir,
 		logger:      o.logger,
 	}, nil
+}
+
+// protectedDirs returns the scenarios/keys directories Create must
+// refuse a worktree root to be inside or to contain: those under the
+// configured root, and — when it differs — those under the
+// environment's own ONRISE_HOME, so a WithRoot override cannot be used
+// to dodge the check against the real ONRISE_HOME (see AC12).
+func (m *Manager) protectedDirs() []string {
+	return []string{
+		filepath.Join(m.root, "scenarios"),
+		filepath.Join(m.root, "keys"),
+		filepath.Join(m.envHome, "scenarios"),
+		filepath.Join(m.envHome, "keys"),
+	}
 }
 
 // Create makes "<root>/worktrees/<runID>" a git worktree on branch
@@ -149,16 +175,28 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 		return "", err
 	}
 
+	// Validate the worktree root itself (<root>/worktrees) and the run
+	// directory separately: appending runID to a symlinked worktree
+	// root can turn a "contains" relationship (worktrees -> root, which
+	// contains scenarios/keys as siblings of runID) into one the
+	// run-directory check alone would miss, since <root>/<runID> no
+	// longer contains those sibling directories once runID is appended.
+	// Both checks run before any git command other than the version
+	// probe above.
+	protected := m.protectedDirs()
+	if err := validateRoot(m.worktreeDir, protected...); err != nil {
+		return "", err
+	}
+	runRoot := filepath.Join(m.worktreeDir, runID)
+	if err := validateRoot(runRoot, protected...); err != nil {
+		return "", err
+	}
+
 	resolved, err := runGit(ctx, m.sourceRepo, "rev-parse", "--verify", baseRef+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("worktree: resolve base ref %s: %w", baseRef, err)
 	}
 	resolved = strings.TrimSpace(resolved)
-
-	runRoot := filepath.Join(m.worktreeDir, runID)
-	if err := validateRoot(runRoot, filepath.Join(m.root, "scenarios"), filepath.Join(m.root, "keys")); err != nil {
-		return "", err
-	}
 
 	lock := repoLock(m.sourceRepo)
 	lock.Lock()

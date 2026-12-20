@@ -437,6 +437,163 @@ func TestCreate_IdempotentCallMakesNoSecondGitAdd(t *testing.T) {
 	}
 }
 
+// --- Round 1 fix: AC12's unsafe-root guarantee covers the configured
+// root's protected dirs AND the environment's ONRISE_HOME protected
+// dirs when they differ, and covers the worktree root itself
+// (<root>/worktrees) as well as the run directory, both before any git
+// command other than the version probe.
+
+func TestCreate_RejectsRootUnderEnvScenarios(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
+	scenariosDir := filepath.Join(home, "scenarios")
+	if err := os.MkdirAll(scenariosDir, 0o700); err != nil {
+		t.Fatalf("mkdir scenarios: %v", err)
+	}
+	root := filepath.Join(scenariosDir, "sub")
+
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := m.Create(context.Background(), "run-env-scenarios", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Errorf("Create error = %v, want errors.Is(err, ErrUnsafeRoot)", err)
+	}
+}
+
+func TestCreate_RejectsRootUnderEnvKeys(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
+	keysDir := filepath.Join(home, "keys")
+	if err := os.MkdirAll(keysDir, 0o700); err != nil {
+		t.Fatalf("mkdir keys: %v", err)
+	}
+	root := filepath.Join(keysDir, "sub")
+
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := m.Create(context.Background(), "run-env-keys", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Errorf("Create error = %v, want errors.Is(err, ErrUnsafeRoot)", err)
+	}
+}
+
+func TestCreate_RejectsRootReachingEnvScenariosOnlyThroughSymlink(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
+	scenariosDir := filepath.Join(home, "scenarios")
+	if err := os.MkdirAll(scenariosDir, 0o700); err != nil {
+		t.Fatalf("mkdir scenarios: %v", err)
+	}
+	linkParent := t.TempDir()
+	link := filepath.Join(linkParent, "link")
+	if err := os.Symlink(scenariosDir, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	root := filepath.Join(link, "sub")
+
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := m.Create(context.Background(), "run-env-symlink", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Errorf("Create error = %v, want errors.Is(err, ErrUnsafeRoot)", err)
+	}
+}
+
+func TestCreate_RejectsWorktreesDirSymlinkToRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "scenarios"), 0o700); err != nil {
+		t.Fatalf("mkdir scenarios: %v", err)
+	}
+	worktreesDir := filepath.Join(root, "worktrees")
+	if err := os.Symlink(root, worktreesDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := m.Create(context.Background(), "run-worktrees-symlink-root", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Errorf("Create error = %v, want errors.Is(err, ErrUnsafeRoot)", err)
+	}
+}
+
+func TestCreate_RejectsWorktreesDirSymlinkIntoKeys(t *testing.T) {
+	root := t.TempDir()
+	keysDir := filepath.Join(root, "keys")
+	if err := os.MkdirAll(keysDir, 0o700); err != nil {
+		t.Fatalf("mkdir keys: %v", err)
+	}
+	worktreesDir := filepath.Join(root, "worktrees")
+	if err := os.Symlink(keysDir, worktreesDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := m.Create(context.Background(), "run-worktrees-symlink-keys", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Errorf("Create error = %v, want errors.Is(err, ErrUnsafeRoot)", err)
+	}
+}
+
+func TestCreate_NormalLayoutUnderEnvHomeStillWorks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
+
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(home))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	commit, err := m.Create(context.Background(), "run-normal-explicit-root", "main")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if commit != baseCommit {
+		t.Errorf("commit = %s, want %s", commit, baseCommit)
+	}
+
+	runRoot := filepath.Join(home, "worktrees", "run-normal-explicit-root")
+	if _, err := os.Stat(runRoot); err != nil {
+		t.Errorf("stat %s: %v", runRoot, err)
+	}
+}
+
+func TestCreate_DefaultEnvHomeLayoutStillWorks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ONRISE_HOME", home)
+
+	repoDir, baseCommit := initTestRepo(t)
+	m, err := New(repoDir) // no WithRoot: resolves under $ONRISE_HOME
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	commit, err := m.Create(context.Background(), "run-default-env-home", "main")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if commit != baseCommit {
+		t.Errorf("commit = %s, want %s", commit, baseCommit)
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {
