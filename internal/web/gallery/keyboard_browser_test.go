@@ -11,14 +11,20 @@ import (
 	"github.com/chromedp/chromedp/kb"
 )
 
-// focusRingSettle is how long to wait after a focus change before reading
-// the focused element's computed outline colour. Basecoat gives .btn and
-// [role="tab"] elements a "transition-property: all" rule, so their
-// outline colour animates in over ~150-200ms rather than snapping
-// instantly; reading it sooner catches an intermediate, not-yet-Cobalt
-// value. Plain elements with no such transition (the sidebar/theme/
-// density toggles above) don't need this wait.
-const focusRingSettle = 250 * time.Millisecond
+// waitForCobaltFocusRing polls, rather than sleeping a fixed duration,
+// until the focused element's computed outline colour is Cobalt.
+// Basecoat gives .btn and [role="tab"] elements a "transition-property:
+// all" rule, so their outline colour animates in over the CSS
+// transition's duration rather than snapping instantly; how long that
+// takes to settle depends on how loaded the machine running the test is
+// (a fixed sleep tuned for a local run was too short on a slower CI
+// runner). Plain elements with no such transition (the sidebar/theme/
+// density toggles above) settle immediately and don't need this.
+func waitForCobaltFocusRing(ctx context.Context) error {
+	predicate := fmt.Sprintf(`getComputedStyle(document.activeElement).outlineColor === %q`, cobaltOutlineRGB)
+	_, err := chromedp.Run(ctx, chromedp.Poll[bool](predicate, chromedp.WithPollingTimeout(5*time.Second)))
+	return err
+}
 
 // maxTabStops bounds how many Tab key presses tabToElement will try before
 // giving up, so a broken tab order fails the test instead of looping
@@ -303,25 +309,15 @@ func TestGateCard_KeyboardOperable(t *testing.T) {
 	if err := tabToElement(ctx, `.gate-card .btn[data-variant="primary"]`); err != nil {
 		t.Fatalf("approve button: %v", err)
 	}
-	if err := chromedp.Do(ctx, chromedp.Sleep(focusRingSettle)); err != nil {
-		t.Fatalf("settle: %v", err)
-	}
-	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
-		t.Fatalf("read focus ring colour: %v", err)
-	} else if !isCobalt {
-		t.Error("GateCard approve button: focus ring is not Cobalt")
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("GateCard approve button: focus ring is not Cobalt: %v", err)
 	}
 
 	if err := tabToElement(ctx, `.gate-card [data-dialog-target="gate-123-reject"]`); err != nil {
 		t.Fatalf("reject opener: %v", err)
 	}
-	if err := chromedp.Do(ctx, chromedp.Sleep(focusRingSettle)); err != nil {
-		t.Fatalf("settle: %v", err)
-	}
-	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
-		t.Fatalf("read focus ring colour: %v", err)
-	} else if !isCobalt {
-		t.Error("GateCard reject opener: focus ring is not Cobalt")
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("GateCard reject opener: focus ring is not Cobalt: %v", err)
 	}
 
 	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
@@ -367,13 +363,8 @@ func TestDialog_KeyboardOperableWithFocusReturn(t *testing.T) {
 	if err := tabToElement(ctx, `#demo-reject [data-action="close-dialog"]`); err != nil {
 		t.Fatalf("dialog close control: %v", err)
 	}
-	if err := chromedp.Do(ctx, chromedp.Sleep(focusRingSettle)); err != nil {
-		t.Fatalf("settle: %v", err)
-	}
-	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
-		t.Fatalf("read focus ring colour: %v", err)
-	} else if !isCobalt {
-		t.Error("dialog close control: focus ring is not Cobalt")
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("dialog close control: focus ring is not Cobalt: %v", err)
 	}
 
 	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
@@ -447,13 +438,8 @@ func TestTabs_KeyboardOperable(t *testing.T) {
 	if err := tabToElement(ctx, "#run-tabs-tab-logs"); err != nil {
 		t.Fatalf("first tab: %v", err)
 	}
-	if err := chromedp.Do(ctx, chromedp.Sleep(focusRingSettle)); err != nil {
-		t.Fatalf("settle: %v", err)
-	}
-	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
-		t.Fatalf("read focus ring colour: %v", err)
-	} else if !isCobalt {
-		t.Error("Tabs: first tab's focus ring is not Cobalt")
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("Tabs: first tab's focus ring is not Cobalt: %v", err)
 	}
 	if selected, err := activeElementAttr(ctx, "aria-selected"); err != nil {
 		t.Fatalf("read aria-selected: %v", err)
@@ -463,9 +449,6 @@ func TestTabs_KeyboardOperable(t *testing.T) {
 
 	if err := chromedp.Do(ctx, chromedp.KeyEvent(kb.ArrowRight)); err != nil {
 		t.Fatalf("press ArrowRight: %v", err)
-	}
-	if err := chromedp.Do(ctx, chromedp.Sleep(focusRingSettle)); err != nil {
-		t.Fatalf("settle: %v", err)
 	}
 	matches, err := evalBool(ctx, `document.activeElement.matches("#run-tabs-tab-cost")`)
 	if err != nil {
@@ -479,10 +462,8 @@ func TestTabs_KeyboardOperable(t *testing.T) {
 	} else if selected != "true" {
 		t.Errorf("Tabs: second tab aria-selected = %q, want \"true\" after ArrowRight", selected)
 	}
-	if isCobalt, err := activeElementFocusRingIsCobalt(ctx); err != nil {
-		t.Fatalf("read focus ring colour: %v", err)
-	} else if !isCobalt {
-		t.Error("Tabs: second tab's focus ring is not Cobalt after ArrowRight")
+	if err := waitForCobaltFocusRing(ctx); err != nil {
+		t.Errorf("Tabs: second tab's focus ring is not Cobalt after ArrowRight: %v", err)
 	}
 	panelHidden, err := evalBool(ctx, `document.getElementById("run-tabs-panel-cost").hidden`)
 	if err != nil {
