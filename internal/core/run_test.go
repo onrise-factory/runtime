@@ -7,14 +7,14 @@ import (
 
 func TestRunStates_MatchSharedDefinitions(t *testing.T) {
 	want := map[RunState]bool{
-		RunQueued:          true,
-		RunRunning:         true,
-		RunWaitingApproval: true,
-		RunBlocked:         true,
-		RunNeedsReconcile:  true,
-		RunSucceeded:       true,
-		RunFailed:          true,
-		RunCancelled:       true,
+		RunState("queued"):           true,
+		RunState("running"):          true,
+		RunState("waiting_approval"): true,
+		RunState("blocked"):          true,
+		RunState("needs_reconcile"):  true,
+		RunState("succeeded"):        true,
+		RunState("failed"):           true,
+		RunState("cancelled"):        true,
 	}
 
 	got := RunStates()

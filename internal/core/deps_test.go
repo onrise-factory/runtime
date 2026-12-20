@@ -1,6 +1,7 @@
 package core
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -14,10 +15,13 @@ func TestDeps_StdlibOnly(t *testing.T) {
 
 	const corePkg = "github.com/onrise-factory/runtime/internal/core"
 
-	out, err := exec.Command(goBin, "list", "-deps", corePkg).CombinedOutput() //nolint:gosec // goBin is resolved by exec.LookPath, corePkg is a literal, never external input
+	cmd := exec.Command(goBin, "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", corePkg) //nolint:gosec // goBin is resolved by exec.LookPath, corePkg and the format string are literals, never external input
+	cmd.Env = append(os.Environ(), "GOFLAGS=", "GOPROXY=off")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go list -deps %s failed: %v\n%s", corePkg, err, out)
 	}
+
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -26,15 +30,6 @@ func TestDeps_StdlibOnly(t *testing.T) {
 		if line == corePkg {
 			continue
 		}
-		slashIdx := strings.Index(line, "/")
-		var firstSegment string
-		if slashIdx == -1 {
-			firstSegment = line
-		} else {
-			firstSegment = line[:slashIdx]
-		}
-		if strings.Contains(firstSegment, ".") {
-			t.Errorf("internal/core depends on non-stdlib package %q", line)
-		}
+		t.Errorf("internal/core depends on non-standard-library package %q", line)
 	}
 }
