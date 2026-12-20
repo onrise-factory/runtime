@@ -146,17 +146,33 @@ func newStderrTail(max int) *stderrTail {
 	return &stderrTail{max: max}
 }
 
+// consume reads r line by line with no maximum line length: a
+// bufio.Scanner (the previous approach) stops entirely, losing every
+// line after it, the first time a single token exceeds its configured
+// buffer, which would defeat AC5's "actual last 50 lines" guarantee
+// for the sake of one oversized line. bufio.Reader.ReadString has no
+// such hard cap -- it grows its buffer as needed -- so no line, however
+// long, can cut the tail short.
 func (t *stderrTail) consume(r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		t.mu.Lock()
-		t.lines = append(t.lines, scanner.Text())
-		if len(t.lines) > t.max {
-			t.lines = t.lines[len(t.lines)-t.max:]
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadString('\n')
+		if line != "" {
+			t.append(strings.TrimRight(line, "\n"))
 		}
-		t.mu.Unlock()
+		if err != nil {
+			return
+		}
 	}
+}
+
+func (t *stderrTail) append(line string) {
+	t.mu.Lock()
+	t.lines = append(t.lines, line)
+	if len(t.lines) > t.max {
+		t.lines = t.lines[len(t.lines)-t.max:]
+	}
+	t.mu.Unlock()
 }
 
 func (t *stderrTail) text() string {

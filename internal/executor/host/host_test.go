@@ -932,3 +932,54 @@ func TestRun_OversizedLineFailsExplicitly(t *testing.T) {
 		t.Errorf("Run() error = %v, want it to mention the line exceeding the limit", err)
 	}
 }
+
+// TestRun_StderrTailSurvivesOversizedLine writes one stderr line well
+// over the old bufio.Scanner cap (16 MiB), followed by 60 short lines.
+// bufio.Scanner.Scan returns false and stops entirely the first time a
+// token exceeds its configured buffer, losing every line after it;
+// AC5 needs the actual last 50 lines regardless of any one line's
+// size.
+func TestRun_StderrTailSurvivesOversizedLine(t *testing.T) {
+	huge := strings.Repeat("x", 16*1024*1024+100)
+	stderrLines := []string{huge}
+	var wantShort []string
+	for i := 0; i < 60; i++ {
+		line := fmt.Sprintf("stderr-short-line-%d", i)
+		stderrLines = append(stderrLines, line)
+		wantShort = append(wantShort, line)
+	}
+	// No result event, so Run writes the stderr tail blob (AC5).
+	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}, Stderr: stderrLines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath, "FAKECLAUDE_EXIT=1")),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir: t.TempDir(), Prompt: "go",
+		RunID: "run-20", StepID: "step-20", AttemptID: "attempt-20",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepFailed {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepFailed)
+	}
+
+	b, ok := blobs.get("runs/run-20/steps/step-20/attempts/attempt-20/stderr-tail.txt")
+	if !ok {
+		t.Fatal("stderr-tail blob was never written")
+	}
+	got := strings.Split(string(b), "\n")
+	want := wantShort[len(wantShort)-50:]
+	if len(got) != len(want) {
+		t.Fatalf("got %d lines, want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
