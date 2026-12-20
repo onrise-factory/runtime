@@ -115,8 +115,54 @@ func unsupportedIn(root string, doc *yaml.Node) []UnsupportedError {
 		out = append(out, unsupportedInPipeline(pipeline)...)
 	}
 
+	out = append(out, unsupportedInAgents(root)...)
 	out = append(out, unsupportedDirs(root)...)
 
+	return out
+}
+
+// agentFrontmatterFields are the agent-level fields that are rejected
+// everywhere else in the tree (SupportedSubset key == the frontmatter
+// key, for every one of these) but which a per-agent agents/<name>/
+// agent.md can also set, bypassing the root/agentDefaults-only checks
+// above.
+var agentFrontmatterFields = []string{"import", "secrets", "mcpServers", "policyHooks", "networkPolicy"}
+
+// unsupportedInAgents walks every agents/<name>/agent.md directly under
+// root (not just the pipeline's lead agent) and reports any rejected
+// field found in its frontmatter.
+func unsupportedInAgents(root string) []UnsupportedError {
+	entries, err := os.ReadDir(filepath.Join(root, "agents"))
+	if err != nil {
+		return nil
+	}
+
+	var out []UnsupportedError
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		rel := "agents/" + entry.Name() + "/agent.md"
+		data, err := os.ReadFile(filepath.Join(root, rel)) //nolint:gosec // rel is one of root's own directory entries, not external input
+		if err != nil {
+			continue
+		}
+		front, ok := splitFrontMatter(data)
+		if !ok {
+			continue
+		}
+		node, err := parseYAMLDocument(front)
+		if err != nil || node == nil {
+			continue
+		}
+
+		for _, field := range agentFrontmatterFields {
+			if isRejected(field) && mappingChild(node, field) != nil {
+				out = append(out, UnsupportedError{File: rel, Field: fieldFor(field)})
+			}
+		}
+	}
 	return out
 }
 

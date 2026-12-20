@@ -33,6 +33,11 @@ func TestUnsupportedIn_ReportsField(t *testing.T) {
 		{"ConditionalStartEdge", "conditional-start-edge", "software-factory.yaml", "pipeline/start/to"},
 		{"JoinStartEdge", "join-start-edge", "software-factory.yaml", "pipeline/start/to"},
 		{"ExternalEventStartEdge", "external-event-start-edge", "software-factory.yaml", "pipeline/start/to"},
+		{"AgentImport", "agent-import", "agents/other/agent.md", "import"},
+		{"AgentSecrets", "agent-secrets", "agents/other/agent.md", "secrets"},
+		{"AgentMcpServers", "agent-mcp-servers", "agents/other/agent.md", "mcpServers"},
+		{"AgentPolicyHooks", "agent-policy-hooks", "agents/other/agent.md", "policyHooks"},
+		{"AgentNetworkPolicy", "agent-network-policy", "agents/other/agent.md", "networkPolicy"},
 	}
 
 	for _, tt := range tests {
