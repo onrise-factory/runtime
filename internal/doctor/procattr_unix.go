@@ -3,6 +3,7 @@
 package doctor
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -19,15 +20,20 @@ func setProcessGroup(cmd *exec.Cmd) {
 // well as cmd's own process. setProcessGroup starts cmd with Setpgid
 // true and Pgid left at its zero value, which setpgid(2) defines as
 // making cmd's own pid its process group id too — so that pid is
-// always the group id, with no Getpgid lookup needed. A lookup would
-// be wrong here anyway: if cmd's own process has already exited and
-// been reaped (its wrapper script can exit before a forked
-// grandchild that is still holding the output pipe open does),
-// Getpgid(pid) fails even though the group, identified by that same
-// number, is still alive through the grandchild and still signalable.
+// always the group id, with no Getpgid lookup needed. This is cmd.Cancel
+// itself, so it can race os/exec's own reap of the leader: a
+// zero-signal probe first confirms the leader (and so the group, which
+// this same pid also names) has not already been reaped and its pgid
+// possibly reused, matching the os/exec convention of returning
+// os.ErrProcessDone rather than signaling anything in that case.
 func killProcessGroup(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
+	}
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		if err == os.ErrProcessDone { //nolint:errorlint // os/exec itself defines and checks this sentinel by ==, never wrapped
+			return os.ErrProcessDone
+		}
 	}
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }

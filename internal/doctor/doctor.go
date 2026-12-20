@@ -6,7 +6,6 @@ package doctor
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,29 +94,10 @@ func runVersion(ctx context.Context, name string, args ...string) (string, error
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // name/args are package-internal literals, never external input
 	prepareCmd(cmd)
 	out, err := cmd.CombinedOutput()
-	killIfGroupStillAlive(cmd, err)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-// killIfGroupStillAlive signals cmd's process group only while a
-// member of it is known to still be alive, never after Wait has
-// returned cleanly. cmd.Cancel already covers the one case where the
-// deadline fires before Wait reaps the leader. The other live case is
-// exec.ErrWaitDelay: Wait returns it only when the leader has exited
-// but WaitDelay still had to give up waiting for some process to
-// close the output pipe, meaning a group member is alive and its
-// pgid is still reserved. Once a clean Wait has reaped every member,
-// the pgid is free for the kernel to hand to an unrelated process
-// group, so signaling it then (as an earlier, now-removed
-// unconditional cleanup here did) could kill something this check
-// never started.
-func killIfGroupStillAlive(cmd *exec.Cmd, err error) {
-	if errors.Is(err, exec.ErrWaitDelay) {
-		_ = killProcessGroup(cmd)
-	}
 }
 
 // runProbe runs name with args (typically a status/login subcommand)
@@ -134,9 +114,7 @@ func runProbe(ctx context.Context, name string, args ...string) error {
 	prepareCmd(cmd)
 	cmd.Stdout = &bytes.Buffer{}
 	cmd.Stderr = &bytes.Buffer{}
-	err := cmd.Run()
-	killIfGroupStillAlive(cmd, err)
-	return err
+	return cmd.Run()
 }
 
 // resolveHome returns the ONRISE_HOME directory to inspect: the
