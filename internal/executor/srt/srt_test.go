@@ -27,6 +27,11 @@ func (blobs) Exists(context.Context, string) (bool, error)       { return false,
 func runFixture(t *testing.T, envExtra ...string) (string, string, string, string) {
 	t.Helper()
 	home := t.TempDir()
+	var err error
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
 	work := filepath.Join(home, "worktrees", "one")
 	if err := os.MkdirAll(work, 0700); err != nil {
 		t.Fatal(err)

@@ -11,6 +11,15 @@ import (
 func TestWriteSettings_PathsAndPermissions(t *testing.T) {
 	home := t.TempDir()
 	real := t.TempDir()
+	var err error
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, err = filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("ONRISE_HOME", real)
 	claude := filepath.Join(t.TempDir(), "claude")
 	t.Setenv("CLAUDE_CONFIG_DIR", claude)
@@ -79,6 +88,11 @@ func TestWriteSettings_PathsAndPermissions(t *testing.T) {
 
 func TestWriteSettings_RejectsRedirects(t *testing.T) {
 	home := t.TempDir()
+	var err error
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
 	work := filepath.Join(home, "worktrees", "one")
 	if err := os.MkdirAll(work, 0700); err != nil {
 		t.Fatal(err)
