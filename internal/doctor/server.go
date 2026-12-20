@@ -7,8 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // checkServer reports whether the background server is running, from
@@ -32,7 +30,11 @@ func checkServer(home string) Check {
 	if err := json.Unmarshal(data, &rec); err != nil || rec.Pid <= 0 {
 		return Check{"server", WARN, "onrise.pid is unreadable or corrupt; fix: remove it and run `onrise up` again"}
 	}
-	if !procs.IsAlive(rec.Pid) {
+	alive, checked := isProcessAlive(rec.Pid)
+	if !checked {
+		return Check{"server", WARN, "cannot check liveness on this platform; fix: verify manually whether pid " + fmt.Sprint(rec.Pid) + " is running"}
+	}
+	if !alive {
 		return Check{"server", WARN, fmt.Sprintf("stale pid file (pid %d is not running); fix: remove onrise.pid", rec.Pid)}
 	}
 	return Check{"server", OK, fmt.Sprintf("running, pid %d, port %d", rec.Pid, rec.Port)}

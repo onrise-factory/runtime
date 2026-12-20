@@ -101,3 +101,23 @@ func CheckGitVersion(ctx context.Context) error {
 	}
 	return nil
 }
+
+// VersionAtLeast reports whether output (e.g. the combined output of
+// `git --version`) names a version at or above min (e.g.
+// MinGitVersion), reusing this package's own version parser and
+// comparator rather than a second, independent one. Exported so a
+// caller that must run `git --version` through its own exec call
+// (internal/doctor, whose checks need process-group-safe timeout
+// handling CheckGitVersion's own exec call does not have) can still
+// decide the version gate without re-implementing the parser.
+func VersionAtLeast(output, min string) (bool, error) {
+	installed, err := parseGitVersion(output)
+	if err != nil {
+		return false, err
+	}
+	minVer, err := parseGitVersion(min)
+	if err != nil {
+		return false, err
+	}
+	return compareVersions(installed, minVer) >= 0, nil
+}
