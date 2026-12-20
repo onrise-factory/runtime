@@ -695,3 +695,103 @@ func TestOpenOrCreateLockFile_ConcurrentFirstCallersAllSucceed(t *testing.T) {
 		t.Errorf("%s entries in %s = %d, want exactly 1", tokenLockFileName, dir, lockCount)
 	}
 }
+
+func TestTokenStore_Token_RejectsPermissiveFileMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, tokenFileName)
+	seeded := make([]byte, tokenHexLength)
+	for i := range seeded {
+		seeded[i] = 'a'
+	}
+	if err := os.WriteFile(path, seeded, 0o644); err != nil { //nolint:gosec // deliberately wide: exercises the refusal path
+		t.Fatalf("seed permissive token file: %v", err)
+	}
+
+	store, err := LoadTokenStore(WithHome(dir))
+	if err != nil {
+		t.Fatalf("LoadTokenStore: %v", err)
+	}
+
+	tok, err := store.Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+	if tok == string(seeded) {
+		t.Errorf("Token = %q, want a fresh value (a mode-0644 file must never be accepted as valid, AC6)", tok)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat %s: %v", path, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("token file perm = %o, want %o", perm, 0o600)
+	}
+
+	onDisk, err := os.ReadFile(path) //nolint:gosec // test-only: path built from t.TempDir()
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(onDisk) != tok {
+		t.Errorf("on-disk token %q != Token() return %q", onDisk, tok)
+	}
+}
+
+func TestTokenStore_Token_RejectsSymlinkToOutsideFile(t *testing.T) {
+	dir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	outsideValue := make([]byte, tokenHexLength)
+	for i := range outsideValue {
+		outsideValue[i] = 'b'
+	}
+	outsidePath := filepath.Join(outsideDir, "outside-token")
+	if err := os.WriteFile(outsidePath, outsideValue, 0o600); err != nil {
+		t.Fatalf("seed outside file: %v", err)
+	}
+
+	tokenPath := filepath.Join(dir, tokenFileName)
+	if err := os.Symlink(outsidePath, tokenPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	store, err := LoadTokenStore(WithHome(dir))
+	if err != nil {
+		t.Fatalf("LoadTokenStore: %v", err)
+	}
+
+	tok, err := store.Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+	if tok == string(outsideValue) {
+		t.Errorf("Token = %q, want a fresh value (a symlink to an outside file must never be accepted as valid)", tok)
+	}
+
+	info, err := os.Lstat(tokenPath)
+	if err != nil {
+		t.Fatalf("Lstat %s: %v", tokenPath, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		t.Errorf("%s is still a symlink; want it replaced by a regular file", tokenPath)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("%s perm = %o, want %o", tokenPath, perm, 0o600)
+	}
+
+	onDisk, err := os.ReadFile(tokenPath) //nolint:gosec // test-only: path built from t.TempDir()
+	if err != nil {
+		t.Fatalf("ReadFile %s: %v", tokenPath, err)
+	}
+	if string(onDisk) != tok {
+		t.Errorf("on-disk token %q != Token() return %q", onDisk, tok)
+	}
+
+	outsideOnDisk, err := os.ReadFile(outsidePath) //nolint:gosec // test-only: path built from t.TempDir()
+	if err != nil {
+		t.Fatalf("ReadFile %s: %v", outsidePath, err)
+	}
+	if string(outsideOnDisk) != string(outsideValue) {
+		t.Errorf("outside file %s was modified: got %q, want unchanged %q", outsidePath, outsideOnDisk, outsideValue)
+	}
+}

@@ -78,13 +78,59 @@ func (s *TokenStore) Token() (string, error) {
 	return s.recreateToken()
 }
 
-// readValidToken reads the token file under dir and reports whether it
-// holds a value Token recognizes as valid: exactly tokenHexLength
-// lowercase-hex characters. Any read error (missing file, permission
-// error, or any other os.ReadFile failure) is treated the same as "no
-// valid token here."
+// readValidToken opens dir through an *os.Root and reports whether the
+// token entry holds a value Token recognizes as valid. It is a thin
+// wrapper around readValidTokenInRoot for call sites (the fast path in
+// Token) that do not already have a *os.Root open; recreateToken's
+// re-verify step, which does, calls readValidTokenInRoot directly to
+// avoid a second open. Any error opening dir itself is treated the
+// same as "no valid token here" (the lock-guarded recreate path will
+// surface a real directory problem on its own OpenRoot call).
 func readValidToken(dir string) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(dir, tokenFileName)) //nolint:gosec // dir is resolved once by LoadTokenStore, tokenFileName is a fixed constant, not external input
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = root.Close() }()
+	return readValidTokenInRoot(root)
+}
+
+// readValidTokenInRoot reports whether the tokenFileName entry within
+// root holds a value Token recognizes as valid: a regular file (never
+// a symlink, even one that resolves to a valid token elsewhere — a
+// symlinked token entry is always rejected, regardless of where it
+// points), with no group/other permission bits, holding exactly
+// tokenHexLength lowercase-hex characters.
+//
+// The Lstat happens first, and does not follow a symlink, so a
+// "token" that is actually a symlink to some other, perfectly valid
+// token file (inside ONRISE_HOME or outside it) is rejected before
+// any attempt is made to open or read through it — root.ReadFile
+// alone is not enough here, because *os.Root follows a symlink that
+// resolves to a location inside the root (by design, for ordinary
+// path traversal), which would otherwise let a same-directory symlink
+// slip through as "valid."
+//
+// Any check failure here (Lstat error, wrong type, disallowed
+// permission bits, read error, or content that is not exactly
+// tokenHexLength lowercase-hex characters) is treated as "no valid
+// token" and causes the caller to recreate it: a single atomic rename
+// in writeAndPublishToken replaces whatever entry (regular file or
+// symlink) was there, which is how a bad entry is actually cleared,
+// without ever writing through it.
+func readValidTokenInRoot(root *os.Root) (string, bool) {
+	info, err := root.Lstat(tokenFileName)
+	if err != nil {
+		return "", false
+	}
+	if !info.Mode().IsRegular() {
+		return "", false
+	}
+	if hasDisallowedPermissionBits(info.Mode()) {
+		return "", false
+	}
+
+	data, err := root.ReadFile(tokenFileName)
 	if err != nil {
 		return "", false
 	}
@@ -150,7 +196,7 @@ func (s *TokenStore) recreateToken() (string, error) {
 	}
 	defer func() { _ = unlockFile(lockHandle) }()
 
-	if tok, ok := readValidToken(s.dir); ok {
+	if tok, ok := readValidTokenInRoot(root); ok {
 		return tok, nil
 	}
 

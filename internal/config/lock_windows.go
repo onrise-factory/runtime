@@ -21,3 +21,10 @@ func unlockFile(f *os.File) error {
 	var overlapped windows.Overlapped
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &overlapped)
 }
+
+// hasDisallowedPermissionBits always reports false on Windows: the
+// unix rwx group/other permission model this check defends against
+// does not exist there.
+func hasDisallowedPermissionBits(_ os.FileMode) bool {
+	return false
+}

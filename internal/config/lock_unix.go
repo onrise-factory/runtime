@@ -22,3 +22,11 @@ func lockFile(f *os.File) error {
 func unlockFile(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }
+
+// hasDisallowedPermissionBits reports whether mode's permission bits
+// include any group or other bits (any of rwx for group or other), a
+// token file must never have regardless of the owner bits it was
+// created with.
+func hasDisallowedPermissionBits(mode os.FileMode) bool {
+	return mode.Perm()&0o077 != 0
+}
