@@ -104,6 +104,9 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, fmt.Errorf("host: encoding metadata: %w", err)
 	}
 	if err := e.blobs.Put(ctx, metaKey, bytes.NewReader(metaBytes)); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", cerr)
+		}
 		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
 	}
 

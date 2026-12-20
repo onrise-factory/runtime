@@ -827,3 +827,44 @@ func TestRun_TruncatedFinalLineNotPersistedAsComplete(t *testing.T) {
 		t.Fatalf("transcript = %q, want %q", got, want)
 	}
 }
+
+// ctxHonoringBlobStore wraps a fakeBlobStore and fails Put with ctx's
+// own error whenever ctx is already done, the way a real store backed
+// by a context-aware driver would.
+type ctxHonoringBlobStore struct {
+	*fakeBlobStore
+}
+
+func (s *ctxHonoringBlobStore) Put(ctx context.Context, key string, data io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.fakeBlobStore.Put(ctx, key, data)
+}
+
+// TestRun_CancelDuringStartupReturnsStepCancelled cancels ctx before
+// Run is even called. core.Executor's contract is that any
+// ctx-attributable stop, at any point, returns StepCancelled with an
+// error wrapping ctx.Err(); the metadata Put during startup must honor
+// that even though it never reaches the point of starting claude.
+func TestRun_CancelDuringStartupReturnsStepCancelled(t *testing.T) {
+	blobs := &ctxHonoringBlobStore{fakeBlobStore: newFakeBlobStore()}
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+writeScript(t, fakeScript{}))),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	result, err := executor.Run(ctx, core.StepInput{
+		WorkDir: t.TempDir(), Prompt: "go",
+		RunID: "run-16", StepID: "step-16", AttemptID: "attempt-16",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want wrapping context.Canceled", err)
+	}
+	if result.Status != core.StepCancelled {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepCancelled)
+	}
+}
