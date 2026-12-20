@@ -565,3 +565,22 @@ func pidAlive(pid int) bool {
 	}
 	return syscall.Kill(pid, 0) == nil
 }
+
+func TestRun_ClaudeNotOnPath(t *testing.T) {
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs, host.WithEnv([]string{"PATH=" + t.TempDir()}))
+
+	_, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-9",
+		StepID:    "step-9",
+		AttemptID: "attempt-9",
+	})
+	if !errors.Is(err, host.ErrClaudeNotFound) {
+		t.Fatalf("Run() error = %v, want wrapping host.ErrClaudeNotFound", err)
+	}
+	if !strings.Contains(err.Error(), "onrise doctor") {
+		t.Errorf("Run() error = %q, want it to mention `onrise doctor`", err.Error())
+	}
+}
