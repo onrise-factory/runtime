@@ -131,7 +131,10 @@ func scenariosInRepoError(factoryName string) UnsupportedError {
 // unsupportedHoldoutSuites checks every stage that declares holdout
 // against ONRISE_HOME/scenarios/<factory>/<suite>/suite.yaml, regardless
 // of any other subset violation already found, so a missing suite is
-// always caught before a stage could run (criterion 9).
+// always caught before a stage could run (criterion 9). suite.yaml must
+// be a regular file: a directory or a symlink (which could point
+// outside ONRISE_HOME) is treated the same as a missing suite rather
+// than read.
 func unsupportedHoldoutSuites(onriseHome, factoryName string, doc *yaml.Node) ([]UnsupportedError, error) {
 	stages := mappingChild(mappingChild(doc, "pipeline"), "stages")
 
@@ -143,24 +146,102 @@ func unsupportedHoldoutSuites(onriseHome, factoryName string, doc *yaml.Node) ([
 		}
 		suite := decodeString(mappingChild(holdout, "suite"))
 
+		found := false
 		if pathComponentSafe(factoryName) && pathComponentSafe(suite) {
 			suitePath := filepath.Join(onriseHome, "scenarios", factoryName, suite, "suite.yaml")
-			_, err := os.Stat(suitePath) //nolint:gosec // factoryName and suite are checked by pathComponentSafe above
-			if err == nil {
-				continue
-			}
-			if !os.IsNotExist(err) {
+			regular, err := isRegularFile(suitePath)
+			if err != nil {
 				return nil, err
+			}
+			if regular {
+				found = true
+				if isRejected("holdout cases without command") {
+					caseErrs, err := unsupportedHoldoutCases(suitePath, suite)
+					if err != nil {
+						return nil, err
+					}
+					out = append(out, caseErrs...)
+				}
 			}
 		}
 
-		out = append(out, UnsupportedError{
-			File: rootDocFile,
-			Field: fmt.Sprintf(
-				"stages/%s/holdout/suite: holdout suite %q not found in ONRISE_HOME/scenarios/%s/",
-				name, suite, factoryName,
-			),
-		})
+		if !found {
+			out = append(out, UnsupportedError{
+				File: rootDocFile,
+				Field: fmt.Sprintf(
+					"stages/%s/holdout/suite: holdout suite %q not found in ONRISE_HOME/scenarios/%s/",
+					name, suite, factoryName,
+				),
+			})
+		}
+	}
+	return out, nil
+}
+
+// isRegularFile reports whether path exists and is a regular file,
+// without following a symlink at path itself.
+func isRegularFile(path string) (bool, error) {
+	info, err := os.Lstat(path) //nolint:gosec // every caller builds path from segments already checked by pathComponentSafe
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return info.Mode().IsRegular(), nil
+}
+
+// unsupportedHoldoutCases reads suitePath's cases (a list of case
+// slugs; each case's own content lives in a sibling
+// cases/<case>.yaml) and reports one UnsupportedError per case whose
+// file is missing, not a regular file, or has no command.
+func unsupportedHoldoutCases(suitePath, suite string) ([]UnsupportedError, error) {
+	data, err := os.ReadFile(suitePath) //nolint:gosec // suitePath's components are checked by pathComponentSafe and confirmed a regular file by isRegularFile above
+	if err != nil {
+		return nil, err
+	}
+	suiteDoc, err := parseYAMLDocument(data)
+	if err != nil {
+		return nil, err
+	}
+
+	casesNode := mappingChild(suiteDoc, "cases")
+	if casesNode == nil || casesNode.Kind != yaml.SequenceNode {
+		return nil, nil
+	}
+
+	suiteDir := filepath.Dir(suitePath)
+	var out []UnsupportedError
+	for _, item := range casesNode.Content {
+		caseName := decodeString(item)
+		field := "scenarios/" + suite + "/cases/" + caseName + "/command"
+
+		if !pathComponentSafe(caseName) {
+			out = append(out, UnsupportedError{File: rootDocFile, Field: field})
+			continue
+		}
+
+		casePath := filepath.Join(suiteDir, "cases", caseName+".yaml")
+		regular, err := isRegularFile(casePath)
+		if err != nil {
+			return nil, err
+		}
+		if !regular {
+			out = append(out, UnsupportedError{File: rootDocFile, Field: field})
+			continue
+		}
+
+		caseData, err := os.ReadFile(casePath) //nolint:gosec // casePath's case name is checked by pathComponentSafe and confirmed a regular file by isRegularFile above
+		if err != nil {
+			return nil, err
+		}
+		caseDoc, err := parseYAMLDocument(caseData)
+		if err != nil {
+			return nil, err
+		}
+		if mappingChild(caseDoc, "command") == nil {
+			out = append(out, UnsupportedError{File: rootDocFile, Field: field})
+		}
 	}
 	return out, nil
 }
