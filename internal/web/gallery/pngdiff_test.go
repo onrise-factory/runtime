@@ -6,40 +6,53 @@ import (
 	"testing"
 )
 
-// compareImages counts the pixels where a and b differ by exact RGBA
-// value. a and b need not be the same size (a baseline captured at a
-// different viewport, for example): every pixel outside their overlap
-// counts as a mismatch too, and the ratio is over the union's pixel
-// count — the larger image's, since both always start at (0,0) here.
-// diff covers that same union: magenta at every mismatching or
-// out-of-overlap pixel, a's own pixel everywhere else.
+// compareImages counts mismatches among the pixels covered by at least
+// one of a or b — not generally a rectangle, since a and b need not be
+// the same size (a baseline captured at a different viewport, for
+// example) and can differ in both axes at once. A pixel covered by
+// both is compared by exact RGBA value; a pixel covered by only one
+// always counts as a mismatch, since the other image has nothing there
+// to compare it to. mismatchRatio is mismatches over that covered-by-
+// at-least-one count, never over the two images' bounding rectangle,
+// which can include pixels neither image covers: a 2x1 image and a 1x2
+// image bound a 2x2 rectangle but share only 1 pixel and cover 3 in
+// total. diff spans that bounding rectangle for convenience: a neutral
+// grey at a pixel neither image covers (excluded from both counts),
+// magenta at a mismatch, a's own pixel where it matches.
 func compareImages(a, b image.Image) (mismatchRatio float64, diff *image.NRGBA) {
-	union := a.Bounds().Union(b.Bounds())
-	overlap := a.Bounds().Intersect(b.Bounds())
+	boundsA, boundsB := a.Bounds(), b.Bounds()
+	bounding := boundsA.Union(boundsB)
 
 	magenta := color.NRGBA{255, 0, 255, 255}
-	out := image.NewNRGBA(union)
-	mismatched := 0
-	for y := union.Min.Y; y < union.Max.Y; y++ {
-		for x := union.Min.X; x < union.Max.X; x++ {
-			if !(image.Point{X: x, Y: y}).In(overlap) {
+	neutral := color.NRGBA{128, 128, 128, 255}
+	out := image.NewNRGBA(bounding)
+	covered, mismatched := 0, 0
+	for y := bounding.Min.Y; y < bounding.Max.Y; y++ {
+		for x := bounding.Min.X; x < bounding.Max.X; x++ {
+			pt := image.Point{X: x, Y: y}
+			inA, inB := pt.In(boundsA), pt.In(boundsB)
+			switch {
+			case !inA && !inB:
+				out.SetNRGBA(x, y, neutral)
+			case inA != inB:
+				covered++
 				mismatched++
 				out.SetNRGBA(x, y, magenta)
-				continue
+			default:
+				covered++
+				ar, ag, ab, aa := a.At(x, y).RGBA()
+				br, bg, bb, ba := b.At(x, y).RGBA()
+				if ar != br || ag != bg || ab != bb || aa != ba {
+					mismatched++
+					out.SetNRGBA(x, y, magenta)
+					continue
+				}
+				out.Set(x, y, a.At(x, y))
 			}
-			ar, ag, ab, aa := a.At(x, y).RGBA()
-			br, bg, bb, ba := b.At(x, y).RGBA()
-			if ar != br || ag != bg || ab != bb || aa != ba {
-				mismatched++
-				out.SetNRGBA(x, y, magenta)
-				continue
-			}
-			out.Set(x, y, a.At(x, y))
 		}
 	}
 
-	total := union.Dx() * union.Dy()
-	return float64(mismatched) / float64(total), out
+	return float64(mismatched) / float64(covered), out
 }
 
 func solidImage(width, height int, c color.NRGBA) *image.NRGBA {
@@ -103,6 +116,34 @@ func TestPNGDiff_ComputesMismatchRatio(t *testing.T) {
 		}
 		if got := diff.NRGBAAt(0, 0); got != white {
 			t.Errorf("diff at matching overlap pixel = %v, want the actual image's own pixel", got)
+		}
+	})
+
+	t.Run("dimensions mismatched in both axes only counts pixels either image actually covers", func(t *testing.T) {
+		// a is 2x1 ({(0,0),(1,0)}), b is 1x2 ({(0,0),(0,1)}): they share
+		// exactly 1 pixel and cover 3 in total, but their bounding
+		// rectangle is 2x2 (4 pixels) — (1,1) lies in neither image.
+		a := solidImage(2, 1, white)
+		b := solidImage(1, 2, white)
+		ratio, diff := compareImages(a, b)
+		if want := 2.0 / 3.0; ratio != want {
+			t.Errorf("ratio = %v, want %v", ratio, want)
+		}
+		if got, want := diff.Bounds(), image.Rect(0, 0, 2, 2); got != want {
+			t.Errorf("diff bounds = %v, want %v (the bounding rectangle)", got, want)
+		}
+		magenta := color.NRGBA{255, 0, 255, 255}
+		if got := diff.NRGBAAt(0, 0); got != white {
+			t.Errorf("diff at the one pixel both images cover = %v, want the actual image's own pixel", got)
+		}
+		if got := diff.NRGBAAt(1, 0); got != magenta {
+			t.Errorf("diff at the pixel only a covers = %v, want magenta", got)
+		}
+		if got := diff.NRGBAAt(0, 1); got != magenta {
+			t.Errorf("diff at the pixel only b covers = %v, want magenta", got)
+		}
+		if got := diff.NRGBAAt(1, 1); got == magenta || got == white {
+			t.Errorf("diff at the pixel neither image covers = %v, want a neutral colour excluded from the count", got)
 		}
 	})
 }
