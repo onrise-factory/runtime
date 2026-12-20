@@ -175,3 +175,101 @@ func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 		t.Fatalf("second sweep: %v", err)
 	}
 }
+
+func humanRecoveryFixture(t *testing.T, state core.RunState) (*Pipeline, string, *countingWorktrees) {
+	t.Helper()
+	p, home, manager := recoveryFixture(t, state, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	p.options.StepLabel = func(k core.StepKind) (core.StepLabel, bool) {
+		if k == core.StepRunAgent {
+			return core.StepRequiresHuman, true
+		}
+		return k.Label()
+	}
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	return p, home, spy
+}
+func getRecoveryRun(t *testing.T, p *Pipeline) core.Run {
+	t.Helper()
+	var run core.Run
+	err := p.options.Store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		var err error
+		run, err = tx.GetRun(context.Background(), "run1")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+func TestRecover_RequiresHumanPersistsReasonAndFiles(t *testing.T) {
+	p, home, spy := humanRecoveryFixture(t, core.RunRunning)
+	dir := filepath.Join(home, "worktrees", "run1")
+	if err := os.WriteFile(filepath.Join(dir, "tracked"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, dir, "add", "tracked")
+	gitTest(t, dir, "commit", "-m", "tracked")
+	if err := os.WriteFile(filepath.Join(dir, "tracked"), []byte("two"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "untracked"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, err := spy.Status(context.Background(), "run1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := gitTest(t, dir, "rev-parse", "HEAD")
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile || record.Status != stepNeedsReconcile || record.Reason != "worktree changed by interrupted attempt attempt1" || !reflect.DeepEqual(record.Changed, status.Changed) || !reflect.DeepEqual(record.Untracked, status.Untracked) || spy.resets != 0 || gitTest(t, dir, "rev-parse", "HEAD") != head {
+		t.Fatalf("record=%+v, status=%+v, resets=%d", record, status, spy.resets)
+	}
+}
+func TestRecover_RequiresHumanSecondCallIsNoOp(t *testing.T) {
+	p, home, spy := humanRecoveryFixture(t, core.RunRunning)
+	for range 2 {
+		if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := getRecoveryRun(t, p)
+	if run.State != core.RunNeedsReconcile || run.Version != 3 || spy.resets != 0 || record.Status != stepNeedsReconcile {
+		t.Fatalf("run=%+v record=%+v resets=%d", run, record, spy.resets)
+	}
+}
+func TestRecover_QueuedRunWithStepRecordReachesDecision(t *testing.T) {
+	p, _, _ := humanRecoveryFixture(t, core.RunQueued)
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	run := getRecoveryRun(t, p)
+	if run.State != core.RunNeedsReconcile || run.Version != 3 {
+		t.Fatalf("run=%+v", run)
+	}
+}
+func TestRecover_BlockedRunIsSweptNotReset(t *testing.T) {
+	p, home, spy := humanRecoveryFixture(t, core.RunBlocked)
+	id := liveProcess(t)
+	recordIdentity(t, home, "attempt1", id)
+	head := gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD")
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if procs.IsAlive(id.PID) || spy.resets != 0 || getRecoveryRun(t, p).State != core.RunBlocked || gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD") != head {
+		t.Fatal("blocked run changed or process survived")
+	}
+}

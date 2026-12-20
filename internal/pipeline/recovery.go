@@ -44,7 +44,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if err != nil {
 			return err
 		}
-		if step.Status == stepInProgress || step.Status == stepResetDone {
+		if step.Status == stepInProgress || step.Status == stepResetDone || step.Status == stepNeedsReconcile {
 			current, currentAttempt = step, attempt
 		}
 	}
@@ -102,7 +102,34 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		current.Status = stepResetDone
 		return writeStep(p.options.Home, runID, currentAttempt, current)
 	}
-	return nil
+	if current.Status != stepNeedsReconcile {
+		status, err := p.options.Worktrees.Status(ctx, runID)
+		if err != nil {
+			return err
+		}
+		current.Status = stepNeedsReconcile
+		current.Reason = "worktree changed by interrupted attempt " + currentAttempt
+		current.Changed, current.Untracked = status.Changed, status.Untracked
+		if err := writeStep(p.options.Home, runID, currentAttempt, current); err != nil {
+			return err
+		}
+	}
+	return p.options.Store.WithTx(ctx, func(tx core.StoreTx) error {
+		latest, err := tx.GetRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if latest.State == core.RunNeedsReconcile {
+			return nil
+		}
+		if latest.State == core.RunQueued || latest.State == core.RunWaitingApproval {
+			if err := tx.UpdateRunState(ctx, runID, latest.Version, core.RunRunning); err != nil {
+				return err
+			}
+			latest.Version++
+		}
+		return tx.UpdateRunState(ctx, runID, latest.Version, core.RunNeedsReconcile)
+	})
 }
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {
