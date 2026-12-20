@@ -31,14 +31,16 @@ func main() {
 		os.Exit(2)
 	}
 
-	sysDB, err := sql.Open("sqlite", *dbPath)
+	// Match the busy timeout and immediate write lock used by DBOS's SQLite pool.
+	dsn := *dbPath + "?_txlock=immediate&_pragma=busy_timeout(5000)"
+	sysDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "atomicitychild:", err)
 		os.Exit(1)
 	}
 	defer func() { _ = sysDB.Close() }()
 
-	appDB, err := sql.Open("sqlite", *dbPath)
+	appDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "atomicitychild:", err)
 		os.Exit(1)

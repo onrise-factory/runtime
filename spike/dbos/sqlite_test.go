@@ -158,13 +158,13 @@ func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 	home := t.TempDir()
 	sysPath := filepath.Join(home, "dbos.sqlite")
 
-	sysDB, err := sql.Open("sqlite", sysPath)
+	sysDB, err := openSQLiteSystemDB(sysPath)
 	if err != nil {
 		t.Fatalf("opening system db handle: %v", err)
 	}
 	t.Cleanup(func() { _ = sysDB.Close() })
 
-	appDB, err := sql.Open("sqlite", sysPath)
+	appDB, err := openSQLiteSystemDB(sysPath)
 	if err != nil {
 		t.Fatalf("opening app db handle: %v", err)
 	}
@@ -207,6 +207,9 @@ func TestAtomicity_AppRowAndStepCheckpoint(t *testing.T) {
 	}
 	if commit.step.Error != nil {
 		t.Fatalf("commit case: step recorded an error (%v), want none", commit.step.Error)
+	}
+	if err := tdbos.Shutdown(ctx, 10*time.Second); err != nil {
+		t.Fatalf("shutting down commit-case DBOS context: %v", err)
 	}
 
 	// Interrupted case: a real SIGKILL, in a separate process, strictly
