@@ -1,0 +1,42 @@
+package gallery
+
+import (
+	"net/http/httptest"
+	"testing"
+
+	"github.com/chromedp/chromedp"
+)
+
+// galleryPages is the fixed list of every gallery page, duplicated from
+// csp_browser_test.go's own pages slice (csp_browser_test.go:83) rather
+// than extracted to a shared non-test symbol, since the allowed-files list
+// for this task restricts internal/web/gallery/ to tests and testdata/
+// only — no production file may be touched to share this list.
+var galleryPages = []string{"/", "/g/layout", "/g/status", "/g/data", "/g/run-detail", "/g/actions"}
+
+// TestComputedStyle_BodyFontSize checks AC5: body's computed font-size is
+// 13px on every gallery page.
+func TestComputedStyle_BodyFontSize(t *testing.T) {
+	skipOrFailIfNoChrome(t)
+
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+
+	ctx, cancel := newBrowserContext(t)
+	defer cancel()
+
+	for _, page := range galleryPages {
+		t.Run(page, func(t *testing.T) {
+			if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL+page)); err != nil {
+				t.Fatalf("navigate to %s: %v", page, err)
+			}
+			fontSize, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.body).fontSize`))
+			if err != nil {
+				t.Fatalf("read body font-size on %s: %v", page, err)
+			}
+			if fontSize != "13px" {
+				t.Errorf("%s: body font-size = %q, want %q", page, fontSize, "13px")
+			}
+		})
+	}
+}
