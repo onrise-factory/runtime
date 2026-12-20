@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // ErrNoToken is wrapped (fmt.Errorf's %w) into the error New returns when
@@ -33,9 +34,18 @@ func resolveToken(ctx context.Context, ghAuthToken func(context.Context) (string
 	return token, nil
 }
 
+// ghAuthTokenTimeout bounds how long defaultGHAuthToken's subprocess may
+// run, so a stuck or interactive `gh` can never block New indefinitely
+// even when the caller's own ctx carries no deadline. A test shortens
+// this var for the duration of its run.
+var ghAuthTokenTimeout = 10 * time.Second
+
 // defaultGHAuthToken runs `gh auth token` and returns its trimmed stdout.
 // Its argv is a fixed literal slice, never caller-controlled.
 func defaultGHAuthToken(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, ghAuthTokenTimeout)
+	defer cancel()
+
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token") //nolint:gosec // args are literals, never external input
 	out, err := cmd.Output()
 	if err != nil {
