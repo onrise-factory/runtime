@@ -53,22 +53,20 @@ func (s *transcriptSink) consume(r io.Reader) {
 	tr := transcript.NewReader(r, transcript.Options{})
 	for {
 		line, err := tr.Next()
-		switch {
-		case err == nil:
+		if err == nil {
 			s.appendLine(line.Data)
 			continue
-		default:
-			var invalidJSON *transcript.InvalidJSONError
-			if errors.As(err, &invalidJSON) {
-				s.appendLine(line.Data)
-				continue
-			}
-			var tooLong *transcript.LineTooLongError
-			if errors.As(err, &tooLong) {
-				continue
-			}
-			return
 		}
+		var invalidJSON *transcript.InvalidJSONError
+		if errors.As(err, &invalidJSON) {
+			s.appendLine(line.Data)
+			continue
+		}
+		var tooLong *transcript.LineTooLongError
+		if errors.As(err, &tooLong) {
+			continue
+		}
+		return
 	}
 }
 

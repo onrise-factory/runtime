@@ -30,7 +30,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "fakeclaude: creating temp dir:", err)
 		os.Exit(1)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 
 	fakeClaudeBin = filepath.Join(dir, "fakeclaude")
 	cmd := exec.Command("go", "build", "-o", fakeClaudeBin, "./testdata/fakeclaude") //nolint:gosec // test-only: fixed args building this package's own testdata
@@ -157,7 +157,7 @@ func TestRun_Argv(t *testing.T) {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
 
-	got, err := os.ReadFile(argvOut)
+	got, err := os.ReadFile(argvOut) //nolint:gosec // test-only: argvOut is a path this test built itself under t.TempDir()
 	if err != nil {
 		t.Fatalf("reading argv-out: %v", err)
 	}
@@ -604,7 +604,7 @@ func TestRun_NeverOpensClaudeConfig(t *testing.T) {
 		if err := os.Mkdir(dir, 0o000); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) }) // let t.TempDir() clean up afterward
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) }) //nolint:gosec // 0700 restores traversal on this test-only directory so t.TempDir() can clean it up; it is not written as data
 	}
 
 	scriptPath := writeScript(t, fakeScript{Lines: []string{
