@@ -19,18 +19,17 @@ exit `+strconv.Itoa(statusExit)+`
 
 func TestCheckAgentCLI(t *testing.T) {
 	tests := []struct {
-		name      string
-		cli       agentCLI
-		setup     func(t *testing.T)
-		wantLevel Level
-		wantHint  bool
+		name          string
+		cli           agentCLI
+		setup         func(t *testing.T)
+		wantLevel     Level
+		wantHint      bool
+		wantDetailHas string
 	}{
 		{
-			name: "installed and logged in",
-			cli:  claudeCLI,
-			setup: func(t *testing.T) {
-				fakeStatusBinary(t, "claude", 0)
-			},
+			name:      "installed and logged in",
+			cli:       claudeCLI,
+			setup:     func(t *testing.T) { fakeStatusBinary(t, "claude", 0) },
 			wantLevel: OK,
 		},
 		{
@@ -48,22 +47,19 @@ func TestCheckAgentCLI(t *testing.T) {
 			wantHint:  true,
 		},
 		{
-			name: "installed, status subcommand fails",
-			cli:  codexCLI,
-			setup: func(t *testing.T) {
-				fakeStatusBinary(t, "codex", 1)
-			},
+			name:      "installed, status subcommand fails",
+			cli:       codexCLI,
+			setup:     func(t *testing.T) { fakeStatusBinary(t, "codex", 1) },
 			wantLevel: FAIL,
 			wantHint:  true,
 		},
 		{
-			name: "installed, no status command",
-			cli:  sbxCLI,
-			setup: func(t *testing.T) {
-				installFakeBinary(t, "sbx", "echo 'sbx version 1.0.0'\nexit 0\n")
-			},
-			wantLevel: WARN,
-			wantHint:  true,
+			name:          "installed, no status command",
+			cli:           sbxCLI,
+			setup:         func(t *testing.T) { installFakeBinary(t, "sbx", "echo 'sbx version 1.0.0'\nexit 0\n") },
+			wantLevel:     WARN,
+			wantHint:      true,
+			wantDetailHas: "login cannot be verified without running the CLI",
 		},
 	}
 
@@ -79,19 +75,12 @@ func TestCheckAgentCLI(t *testing.T) {
 			if tt.wantHint && check.Detail == "" {
 				t.Error("Detail = empty, want a fix hint")
 			}
+			if tt.wantDetailHas != "" && !strings.Contains(check.Detail, tt.wantDetailHas) {
+				t.Errorf("Detail = %q, want it to contain %q", check.Detail, tt.wantDetailHas)
+			}
 			if check.Name != tt.cli.name {
 				t.Errorf("Name = %q, want %q", check.Name, tt.cli.name)
 			}
 		})
-	}
-}
-
-func TestCheckAgentCLI_NoStatusCommandDetail(t *testing.T) {
-	installFakeBinary(t, "sbx", "echo 'sbx version 1.0.0'\nexit 0\n")
-
-	check := checkAgentCLI(context.Background(), sbxCLI)
-
-	if !strings.Contains(check.Detail, "login cannot be verified without running the CLI") {
-		t.Errorf("Detail = %q, want it to contain the no-status-command message", check.Detail)
 	}
 }

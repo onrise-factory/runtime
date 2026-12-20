@@ -12,32 +12,8 @@ import (
 func fixtureAllRespond(t *testing.T) {
 	t.Helper()
 	t.Setenv("GITHUB_TOKEN", "x")
-	home := t.TempDir()
-	t.Setenv("ONRISE_HOME", home)
-
-	okVersion := func(name string) string {
-		return "echo '" + name + " version 1.0.0'\nexit 0\n"
-	}
-	installBareFakePath(t, map[string]string{
-		"git":   "echo 'git version 9.9.9'\nexit 0\n",
-		"gh":    "exit 0\n",
-		"claude": `if [ "$1" = "--version" ]; then
-  echo "claude version 1.0.0"
-  exit 0
-fi
-exit 0
-`,
-		"codex": `if [ "$1" = "--version" ]; then
-  echo "codex version 1.0.0"
-  exit 0
-fi
-exit 0
-`,
-		"srt":   okVersion("srt"),
-		"sbx":   okVersion("sbx"),
-		"node":  "exit 0\n",
-		"bwrap": "exit 0\n",
-	})
+	t.Setenv("ONRISE_HOME", t.TempDir())
+	installFakeTools(t, "git", "gh", "claude", "codex", "srt", "sbx", "node", "bwrap")
 }
 
 func checksByName(checks []Check) map[string]Check {
@@ -50,17 +26,8 @@ func checksByName(checks []Check) map[string]Check {
 
 func TestRun_ExitZeroWhenGitGitHubAndOneAgentCLIAreOK(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "x")
-	home := t.TempDir()
-	t.Setenv("ONRISE_HOME", home)
-	installBareFakePath(t, map[string]string{
-		"git": "echo 'git version 9.9.9'\nexit 0\n",
-		"claude": `if [ "$1" = "--version" ]; then
-  echo "claude version 1.0.0"
-  exit 0
-fi
-exit 0
-`,
-	})
+	t.Setenv("ONRISE_HOME", t.TempDir())
+	installFakeTools(t, "git", "claude")
 
 	report := Run(context.Background())
 

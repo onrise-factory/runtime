@@ -7,108 +7,105 @@ import (
 	"testing"
 )
 
-func TestCheckOnriseHome_OKWhenModesAreNarrow(t *testing.T) {
-	home := t.TempDir()
-	if err := os.Chmod(home, 0o700); err != nil {
-		t.Fatalf("Chmod home: %v", err)
-	}
-	keysDir := filepath.Join(home, "keys")
-	if err := os.Mkdir(keysDir, 0o700); err != nil {
-		t.Fatalf("Mkdir keys: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("x"), 0o600); err != nil {
-		t.Fatalf("WriteFile config.yaml: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(keysDir, "ed25519"), []byte("x"), 0o600); err != nil {
-		t.Fatalf("WriteFile ed25519: %v", err)
-	}
-
-	check := checkOnriseHome(home)
-
-	if check.Level != OK {
-		t.Fatalf("Level = %v, want OK (detail: %s)", check.Level, check.Detail)
-	}
-	if check.Name != "onrise_home" {
-		t.Errorf("Name = %q, want %q", check.Name, "onrise_home")
+// chmodFixture sets path's mode for a test fixture. Both narrow and
+// deliberately wide modes are under test here, so this is never a
+// real security control.
+func chmodFixture(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil { //nolint:gosec // test fixture: the mode under test, narrow or deliberately wide
+		t.Fatalf("Chmod %s: %v", path, err)
 	}
 }
 
-func TestCheckOnriseHome_OKWhenFreshAndEmpty(t *testing.T) {
-	home := t.TempDir()
-	if err := os.Chmod(home, 0o700); err != nil {
-		t.Fatalf("Chmod home: %v", err)
-	}
-
-	check := checkOnriseHome(home)
-
-	if check.Level != OK {
-		t.Fatalf("Level = %v, want OK for a fresh empty home (detail: %s)", check.Level, check.Detail)
+func mkdirFixture(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Mkdir(path, mode); err != nil { //nolint:gosec // test fixture: the mode under test, narrow or deliberately wide
+		t.Fatalf("Mkdir %s: %v", path, err)
 	}
 }
 
-func TestCheckOnriseHome_FAILCases(t *testing.T) {
+func writeFileFixture(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("x"), mode); err != nil { //nolint:gosec // test fixture: the mode under test, narrow or deliberately wide
+		t.Fatalf("WriteFile %s: %v", path, err)
+	}
+}
+
+func TestCheckOnriseHome(t *testing.T) {
 	tests := []struct {
-		name  string
-		setup func(t *testing.T) string
+		name      string
+		setup     func(t *testing.T) string // returns home
+		wantLevel Level
 	}{
+		{
+			name: "narrow modes throughout",
+			setup: func(t *testing.T) string {
+				home := t.TempDir()
+				chmodFixture(t, home, 0o700)
+				keysDir := filepath.Join(home, "keys")
+				mkdirFixture(t, keysDir, 0o700)
+				writeFileFixture(t, filepath.Join(home, "config.yaml"), 0o600)
+				writeFileFixture(t, filepath.Join(keysDir, "ed25519"), 0o600)
+				return home
+			},
+			wantLevel: OK,
+		},
+		{
+			name: "fresh and empty",
+			setup: func(t *testing.T) string {
+				home := t.TempDir()
+				chmodFixture(t, home, 0o700)
+				return home
+			},
+			wantLevel: OK,
+		},
 		{
 			name: "missing",
 			setup: func(t *testing.T) string {
 				return filepath.Join(t.TempDir(), "does-not-exist")
 			},
+			wantLevel: FAIL,
 		},
 		{
 			name: "home too wide",
 			setup: func(t *testing.T) string {
 				home := t.TempDir()
-				if err := os.Chmod(home, 0o755); err != nil {
-					t.Fatalf("Chmod: %v", err)
-				}
+				chmodFixture(t, home, 0o755)
 				return home
 			},
+			wantLevel: FAIL,
 		},
 		{
 			name: "config.yaml too wide",
 			setup: func(t *testing.T) string {
 				home := t.TempDir()
-				if err := os.Chmod(home, 0o700); err != nil {
-					t.Fatalf("Chmod: %v", err)
-				}
-				if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("x"), 0o644); err != nil {
-					t.Fatalf("WriteFile: %v", err)
-				}
+				chmodFixture(t, home, 0o700)
+				writeFileFixture(t, filepath.Join(home, "config.yaml"), 0o644)
 				return home
 			},
+			wantLevel: FAIL,
 		},
 		{
 			name: "keys dir too wide",
 			setup: func(t *testing.T) string {
 				home := t.TempDir()
-				if err := os.Chmod(home, 0o700); err != nil {
-					t.Fatalf("Chmod: %v", err)
-				}
-				if err := os.Mkdir(filepath.Join(home, "keys"), 0o750); err != nil {
-					t.Fatalf("Mkdir: %v", err)
-				}
+				chmodFixture(t, home, 0o700)
+				mkdirFixture(t, filepath.Join(home, "keys"), 0o750)
 				return home
 			},
+			wantLevel: FAIL,
 		},
 		{
 			name: "keys/ed25519 too wide",
 			setup: func(t *testing.T) string {
 				home := t.TempDir()
-				if err := os.Chmod(home, 0o700); err != nil {
-					t.Fatalf("Chmod: %v", err)
-				}
+				chmodFixture(t, home, 0o700)
 				keysDir := filepath.Join(home, "keys")
-				if err := os.Mkdir(keysDir, 0o700); err != nil {
-					t.Fatalf("Mkdir: %v", err)
-				}
-				if err := os.WriteFile(filepath.Join(keysDir, "ed25519"), []byte("x"), 0o640); err != nil {
-					t.Fatalf("WriteFile: %v", err)
-				}
+				mkdirFixture(t, keysDir, 0o700)
+				writeFileFixture(t, filepath.Join(keysDir, "ed25519"), 0o640)
 				return home
 			},
+			wantLevel: FAIL,
 		},
 	}
 
@@ -118,8 +115,14 @@ func TestCheckOnriseHome_FAILCases(t *testing.T) {
 
 			check := checkOnriseHome(home)
 
-			if check.Level != FAIL {
-				t.Fatalf("Level = %v, want FAIL (detail: %s)", check.Level, check.Detail)
+			if check.Level != tt.wantLevel {
+				t.Fatalf("Level = %v, want %v (detail: %s)", check.Level, tt.wantLevel, check.Detail)
+			}
+			if check.Name != "onrise_home" {
+				t.Errorf("Name = %q, want %q", check.Name, "onrise_home")
+			}
+			if tt.wantLevel != FAIL {
+				return
 			}
 			if !strings.Contains(check.Detail, "chmod") && !strings.Contains(check.Detail, "run") {
 				t.Errorf("Detail = %q, want a fix hint", check.Detail)

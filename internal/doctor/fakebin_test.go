@@ -28,3 +28,27 @@ func emptyPath(t *testing.T) {
 	t.Helper()
 	t.Setenv("PATH", t.TempDir())
 }
+
+// installFakeTools builds a fresh PATH directory containing only the
+// named fake binaries, each answering any invocation with exit 0, so
+// a dependency not listed is absent. git prints a real version string
+// (worktree.CheckGitVersion parses it); the agent CLIs print their own
+// version string too, so their OK detail is non-empty.
+func installFakeTools(t *testing.T, names ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		body := "exit 0\n"
+		switch name {
+		case "git":
+			body = "echo 'git version 9.9.9'\nexit 0\n"
+		case "claude", "codex", "srt", "sbx":
+			body = "echo '" + name + " version 1.0.0'\nexit 0\n"
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o700); err != nil { //nolint:gosec // test fixture, not a secret
+			t.Fatalf("write fake %s: %v", name, err)
+		}
+	}
+	t.Setenv("PATH", dir)
+}

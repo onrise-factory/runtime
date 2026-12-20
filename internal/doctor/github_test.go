@@ -2,68 +2,35 @@ package doctor
 
 import (
 	"context"
+	"strconv"
 	"testing"
 )
 
 func TestCheckGitHub(t *testing.T) {
 	tests := []struct {
-		name      string
-		setup     func(t *testing.T)
-		wantLevel Level
-		wantHint  bool
+		name        string
+		githubToken string
+		ghToken     string
+		ghExit      int // -1 = no gh binary on PATH
+		wantLevel   Level
+		wantHint    bool
 	}{
-		{
-			name: "GITHUB_TOKEN set",
-			setup: func(t *testing.T) {
-				t.Setenv("GITHUB_TOKEN", "x")
-				t.Setenv("GH_TOKEN", "")
-				emptyPath(t)
-			},
-			wantLevel: OK,
-		},
-		{
-			name: "GH_TOKEN set",
-			setup: func(t *testing.T) {
-				t.Setenv("GITHUB_TOKEN", "")
-				t.Setenv("GH_TOKEN", "x")
-				emptyPath(t)
-			},
-			wantLevel: OK,
-		},
-		{
-			name: "gh auth status succeeds",
-			setup: func(t *testing.T) {
-				t.Setenv("GITHUB_TOKEN", "")
-				t.Setenv("GH_TOKEN", "")
-				installFakeBinary(t, "gh", "exit 0\n")
-			},
-			wantLevel: OK,
-		},
-		{
-			name: "no token and no gh",
-			setup: func(t *testing.T) {
-				t.Setenv("GITHUB_TOKEN", "")
-				t.Setenv("GH_TOKEN", "")
-				emptyPath(t)
-			},
-			wantLevel: FAIL,
-			wantHint:  true,
-		},
-		{
-			name: "gh present but not logged in",
-			setup: func(t *testing.T) {
-				t.Setenv("GITHUB_TOKEN", "")
-				t.Setenv("GH_TOKEN", "")
-				installFakeBinary(t, "gh", "exit 1\n")
-			},
-			wantLevel: FAIL,
-			wantHint:  true,
-		},
+		{"GITHUB_TOKEN set", "x", "", -1, OK, false},
+		{"GH_TOKEN set", "", "x", -1, OK, false},
+		{"gh auth status succeeds", "", "", 0, OK, false},
+		{"no token and no gh", "", "", -1, FAIL, true},
+		{"gh present but not logged in", "", "", 1, FAIL, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.setup(t)
+			t.Setenv("GITHUB_TOKEN", tt.githubToken)
+			t.Setenv("GH_TOKEN", tt.ghToken)
+			if tt.ghExit < 0 {
+				emptyPath(t)
+			} else {
+				installFakeBinary(t, "gh", "exit "+strconv.Itoa(tt.ghExit)+"\n")
+			}
 
 			check := checkGitHub(context.Background())
 
