@@ -79,6 +79,21 @@ func SetIntentRecordedHookForTest(e *Engine, fn func(runID, attemptID string) er
 	e.onIntentRecorded = fn
 }
 
+// BaseCommitForAttemptForTest returns the base commit this package's
+// own bookkeeping recorded for attemptID -- the adapter's own durable
+// record of what Start was actually given, read back after the fact.
+// The harness shim uses this to write its own base-commit record from
+// what the adapter persisted, never from the shim's own git-init
+// return value (design.md "Orchestrator correction 3": adapter-owned
+// evidence is read back from what the adapter persisted).
+func BaseCommitForAttemptForTest(ctx context.Context, e *Engine, attemptID string) (string, error) {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		return "", err
+	}
+	return row.BaseCommit, nil
+}
+
 // CountApprovalNotificationsForTest counts the rows DBOS's own
 // "notifications" table (in the same shared onrise.db file, AC7) holds
 // for attemptID's approval topic — the ground truth for how many

@@ -157,21 +157,38 @@ func reportSettled(ctx context.Context, env *harness.Env, store core.Store, runI
 	return env.Status(string(run.State))
 }
 
-// Start begins a new run: see harness.Engine.Start's godoc. The
-// worktree-init and base-commit recording are harness-level bookkeeping,
-// engine-neutral across every Engine implementation, and happen first.
-// K1 itself, though, is announced from inside eng.Start, via the
-// intent-recorded hook, at the exact instant the adapter's own two
-// writes — the Store run's attempt intent and this package's own
-// attemptRow — are durably committed (fix round 4, issue 4): K1 must
-// mean "the adapter has recorded this attempt", not merely "the harness
-// has set up a worktree for it".
-func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
-	baseCommit, err := shimInitWorktreeRepo(env.WorktreeDir)
+// recordBaseCommitFromAdapter writes env.Home's base-commit record from
+// what this package's own bookkeeping actually persisted for attemptID,
+// read back after the fact -- never from the shim's own git-init return
+// value or any other input the shim computed itself (cross-review pass
+// 3, issue 1: adapter-owned evidence is read back from what the adapter
+// persisted, after the adapter call). Called only from a hook that
+// fires once eng.Start's own two writes (the Store's attempt intent and
+// this package's own attemptRow) are already durably committed, so if
+// the adapter never got that far, this is never called and no record
+// exists for a later Resume to find.
+func recordBaseCommitFromAdapter(ctx context.Context, eng *engine.Engine, env *harness.Env, attemptID string) error {
+	baseCommit, err := engine.BaseCommitForAttemptForTest(ctx, eng, attemptID)
 	if err != nil {
 		return err
 	}
-	if err := harness.RecordCommits(env.Home, baseCommit, ""); err != nil {
+	return harness.RecordCommits(env.Home, baseCommit, "")
+}
+
+// Start begins a new run: see harness.Engine.Start's godoc. The
+// worktree-init happens first; it is harness-level bookkeeping,
+// engine-neutral across every Engine implementation. The base-commit
+// record and K1 itself, though, both happen from inside eng.Start, via
+// the intent-recorded hook, at the exact instant the adapter's own two
+// writes — the Store run's attempt intent and this package's own
+// attemptRow — are durably committed (fix round 4, issue 4; cross-review
+// pass 3, issue 1): K1 must mean "the adapter has recorded this
+// attempt", not merely "the harness has set up a worktree for it", and
+// the base commit recorded for the harness's own invariant checks must
+// be the adapter's, not the shim's.
+func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
+	baseCommit, err := shimInitWorktreeRepo(env.WorktreeDir)
+	if err != nil {
 		return err
 	}
 
@@ -184,7 +201,10 @@ func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.Ru
 	if err := shimCreateRun(ctx, store, run.RunID); err != nil {
 		return err
 	}
-	engine.SetIntentRecordedHookForTest(eng, func(string, string) error {
+	engine.SetIntentRecordedHookForTest(eng, func(_, attemptID string) error {
+		if err := recordBaseCommitFromAdapter(ctx, eng, env, attemptID); err != nil {
+			return err
+		}
 		return env.Announce(harness.KillPoint("K1"))
 	})
 
@@ -248,6 +268,15 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 		if err := shimCreateRun(ctx, store, run.RunID); err != nil {
 			return err
 		}
+		// Same read-back rule as Start's own hook (cross-review pass 3,
+		// issue 1): this path also calls eng.Start fresh, so the
+		// base-commit record it (re)writes must come from what the
+		// adapter persists, not from base, the value this function read
+		// out of an already-existing commits.json before ever touching
+		// the adapter.
+		engine.SetIntentRecordedHookForTest(eng, func(_, attemptID string) error {
+			return recordBaseCommitFromAdapter(ctx, eng, env, attemptID)
+		})
 		attempt := core.Attempt{ID: core.AttemptID(run.AttemptID), BaseCommit: base, StartedAt: time.Now().UTC()}
 		if err := eng.Start(ctx, run.RunID, attempt, harnessGate); err != nil {
 			return err
@@ -421,6 +450,9 @@ func (s *shimExecutor) Run(_ context.Context, input core.StepInput) (core.StepRe
 	if err != nil {
 		return core.StepResult{}, err
 	}
+	// Executor-owned evidence (design.md "Orchestrator correction 3"):
+	// the result commit is the executor's own effect, so this is the
+	// only place that ever writes it.
 	if err := harness.RecordCommits(s.env.Home, base, resultCommit); err != nil {
 		return core.StepResult{}, err
 	}
@@ -502,6 +534,8 @@ func shimRunAgent(env *harness.Env, workDir string) error {
 	if err != nil {
 		return err
 	}
+	// Executor-owned evidence (design.md "Orchestrator correction 3"):
+	// the process the executor started, written only here.
 	if err := shimWriteProcs(env.Home, append(existing, shimProcEntry{PID: cmd.Process.Pid, Role: "agent"})); err != nil {
 		return err
 	}
