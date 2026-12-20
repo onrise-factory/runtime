@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"testing"
 )
 
@@ -138,7 +139,7 @@ func TestGetIssue_ParsesResponse(t *testing.T) {
 		State:   "open",
 		HTMLURL: "https://github.com/acme/widget/issues/42",
 	}
-	if issue != want {
+	if !reflect.DeepEqual(issue, want) {
 		t.Fatalf("GetIssue() = %+v, want %+v", issue, want)
 	}
 }

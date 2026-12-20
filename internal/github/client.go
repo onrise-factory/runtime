@@ -191,6 +191,10 @@ func (c *Client) sanitizeRequestErr(err error) error {
 // returns, and so must not be read from or referenced after) so a caller
 // that needs pagination (the Link header) can read them.
 func (c *Client) request(ctx context.Context, method, path string, body, out any) (http.Header, error) {
+	return c.requestWithETag(ctx, method, path, body, out, "")
+}
+
+func (c *Client) requestWithETag(ctx context.Context, method, path string, body, out any, etag string) (http.Header, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
@@ -209,6 +213,9 @@ func (c *Client) request(ctx context.Context, method, path string, body, out any
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/vnd.github+json")
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -218,6 +225,11 @@ func (c *Client) request(ctx context.Context, method, path string, body, out any
 		return nil, fmt.Errorf("github: request failed: %w", c.sanitizeRequestErr(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotModified {
+		h := resp.Header.Clone()
+		h.Set("X-Onrise-Not-Modified", "true")
+		return h, nil
+	}
 
 	if rl, ok := parseRateLimit(resp, time.Now()); ok {
 		return nil, rl

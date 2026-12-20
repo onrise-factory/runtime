@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrInvalidIssueURL is wrapped into ParseIssueURL's error for any input
@@ -54,22 +55,32 @@ func ParseIssueURL(raw string) (owner, repo string, number int, err error) {
 
 // Issue is the subset of a GitHub issue's fields this client reads.
 type Issue struct {
-	Owner   string
-	Repo    string
-	Number  int
-	Title   string
-	Body    string
-	State   string
-	HTMLURL string
+	Owner         string
+	Repo          string
+	Number        int
+	Title         string
+	Body          string
+	State         string
+	HTMLURL       string
+	Author        string
+	UpdatedAt     time.Time
+	Labels        []string
+	IsPullRequest bool
 }
 
 // issueWire is the subset of GitHub's issue JSON payload GetIssue decodes.
 type issueWire struct {
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	State   string `json:"state"`
-	HTMLURL string `json:"html_url"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	State     string    `json:"state"`
+	HTMLURL   string    `json:"html_url"`
+	User      ghUser    `json:"user"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Labels    []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	PullRequest *struct{} `json:"pull_request"`
 }
 
 // GetIssue fetches one issue. Every call goes through the same request
