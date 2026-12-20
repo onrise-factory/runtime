@@ -11,18 +11,6 @@ import (
 	"testing"
 )
 
-// mustMarker calls Marker and fails the test if it errors — used by tests
-// whose run/step/attempt values are always safe literals, so the only
-// thing worth asserting is the usual happy path.
-func mustMarker(t *testing.T, run, step, attempt string) string {
-	t.Helper()
-	marker, err := Marker(run, step, attempt)
-	if err != nil {
-		t.Fatalf("Marker(%q, %q, %q) unexpected error: %v", run, step, attempt, err)
-	}
-	return marker
-}
-
 // buildCommentFixture returns total comments, each authored by a filler
 // user, except index markerIndex which carries marker in its body and is
 // authored by the user with markerAuthorID.
@@ -59,7 +47,7 @@ func newCommentFixtureServer(t *testing.T, me ghUser, store *commentFixtureStore
 func TestFindCommentByMarker_FollowsPagination(t *testing.T) {
 	const total = 110
 	const markerIndex = 75 // page 2 of 50-per-page (indices 50-99)
-	marker := mustMarker(t, "run-1", "step-1", "1")
+	marker := Marker("run-1", "step-1", "1")
 
 	store := &commentFixtureStore{comments: buildCommentFixture(total, markerIndex, marker, 7)}
 	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
@@ -86,7 +74,7 @@ func TestFindCommentByMarker_FollowsPagination(t *testing.T) {
 func TestFindCommentByMarker_IgnoresOtherAuthor(t *testing.T) {
 	const total = 110
 	const markerIndex = 75
-	marker := mustMarker(t, "run-1", "step-1", "1")
+	marker := Marker("run-1", "step-1", "1")
 
 	store := &commentFixtureStore{comments: buildCommentFixture(total, markerIndex, marker, 999)}
 	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
@@ -105,7 +93,7 @@ func TestPostComment_SkipsIfMarkerFound(t *testing.T) {
 	const total = 110
 	const markerIndex = 75
 	run, step, attempt := "run-1", "step-1", "1"
-	marker := mustMarker(t, run, step, attempt)
+	marker := Marker(run, step, attempt)
 
 	store := &commentFixtureStore{comments: buildCommentFixture(total, markerIndex, marker, 7)}
 	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
@@ -128,7 +116,7 @@ func TestPostComment_SkipsIfMarkerFound(t *testing.T) {
 
 func TestPostComment_CreatesWhenAbsent(t *testing.T) {
 	run, step, attempt := "run-1", "step-1", "1"
-	marker := mustMarker(t, run, step, attempt)
+	marker := Marker(run, step, attempt)
 
 	store := &commentFixtureStore{}
 	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
@@ -149,7 +137,7 @@ func TestPostComment_CreatesWhenAbsent(t *testing.T) {
 	}
 }
 
-func TestMarker_RejectsFieldsThatWouldCorruptItsSyntax(t *testing.T) {
+func TestValidateMarkerFields_RejectsFieldsThatWouldCorruptMarkerSyntax(t *testing.T) {
 	cases := []struct {
 		name            string
 		run, step, attt string
@@ -163,22 +151,28 @@ func TestMarker_RejectsFieldsThatWouldCorruptItsSyntax(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Marker(tc.run, tc.step, tc.attt)
+			err := ValidateMarkerFields(tc.run, tc.step, tc.attt)
 			if err == nil {
-				t.Fatal("Marker() returned nil error, want one wrapping ErrInvalidMarkerField")
+				t.Fatal("ValidateMarkerFields() returned nil error, want one wrapping ErrInvalidMarkerField")
 			}
 			if !errors.Is(err, ErrInvalidMarkerField) {
-				t.Fatalf("Marker() error = %v, want errors.Is(err, ErrInvalidMarkerField)", err)
+				t.Fatalf("ValidateMarkerFields() error = %v, want errors.Is(err, ErrInvalidMarkerField)", err)
 			}
 		})
 	}
 }
 
-func TestMarker_AcceptsSafeFields(t *testing.T) {
-	marker, err := Marker("run-1", "step-1", "1")
-	if err != nil {
-		t.Fatalf("Marker() unexpected error: %v", err)
+func TestValidateMarkerFields_AcceptsSafeFields(t *testing.T) {
+	if err := ValidateMarkerFields("run-1", "step-1", "1"); err != nil {
+		t.Fatalf("ValidateMarkerFields() unexpected error: %v", err)
 	}
+}
+
+// TestMarker_ExactFormat pins Marker's documented, error-free contract:
+// callers (and the approved Observable contract) rely on this exact
+// string, computable independently of this package.
+func TestMarker_ExactFormat(t *testing.T) {
+	marker := Marker("run-1", "step-1", "1")
 	want := "<!-- onrise:run=run-1;step=step-1;attempt=1 -->"
 	if marker != want {
 		t.Fatalf("Marker() = %q, want %q", marker, want)

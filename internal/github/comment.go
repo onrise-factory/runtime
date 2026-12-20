@@ -27,9 +27,9 @@ type commentWire struct {
 	User ghUser `json:"user"`
 }
 
-// ErrInvalidMarkerField is wrapped into the error Marker (and, through it,
-// PostComment) returns when run, step or attempt contains a character
-// sequence that would corrupt the marker's own
+// ErrInvalidMarkerField is wrapped into the error ValidateMarkerFields
+// (and, through it, PostComment) returns when run, step or attempt
+// contains a character sequence that would corrupt the marker's own
 // "<!-- onrise:run=...;step=...;attempt=... -->" syntax: "--" or ">" would
 // close the HTML comment early (exposing whatever follows as rendered
 // Markdown instead of a hidden marker), and ";"/"="/a newline would be
@@ -51,20 +51,28 @@ func validateMarkerField(name, value string) error {
 	return nil
 }
 
-// Marker returns the hidden marker this package's comments carry, or an
-// error wrapping ErrInvalidMarkerField if run, step or attempt would
-// corrupt the marker's own syntax.
-func Marker(run, step, attempt string) (string, error) {
+// ValidateMarkerFields returns an error wrapping ErrInvalidMarkerField if
+// run, step or attempt contains a character sequence that would corrupt
+// Marker's own syntax. Callers that build a marker from external input
+// (PostComment does, for its own run/step/attempt parameters) call this
+// before Marker, so a malformed field is rejected before Marker ever
+// builds a broken comment string.
+func ValidateMarkerFields(run, step, attempt string) error {
 	if err := validateMarkerField("run", run); err != nil {
-		return "", err
+		return err
 	}
 	if err := validateMarkerField("step", step); err != nil {
-		return "", err
+		return err
 	}
-	if err := validateMarkerField("attempt", attempt); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("<!-- onrise:run=%s;step=%s;attempt=%s -->", run, step, attempt), nil
+	return validateMarkerField("attempt", attempt)
+}
+
+// Marker returns the hidden marker this package's comments carry:
+// "<!-- onrise:run=<run>;step=<step>;attempt=<attempt> -->". It performs
+// no validation of its own — callers taking run/step/attempt from
+// external input should call ValidateMarkerFields first.
+func Marker(run, step, attempt string) string {
+	return fmt.Sprintf("<!-- onrise:run=%s;step=%s;attempt=%s -->", run, step, attempt)
 }
 
 // linkNextRe extracts the URL of a "rel=\"next\"" entry from an HTTP Link
@@ -184,10 +192,10 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 // case it returns the existing comment and created=false without making a
 // POST.
 func (c *Client) PostComment(ctx context.Context, owner, repo string, number int, run, step, attempt, body string) (Comment, bool, error) {
-	marker, err := Marker(run, step, attempt)
-	if err != nil {
+	if err := ValidateMarkerFields(run, step, attempt); err != nil {
 		return Comment{}, false, err
 	}
+	marker := Marker(run, step, attempt)
 
 	existing, found, err := c.FindCommentByMarker(ctx, owner, repo, number, marker)
 	if err != nil {
