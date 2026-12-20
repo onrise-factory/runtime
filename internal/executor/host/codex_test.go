@@ -173,3 +173,30 @@ func processRunning(pid int) bool {
 	parts := strings.SplitN(string(b), ") ", 2)
 	return len(parts) != 2 || !strings.HasPrefix(parts[1], "Z ")
 }
+
+func TestRun_CodexIdleDeadlineResetsPerLine(t *testing.T) {
+	lines := []string{`{"type":"future.event","n":1}`, `{"type":"future.event","n":2}`, `{"type":"future.event","n":3}`, `{"type":"turn.completed"}`}
+	e := host.New(newFakeBlobStore(), host.WithCodex(), host.WithCodexPath(fakeCodexBin), host.WithIdleTimeout(120*time.Millisecond), host.WithEnv(baseEnv(
+		"FAKECODEX_SCRIPT="+writeScript(t, fakeScript{Lines: lines}), "FAKECODEX_LINE_DELAYS=60ms,60ms,60ms,60ms",
+	)))
+	start := time.Now()
+	got, err := e.Run(context.Background(), codexInput(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != core.StepSucceeded || time.Since(start) < 200*time.Millisecond {
+		t.Errorf("result = %+v after %s", got, time.Since(start))
+	}
+
+	silent := host.New(newFakeBlobStore(), host.WithCodex(), host.WithCodexPath(fakeCodexBin), host.WithIdleTimeout(100*time.Millisecond), host.WithGrace(50*time.Millisecond), host.WithEnv(baseEnv(
+		"FAKECODEX_SCRIPT="+writeScript(t, fakeScript{Lines: []string{`{"type":"future.event"}`}}), "FAKECODEX_SLEEP=5s",
+	)))
+	start = time.Now()
+	got, err = silent.Run(context.Background(), codexInput(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != core.StepIdleTimeout || time.Since(start) > 2100*time.Millisecond {
+		t.Errorf("silent result = %+v after %s", got, time.Since(start))
+	}
+}

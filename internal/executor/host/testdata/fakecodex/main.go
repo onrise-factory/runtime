@@ -61,7 +61,13 @@ func main() {
 		}
 	}
 	delay, _ := time.ParseDuration(os.Getenv("FAKECODEX_DELAY"))
-	for _, line := range s.Lines {
+	lineDelays := strings.Split(os.Getenv("FAKECODEX_LINE_DELAYS"), ",")
+	for i, line := range s.Lines {
+		if i < len(lineDelays) {
+			if d, err := time.ParseDuration(lineDelays[i]); err == nil {
+				time.Sleep(d)
+			}
+		}
 		if delay > 0 {
 			time.Sleep(delay)
 		}
