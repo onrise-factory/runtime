@@ -34,8 +34,8 @@ func (s *storeTx) CreateRun(ctx context.Context, run core.Run) error {
 	}
 
 	_, err = s.tx.ExecContext(ctx,
-		"INSERT INTO runs (id, factory, state, created_at, version) VALUES (?, ?, ?, ?, ?)",
-		run.ID, run.Factory, string(core.RunQueued), run.CreatedAt.UTC().Format(time.RFC3339Nano), run.Version,
+		"INSERT INTO runs (id, factory, state, created_at, sandbox_level, version) VALUES (?, ?, ?, ?, ?, ?)",
+		run.ID, run.Factory, string(core.RunQueued), run.CreatedAt.UTC().Format(time.RFC3339Nano), run.SandboxLevel, run.Version,
 	)
 	if err != nil {
 		return fmt.Errorf("sqlite: insert run %s: %w", run.ID, err)
@@ -47,10 +47,10 @@ func (s *storeTx) CreateRun(ctx context.Context, run core.Run) error {
 func (s *storeTx) GetRun(ctx context.Context, id string) (core.Run, error) {
 	var (
 		factory, state, createdAt string
-		version                   int
+		sandboxLevel, version     int
 	)
-	err := s.tx.QueryRowContext(ctx, "SELECT factory, state, created_at, version FROM runs WHERE id = ?", id).
-		Scan(&factory, &state, &createdAt, &version)
+	err := s.tx.QueryRowContext(ctx, "SELECT factory, state, created_at, sandbox_level, version FROM runs WHERE id = ?", id).
+		Scan(&factory, &state, &createdAt, &sandboxLevel, &version)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return core.Run{}, fmt.Errorf("sqlite: get run %s: %w", id, core.ErrNotFound)
@@ -64,11 +64,12 @@ func (s *storeTx) GetRun(ctx context.Context, id string) (core.Run, error) {
 	}
 
 	return core.Run{
-		ID:        id,
-		Factory:   factory,
-		State:     core.RunState(state),
-		CreatedAt: parsed,
-		Version:   version,
+		ID:           id,
+		Factory:      factory,
+		State:        core.RunState(state),
+		CreatedAt:    parsed,
+		SandboxLevel: sandboxLevel,
+		Version:      version,
 	}, nil
 }
 

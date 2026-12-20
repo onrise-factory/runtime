@@ -28,8 +28,8 @@ func TestOpen_MigratesEmptyDatabaseUnderOneSecond(t *testing.T) {
 		t.Errorf("Open took %s, want < 1s", elapsed)
 	}
 
-	if count := schemaMigrationsCount(t, root); count != 1 {
-		t.Errorf("schema_migrations count = %d, want 1", count)
+	if count := schemaMigrationsCount(t, root); count != 2 {
+		t.Errorf("schema_migrations count = %d, want 2", count)
 	}
 }
 
@@ -58,8 +58,8 @@ func TestOpen_MigratesPreExistingEmptyFileUnderOneSecond(t *testing.T) {
 		t.Errorf("Open took %s, want < 1s", elapsed)
 	}
 	countAfterFirstOpen := schemaMigrationsCount(t, root)
-	if countAfterFirstOpen != 1 {
-		t.Errorf("schema_migrations count = %d, want 1", countAfterFirstOpen)
+	if countAfterFirstOpen != 2 {
+		t.Errorf("schema_migrations count = %d, want 2", countAfterFirstOpen)
 	}
 	schemaAfterFirstOpen := sqliteMasterSchema(t, root)
 
@@ -132,6 +132,68 @@ func TestOpen_NewerSchemaRejected(t *testing.T) {
 	}
 	if got := err.Error(); !strings.Contains(got, "database was created by a newer onrise") {
 		t.Errorf("Open error text = %q, want it to contain %q", got, "database was created by a newer onrise")
+	}
+}
+
+// TestOpen_AppliesMigration0002 covers AC6 and the orchestrator pin:
+// a schema-1 database (migration 0001 only, holding one pre-existing
+// run) migrates to 0002 and that run reads back with SandboxLevel ==
+// 0, the column's NOT NULL DEFAULT 0.
+func TestOpen_AppliesMigration0002(t *testing.T) {
+	root := t.TempDir()
+	seedSchemaVersion1DatabaseWithRun(t, root, "run-pre-migration")
+
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if count := schemaMigrationsCount(t, root); count != 2 {
+		t.Errorf("schema_migrations count = %d, want 2", count)
+	}
+
+	db := rawDB(t, root)
+	var sandboxLevel int
+	if err := db.QueryRow("SELECT sandbox_level FROM runs WHERE id = ?", "run-pre-migration").Scan(&sandboxLevel); err != nil {
+		t.Fatalf("select sandbox_level: %v", err)
+	}
+	if sandboxLevel != 0 {
+		t.Errorf("sandbox_level for pre-migration run = %d, want 0", sandboxLevel)
+	}
+}
+
+// seedSchemaVersion1DatabaseWithRun creates root's database file with
+// only migration 0001 applied (schema_migrations recording version 1),
+// and one run row already in it -- the starting condition
+// TestOpen_AppliesMigration0002 upgrades from.
+func seedSchemaVersion1DatabaseWithRun(t *testing.T, root, runID string) {
+	t.Helper()
+	db := rawDB(t, root)
+
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		version    INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		t.Fatalf("bootstrap schema_migrations: %v", err)
+	}
+
+	migration0001, err := os.ReadFile(filepath.Join("migrations", "0001_init.sql"))
+	if err != nil {
+		t.Fatalf("read 0001_init.sql: %v", err)
+	}
+	if _, err := db.Exec(string(migration0001)); err != nil {
+		t.Fatalf("apply 0001_init.sql: %v", err)
+	}
+	if _, err := db.Exec("INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatalf("record migration 1: %v", err)
+	}
+
+	if _, err := db.Exec(
+		"INSERT INTO runs (id, factory, state, created_at, version) VALUES (?, ?, ?, ?, ?)",
+		runID, "example-factory", "queued", time.Now().UTC().Format(time.RFC3339Nano), 1,
+	); err != nil {
+		t.Fatalf("insert pre-migration run: %v", err)
 	}
 }
 

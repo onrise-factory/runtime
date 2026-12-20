@@ -119,6 +119,11 @@ type Run struct {
 	Factory   string
 	State     RunState
 	CreatedAt time.Time
+	// SandboxLevel is the executor.sandbox value this run was created
+	// with (0, 1, or 2). StoreTx.CreateRun sets it once; no later
+	// method changes it, so it never reflects a config.yaml edit made
+	// after the run started.
+	SandboxLevel int
 	// Version is the optimistic-concurrency version a Store
 	// implementation keeps for this run. StoreTx.GetRun returns the
 	// run's current Version; StoreTx.UpdateRunState takes the Version
