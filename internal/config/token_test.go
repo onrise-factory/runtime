@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -202,9 +204,9 @@ func TestTokenStore_Token_WaitsForLiveLockHolder(t *testing.T) {
 	}
 	defer func() { _ = root.Close() }()
 
-	lockHandle, err := root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE, 0o600)
+	lockHandle, err := openOrCreateLockFile(root)
 	if err != nil {
-		t.Fatalf("open lock file: %v", err)
+		t.Fatalf("openOrCreateLockFile: %v", err)
 	}
 	defer func() { _ = lockHandle.Close() }()
 	if err := lockFile(lockHandle); err != nil {
@@ -267,9 +269,9 @@ func TestTokenStore_Token_UnheldLockFileDoesNotDelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenRoot: %v", err)
 	}
-	lockHandle, err := root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE, 0o600)
+	lockHandle, err := openOrCreateLockFile(root)
 	if err != nil {
-		t.Fatalf("open lock file: %v", err)
+		t.Fatalf("openOrCreateLockFile: %v", err)
 	}
 	if err := lockHandle.Close(); err != nil { // nobody holds the lock after this
 		t.Fatalf("close lock file: %v", err)
@@ -539,9 +541,9 @@ func TestTokenStore_NeverLogged(t *testing.T) {
 			t.Fatalf("OpenRoot: %v", err)
 		}
 		defer func() { _ = root.Close() }()
-		lockHandle, err := root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE, 0o600)
+		lockHandle, err := openOrCreateLockFile(root)
 		if err != nil {
-			t.Fatalf("open lock file: %v", err)
+			t.Fatalf("openOrCreateLockFile: %v", err)
 		}
 		defer func() { _ = lockHandle.Close() }()
 		if err := lockFile(lockHandle); err != nil {
@@ -588,4 +590,108 @@ func (w syncWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+// TestOpenOrCreateLockFile_RetriesTransientNotExistOnFallbackOpen
+// reproduces, deterministically, the shape of the race CI caught on
+// darwin (PR #40, run 50607166614): a caller's exclusive create of
+// token.lock observes fs.ErrExist (another caller already created
+// it), but the fallback open of that just-reported-to-exist file
+// transiently reports fs.ErrNotExist. openExistingLockFile is a
+// package-level var precisely so this test can inject that one
+// transient failure without needing the real OS-level race to fire on
+// this host, and assert the retry loop recovers instead of giving up.
+func TestOpenOrCreateLockFile_RetriesTransientNotExistOnFallbackOpen(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-create the lock file so the exclusive-create step always
+	// observes ErrExist, forcing every attempt through the
+	// fallback-open path this test exercises.
+	if err := os.WriteFile(filepath.Join(dir, tokenLockFileName), nil, 0o600); err != nil {
+		t.Fatalf("seed lock file: %v", err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	prev := openExistingLockFile
+	defer func() { openExistingLockFile = prev }()
+	calls := 0
+	openExistingLockFile = func(r *os.Root) (*os.File, error) {
+		calls++
+		if calls == 1 {
+			return nil, fmt.Errorf("openat %s: %w", tokenLockFileName, fs.ErrNotExist)
+		}
+		return prev(r)
+	}
+
+	f, err := openOrCreateLockFile(root)
+	if err != nil {
+		t.Fatalf("openOrCreateLockFile: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if calls < 2 {
+		t.Errorf("openExistingLockFile called %d times, want at least 2 (one transient failure, then a retry that succeeds)", calls)
+	}
+}
+
+// TestOpenOrCreateLockFile_ConcurrentFirstCallersAllSucceed exercises
+// the lock-file open path under heavy goroutine concurrency, the
+// exact code path CI's darwin run observed failing with ENOENT. It
+// cannot force that OS-level race on this (Linux) host, but with a
+// non-retried single O_CREATE open it would have been just as likely
+// to pass here as the original code's own (also Linux-passing)
+// TestTokenStore_Token_ConcurrentFirstUseRace was — the point of this
+// test is to maximize contention on this one function specifically,
+// and to be run with `go test -count=20` to build confidence the
+// retry path is not itself flaky.
+func TestOpenOrCreateLockFile_ConcurrentFirstCallersAllSucceed(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	const n = 64
+	start, ready, release := startBarrier(n)
+	files := make([]*os.File, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			defer ready.Done()
+			<-start
+			files[i], errs[i] = openOrCreateLockFile(root)
+		}(i)
+	}
+	release()
+	ready.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("openOrCreateLockFile[%d]: %v", i, err)
+		}
+	}
+	for _, f := range files {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	lockCount := 0
+	for _, e := range entries {
+		if e.Name() == tokenLockFileName {
+			lockCount++
+		}
+	}
+	if lockCount != 1 {
+		t.Errorf("%s entries in %s = %d, want exactly 1", tokenLockFileName, dir, lockCount)
+	}
 }

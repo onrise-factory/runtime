@@ -3,7 +3,9 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -137,7 +139,7 @@ func (s *TokenStore) recreateToken() (string, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	lockHandle, err := root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE, 0o600)
+	lockHandle, err := openOrCreateLockFile(root)
 	if err != nil {
 		return "", fmt.Errorf("config: open %s: %w", filepath.Join(s.dir, tokenLockFileName), err)
 	}
@@ -153,6 +155,74 @@ func (s *TokenStore) recreateToken() (string, error) {
 	}
 
 	return writeAndPublishToken(root)
+}
+
+// lockFileOpenRetries bounds openOrCreateLockFile's retry loop. Each
+// retry is driven only by a transient error class (fs.ErrExist from
+// the exclusive create, or fs.ErrNotExist from the fallback open)
+// that a concurrent caller winning or losing the same race can
+// produce; any other error is returned immediately, uncounted toward
+// this bound.
+const lockFileOpenRetries = 20
+
+// openOrCreateLockFile opens tokenLockFileName within root, creating
+// it the first time any caller needs it. It never issues a single
+// combined O_CREATE (without O_EXCL) open for this: that call —
+// root.OpenFile(tokenLockFileName, O_RDWR|O_CREATE, 0o600), one openat
+// syscall — was observed by CI to fail with ENOENT under heavy
+// goroutine concurrency on darwin (onrise-factory/runtime#40, Actions
+// run 50607166614), even though the identical call never reproduces
+// the failure on Linux (this repo's CI "ubuntu-latest" job, and this
+// development host). openat(2) with O_CREAT is supposed to be a
+// single atomic kernel operation with no open-then-create-exclusive
+// race in Go's os.Root implementation (both darwin and linux route
+// through the same rootOpenFileNolog, itself one openat syscall); the
+// ENOENT CI observed is the same class of transient create/open race
+// this package's own internal/signer/file/keyfile.go already guards
+// against with its claimOrOpen pattern (an exclusive-create winner
+// publishes; a loser opens what the winner just created), and the
+// same shape Go's own os.Root.MkdirAll uses internally ("Try again on
+// EEXIST, because the directory may have been created by another
+// process or thread between the rootOpenDir and mkdirat calls").
+// openOrCreateLockFile is that same idiom, applied to the lock file,
+// with a bounded retry covering both directions of the race (EEXIST
+// on the exclusive create, ENOENT on the fallback open) so a repeat
+// of either failure mode, on any platform, recovers instead of
+// erroring out. It does not change the lock protocol itself: the
+// returned *os.File is locked by the caller via lockFile exactly as
+// before.
+func openOrCreateLockFile(root *os.Root) (*os.File, error) {
+	var lastErr error
+	for range lockFileOpenRetries {
+		f, err := root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("config: create %s: %w", tokenLockFileName, err)
+		}
+
+		f, err = openExistingLockFile(root)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("config: open %s: %w", tokenLockFileName, err)
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("config: open %s: gave up after %d attempts: %w", tokenLockFileName, lockFileOpenRetries, lastErr)
+}
+
+// openExistingLockFile opens the lock file a concurrent caller is
+// expected to have just created (the exclusive-create step observed
+// fs.ErrExist). It is a package-level var, not a plain function call,
+// so a white-box test can inject exactly one transient fs.ErrNotExist
+// — the failure mode CI observed — to prove openOrCreateLockFile's
+// retry loop recovers from it without needing the real OS-level race
+// to fire on the test host.
+var openExistingLockFile = func(root *os.Root) (*os.File, error) {
+	return root.OpenFile(tokenLockFileName, os.O_RDWR, 0)
 }
 
 // writeAndPublishToken generates TokenByteLength random bytes, writes
