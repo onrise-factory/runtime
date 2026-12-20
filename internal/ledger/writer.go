@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -277,14 +278,57 @@ func readFileIfExists(root *os.Root, name string) ([]byte, error) {
 	return data, nil
 }
 
-// writeViaTempAndLink writes data to a fixed-name temp file within
-// runRoot (truncating any leftover from an earlier attempt — its
-// content never matters once overwritten), fsyncs and closes it, and
-// only then links it to finalName. Root.Link fails outright if
-// finalName already exists, so finalName can never receive partial
-// content: it either gets the complete temp file's bytes in one atomic
-// step, or (on any failure before that link, including a simulated one
-// via the test-only hooks) it is never created at all.
+// randomTempSuffix returns a fresh, unpredictable hex string for use in
+// a temp file name, so two concurrent calls can never be given the same
+// name, and nothing planted in advance at a fixed, guessable name can
+// ever be the file a call opens.
+func randomTempSuffix() (string, error) {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("ledger: generate random temp file suffix: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+// createUniqueTempFile creates and opens, with O_EXCL, a new file under
+// root whose name is derived from finalName plus a fresh random suffix.
+// O_EXCL guarantees the returned file is a brand-new inode this call
+// alone just created — never an existing file, symlink or hard link
+// anything else planted at a fixed, predictable name, and never one a
+// concurrent call for the same finalName happens to also be writing
+// through. A name collision is retried with a fresh suffix (vanishingly
+// unlikely, since each attempt draws a new 96-bit random value), the
+// same defensive pattern os.CreateTemp itself uses, up to a generous
+// bound.
+func createUniqueTempFile(root *os.Root, finalName string) (f *os.File, name string, err error) {
+	for attempt := 0; attempt < 10000; attempt++ {
+		suffix, serr := randomTempSuffix()
+		if serr != nil {
+			return nil, "", serr
+		}
+		candidate := fmt.Sprintf(".%s.tmp.%s", finalName, suffix)
+		cf, oerr := root.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if oerr == nil {
+			return cf, candidate, nil
+		}
+		if !errors.Is(oerr, fs.ErrExist) {
+			return nil, "", oerr
+		}
+	}
+	return nil, "", fmt.Errorf("ledger: could not create a unique temp file for %s under %s after many attempts", finalName, root.Name())
+}
+
+// writeViaTempAndLink writes data to a freshly created, uniquely named
+// temp file within runRoot, fsyncs and closes it, and only then links
+// it to finalName. Root.Link fails outright if finalName already
+// exists, so finalName can never receive partial content: it either
+// gets the complete temp file's bytes in one atomic step, or (on any
+// failure before that link, including a simulated one via the
+// test-only hooks) it is never created at all. Because every call's
+// temp file has its own unique name, no two calls — concurrent or not —
+// can ever share the inode their own writes go through, so one call's
+// write can never alter bytes another call has already linked into a
+// finalName some caller now considers complete.
 //
 // Invariant: once this call has created the temp file, every failure
 // path below either removes it or returns an error that says cleanup
@@ -292,10 +336,9 @@ func readFileIfExists(root *os.Root, name string) ([]byte, error) {
 // error) — never one that silently leaves it in place or swallows a
 // cleanup failure.
 func (w *Writer) writeViaTempAndLink(runRoot *os.Root, finalName string, data []byte) (string, error) {
-	tmpName := "." + finalName + ".tmp"
-	f, err := runRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, tmpName, err := createUniqueTempFile(runRoot, finalName)
 	if err != nil {
-		return "", fmt.Errorf("ledger: create %s under %s: %w", tmpName, runRoot.Name(), err)
+		return "", err
 	}
 
 	// info is this file's identity, used by cleanupAfterFailure to
@@ -348,11 +391,16 @@ func (w *Writer) writeViaTempAndLink(runRoot *os.Root, finalName string, data []
 	}
 
 	if lerr := runRoot.Link(tmpName, finalName); lerr != nil {
-		_ = runRoot.Remove(tmpName)
+		var cause error
 		if errors.Is(lerr, fs.ErrExist) {
-			return "", fmt.Errorf("ledger: %s already exists under %s: %w", finalName, runRoot.Name(), ErrExists)
+			cause = fmt.Errorf("ledger: %s already exists under %s: %w", finalName, runRoot.Name(), ErrExists)
+		} else {
+			cause = fmt.Errorf("ledger: link %s to %s under %s: %w", tmpName, finalName, runRoot.Name(), lerr)
 		}
-		return "", fmt.Errorf("ledger: link %s to %s under %s: %w", tmpName, finalName, runRoot.Name(), lerr)
+		if cleanupErr := w.cleanupAfterFailure(runRoot, tmpName, info); cleanupErr != nil {
+			return "", errors.Join(cause, fmt.Errorf("ledger: cleanup %s under %s: %w", tmpName, runRoot.Name(), cleanupErr))
+		}
+		return "", cause
 	}
 	if rerr := runRoot.Remove(tmpName); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 		return "", fmt.Errorf("ledger: remove temp file %s under %s after link: %w", tmpName, runRoot.Name(), rerr)
