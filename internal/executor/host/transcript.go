@@ -182,7 +182,7 @@ func (t *stderrTail) consume(r io.Reader) {
 	br := bufio.NewReader(r)
 	for {
 		line, truncated, err := t.readCappedLine(br)
-		if len(line) > 0 || truncated {
+		if err == nil || len(line) > 0 || truncated {
 			text := string(line)
 			if truncated {
 				text += fmt.Sprintf("...(truncated, line exceeded %d bytes)", t.lineCap)

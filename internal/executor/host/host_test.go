@@ -1211,3 +1211,58 @@ func TestRun_StderrTailCapsOversizedLineMemory(t *testing.T) {
 		t.Errorf("later lines = %v, want [after-1 after-2]", got[1:])
 	}
 }
+
+// TestRun_StderrTailKeepsBlankLines writes 60 stderr lines, several of
+// them blank, and asserts the tail is exactly the last 50 including
+// the blank ones. readCappedLine returns an empty slice with no error
+// for a line that is only a newline, and the caller skipped appending
+// in that case, so a line consisting of nothing but "\n" was silently
+// dropped from the tail (the previous bufio.Reader.ReadString approach
+// kept it).
+func TestRun_StderrTailKeepsBlankLines(t *testing.T) {
+	var stderrLines []string
+	var want []string
+	for i := 0; i < 60; i++ {
+		var line string
+		if i%5 == 0 {
+			line = ""
+		} else {
+			line = fmt.Sprintf("stderr-line-%d", i)
+		}
+		stderrLines = append(stderrLines, line)
+		want = append(want, line)
+	}
+	want = want[len(want)-50:]
+	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}, Stderr: stderrLines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath, "FAKECLAUDE_EXIT=1")),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir: t.TempDir(), Prompt: "go",
+		RunID: "run-24", StepID: "step-24", AttemptID: "attempt-24",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepFailed {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepFailed)
+	}
+
+	b, ok := blobs.get("runs/run-24/steps/step-24/attempts/attempt-24/stderr-tail.txt")
+	if !ok {
+		t.Fatal("stderr-tail blob was never written")
+	}
+	got := strings.Split(string(b), "\n")
+	if len(got) != len(want) {
+		t.Fatalf("got %d lines, want %d: %q", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
