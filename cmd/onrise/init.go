@@ -67,10 +67,19 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		items[i] = writeItem{dest: f.Dest, data: data}
 	}
 
-	// Check phase: every target is validated before anything is
-	// written, so the first failing target aborts with nothing
-	// written so far or after.
+	// Check phase: every target, and every existing path component
+	// between root and it, is validated before anything is written,
+	// so the first failure aborts with nothing written so far or
+	// after.
 	for _, item := range items {
+		if badRel, err := checkParentDirs(root, item.dest); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		} else if badRel != "" {
+			_, _ = fmt.Fprintf(stderr, "%s is a symlink or not a directory, refusing to write through it\n", badRel)
+			return 1
+		}
+
 		target := filepath.Join(root, item.dest)
 		info, statErr := os.Lstat(target)
 		switch {
@@ -89,14 +98,28 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Write phase: only entered once every target has passed its
-	// check above.
+	// check above. openInitTarget still guards the window between
+	// that check and this open: without --force, O_EXCL refuses to
+	// truncate a file that appeared since; with --force, the
+	// platform's no-follow flag refuses to write through a symlink
+	// swapped in since.
 	for _, item := range items {
 		target := filepath.Join(root, item.dest)
 		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		if err := os.WriteFile(target, item.data, 0o644); err != nil { //nolint:gosec // target is validated by the check phase above to be inside root, a plain template-owned path
+		f, err := openInitTarget(target, force)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if _, err := f.Write(item.data); err != nil {
+			_ = f.Close()
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := f.Close(); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
@@ -108,6 +131,58 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintln(stdout, "holdout suites go in ONRISE_HOME/scenarios/"+sampleFactoryName+"/")
 	return 0
+}
+
+// checkParentDirs verifies every existing path component strictly
+// between root and dest's directory (dest itself excluded) is a real
+// directory, not a symlink: a symlinked agents, agents/lead or stages
+// would otherwise let MkdirAll and the final open follow it and write
+// outside root. It returns the first bad component's path relative to
+// root, or "" if every existing component is a real directory. A
+// missing component ends the check early, since MkdirAll creates it,
+// and everything below it, fresh.
+func checkParentDirs(root, dest string) (badRel string, err error) {
+	dir := filepath.Dir(dest)
+	if dir == "." {
+		return "", nil
+	}
+
+	rel := ""
+	for _, part := range strings.Split(dir, "/") {
+		if rel == "" {
+			rel = part
+		} else {
+			rel = rel + "/" + part
+		}
+
+		info, statErr := os.Lstat(filepath.Join(root, rel))
+		switch {
+		case statErr != nil && os.IsNotExist(statErr):
+			return "", nil
+		case statErr != nil:
+			return "", statErr
+		case info.Mode()&os.ModeSymlink != 0 || !info.IsDir():
+			return rel, nil
+		}
+	}
+	return "", nil
+}
+
+// openInitTarget opens target the way the write phase needs to,
+// guarding the window between the check phase and this call: without
+// force, O_EXCL refuses to open if anything now exists at target (a
+// file or a symlink), so an existing file is never truncated; with
+// force, O_TRUNC plus the platform's no-follow flag (noFollowFlag)
+// refuses to open through a symlink, so one swapped in after the
+// check is never written through.
+func openInitTarget(target string, force bool) (*os.File, error) {
+	flags := os.O_WRONLY | os.O_CREATE
+	if force {
+		flags |= os.O_TRUNC | noFollowFlag
+	} else {
+		flags |= os.O_EXCL
+	}
+	return os.OpenFile(target, flags, 0o644) //nolint:gosec // target is validated by the check phase above to stay inside root
 }
 
 // renderFactory renders software-factory.yaml.tmpl with the given

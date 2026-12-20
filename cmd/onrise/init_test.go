@@ -581,6 +581,82 @@ func TestRun_Init_RefusesSymlinkTarget(t *testing.T) {
 	}
 }
 
+func TestRun_Init_RefusesSymlinkedParentDir(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(t *testing.T, dir, outside string)
+		wantBadRel string
+	}{
+		{
+			name: "StagesSymlinked",
+			setup: func(t *testing.T, dir, outside string) {
+				t.Helper()
+				if err := os.Symlink(outside, filepath.Join(dir, "stages")); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+			},
+			wantBadRel: "stages",
+		},
+		{
+			name: "AgentsLeadSymlinked",
+			setup: func(t *testing.T, dir, outside string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(dir, "agents"), 0o750); err != nil {
+					t.Fatalf("MkdirAll: %v", err)
+				}
+				if err := os.Symlink(outside, filepath.Join(dir, "agents", "lead")); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+			},
+			wantBadRel: "agents/lead",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			initGitRepo(t, dir)
+			outside := t.TempDir()
+			tt.setup(t, dir, outside)
+			t.Chdir(dir)
+
+			want := tt.wantBadRel + " is a symlink or not a directory, refusing to write through it\n"
+
+			for _, args := range [][]string{{"init"}, {"init", "--force"}} {
+				before := hashTree(t, dir)
+
+				var stdout, stderr bytes.Buffer
+				code := run(args, &stdout, &stderr)
+
+				if code != 1 {
+					t.Fatalf("args=%v: exit code = %d, want 1 (stdout=%q stderr=%q)", args, code, stdout.String(), stderr.String())
+				}
+				if stderr.String() != want {
+					t.Errorf("args=%v: stderr = %q, want %q", args, stderr.String(), want)
+				}
+
+				entries, err := os.ReadDir(outside)
+				if err != nil {
+					t.Fatalf("args=%v: ReadDir outside: %v", args, err)
+				}
+				if len(entries) != 0 {
+					t.Errorf("args=%v: outside dir = %v, want empty", args, entries)
+				}
+
+				after := hashTree(t, dir)
+				if len(before) != len(after) {
+					t.Fatalf("args=%v: tree gained or lost files: before=%d after=%d", args, len(before), len(after))
+				}
+				for path, sum := range before {
+					if after[path] != sum {
+						t.Errorf("args=%v: %s changed", args, path)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestRun_Init_RefusesDirectoryTarget(t *testing.T) {
 	dir := t.TempDir()
 	initGitRepo(t, dir)
@@ -615,5 +691,111 @@ func TestRun_Init_RefusesDirectoryTarget(t *testing.T) {
 		if after[path] != sum {
 			t.Errorf("%s changed", path)
 		}
+	}
+}
+
+func TestOpenInitTarget_NoForceRefusesExistingPath(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "software-factory.yaml")
+	if err := os.WriteFile(target, []byte("already here\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	f, err := openInitTarget(target, false)
+	if err == nil {
+		_ = f.Close()
+		t.Fatal("openInitTarget(force=false) on an existing path succeeded, want an error")
+	}
+
+	data, readErr := os.ReadFile(target) //nolint:gosec // target is this test's own t.TempDir() path
+	if readErr != nil {
+		t.Fatalf("ReadFile: %v", readErr)
+	}
+	if string(data) != "already here\n" {
+		t.Errorf("target content = %q, want unchanged", string(data))
+	}
+}
+
+func TestOpenInitTarget_NoForceCreatesMissingPath(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "software-factory.yaml")
+
+	f, err := openInitTarget(target, false)
+	if err != nil {
+		t.Fatalf("openInitTarget: %v", err)
+	}
+	if _, err := f.Write([]byte("content\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	data, err := os.ReadFile(target) //nolint:gosec // target is this test's own t.TempDir() path
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(data) != "content\n" {
+		t.Errorf("content = %q, want %q", string(data), "content\n")
+	}
+}
+
+func TestOpenInitTarget_ForceRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "elsewhere.yaml")
+	if err := os.WriteFile(outside, []byte("elsewhere\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	target := filepath.Join(dir, "software-factory.yaml")
+	if err := os.Symlink(outside, target); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	f, err := openInitTarget(target, true)
+	if err == nil {
+		_ = f.Close()
+		t.Fatal("openInitTarget(force=true) through a symlink succeeded, want an error")
+	}
+
+	data, readErr := os.ReadFile(outside) //nolint:gosec // outside is this test's own t.TempDir() path
+	if readErr != nil {
+		t.Fatalf("ReadFile outside: %v", readErr)
+	}
+	if string(data) != "elsewhere\n" {
+		t.Errorf("outside content = %q, want unchanged", string(data))
+	}
+	linkTarget, err := os.Readlink(target)
+	if err != nil {
+		t.Fatalf("Readlink: %v", err)
+	}
+	if linkTarget != outside {
+		t.Errorf("symlink target = %q, want %q", linkTarget, outside)
+	}
+}
+
+func TestOpenInitTarget_ForceOverwritesRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "software-factory.yaml")
+	if err := os.WriteFile(target, []byte("old content, longer than the new one\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	f, err := openInitTarget(target, true)
+	if err != nil {
+		t.Fatalf("openInitTarget: %v", err)
+	}
+	if _, err := f.Write([]byte("new\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	data, err := os.ReadFile(target) //nolint:gosec // target is this test's own t.TempDir() path
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(data) != "new\n" {
+		t.Errorf("content = %q, want %q (truncated, not appended)", string(data), "new\n")
 	}
 }
