@@ -394,6 +394,40 @@ func TestDialog_KeyboardOperableWithFocusReturn(t *testing.T) {
 	if !returned {
 		t.Error("dialog: focus did not return to the opener after closing")
 	}
+
+	// Escape closes a native <dialog> by itself (browser default) and
+	// still fires "close" — the opener already has focus here, so this
+	// proves that path returns focus too, not just the explicit
+	// close-dialog controls above.
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
+		t.Fatalf("press Enter to reopen: %v", err)
+	}
+	open, err = evalBool(ctx, `document.getElementById("demo-reject").open`)
+	if err != nil {
+		t.Fatalf("read dialog.open after reopen: %v", err)
+	}
+	if !open {
+		t.Fatal("dialog opener: Enter did not reopen the dialog")
+	}
+
+	if err := chromedp.Do(ctx, chromedp.KeyEvent(kb.Escape)); err != nil {
+		t.Fatalf("press Escape: %v", err)
+	}
+	open, err = evalBool(ctx, `document.getElementById("demo-reject").open`)
+	if err != nil {
+		t.Fatalf("read dialog.open after Escape: %v", err)
+	}
+	if open {
+		t.Error("dialog: Escape did not close the dialog")
+	}
+
+	returnedAfterEscape, err := evalBool(ctx, `document.activeElement.matches('[data-dialog-target="demo-reject"]')`)
+	if err != nil {
+		t.Fatalf("read active element after Escape: %v", err)
+	}
+	if !returnedAfterEscape {
+		t.Error("dialog: focus did not return to the opener after Escape")
+	}
 }
 
 func TestTabs_KeyboardOperable(t *testing.T) {
@@ -467,5 +501,55 @@ func TestTabs_KeyboardOperable(t *testing.T) {
 	}
 	if !matches {
 		t.Error("Tabs: ArrowLeft did not move focus back to the first tab")
+	}
+
+	// Enter and Space must activate a focused tab too, not just the
+	// arrow keys' automatic activation. Roving tabindex keeps an
+	// unselected tab out of the normal Tab order (tabindex="-1"), so it
+	// is focused directly here, the way a screen reader's virtual cursor
+	// or browse mode would, rather than via tabToElement or ArrowRight
+	// (which would select it itself and defeat the point of the check).
+	if _, err := evalString(ctx, `document.getElementById("run-tabs-tab-cost").focus(); "ok"`); err != nil {
+		t.Fatalf("focus second tab directly: %v", err)
+	}
+	if selected, err := activeElementAttr(ctx, "aria-selected"); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "false" {
+		t.Fatalf("Tabs: second tab aria-selected = %q before activating it, want \"false\"", selected)
+	}
+	if err := chromedp.Do(ctx, chromedp.KeyEvent("\r")); err != nil {
+		t.Fatalf("press Enter: %v", err)
+	}
+	if selected, err := evalString(ctx, `document.getElementById("run-tabs-tab-cost").getAttribute("aria-selected")`); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "true" {
+		t.Errorf("Tabs: second tab aria-selected = %q after Enter, want \"true\"", selected)
+	}
+	if panelHidden, err := evalBool(ctx, `document.getElementById("run-tabs-panel-cost").hidden`); err != nil {
+		t.Fatalf("read cost panel hidden: %v", err)
+	} else if panelHidden {
+		t.Error("Tabs: cost panel still hidden after Enter activated its tab")
+	}
+
+	if _, err := evalString(ctx, `document.getElementById("run-tabs-tab-gates").focus(); "ok"`); err != nil {
+		t.Fatalf("focus third tab directly: %v", err)
+	}
+	if selected, err := activeElementAttr(ctx, "aria-selected"); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "false" {
+		t.Fatalf("Tabs: third tab aria-selected = %q before activating it, want \"false\"", selected)
+	}
+	if err := chromedp.Do(ctx, chromedp.KeyEvent(" ")); err != nil {
+		t.Fatalf("press Space: %v", err)
+	}
+	if selected, err := evalString(ctx, `document.getElementById("run-tabs-tab-gates").getAttribute("aria-selected")`); err != nil {
+		t.Fatalf("read aria-selected: %v", err)
+	} else if selected != "true" {
+		t.Errorf("Tabs: third tab aria-selected = %q after Space, want \"true\"", selected)
+	}
+	if panelHidden, err := evalBool(ctx, `document.getElementById("run-tabs-panel-gates").hidden`); err != nil {
+		t.Fatalf("read gates panel hidden: %v", err)
+	} else if panelHidden {
+		t.Error("Tabs: gates panel still hidden after Space activated its tab")
 	}
 }
