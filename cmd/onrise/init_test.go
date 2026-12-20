@@ -347,3 +347,55 @@ func TestRun_Init_SamplePipelineShape(t *testing.T) {
 		}
 	}
 }
+
+func TestRun_Init_FilesUseLFAndTrailingNewline(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	t.Chdir(dir)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+
+	for _, rel := range wantInitStdout {
+		data, err := os.ReadFile(filepath.Join(dir, rel))
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", rel, err)
+		}
+		if bytes.Contains(data, []byte("\r")) {
+			t.Errorf("%s contains a \\r byte, want LF-only", rel)
+		}
+		if len(data) == 0 || data[len(data)-1] != '\n' {
+			t.Errorf("%s does not end with a trailing newline", rel)
+		}
+	}
+}
+
+func TestRun_Init_PrintsScenarioLocationNoScenariosDir(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	t.Chdir(dir)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+
+	if !strings.Contains(stdout.String(), "ONRISE_HOME/scenarios/sample-factory/") {
+		t.Errorf("stdout = %q, want it to contain ONRISE_HOME/scenarios/sample-factory/", stdout.String())
+	}
+
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && d.Name() == "scenarios" {
+			t.Errorf("found a scenarios directory at %s, want none", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir: %v", err)
+	}
+}
