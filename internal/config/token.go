@@ -96,6 +96,14 @@ func readValidToken(dir string) (string, bool) {
 	return readValidTokenInRoot(root)
 }
 
+// swapAfterLstatForTest, when non-nil, runs immediately after
+// readValidTokenInRoot's Lstat and before its OpenFile. It exists
+// only so a white-box test can inject a filesystem change into that
+// exact window — the same window a real concurrent writer could win
+// — without needing that race to fire on the test host. Always nil
+// outside tests.
+var swapAfterLstatForTest func(root *os.Root)
+
 // readValidTokenInRoot reports whether the tokenFileName entry within
 // root holds a value Token recognizes as valid: a regular file (never
 // a symlink, even one that resolves to a valid token elsewhere — a
@@ -103,35 +111,43 @@ func readValidToken(dir string) (string, bool) {
 // points) at exactly tokenFileExactMode, holding exactly
 // tokenHexLength lowercase-hex characters.
 //
-// Detecting "token is itself a symlink" and verifying what gets read
-// are two different problems, solved by two different steps:
+// Detecting "token is itself a symlink", and making sure the later
+// checks and the read describe the one entry Lstat actually saw, are
+// two different problems, solved by two different steps:
 //
 //  1. root.Lstat (which never follows a symlink) runs first, so a
 //     "token" that is actually a symlink — to some other, perfectly
 //     valid token file, whether inside ONRISE_HOME or outside it — is
-//     rejected before any open is attempted. This step alone is what
-//     rejects a symlink; see tokenReadFlags' doc comment for why the
-//     open below, even with O_NOFOLLOW, cannot do this on its own
-//     (*os.Root transparently follows a same-root symlink).
+//     rejected before any open is attempted.
 //  2. Once Lstat has confirmed a regular file, this function opens it
-//     exactly once, calls Stat on that one resulting handle for the
-//     type/mode checks, and reads from that same handle. Checking and
-//     reading through one handle (rather than a path-based Stat/Lstat
-//     followed by a separate path-based read) closes the TOCTOU
-//     window a prior version of this function had: a concurrent
-//     replacement of tokenFileName between two separate path-based
-//     calls could make the check describe a different file than the
-//     one actually read. fstat on an open handle, and reads from that
-//     handle, always describe the same inode regardless of what
-//     happens to the directory entry afterward.
+//     exactly once and calls Stat on that one resulting handle. Open
+//     is not a no-op here: *os.Root's OpenFile does follow a symlink
+//     that resolves inside the root (it refuses only a symlink that
+//     is absolute, or that escapes the root; tokenReadFlags' own
+//     O_NOFOLLOW does not change this — Root resolves an in-root
+//     symlink itself, regardless of flags, whenever the no-follow
+//     syscall it always issues reports one). So between steps 1 and
+//     2, the entry Lstat approved as a regular file can be replaced
+//     — by a concurrent writer, or (as the companion test using the
+//     swapAfterLstatForTest seam above proves deterministically) by
+//     a symlink to some other, otherwise valid, in-root token file —
+//     and the open would silently follow it. os.SameFile(lstatInfo,
+//     info) is what actually closes that gap: it fails unless the
+//     handle this function opens and stats is the very entry Lstat
+//     saw, so a swapped-in entry, even one Root is willing to open,
+//     is still rejected. Only once SameFile holds does this function
+//     read from that handle (one bounded read), so the content check
+//     is guaranteed to describe the exact same inode Lstat and Stat
+//     both already approved.
 //
 // Any check failure here (Lstat error, wrong type, open error,
-// disallowed permission bits, read error, or content that is not
-// exactly tokenHexLength lowercase-hex characters) is treated as "no
-// valid token" and causes the caller to recreate it: a single atomic
-// rename in writeAndPublishToken replaces whatever entry (regular
-// file or symlink) was there, which is how a bad entry is actually
-// cleared, without ever writing through it.
+// disallowed permission bits, identity mismatch, read error, or
+// content that is not exactly tokenHexLength lowercase-hex
+// characters) is treated as "no valid token" and causes the caller to
+// recreate it: a single atomic rename in writeAndPublishToken
+// replaces whatever entry (regular file or symlink) was there, which
+// is how a bad entry is actually cleared, without ever writing
+// through it.
 func readValidTokenInRoot(root *os.Root) (string, bool) {
 	lstatInfo, err := root.Lstat(tokenFileName)
 	if err != nil {
@@ -139,6 +155,10 @@ func readValidTokenInRoot(root *os.Root) (string, bool) {
 	}
 	if !lstatInfo.Mode().IsRegular() {
 		return "", false
+	}
+
+	if swapAfterLstatForTest != nil {
+		swapAfterLstatForTest(root)
 	}
 
 	f, err := root.OpenFile(tokenFileName, tokenReadFlags, 0)
@@ -152,6 +172,9 @@ func readValidTokenInRoot(root *os.Root) (string, bool) {
 		return "", false
 	}
 	if !info.Mode().IsRegular() || hasDisallowedPermissionBits(info.Mode()) {
+		return "", false
+	}
+	if !os.SameFile(lstatInfo, info) {
 		return "", false
 	}
 

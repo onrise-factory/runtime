@@ -12,24 +12,23 @@ import (
 // tokenReadFlags is the flag readValidTokenInRoot's Root.OpenFile call
 // uses to open the token file for reading its content, after Lstat
 // has already confirmed the entry is a regular file. syscall.O_NOFOLLOW
-// documents that intent, but it is not, by itself, what rejects a
-// same-directory symlink: *os.Root's own OpenFile implementation
-// already forces O_NOFOLLOW onto the underlying openat(2) call for
-// every open that is not O_CREATE|O_EXCL, and when that no-follow
-// check fires, Root resolves (follows) the link itself whenever it
-// points to a location inside the root — because Root treats an
-// in-root symlink as ordinary path traversal, only a symlink that
-// escapes the root is refused. Rejecting a same-directory symlink
-// named "token" is therefore the preceding Lstat's job (Lstat never
-// follows, so it sees the symlink itself), not this open call's. What
-// this flag, and opening-then-stat-then-reading from the one
-// resulting handle, actually buys is TOCTOU safety for the content
-// check: the handle's Stat() and the bytes subsequently read from it
-// both describe the exact same inode no matter what happens to the
-// directory entry afterward, so a concurrent replacement of "token"
-// (by this package's own recreateToken, or by anything else) cannot
-// make the permission/type check describe different bytes than the
-// ones actually returned.
+// does not, by itself, reject a same-directory symlink here: *os.Root
+// plainly does follow a symlink that resolves inside the root (it
+// refuses only one that is absolute, or that escapes the root), no
+// matter what flags the caller passes — Root's own no-follow syscall
+// fires regardless, and Root resolves the link itself whenever it
+// finds one, rather than failing the open. Rejecting a same-directory
+// symlink named "token" is therefore the preceding Lstat's job (Lstat
+// never follows, so it sees the symlink itself), not this open call's.
+// What this flag, and opening-then-stat-then-reading from the one
+// resulting handle, actually buys is TOCTOU safety: the entry Lstat
+// approved can still be swapped out for something else (including a
+// symlink Root is willing to follow) between the Lstat and this open,
+// so readValidTokenInRoot also calls os.SameFile on the Lstat result
+// and this handle's Stat — that comparison, not this flag, is what
+// rejects a swapped-in entry; once it holds, the handle's Stat() and
+// the bytes subsequently read from it both describe the exact same
+// inode no matter what happens to the directory entry afterward.
 const tokenReadFlags = os.O_RDONLY | syscall.O_NOFOLLOW
 
 // lockFile blocks until it holds an exclusive kernel advisory lock on
