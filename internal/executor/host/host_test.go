@@ -112,12 +112,24 @@ func writeScript(t *testing.T, script fakeScript) string {
 	return path
 }
 
-// baseEnv returns the real process environment plus extra "KEY=VALUE"
-// entries, for tests that only need to add a couple of FAKECLAUDE_* vars
-// on top of a normal environment.
-func baseEnv(extra ...string) []string {
-	env := append([]string(nil), os.Environ()...)
-	return append(env, extra...)
+// baseEnv returns the real process environment with each "KEY=VALUE" in
+// overrides replacing any existing entry for that key, rather than
+// appending a duplicate (which a child process's libc getenv would
+// resolve ambiguously depending on which instance it finds first).
+func baseEnv(overrides ...string) []string {
+	replace := make(map[string]bool, len(overrides))
+	for _, kv := range overrides {
+		key, _, _ := strings.Cut(kv, "=")
+		replace[key] = true
+	}
+	env := make([]string, 0, len(os.Environ())+len(overrides))
+	for _, kv := range os.Environ() {
+		if key, _, ok := strings.Cut(kv, "="); ok && replace[key] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, overrides...)
 }
 
 func TestRun_Argv(t *testing.T) {
@@ -582,5 +594,43 @@ func TestRun_ClaudeNotOnPath(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "onrise doctor") {
 		t.Errorf("Run() error = %q, want it to mention `onrise doctor`", err.Error())
+	}
+}
+
+func TestRun_NeverOpensClaudeConfig(t *testing.T) {
+	home := t.TempDir()
+	for _, sub := range []string{".claude", ".config"} {
+		dir := filepath.Join(home, sub)
+		if err := os.Mkdir(dir, 0o000); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) }) // let t.TempDir() clean up afterward
+	}
+
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		resultLine(t, map[string]any{"is_error": false, "result": "ok", "session_id": "sess-10"}),
+	}})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"HOME="+home,
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-10",
+		StepID:    "step-10",
+		AttemptID: "attempt-10",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil (host itself must never open HOME/.claude or HOME/.config)", err)
+	}
+	if result.Status != core.StepSucceeded {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepSucceeded)
 	}
 }
