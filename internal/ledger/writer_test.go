@@ -41,7 +41,7 @@ func TestWriter_WriteThenCorrectRecordsSupersedesDigest(t *testing.T) {
 	}
 
 	path0 := filepath.Join(home, "evidence", runID, "0.dsse.json")
-	bytes0, err := os.ReadFile(path0)
+	bytes0, err := os.ReadFile(path0) //nolint:gosec // path0 is a path this test built itself under t.TempDir()
 	if err != nil {
 		t.Fatalf("read seq0 file: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestWriter_WriteThenCorrectRecordsSupersedesDigest(t *testing.T) {
 	}
 
 	path1 := filepath.Join(home, "evidence", runID, "1.dsse.json")
-	data1, err := os.ReadFile(path1)
+	data1, err := os.ReadFile(path1) //nolint:gosec // path1 is a path this test built itself under t.TempDir()
 	if err != nil {
 		t.Fatalf("read seq1 file: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestWriter_SecondWriteToSameSeqFailsAndLeavesFirstFileUnchanged(t *testing.
 	}
 
 	path := filepath.Join(home, "evidence", runID, "0.dsse.json")
-	before, err := os.ReadFile(path)
+	before, err := os.ReadFile(path) //nolint:gosec // path is a path this test built itself under t.TempDir()
 	if err != nil {
 		t.Fatalf("read file after first write: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestWriter_SecondWriteToSameSeqFailsAndLeavesFirstFileUnchanged(t *testing.
 		t.Errorf("second Write error = %v, want errors.Is(err, fs.ErrExist)", err)
 	}
 
-	after, err := os.ReadFile(path)
+	after, err := os.ReadFile(path) //nolint:gosec // path is a path this test built itself under t.TempDir()
 	if err != nil {
 		t.Fatalf("read file after second write: %v", err)
 	}

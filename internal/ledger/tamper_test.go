@@ -37,7 +37,7 @@ func TestWriter_TamperedPayloadFailsBothVerifyPaths(t *testing.T) {
 	}
 
 	origPath := filepath.Join(home, "evidence", runID, "0.dsse.json")
-	origBytes, err := os.ReadFile(origPath)
+	origBytes, err := os.ReadFile(origPath) //nolint:gosec // origPath is a path this test built itself under t.TempDir()
 	if err != nil {
 		t.Fatalf("read original: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestWriter_TamperedPayloadFailsBothVerifyPaths(t *testing.T) {
 	// "evidence--<label>.json" naming conformance/ fixtures use.
 	conformDir := t.TempDir()
 	origCopyPath := filepath.Join(conformDir, "evidence--original.json")
-	if err := os.WriteFile(origCopyPath, origBytes, 0o600); err != nil {
+	if err := os.WriteFile(origCopyPath, origBytes, 0o600); err != nil { //nolint:gosec // origCopyPath is a path this test built itself under t.TempDir()
 		t.Fatalf("write original copy: %v", err)
 	}
 	tamperedPath := filepath.Join(conformDir, "evidence--tampered-payload.json")

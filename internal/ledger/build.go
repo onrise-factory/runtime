@@ -158,12 +158,7 @@ func buildScenarios(in *ScenariosInput) *PredScenarios {
 }
 
 func buildCost(in CostInput) PredCost {
-	return PredCost{
-		InputTokens:  in.InputTokens,
-		OutputTokens: in.OutputTokens,
-		Retries:      in.Retries,
-		USDEstimate:  in.USDEstimate,
-	}
+	return PredCost(in)
 }
 
 func buildChangeRefs(in ChangeRefsInput) PredChangeRefs {

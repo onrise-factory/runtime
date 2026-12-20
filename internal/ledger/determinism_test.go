@@ -53,7 +53,7 @@ func TestBuildAndSign_IsByteIdenticalAcrossCalls(t *testing.T) {
 	}
 
 	goldenPath := filepath.Join("testdata", "golden_envelope.json")
-	golden, err := os.ReadFile(goldenPath)
+	golden, err := os.ReadFile(goldenPath) //nolint:gosec // goldenPath is this test's own fixed testdata path, not external input
 	if err != nil {
 		t.Fatalf("read golden file: %v", err)
 	}
