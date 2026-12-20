@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -66,6 +68,31 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	if len(load.Errors) > 0 || len(load.Unsupported) > 0 {
 		return RunResult{}, errors.New("pipeline: factory rejected by loader")
 	}
-	_, err := p.options.Worktrees.Create(ctx, runID, baseRef)
-	return RunResult{}, err
+	if runID == "" || baseRef == "" || len(load.Factory.Pipeline.Stages) == 0 {
+		return RunResult{}, errors.New("pipeline: run ID, base ref and stages are required")
+	}
+	run := core.Run{ID: runID, Factory: load.Factory.Name, State: core.RunQueued, CreatedAt: time.Now().UTC(), Version: 1}
+	if err := p.options.Store.WithTx(ctx, func(tx core.StoreTx) error { return tx.CreateRun(ctx, run) }); err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: create run: %w", err)
+	}
+	base, err := p.options.Worktrees.Create(ctx, runID, baseRef)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: create worktree: %w", err)
+	}
+	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, p.options.Agent)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
+	}
+	defer eng.Close()
+	if err := eng.Start(ctx, runID, attempt, ""); err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: start engine: %w", err)
+	}
+	if err := p.options.Store.WithTx(ctx, func(tx core.StoreTx) error {
+		run, err = tx.GetRun(ctx, runID)
+		return err
+	}); err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: read run: %w", err)
+	}
+	return RunResult{Run: run, Attempt: attempt}, nil
 }

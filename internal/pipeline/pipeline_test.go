@@ -2,23 +2,111 @@ package pipeline
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/worktree"
+	_ "modernc.org/sqlite"
 )
 
 type worktreeSpy struct{ creates int }
 
 func (w *worktreeSpy) Create(context.Context, string, string) (string, error) {
 	w.creates++
-	return "", nil
+	return "0123456789012345678901234567890123456789", nil
 }
 func (*worktreeSpy) Status(context.Context, string) (worktree.StatusInfo, error) {
 	return worktree.StatusInfo{}, nil
 }
 func (*worktreeSpy) Reset(context.Context, string) error { return nil }
+
+type githubSpy struct{}
+
+func (*githubSpy) Push(context.Context, string, string, string) error { return nil }
+func (*githubSpy) OpenDraftPR(context.Context, string, string, string, string, string, string) (github.PullRequest, error) {
+	return github.PullRequest{}, nil
+}
+func (*githubSpy) PostComment(context.Context, string, string, int, string, string, string, string) (github.Comment, bool, error) {
+	return github.Comment{}, false, nil
+}
+
+type blockingAgent struct {
+	entered chan core.StepInput
+	release chan struct{}
+}
+
+func (a *blockingAgent) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+	a.entered <- input
+	<-a.release
+	return core.StepResult{Status: core.StepSucceeded}, nil
+}
+
+func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	agent := &blockingAgent{entered: make(chan core.StepInput, 1), release: make(chan struct{})}
+	spy := &worktreeSpy{}
+	p, err := New(Options{Home: home, Store: store, Worktrees: spy, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct {
+		result RunResult
+		err    error
+	}, 1)
+	go func() {
+		result, err := p.Run(ctx, LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+		finished <- struct {
+			result RunResult
+			err    error
+		}{result, err}
+	}()
+	var input core.StepInput
+	select {
+	case input = <-agent.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("executor was not entered")
+	}
+	if input.WorkDir != filepath.Join(home, "worktrees", "run1") {
+		t.Fatalf("workdir = %q", input.WorkDir)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(home, "onrise.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var base string
+	if err := db.QueryRow("SELECT base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&base); err != nil {
+		t.Fatal(err)
+	}
+	if base != "0123456789012345678901234567890123456789" {
+		t.Fatalf("base commit = %q", base)
+	}
+	close(agent.release)
+	select {
+	case got := <-finished:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if got.result.Run.State != core.RunSucceeded || got.result.Attempt.ID == "" {
+			t.Fatalf("result = %+v", got.result)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not finish")
+	}
+}
 
 func TestRun_RejectsLoaderProblemsBeforeCreate(t *testing.T) {
 	for name, load := range map[string]LoadResult{
