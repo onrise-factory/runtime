@@ -50,3 +50,23 @@ func ensureDir(path string, logger *slog.Logger) error {
 	}
 	return nil
 }
+
+// ensureBlobsDir is ensureDir for "<root>/blobs" specifically: before
+// doing anything else, it rejects path if it already exists as a
+// symlink (checked with os.Lstat, never os.Stat, which would follow
+// it). New's os.OpenRoot call that follows cannot itself reject this: it
+// resolves its own argument with an ordinary path lookup, and the
+// confinement os.Root provides only applies to names looked up through
+// it afterward.
+func ensureBlobsDir(path string, logger *slog.Logger) error {
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("fs: blobs directory %s is a symlink, refusing to use it as the blob root", path)
+		}
+	case !os.IsNotExist(err):
+		return fmt.Errorf("fs: lstat %s: %w", path, err)
+	}
+	return ensureDir(path, logger)
+}
