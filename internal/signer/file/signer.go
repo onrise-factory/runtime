@@ -74,14 +74,19 @@ func New(opts ...Option) (*Signer, error) {
 	keyDir := filepath.Join(home, "keys")
 	keyPath := filepath.Join(keyDir, keyFileName)
 
-	priv, err := loadOrCreateKey(keyDir, keyPath, cfg.logger, cfg.ownerCheck)
+	displayPath, err := canonicalize(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("signer: resolve key path %s: %w", keyPath, err)
+	}
+
+	priv, err := loadOrCreateKey(keyDir, displayPath, cfg.logger, cfg.ownerCheck)
 	if err != nil {
 		return nil, err
 	}
 
 	pub, ok := priv.Public().(ed25519.PublicKey)
 	if !ok {
-		return nil, fmt.Errorf("signer: unexpected public key type for %s", keyPath)
+		return nil, fmt.Errorf("signer: unexpected public key type for %s", displayPath)
 	}
 	sum := sha256.Sum256(pub)
 

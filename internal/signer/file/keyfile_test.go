@@ -39,7 +39,7 @@ func TestFileSigner_SecondCall_DoesNotOverwrite(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	got, err := os.ReadFile(filepath.Join(home, "keys", "ed25519"))
+	got, err := os.ReadFile(filepath.Join(home, "keys", "ed25519")) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("read key file: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestFileSigner_RefusesShortKeyFile(t *testing.T) {
 		t.Errorf("New returned after %v, want it to retry for close to 2s before giving up", elapsed)
 	}
 
-	got, rerr := os.ReadFile(keyPath)
+	got, rerr := os.ReadFile(keyPath) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if rerr != nil {
 		t.Fatalf("read key file: %v", rerr)
 	}
@@ -150,7 +150,7 @@ func TestFileSigner_RefusesCorruptKeyFile(t *testing.T) {
 		t.Fatal("New: want error for malformed key file, got nil")
 	}
 
-	got, rerr := os.ReadFile(keyPath)
+	got, rerr := os.ReadFile(keyPath) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if rerr != nil {
 		t.Fatalf("read key file: %v", rerr)
 	}
