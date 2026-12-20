@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 )
 
@@ -30,4 +31,15 @@ func resolveToken(ctx context.Context, ghAuthToken func(context.Context) (string
 		return "", fmt.Errorf("%w (checked GITHUB_TOKEN, GH_TOKEN, gh auth token)", ErrNoToken)
 	}
 	return token, nil
+}
+
+// defaultGHAuthToken runs `gh auth token` and returns its trimmed stdout.
+// Its argv is a fixed literal slice, never caller-controlled.
+func defaultGHAuthToken(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "auth", "token") //nolint:gosec // args are literals, never external input
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
