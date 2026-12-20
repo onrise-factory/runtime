@@ -71,6 +71,19 @@ func Load(path, onriseHome string) (Factory, Errors, []UnsupportedError, error) 
 		return Factory{}, translateErrors(verrs), nil, nil
 	}
 
+	data, err := os.ReadFile(filepath.Join(root, rootDocFile)) //nolint:gosec // root comes from FindRoot's own filesystem walk, not external input
+	if err != nil {
+		return Factory{}, nil, nil, err
+	}
+	doc, err := parseYAMLDocument(data)
+	if err != nil {
+		return Factory{}, nil, nil, err
+	}
+
+	if unsupported := unsupportedIn(root, doc); len(unsupported) > 0 {
+		return Factory{}, nil, unsupported, nil
+	}
+
 	_ = onriseHome
 	return Factory{}, nil, nil, nil
 }

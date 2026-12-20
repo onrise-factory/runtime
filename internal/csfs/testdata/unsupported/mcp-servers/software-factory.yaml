@@ -1,0 +1,10 @@
+csfsVersion: "0.1"
+name: test-factory
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
+  mcpServers:
+    search:
+      command: search-mcp

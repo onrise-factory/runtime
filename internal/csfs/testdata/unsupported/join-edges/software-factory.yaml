@@ -1,0 +1,26 @@
+csfsVersion: "0.1"
+name: test-factory
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
+pipeline:
+  agent: lead
+  start:
+    to: work
+  stages:
+    work:
+      agent: lead
+      prompt: Do the work.
+      to:
+        - stage: end
+          join: [a, b]
+    a:
+      agent: lead
+      prompt: A.
+      to: end
+    b:
+      agent: lead
+      prompt: B.
+      to: end
