@@ -80,7 +80,8 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 		return RunResult{}, fmt.Errorf("pipeline: create worktree: %w", err)
 	}
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, p.options.Agent)
+	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}
@@ -94,5 +95,5 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	}); err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: read run: %w", err)
 	}
-	return RunResult{Run: run, Attempt: attempt}, nil
+	return RunResult{Run: run, Attempt: attempt, Reason: exec.reason}, nil
 }
