@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -219,35 +220,28 @@ func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.Ru
 	return reportSettled(ctx, env, store, run.RunID, core.RunWaitingApproval)
 }
 
-// Resume continues a run using only state recorded under env.Home and
-// in the fake GitHub log: see harness.Engine.Resume's godoc. It sweeps
-// leftover processes and resets the worktree to its recorded base or
-// result commit (rule 3) before anything else, then lets this
-// package's own Engine.Recover (which Launches DBOS, replaying any
-// workflow this process's earlier incarnation left PENDING, and starts
-// one for any attempt whose intent was recorded but whose workflow
-// never began) do the actual recovery. If even the base commit was
-// never recorded, Start was killed at K1, before it did anything a
-// later process could recover — this redoes the work from scratch,
-// exactly as a fresh Start would, since that is the only unfinished
-// state there is to resume.
+// Resume continues a run using only state this package's own adapter
+// has persisted, plus the fake GitHub log: see harness.Engine.Resume's
+// godoc. It sweeps leftover processes first, then decides whether
+// there is anything to resume, and what base commit to reset the
+// worktree to, from adapter state (this package's own engine_attempts
+// bookkeeping) — never from whether commits.json exists. A crash can
+// land after the adapter's own two writes (the Store's attempt intent
+// and this package's own attemptRow) are durably committed but before
+// the intent-recorded hook that writes commits.json ever runs; treating
+// a missing commits.json as "nothing to do" would strand that attempt
+// forever, since the old code returned before ever opening the engine
+// or calling Recover (cross-review pass 4). When the adapter genuinely
+// has no intent for this attempt either, there is nothing of this
+// package's own to resume: no base record is written, and Resume does
+// not start one — every call this harness ever makes follows a Start
+// for the same run+attempt in the same iteration, so by the time Resume
+// runs, either the adapter already has an intent, or Recover's own
+// scan finds a stray Store intent with no matching bookkeeping row
+// (fix round 4, issue 1) and marks it needs_reconcile; there is no
+// third case where Resume itself needs to invent a fresh attempt.
 func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
 	if err := harness.KillLeftoverProcesses(harness.ProcsPath(env.Home), 5*time.Second); err != nil {
-		return err
-	}
-
-	base, result, err := harness.LoadCommits(env.Home)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return err
-		}
-		return nil
-	}
-	target := base
-	if result != "" {
-		target = result
-	}
-	if err := shimResetWorktreeTo(env.WorktreeDir, env.Home, target); err != nil {
 		return err
 	}
 
@@ -257,30 +251,42 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 	}
 	defer func() { _ = eng.Close() }()
 
-	if err := eng.Recover(ctx); err != nil {
-		return err
+	adapterBase, adapterErr := engine.BaseCommitForAttemptForTest(ctx, eng, run.AttemptID)
+	switch {
+	case adapterErr == nil:
+		result := ""
+		if _, loadedResult, loadErr := harness.LoadCommits(env.Home); loadErr == nil {
+			result = loadedResult
+		} else if !os.IsNotExist(loadErr) {
+			return loadErr
+		}
+		target := adapterBase
+		if result != "" {
+			target = result
+		}
+		if err := shimResetWorktreeTo(env.WorktreeDir, env.Home, target); err != nil {
+			return err
+		}
+		// (Re)write commits.json from the adapter's own record, not
+		// from whatever it already said: it may be stale, or (this
+		// gap) simply missing, so the harness's own I2 check must
+		// always compare the worktree against what the adapter
+		// actually persisted.
+		if err := harness.RecordCommits(env.Home, adapterBase, result); err != nil {
+			return err
+		}
+	case errors.Is(adapterErr, sql.ErrNoRows):
+		// Nothing persisted for this attempt: no base record to write.
+		// Recover below either finds nothing to do, or marks
+		// needs_reconcile for a stray Store intent with no matching
+		// bookkeeping row (fix round 4, issue 1) — neither has a base
+		// commit this package can derive.
+	default:
+		return adapterErr
 	}
 
-	if _, err := shimGetRun(ctx, store, run.RunID); err != nil {
-		if !errors.Is(err, core.ErrNotFound) {
-			return err
-		}
-		if err := shimCreateRun(ctx, store, run.RunID); err != nil {
-			return err
-		}
-		// Same read-back rule as Start's own hook (cross-review pass 3,
-		// issue 1): this path also calls eng.Start fresh, so the
-		// base-commit record it (re)writes must come from what the
-		// adapter persists, not from base, the value this function read
-		// out of an already-existing commits.json before ever touching
-		// the adapter.
-		engine.SetIntentRecordedHookForTest(eng, func(_, attemptID string) error {
-			return recordBaseCommitFromAdapter(ctx, eng, env, attemptID)
-		})
-		attempt := core.Attempt{ID: core.AttemptID(run.AttemptID), BaseCommit: base, StartedAt: time.Now().UTC()}
-		if err := eng.Start(ctx, run.RunID, attempt, harnessGate); err != nil {
-			return err
-		}
+	if err := eng.Recover(ctx); err != nil {
+		return err
 	}
 
 	// Resuming has exactly one valid outcome for every kill point except
