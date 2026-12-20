@@ -121,9 +121,21 @@ type attemptRow struct {
 	// duplicate instead of erroring (fix round 3, S06), and let a
 	// concurrent, conflicting Send lose instead of also being delivered
 	// (fix round 4, issue 3).
+	//
+	// Delivered records whether that reserved decision's dbos.Send has
+	// actually been confirmed (markDecisionDelivered), separately from
+	// Decided: a decision can be reserved well before delivery is
+	// confirmed (reserveDecision commits first; the DBOS round-trip
+	// that follows takes real time), and every caller that observes
+	// Decided=true, Delivered=false in that window must still redeliver
+	// rather than treat it as already done — deliverDecision's own
+	// idempotency key is what makes any number of such redeliveries
+	// collapse to at most one DBOS message (fix round 4 pass 2, issue
+	// 3).
 	Decided          bool
 	DecisionApprover string
 	DecisionApproved bool
+	Delivered        bool
 }
 
 // Open builds (but does not Launch) an Engine sharing home's onrise.db
@@ -324,21 +336,19 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 		if row.DecisionApprover != approver || row.DecisionApproved != approved {
 			return ErrNoMatchingWait
 		}
-		// Fix round 4, issue 3: this exact decision was reserved before
-		// (by this call racing another, or by an earlier call that
-		// crashed before ever reaching dbos.Send). If the run already
-		// left RunWaitingApproval, that reservation was already
-		// delivered and applied: a true no-op. Otherwise redeliver it —
-		// Recv has not consumed anything yet, so there is nothing to
-		// lose by sending it again.
-		run, err := e.getRun(ctx, runID)
-		if err != nil {
-			return err
-		}
-		if run.State != core.RunWaitingApproval {
+		// Fix round 4 pass 2, issue 3: Delivered, not run state, is the
+		// single source of truth for "is there anything left to do."
+		// Once delivered is confirmed, this is a true no-op that never
+		// touches DBOS again — no matter how many more identical Sends
+		// arrive, sequentially or concurrently. Before it's confirmed
+		// (a crash between reserveDecision's commit and markDecisionDelivered's,
+		// or simply racing the reservation's own winner while it is
+		// still delivering), redeliver: deliverDecision's idempotency
+		// key makes that safe even if many callers race here at once.
+		if row.Delivered {
 			return nil
 		}
-		return e.deliverDecision(attemptID, gate, approver, approved)
+		return e.deliverAndMarkDecision(ctx, attemptID, gate, approver, approved)
 	}
 
 	run, err := e.getRun(ctx, runID)
@@ -366,17 +376,33 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 		if row.DecisionApprover != approver || row.DecisionApproved != approved {
 			return ErrNoMatchingWait
 		}
-		return nil
+		if row.Delivered {
+			return nil
+		}
+		return e.deliverAndMarkDecision(ctx, attemptID, gate, approver, approved)
 	}
 
-	return e.deliverDecision(attemptID, gate, approver, approved)
+	return e.deliverAndMarkDecision(ctx, attemptID, gate, approver, approved)
+}
+
+// decisionIdempotencyKey derives a stable key for attemptID's one
+// decision, so dbos.Send's own idempotency (WithIdempotencyKey, DBOS
+// v1.11.0) deduplicates every delivery attempt for it down to at most
+// one notification row — the only thing that makes concurrent or
+// repeated calls into deliverDecision for the same decision safe (fix
+// round 4 pass 2, issue 3). attemptID alone would already be unique
+// per decision (only one is ever reserved per attempt), but the full
+// decision is folded in too so the key documents what it protects.
+func decisionIdempotencyKey(attemptID, gate, approver string, approved bool) string {
+	return fmt.Sprintf("%s:%s:%s:%t", attemptID, gate, approver, approved)
 }
 
 // deliverDecision sends attemptID's already-reserved decision to its
-// blocked DBOS workflow. The caller must have already reserved exactly
-// this decision via reserveDecision (or be redelivering one Recover or
-// an earlier Send already reserved) — this never reserves anything
-// itself.
+// blocked DBOS workflow, keyed so DBOS delivers it at most once no
+// matter how many times this is called for the same decision. The
+// caller must have already reserved exactly this decision via
+// reserveDecision (or be redelivering one Recover or an earlier Send
+// already reserved) — this never reserves anything itself.
 func (e *Engine) deliverDecision(attemptID, gate, approver string, approved bool) error {
 	client, cleanup, err := e.newClient()
 	if err != nil {
@@ -385,7 +411,20 @@ func (e *Engine) deliverDecision(attemptID, gate, approver string, approved bool
 	defer cleanup()
 
 	decision := approvalDecision{Gate: gate, Approver: approver, Approved: approved}
-	return tdbos.Send(client, attemptID, decision, approvalTopic)
+	key := decisionIdempotencyKey(attemptID, gate, approver, approved)
+	return tdbos.Send(client, attemptID, decision, approvalTopic, tdbos.WithIdempotencyKey(key))
+}
+
+// deliverAndMarkDecision delivers attemptID's reserved decision and then
+// records that delivery succeeded (markDecisionDelivered), so a later
+// Send or Recover for the same attempt can tell "nothing left to do"
+// apart from "still needs (re)delivering" without ever having to call
+// dbos.Send just to find out (fix round 4 pass 2, issue 3).
+func (e *Engine) deliverAndMarkDecision(ctx context.Context, attemptID, gate, approver string, approved bool) error {
+	if err := e.deliverDecision(attemptID, gate, approver, approved); err != nil {
+		return err
+	}
+	return e.markDecisionDelivered(ctx, attemptID)
 }
 
 // Cancel stops runID's attempt: a no-op returning nil if the run has
@@ -469,17 +508,20 @@ func (e *Engine) Recover(ctx context.Context) error {
 		}
 
 		// fix round 4, issue 3: a decision Send already reserved but
-		// never delivered to DBOS (a crash between the two) must be
-		// redelivered here, not left stranded — Launch (above) only
-		// replays a workflow's own last checkpoint; it does not resend
-		// a message nobody ever sent.
-		if row.Decided {
+		// never confirmed delivered to DBOS (a crash between the two)
+		// must be redelivered here, not left stranded — Launch (above)
+		// only replays a workflow's own last checkpoint; it does not
+		// resend a message nobody ever sent. deliverAndMarkDecision's
+		// idempotency key (fix round 4 pass 2) makes this safe even if
+		// the earlier, crashed call's own dbos.Send had actually landed
+		// moments before the crash: redelivering adds no second message.
+		if row.Decided && !row.Delivered {
 			run, err := e.getRun(ctx, row.RunID)
 			if err != nil {
 				return err
 			}
 			if run.State == core.RunWaitingApproval {
-				if err := e.deliverDecision(row.AttemptID, row.Gate, row.DecisionApprover, row.DecisionApproved); err != nil {
+				if err := e.deliverAndMarkDecision(ctx, row.AttemptID, row.Gate, row.DecisionApprover, row.DecisionApproved); err != nil {
 					return err
 				}
 			}

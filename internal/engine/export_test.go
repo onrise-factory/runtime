@@ -78,3 +78,18 @@ func SetWorkDirForTest(e *Engine, fn func(runID string) string) {
 func SetIntentRecordedHookForTest(e *Engine, fn func(runID, attemptID string) error) {
 	e.onIntentRecorded = fn
 }
+
+// CountApprovalNotificationsForTest counts the rows DBOS's own
+// "notifications" table (in the same shared onrise.db file, AC7) holds
+// for attemptID's approval topic — the ground truth for how many
+// distinct messages Send actually delivered to DBOS, independent of
+// this package's own engine_attempts bookkeeping (fix round 4 pass 2,
+// issue 3).
+func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID string) (int, error) {
+	var n int
+	err := e.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM notifications WHERE destination_uuid = ? AND topic = ?`,
+		attemptID, approvalTopic,
+	).Scan(&n)
+	return n, err
+}

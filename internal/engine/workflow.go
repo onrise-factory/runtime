@@ -54,7 +54,8 @@ func ensureEngineTables(db *sql.DB) error {
 		work_dir          TEXT NOT NULL,
 		decided           INTEGER NOT NULL DEFAULT 0,
 		decision_approver TEXT NOT NULL DEFAULT '',
-		decision_approved INTEGER NOT NULL DEFAULT 0
+		decision_approved INTEGER NOT NULL DEFAULT 0,
+		delivered         INTEGER NOT NULL DEFAULT 0
 	)`)
 	if err != nil {
 		return fmt.Errorf("engine: create engine_attempts table: %w", err)
@@ -64,8 +65,8 @@ func ensureEngineTables(db *sql.DB) error {
 
 func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
 	_, err := e.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved)
-		 VALUES (?, ?, ?, ?, ?, 0, '', 0)`,
+		`INSERT OR REPLACE INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered)
+		 VALUES (?, ?, ?, ?, ?, 0, '', 0, 0)`,
 		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir,
 	)
 	if err != nil {
@@ -77,8 +78,8 @@ func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
 func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptRow, error) {
 	row := attemptRow{AttemptID: attemptID}
 	err := e.db.QueryRowContext(ctx,
-		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved FROM engine_attempts WHERE attempt_id = ?`, attemptID,
-	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved)
+		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered FROM engine_attempts WHERE attempt_id = ?`, attemptID,
+	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered)
 	if err != nil {
 		if isNoRows(err) {
 			return attemptRow{}, err
@@ -86,6 +87,20 @@ func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptR
 		return attemptRow{}, fmt.Errorf("engine: load attempt %s: %w", attemptID, err)
 	}
 	return row, nil
+}
+
+// markDecisionDelivered records that attemptID's reserved decision has
+// actually been handed to dbos.Send successfully, separately from the
+// reservation itself (reserveDecision) — see attemptRow.Delivered (fix
+// round 4 pass 2, issue 3).
+func (e *Engine) markDecisionDelivered(ctx context.Context, attemptID string) error {
+	_, err := e.db.ExecContext(ctx,
+		`UPDATE engine_attempts SET delivered = 1 WHERE attempt_id = ?`, attemptID,
+	)
+	if err != nil {
+		return fmt.Errorf("engine: mark decision delivered for attempt %s: %w", attemptID, err)
+	}
+	return nil
 }
 
 // reserveDecision atomically records approver/approved as attemptID's
@@ -115,7 +130,7 @@ func (e *Engine) reserveDecision(ctx context.Context, attemptID, approver string
 }
 
 func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
-	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved FROM engine_attempts`)
+	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered FROM engine_attempts`)
 	if err != nil {
 		return nil, fmt.Errorf("engine: list attempts: %w", err)
 	}
@@ -124,7 +139,7 @@ func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
 	var out []attemptRow
 	for rows.Next() {
 		var row attemptRow
-		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved); err != nil {
+		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered); err != nil {
 			return nil, fmt.Errorf("engine: scan attempt row: %w", err)
 		}
 		out = append(out, row)
