@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -134,13 +135,14 @@ func (c *Client) redact(s string) string {
 	return strings.ReplaceAll(s, c.token, "[REDACTED]")
 }
 
-// redactedError reports msg (already redacted) from Error(), while letting
-// errors.Is and errors.As see through to original for sentinel/type checks
-// (e.g. errors.Is(err, context.DeadlineExceeded)). It deliberately has no
-// Unwrap method: original's own Error() text may still contain whatever
-// msg was redacted of (for example if a *url.Error's URL embedded it), and
-// exposing original through Unwrap would let a caller walk straight past
-// the redaction by calling Error() on it directly.
+// redactedError reports msg (already redacted) from Error(). It
+// deliberately has no Unwrap and no As method: original's own Error()
+// text, or a field of a concrete type reachable through errors.As, may
+// still contain whatever msg was redacted of (for example a *url.Error's
+// URL), and exposing original through either would let a caller walk
+// straight past the redaction. errors.Is still finds a sentinel (e.g.
+// context.DeadlineExceeded) because Is delegates the identity check to
+// original — which that check alone never exposes to the caller.
 type redactedError struct {
 	msg      string
 	original error
@@ -150,7 +152,28 @@ func (e *redactedError) Error() string { return e.msg }
 
 func (e *redactedError) Is(target error) bool { return errors.Is(e.original, target) }
 
-func (e *redactedError) As(target any) bool { return errors.As(e.original, target) }
+// sanitizeRequestErr returns an error safe for do to return: every string
+// reachable from it via Error(), errors.Unwrap or errors.As has the
+// client's token removed, while errors.Is can still find a sentinel (e.g.
+// context.DeadlineExceeded, context.Canceled) anywhere in err's original
+// chain. http.Client wraps every transport failure in a *url.Error, so
+// that shape is specifically rebuilt with its own Op/URL/Err fields
+// redacted — keeping errors.As(&ue) able to find a real, but sanitized,
+// *url.Error — rather than collapsed into an opaque redactedError like
+// everything else.
+func (c *Client) sanitizeRequestErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if ue, ok := err.(*url.Error); ok {
+		return &url.Error{
+			Op:  ue.Op,
+			URL: c.redact(ue.URL),
+			Err: c.sanitizeRequestErr(ue.Err),
+		}
+	}
+	return &redactedError{msg: c.redact(err.Error()), original: err}
+}
 
 // do is the only place any Client method makes a request: it applies the
 // client's timeout to ctx, sets the auth header, issues the request, and
@@ -168,8 +191,7 @@ func (c *Client) do(ctx context.Context, method, path string, out any) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		msg := c.redact(fmt.Sprintf("github: request failed: %v", err))
-		return &redactedError{msg: msg, original: err}
+		return fmt.Errorf("github: request failed: %w", c.sanitizeRequestErr(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fullErrorText concatenates err's own Error() string with every error it
@@ -131,6 +133,60 @@ func TestClient_TokenNeverInErrors(t *testing.T) {
 		}
 		if strings.Contains(logBuf.String(), token) {
 			t.Fatalf("log output contains the token: %q", logBuf.String())
+		}
+
+		// http.Client wraps every transport failure in a *url.Error, so a
+		// caller doing errors.As(err, &ue) must be able to reach one — but
+		// its URL and Error() text must already be scrubbed, not the raw
+		// original that embedded the token.
+		var ue *url.Error
+		if !errors.As(getErr, &ue) {
+			t.Fatal("errors.As(err, &ue) failed, want a reachable *url.Error (http.Client always wraps a transport failure in one)")
+		}
+		if strings.Contains(ue.Error(), token) {
+			t.Fatalf("errors.As extracted a *url.Error whose Error() contains the token: %q", ue.Error())
+		}
+		if strings.Contains(ue.URL, token) {
+			t.Fatalf("errors.As extracted a *url.Error whose URL field contains the token: %q", ue.URL)
+		}
+	})
+}
+
+// TestClient_DeadlineAndCancelStillDetectable confirms that redacting the
+// error do returns never breaks errors.Is for the context sentinels a
+// caller legitimately needs to detect (a deadline that passed, or a ctx
+// the caller itself cancelled).
+func TestClient_DeadlineAndCancelStillDetectable(t *testing.T) {
+	t.Run("context.DeadlineExceeded", func(t *testing.T) {
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(200 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		})
+		c := newTestClient(t, srv, WithTimeout(50*time.Millisecond))
+
+		err := c.do(context.Background(), http.MethodGet, "/ping", nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("do() error = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+		}
+	})
+
+	t.Run("context.Canceled", func(t *testing.T) {
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		c := newTestClient(t, srv)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := c.do(ctx, http.MethodGet, "/ping", nil)
+		if err == nil {
+			t.Fatal("do() returned nil error, want one wrapping context.Canceled")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("do() error = %v, want errors.Is(err, context.Canceled)", err)
 		}
 	})
 }
