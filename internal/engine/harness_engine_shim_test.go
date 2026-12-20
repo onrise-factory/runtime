@@ -96,16 +96,26 @@ func shimCreateRun(ctx context.Context, store core.Store, runID string) error {
 }
 
 // awaitSettled polls store (the only way to observe this package's
-// Engine from outside it) until runID's run reaches RunWaitingApproval
-// or a terminal state, or timeout elapses.
-func awaitSettled(ctx context.Context, store core.Store, runID string, timeout time.Duration) (core.Run, error) {
+// Engine from outside it) until runID's run reaches want or any
+// terminal state, or timeout elapses. want itself, not merely
+// RunWaitingApproval, has to be one of the stop conditions: after an
+// uninterrupted approval (Resume following K6), the run is already
+// sitting at RunWaitingApproval the instant this starts polling (it has
+// been since the original Start) and needs to progress further, to
+// RunSucceeded or RunFailed, once Recover's replay actually delivers
+// the already-reserved decision to the blocked workflow -- stopping at
+// the first observed RunWaitingApproval here, regardless of want,
+// would report "settled" before that replay ever got a chance to run
+// (fix round 4 pass 2, issue 4: this is what let the matrix observe a
+// run stuck at RunWaitingApproval instead of RunSucceeded).
+func awaitSettled(ctx context.Context, store core.Store, runID string, want core.RunState, timeout time.Duration) (core.Run, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		run, err := shimGetRun(ctx, store, runID)
 		if err != nil {
 			return core.Run{}, err
 		}
-		if run.State == core.RunWaitingApproval || run.State.IsTerminal() {
+		if run.State == want || run.State.IsTerminal() {
 			return run, nil
 		}
 		if time.Now().After(deadline) {
@@ -115,24 +125,30 @@ func awaitSettled(ctx context.Context, store core.Store, runID string, timeout t
 	}
 }
 
-// reportSettled waits for runID to settle and reports it over fd 3:
-// Status("waiting_approval") plus Announce(K5) if it is now waiting
-// (the state transition is already committed to core.Store before
+// reportSettled waits for runID to settle, requires its Store run state
+// to be exactly want — not merely "settled to something", any terminal
+// state included — and only then reports it over fd 3: Status(the
+// state word) plus Announce(K5) if want is RunWaitingApproval (the
+// state transition is already committed to core.Store before
 // Announce's own ack-wait blocks, so a kill landing there is provably
-// after it, not merely near it), or Status(the terminal state word)
+// after it, not merely near it), or just Status(the state word)
 // otherwise. core.RunState's own string values ("succeeded", "failed",
 // "cancelled", "running", "waiting_approval") already match
 // spike/harness's recoveredStatuses vocabulary, so no translation is
-// needed. awaitSettled's own timeout-bound poll is this call's
-// per-iteration assertion on core.Store's run state (fix round 4,
-// issue 4) for Start and Resume: it already fails loudly if the run is
-// left anywhere but RunWaitingApproval or a terminal state.
-func reportSettled(ctx context.Context, env *harness.Env, store core.Store, runID string) error {
-	run, err := awaitSettled(ctx, store, runID, harness.I4Timeout)
+// needed. want is each caller's own exact postcondition for its kill
+// point and action (fix round 4 pass 2, issue 4) — e.g. Start always
+// wants RunWaitingApproval; Resume after an uninterrupted approval
+// wants whatever that decision actually was (RunSucceeded or
+// RunFailed). Any other observed state fails the iteration.
+func reportSettled(ctx context.Context, env *harness.Env, store core.Store, runID string, want core.RunState) error {
+	run, err := awaitSettled(ctx, store, runID, want, harness.I4Timeout)
 	if err != nil {
 		return err
 	}
-	if run.State == core.RunWaitingApproval {
+	if run.State != want {
+		return fmt.Errorf("harness shim: run %s settled to state %q, want %q", runID, run.State, want)
+	}
+	if want == core.RunWaitingApproval {
 		if err := env.Status(string(run.State)); err != nil {
 			return err
 		}
@@ -177,7 +193,10 @@ func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.Ru
 		return err
 	}
 
-	return reportSettled(ctx, env, store, run.RunID)
+	// harnessGate is never empty: every attempt this harness drives
+	// gates once, so Start has exactly one valid outcome (fix round 4
+	// pass 2, issue 4).
+	return reportSettled(ctx, env, store, run.RunID, core.RunWaitingApproval)
 }
 
 // Resume continues a run using only state recorded under env.Home and
@@ -235,7 +254,31 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 		}
 	}
 
-	return reportSettled(ctx, env, store, run.RunID)
+	// Resuming has exactly one valid outcome for every kill point except
+	// an approval already reserved before the kill (run.Step == "K6" in
+	// spike/harness/run.go's own matrix): there, the recorded decision
+	// itself (not merely "was it K6") says whether to expect
+	// RunSucceeded or RunFailed, since Approve's own kill point only
+	// ever fires after Send has already reserved (and attempted to
+	// deliver) it (fix round 4 pass 2, issue 4). A kill during Cancel
+	// (K7) never reaches eng.Cancel's own state write at all — Cancel
+	// announces K7 before calling it — so resuming afterward still
+	// wants RunWaitingApproval, same as every other kill point.
+	want := core.RunWaitingApproval
+	if run.Step == "K6" {
+		_, approved, decided, err := engine.DecidedDecisionForTest(ctx, eng, run.AttemptID)
+		if err != nil {
+			return err
+		}
+		if decided {
+			want = core.RunSucceeded
+			if !approved {
+				want = core.RunFailed
+			}
+		}
+	}
+
+	return reportSettled(ctx, env, store, run.RunID, want)
 }
 
 // Approve delivers one approval decision: see harness.Engine.Approve's
@@ -293,10 +336,13 @@ func (s *shimEngine) Approve(ctx context.Context, env *harness.Env, decision har
 // run already terminal is a no-op returning nil, without announcing K7
 // at all — nothing is "in progress" to announce. After eng.Cancel
 // returns, this reads the run's own state back from core.Store and
-// requires it to already be terminal — this package's Cancel is
-// documented to record the run cancelled before returning, so a bug
-// that left it anywhere else would fail the matrix here instead of only
-// showing up as a stray process later (fix round 4, issue 4).
+// requires it to be exactly RunCancelled, not merely some terminal
+// state — this package's Cancel is documented to record the run
+// cancelled before returning, so a bug that left it anywhere else
+// (including a different terminal state) would fail the matrix here
+// instead of only showing up as a stray process later (fix round 4,
+// issue 4; tightened to the exact state in fix round 4 pass 2, issue
+// 4).
 func (s *shimEngine) Cancel(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
 	eng, store, err := openShim(ctx, env, run)
 	if err != nil {
@@ -324,8 +370,8 @@ func (s *shimEngine) Cancel(ctx context.Context, env *harness.Env, run harness.R
 	if err != nil {
 		return err
 	}
-	if !after.State.IsTerminal() {
-		return fmt.Errorf("harness shim: run %s state = %q after Cancel, want a terminal state", run.RunID, after.State)
+	if after.State != core.RunCancelled {
+		return fmt.Errorf("harness shim: run %s state = %q after Cancel, want %q", run.RunID, after.State, core.RunCancelled)
 	}
 
 	return harness.KillLeftoverProcesses(harness.ProcsPath(env.Home), 5*time.Second)
@@ -348,11 +394,27 @@ type shimExecutor struct {
 }
 
 func (s *shimExecutor) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
-	resultCommit, err := shimRunAgent(s.env, input.WorkDir)
-	if err != nil {
+	if err := shimRunAgent(s.env, input.WorkDir); err != nil {
 		return core.StepResult{}, err
 	}
 	if err := s.env.Announce(harness.KillPoint("K3")); err != nil {
+		return core.StepResult{}, err
+	}
+	// The result commit recorded for I2 is read back fresh from
+	// input.WorkDir's own current git HEAD, not from shimCommitWorktree's
+	// in-memory return value threaded through shimRunAgent (fix round 4
+	// pass 2, issue 4): core.Attempt and core.CheckAttempt carry no
+	// commit field at all for this to come from instead (internal/core
+	// is out of scope to extend), and this has to happen synchronously
+	// here, before Run returns, or a kill right after K3 would leave the
+	// worktree already at the result commit with commits.json never
+	// updated to match it -- a false CheckI2 failure. The closest
+	// available "state the adapter persisted" is therefore the actual,
+	// current on-disk state of core.StepInput.WorkDir, the one directory
+	// the adapter (via SetWorkDirForTest) told this executor to use,
+	// read independently of any value an earlier call already computed.
+	resultCommit, err := shimRunGit(input.WorkDir, "rev-parse", "HEAD")
+	if err != nil {
 		return core.StepResult{}, err
 	}
 	base, _, err := harness.LoadCommits(s.env.Home)
@@ -424,39 +486,45 @@ func shimDrainAndReap(cmd *exec.Cmd, scanner *bufio.Scanner) {
 // workDir is the adapter's own core.StepInput.WorkDir (fix round 4,
 // issue 4) — SetWorkDirForTest makes it equal env.WorktreeDir, but this
 // never reaches past input to env.WorktreeDir directly.
-func shimRunAgent(env *harness.Env, workDir string) (string, error) {
+//
+// shimRunAgent runs as part of shimExecutor.Run, this harness's
+// core.Executor: per core.Executor's own contract, the executor owns
+// its process tree, so the PID write just below is this package's one
+// and only place that writes a process record, and it is the
+// executor's own responsibility to write it, not the harness
+// orchestrating around it (fix round 4 pass 2, issue 4).
+func shimRunAgent(env *harness.Env, workDir string) error {
 	cmd, scanner, err := shimStartAgent(env, workDir)
 	if err != nil {
-		return "", err
+		return err
 	}
 	existing, err := shimReadProcs(env.Home)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := shimWriteProcs(env.Home, append(existing, shimProcEntry{PID: cmd.Process.Pid, Role: "agent"})); err != nil {
-		return "", err
+		return err
 	}
 	if err := env.Announce(harness.KillPoint("K2")); err != nil {
-		return "", err
+		return err
 	}
 
 	if err := shimAwaitAction(scanner, "edit_file"); err != nil {
-		return "", fmt.Errorf("awaiting edit_file: %w", err)
+		return fmt.Errorf("awaiting edit_file: %w", err)
 	}
-	resultCommit, err := shimCommitWorktree(workDir, "result")
-	if err != nil {
-		return "", err
+	if _, err := shimCommitWorktree(workDir, "result"); err != nil {
+		return err
 	}
 
 	if err := shimAwaitAction(scanner, "spawn_child"); err != nil {
-		return "", fmt.Errorf("awaiting spawn_child: %w", err)
+		return fmt.Errorf("awaiting spawn_child: %w", err)
 	}
 
 	if err := harness.KillProcessGroupUntilDead(cmd.Process.Pid, 5*time.Second); err != nil {
-		return "", err
+		return err
 	}
 	shimDrainAndReap(cmd, scanner)
-	return resultCommit, nil
+	return nil
 }
 
 type shimCommentDTO struct {
