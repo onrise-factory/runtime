@@ -93,9 +93,12 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	var base string
-	if err := db.QueryRow("SELECT base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&base); err != nil {
+	var attemptID, base string
+	if err := db.QueryRow("SELECT id, base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&attemptID, &base); err != nil {
 		t.Fatal(err)
+	}
+	if attemptID == "" {
+		t.Fatal("attempt ID was not recorded")
 	}
 	if base != gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD") {
 		t.Fatalf("base commit = %q", base)
@@ -106,7 +109,7 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 		if got.err != nil {
 			t.Fatal(got.err)
 		}
-		if got.result.Run.State != core.RunFailed || got.result.Attempt.ID == "" {
+		if got.result.Run.State != core.RunFailed || string(got.result.Attempt.ID) != attemptID {
 			t.Fatalf("result = %+v", got.result)
 		}
 	case <-time.After(10 * time.Second):
