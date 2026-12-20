@@ -3,10 +3,12 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
@@ -34,8 +36,17 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 			return core.StepResult{}, err
 		}
 		for _, kind := range stageSteps {
-			if _, ok := kind.Label(); !ok {
+			label := e.options.StepLabel
+			if label == nil {
+				label = core.StepKind.Label
+			}
+			if value, ok := label(kind); !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
 				return core.StepResult{}, fmt.Errorf("pipeline: undeclared step kind %q", kind)
+			}
+			if e.options.Home != "" {
+				if err := writeStep(e.options.Home, e.runID, string(e.attempt.ID), interruptedStep{Stage: stage.Name, Kind: kind, Status: stepInProgress}); err != nil {
+					return core.StepResult{}, err
+				}
 			}
 			switch kind {
 			case core.StepPrepareWorktree:
@@ -55,10 +66,28 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				if committed {
 					continue
 				}
-				result, err := e.options.Agent.Run(ctx, core.StepInput{
+				agentCtx, cancel := context.WithCancel(ctx)
+				var saveErr error
+				result, err := e.options.Agent.Run(agentCtx, core.StepInput{
 					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
 					RunID: e.runID, StepID: strconv.Itoa(i) + "/" + string(kind), AttemptID: string(e.attempt.ID),
+				}, func(id procs.Identity) {
+					saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
+					if saveErr != nil {
+						cancel()
+					}
 				})
+				cancel()
+				identityPath, pathErr := attemptFile(e.options.Home, e.runID, string(e.attempt.ID), identitiesFile)
+				if pathErr != nil {
+					return core.StepResult{}, pathErr
+				}
+				if removeErr := os.Remove(identityPath); removeErr != nil && !os.IsNotExist(removeErr) {
+					return core.StepResult{}, removeErr
+				}
+				if saveErr != nil {
+					return core.StepResult{}, saveErr
+				}
 				if err != nil {
 					return core.StepResult{}, err
 				}
@@ -103,6 +132,15 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				stepID := strconv.Itoa(i) + "/" + string(kind)
 				body := fmt.Sprintf("Stage %s completed", stage.Name)
 				if _, _, err := e.options.GitHub.PostComment(ctx, e.options.Owner, e.options.Repo, e.options.IssueNumber, e.runID, stepID, string(e.attempt.ID), body); err != nil {
+					return core.StepResult{}, err
+				}
+			}
+			if e.options.Home != "" {
+				path, err := attemptFile(e.options.Home, e.runID, string(e.attempt.ID), stepFile)
+				if err != nil {
+					return core.StepResult{}, err
+				}
+				if err := os.Remove(path); err != nil {
 					return core.StepResult{}, err
 				}
 			}
