@@ -34,6 +34,23 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if err != nil {
 		return err
 	}
+	var current interruptedStep
+	var currentAttempt string
+	for _, attempt := range attempts {
+		step, err := readStep(p.options.Home, runID, attempt)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if step.Status == stepInProgress || step.Status == stepResetDone {
+			current, currentAttempt = step, attempt
+		}
+	}
+	if current.Status == stepResetDone {
+		return nil
+	}
 	for _, attempt := range attempts {
 		path, err := attemptFile(p.options.Home, runID, attempt, identitiesFile)
 		if err != nil {
@@ -66,6 +83,24 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if err := os.Remove(path); err != nil {
 			return err
 		}
+	}
+	if run.State == core.RunBlocked || currentAttempt == "" {
+		return nil
+	}
+	label := p.options.StepLabel
+	if label == nil {
+		label = core.StepKind.Label
+	}
+	value, ok := label(current.Kind)
+	if !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
+		return fmt.Errorf("pipeline: unknown step label for %q", current.Kind)
+	}
+	if value == core.StepReplaySafe {
+		if err := p.options.Worktrees.Reset(ctx, runID); err != nil {
+			return err
+		}
+		current.Status = stepResetDone
+		return writeStep(p.options.Home, runID, currentAttempt, current)
 	}
 	return nil
 }

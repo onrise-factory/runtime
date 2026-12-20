@@ -132,3 +132,46 @@ func TestRecover_NoStepRecordIsNoOp(t *testing.T) {
 func recoveryLoad() LoadResult { return LoadResult{Factory: csfs.Factory{Name: "demo"}} }
 
 var _ = reflect.DeepEqual
+
+type countingWorktrees struct {
+	*worktree.Manager
+	resets int
+}
+
+func (w *countingWorktrees) Reset(ctx context.Context, runID string) error {
+	w.resets++
+	return w.Manager.Reset(ctx, runID)
+}
+func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	dir := filepath.Join(home, "worktrees", "run1")
+	base := gitTest(t, dir, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("dirty"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 || gitTest(t, dir, "rev-parse", "HEAD") != base {
+		t.Fatalf("resets=%d, HEAD differs", spy.resets)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "stray")); !os.IsNotExist(err) {
+		t.Fatalf("dirty file remains: %v", err)
+	}
+	recordIdentity(t, home, "attempt1", procs.Identity{PID: 999999, StartTime: 1, GroupID: 999999})
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := attemptFile(home, "run1", "attempt1", identitiesFile)
+	if spy.resets != 1 {
+		t.Fatalf("second reset: %d", spy.resets)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("second sweep: %v", err)
+	}
+}
