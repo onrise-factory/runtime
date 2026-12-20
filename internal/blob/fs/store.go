@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/onrise-factory/runtime/internal/core"
 )
@@ -81,10 +82,48 @@ func New(opts ...Option) (*Store, error) {
 	return &Store{blobsDir: blobsDir, renameHook: o.renameHook}, nil
 }
 
-// pathFor maps a validated key to its on-disk path under s.blobsDir. Keys
-// always use "/" as their separator regardless of OS.
-func (s *Store) pathFor(key string) string {
-	return filepath.Join(s.blobsDir, filepath.FromSlash(key))
+// resolveSafePath walks s.blobsDir/key one "/"-separated component at a
+// time, using os.Lstat so a symlink planted at any level — a parent
+// directory or the final path itself — is rejected before Put, Get or
+// Exists ever follows it. When createDirs is true (Put only), a missing
+// intermediate directory is created with os.Mkdir one level at a time
+// (never os.MkdirAll, which would create and trust a whole unchecked
+// chain in one call): the newly created directory is then itself
+// verified by the next loop iteration. missing reports whether the
+// final component does not exist; it is never true alongside a non-nil
+// err.
+func (s *Store) resolveSafePath(key string, createDirs bool) (path string, missing bool, err error) {
+	segments := strings.Split(key, "/")
+	cur := s.blobsDir
+	for i, seg := range segments {
+		next := filepath.Join(cur, seg)
+		last := i == len(segments)-1
+
+		info, statErr := os.Lstat(next)
+		switch {
+		case statErr == nil:
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", false, fmt.Errorf("fs: blob key %q: path component %q is a symlink: %w", key, seg, ErrInvalidKey)
+			}
+			if !last && !info.IsDir() {
+				return "", false, fmt.Errorf("fs: blob key %q: path component %q is not a directory: %w", key, seg, ErrInvalidKey)
+			}
+		case os.IsNotExist(statErr):
+			if last {
+				return next, true, nil
+			}
+			if !createDirs {
+				return next, true, nil
+			}
+			if mkErr := os.Mkdir(next, 0o700); mkErr != nil {
+				return "", false, fmt.Errorf("fs: create blob directory %s: %w", next, mkErr)
+			}
+		default:
+			return "", false, fmt.Errorf("fs: stat %s: %w", next, statErr)
+		}
+		cur = next
+	}
+	return cur, false, nil
 }
 
 // Put implements core.BlobStore.
@@ -93,11 +132,11 @@ func (s *Store) Put(ctx context.Context, key string, data io.Reader) error {
 		return err
 	}
 
-	final := s.pathFor(key)
-	dir := filepath.Dir(final)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("fs: create blob directory %s: %w", dir, err)
+	final, _, err := s.resolveSafePath(key, true)
+	if err != nil {
+		return err
 	}
+	dir := filepath.Dir(final)
 
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -147,7 +186,15 @@ func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 		return nil, err
 	}
 
-	f, err := os.Open(s.pathFor(key))
+	path, missing, err := s.resolveSafePath(key, false)
+	if err != nil {
+		return nil, err
+	}
+	if missing {
+		return nil, fmt.Errorf("fs: get %s: %w", key, core.ErrNotFound)
+	}
+
+	f, err := os.Open(path) //nolint:gosec // path was just walked component-by-component by resolveSafePath, which rejects any symlink at any level
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("fs: get %s: %w", key, core.ErrNotFound)
@@ -163,13 +210,9 @@ func (s *Store) Exists(ctx context.Context, key string) (bool, error) {
 		return false, err
 	}
 
-	_, err := os.Stat(s.pathFor(key))
-	switch {
-	case err == nil:
-		return true, nil
-	case os.IsNotExist(err):
-		return false, nil
-	default:
-		return false, fmt.Errorf("fs: stat %s: %w", key, err)
+	_, missing, err := s.resolveSafePath(key, false)
+	if err != nil {
+		return false, err
 	}
+	return !missing, nil
 }
