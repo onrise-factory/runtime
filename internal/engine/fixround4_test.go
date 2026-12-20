@@ -54,3 +54,67 @@ func TestRecover_StoreIntentWithoutEngineRow_MarksNeedsReconcile(t *testing.T) {
 		t.Fatalf("run state = %q, want %q", got.State, core.RunNeedsReconcile)
 	}
 }
+
+// blockingExecutor implements core.Executor by blocking until its ctx is
+// cancelled, letting a test observe whether Cancel actually propagated
+// cancellation into a step that is currently executing.
+type blockingExecutor struct {
+	started        chan struct{}
+	observedCancel chan struct{}
+}
+
+func (b *blockingExecutor) Run(ctx context.Context, _ core.StepInput) (core.StepResult, error) {
+	close(b.started)
+	<-ctx.Done()
+	close(b.observedCancel)
+	return core.StepResult{Status: core.StepCancelled}, ctx.Err()
+}
+
+// TestCancel_ExecutingStep_CancelsContextAndStopsWithin1s is a
+// cross-review regression test (fix round 4, issue 2): Cancel on a run
+// whose step is actively executing must cancel that step's context and
+// wait for it to actually stop before recording the run cancelled,
+// within AC3's 1s bound.
+func TestCancel_ExecutingStep_CancelsContextAndStopsWithin1s(t *testing.T) {
+	exec := &blockingExecutor{started: make(chan struct{}), observedCancel: make(chan struct{})}
+	eng, store := newTestEngine(t, exec)
+	run := createRun(t, store, "run-cancel-executing")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "") }()
+
+	select {
+	case <-exec.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor never started")
+	}
+
+	running := getRun(t, store, run.ID)
+	if running.State != core.RunRunning {
+		t.Fatalf("run state = %q, want %q", running.State, core.RunRunning)
+	}
+
+	begin := time.Now()
+	if err := eng.Cancel(context.Background(), run.ID, attempt, running.Version); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Errorf("Cancel took %v, want <= 1s", elapsed)
+	}
+
+	select {
+	case <-exec.observedCancel:
+	default:
+		t.Error("executor never observed ctx cancellation")
+	}
+
+	got := getRun(t, store, run.ID)
+	if got.State != core.RunCancelled {
+		t.Fatalf("run state = %q, want %q", got.State, core.RunCancelled)
+	}
+
+	if err := <-startDone; err == nil {
+		t.Error("Start returned nil, want an error reflecting the cancelled step")
+	}
+}

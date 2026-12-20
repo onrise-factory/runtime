@@ -77,7 +77,16 @@ type Engine struct {
 	launchOnce sync.Once
 	launchErr  error
 
-	waiters sync.Map // map[string]chan waitSignal
+	waiters   sync.Map // map[string]chan waitSignal
+	stepExecs sync.Map // map[string]*stepExecution
+}
+
+// stepExecution tracks one attempt's currently executing step, so Cancel
+// can interrupt it: cancel stops core.Executor.Run's context, and done
+// closes once runStep has actually returned (fix round 4, issue 2).
+type stepExecution struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // attemptRow is this package's own bookkeeping for one attempt, stored in
@@ -330,6 +339,22 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 		return nil
 	}
 
+	// Fix round 4, issue 2: cancel this attempt's own, independent step
+	// context (beginStepExec/stepExecs) before touching DBOS at all, and
+	// wait for runStep to actually return. DBOS's own CancelWorkflow does
+	// not reliably propagate into an in-process, actively executing
+	// step's context when the workflow has no deadline configured (ours
+	// never do) — so this package tracks and cancels its own context for
+	// an in-flight step, never relying on DBOS to do it. This is
+	// in-process only: it has no effect on a step executing in a
+	// different process.
+	if v, ok := e.stepExecs.Load(string(attempt.ID)); ok {
+		if se, ok := v.(*stepExecution); ok {
+			se.cancel()
+			<-se.done
+		}
+	}
+
 	client, cleanup, err := e.newClient()
 	if err != nil {
 		return err
@@ -498,6 +523,21 @@ func (e *Engine) newClient() (tdbos.Client, func(), error) {
 // attempts: one fixed directory per run, under this Engine's home.
 func (e *Engine) workDir(runID string) string {
 	return filepath.Join(e.home, "worktrees", runID)
+}
+
+// beginStepExec starts tracking attemptID's one in-flight step
+// execution, returning a context Cancel can cancel independently of
+// DBOS's own workflow context, plus a cleanup func the caller must defer
+// to stop tracking it and signal that the step has returned (fix round
+// 4, issue 2).
+func (e *Engine) beginStepExec(attemptID string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	se := &stepExecution{cancel: cancel, done: make(chan struct{})}
+	e.stepExecs.Store(attemptID, se)
+	return ctx, func() {
+		e.stepExecs.Delete(attemptID)
+		close(se.done)
+	}
 }
 
 func (e *Engine) registerWaiter(attemptID string) chan waitSignal {

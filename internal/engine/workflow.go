@@ -151,7 +151,15 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 	}
 
 	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {
-		return e.runStep(row)
+		// RunAsStep's own ctx is tied to the DBOS workflow's context, not
+		// to a per-step cancellation this package controls directly
+		// (fix round 4, issue 2): beginStepExec gives Cancel an
+		// independent context and a signal for when the step has
+		// actually stopped, tracked under the attempt's own ID so Cancel
+		// can find it.
+		stepCtx, endStepExec := e.beginStepExec(input.AttemptID)
+		defer endStepExec()
+		return e.runStep(stepCtx, row)
 	})
 	if err != nil {
 		return attemptResult{}, err
@@ -206,7 +214,7 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 // design's "step result and Store write happen inside the same
 // RunAsStep closure" mapping, so a replay never re-runs the step without
 // also re-recording (idempotently) the check it produced.
-func (e *Engine) runStep(row attemptRow) (core.StepResult, error) {
+func (e *Engine) runStep(ctx context.Context, row attemptRow) (core.StepResult, error) {
 	if err := os.MkdirAll(row.WorkDir, 0o750); err != nil { //nolint:gosec // row.WorkDir is this package's own recorded worktree path, never external input
 		return core.StepResult{}, fmt.Errorf("engine: prepare worktree %s: %w", row.WorkDir, err)
 	}
@@ -217,7 +225,7 @@ func (e *Engine) runStep(row attemptRow) (core.StepResult, error) {
 	}
 
 	started := time.Now().UTC()
-	result, err := e.exec.Run(context.Background(), core.StepInput{
+	result, err := e.exec.Run(ctx, core.StepInput{
 		Kind:       core.StepRunAgent,
 		WorkDir:    row.WorkDir,
 		Transcript: nil,
