@@ -110,3 +110,59 @@ func TestRemoteBranchHead_ReadsPushedSHAAndEmptyForUnknownBranch(t *testing.T) {
 		t.Errorf("RemoteBranchHead for an unknown branch = %q, want empty", got)
 	}
 }
+
+// TestCommitFile_RejectsEscapingSymlink proves CommitFile's write is
+// confined to worktreeDir: a pre-existing symlink at the run directory
+// (evidence/<run>) pointing outside the worktree must never be
+// followed to redirect the write there.
+func TestCommitFile_RejectsEscapingSymlink(t *testing.T) {
+	_, cloneDir, _ := setupPushFixture(t, "onrise/run-escape")
+	outside := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(cloneDir, "evidence"), 0o750); err != nil {
+		t.Fatalf("mkdir evidence: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(cloneDir, "evidence", "run-escape")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	_, err := CommitFile(cloneDir, "evidence/run-escape/0.dsse.json", []byte(`{"payloadType":"test"}`), "chore: publish evidence", "Onrise-Evidence", "run-escape/0")
+	if err == nil {
+		t.Fatal("CommitFile through an escaping symlink: want error, got nil")
+	}
+
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatalf("read symlink target: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("symlink target %s has %d entries, want 0 (nothing written through the symlink)", outside, len(entries))
+	}
+}
+
+// TestCommitFile_CommitsOnlyTheEvidencePath proves the evidence commit
+// never sweeps in unrelated staged changes: a file staged before
+// CommitFile is called must not appear in the commit CommitFile makes.
+func TestCommitFile_CommitsOnlyTheEvidencePath(t *testing.T) {
+	_, cloneDir, _ := setupPushFixture(t, "onrise/run-unrelated")
+
+	if err := os.WriteFile(filepath.Join(cloneDir, "unrelated.txt"), []byte("not evidence\n"), 0o600); err != nil {
+		t.Fatalf("write unrelated.txt: %v", err)
+	}
+	mustRunGit(t, cloneDir, "add", "unrelated.txt")
+
+	sha, err := CommitFile(cloneDir, "evidence/run-unrelated/0.dsse.json", []byte(`{"payloadType":"test"}`), "chore: publish evidence", "Onrise-Evidence", "run-unrelated/0")
+	if err != nil {
+		t.Fatalf("CommitFile: %v", err)
+	}
+
+	changed := strings.Fields(mustRunGit(t, cloneDir, "show", "--name-only", "--format=", sha))
+	if len(changed) != 1 || changed[0] != "evidence/run-unrelated/0.dsse.json" {
+		t.Errorf("evidence commit changed files = %v, want exactly [evidence/run-unrelated/0.dsse.json]", changed)
+	}
+
+	status := strings.TrimSpace(mustRunGit(t, cloneDir, "status", "--porcelain", "--", "unrelated.txt"))
+	if status == "" {
+		t.Error("unrelated.txt status is clean after the evidence commit, want it to still show as staged/uncommitted")
+	}
+}
