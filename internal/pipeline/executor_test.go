@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
@@ -241,7 +242,7 @@ func TestExecutor_AgentIdentityFileLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Open(path)
+	file, err := os.Open(path) //nolint:gosec // path is built from validated test-owned attempt IDs
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,5 +257,30 @@ func TestExecutor_AgentIdentityFileLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("identity file remains: %v", err)
+	}
+}
+
+type saveFailureAgent struct{}
+
+func (saveFailureAgent) Run(ctx context.Context, _ core.StepInput, onStart func(procs.Identity)) (core.StepResult, error) {
+	onStart(procs.Identity{PID: 99, StartTime: 1, GroupID: 99})
+	<-ctx.Done()
+	return core.StepResult{}, ctx.Err()
+}
+func TestExecutor_IdentitySaveFailureCancelsAgent(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	path, err := attemptFile(home, "run1", "attempt1", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := &compositeExecutor{options: Options{Home: home, Worktrees: manager, Agent: saveFailureAgent{}}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}}}}, runID: "run1", attempt: core.Attempt{ID: "attempt1"}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err = e.Run(ctx, core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1")})
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("save failure did not cancel promptly: %v", err)
 	}
 }

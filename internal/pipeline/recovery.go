@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -56,7 +57,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if err != nil {
 			return err
 		}
-		f, err := os.Open(path)
+		f, err := os.Open(path) //nolint:gosec // validated IDs and checked private attempt directory
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -133,7 +134,8 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 }
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {
-	db, err := sql.Open("sqlite", filepath.Join(p.options.Home, "onrise.db"))
+	dbURL := url.URL{Scheme: "file", Path: filepath.Join(p.options.Home, "onrise.db"), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dbURL.String())
 	if err != nil {
 		return nil, err
 	}

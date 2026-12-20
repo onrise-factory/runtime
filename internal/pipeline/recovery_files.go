@@ -102,7 +102,7 @@ func readStep(home, runID, attemptID string) (interruptedStep, error) {
 	if err != nil {
 		return interruptedStep{}, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // path uses validated IDs and checked private attempt directory
 	if err != nil {
 		return interruptedStep{}, err
 	}

@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +27,11 @@ func TestRecoveryFiles_InterruptedStepRoundTrip(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %o", info.Mode().Perm())
 	}
+	opened, err := os.Open(path) //nolint:gosec // test-owned path
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = opened.Close() }()
 	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "next", Kind: core.StepCommit, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
@@ -37,6 +44,10 @@ func TestRecoveryFiles_InterruptedStepRoundTrip(t *testing.T) {
 	}
 	if _, err := attemptFile(home, "run1", "../escape", stepFile); err == nil {
 		t.Fatal("accepted escaping attempt ID")
+	}
+	oldData, err := io.ReadAll(opened)
+	if err != nil || !bytes.Contains(oldData, []byte(`"stage":"write"`)) {
+		t.Fatalf("old reader saw partial replacement: %s, %v", oldData, err)
 	}
 	if err := os.WriteFile(filepath.Join(home, "runs", "run1", "attempts", "attempt1", stepFile), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)

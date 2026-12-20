@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -135,11 +136,16 @@ var _ = reflect.DeepEqual
 
 type countingWorktrees struct {
 	*worktree.Manager
-	resets int
+	resets   int
+	failOnce bool
 }
 
 func (w *countingWorktrees) Reset(ctx context.Context, runID string) error {
 	w.resets++
+	if w.failOnce {
+		w.failOnce = false
+		return errors.New("reset unavailable")
+	}
 	return w.Manager.Reset(ctx, runID)
 }
 func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
@@ -156,6 +162,9 @@ func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
+	}
+	if p.options.Agent.(*editingAgent).calls != 0 {
+		t.Fatal("recovery called agent")
 	}
 	if spy.resets != 1 || gitTest(t, dir, "rev-parse", "HEAD") != base {
 		t.Fatalf("resets=%d, HEAD differs", spy.resets)
@@ -231,6 +240,9 @@ func TestRecover_RequiresHumanPersistsReasonAndFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if p.options.Agent.(*editingAgent).calls != 0 {
+		t.Fatal("recovery called agent")
+	}
 	if getRecoveryRun(t, p).State != core.RunNeedsReconcile || record.Status != stepNeedsReconcile || record.Reason != "worktree changed by interrupted attempt attempt1" || !reflect.DeepEqual(record.Changed, status.Changed) || !reflect.DeepEqual(record.Untracked, status.Untracked) || spy.resets != 0 || gitTest(t, dir, "rev-parse", "HEAD") != head {
 		t.Fatalf("record=%+v, status=%+v, resets=%d", record, status, spy.resets)
 	}
@@ -247,6 +259,9 @@ func TestRecover_RequiresHumanSecondCallIsNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := getRecoveryRun(t, p)
+	if p.options.Agent.(*editingAgent).calls != 0 {
+		t.Fatal("recovery called agent")
+	}
 	if run.State != core.RunNeedsReconcile || run.Version != 3 || spy.resets != 0 || record.Status != stepNeedsReconcile {
 		t.Fatalf("run=%+v record=%+v resets=%d", run, record, spy.resets)
 	}
@@ -271,5 +286,28 @@ func TestRecover_BlockedRunIsSweptNotReset(t *testing.T) {
 	}
 	if procs.IsAlive(id.PID) || spy.resets != 0 || getRecoveryRun(t, p).State != core.RunBlocked || gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD") != head {
 		t.Fatal("blocked run changed or process survived")
+	}
+}
+
+func TestRecover_ResetFailureCanRetry(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager, failOnce: true}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err == nil {
+		t.Fatal("reset failure was ignored")
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil || record.Status != stepInProgress {
+		t.Fatalf("record=%+v err=%v", record, err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	record, err = readStep(home, "run1", "attempt1")
+	if err != nil || record.Status != stepResetDone || spy.resets != 2 {
+		t.Fatalf("record=%+v err=%v resets=%d", record, err, spy.resets)
 	}
 }
