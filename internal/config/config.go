@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -102,6 +105,32 @@ func (e *EventsConfig) UnmarshalYAML(node *yaml.Node) error {
 // ExecutorConfig is config.yaml's "executor" key.
 type ExecutorConfig struct {
 	Sandbox SandboxLevel `yaml:"sandbox"`
+	SRT     SRTConfig    `yaml:"srt,omitempty"`
+}
+
+type SRTConfig struct {
+	AllowedDomains *[]string `yaml:"allowedDomains,omitempty"`
+}
+
+var domainPattern = regexp.MustCompile(`^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(\:[0-9]+)?$`)
+
+func ValidateSRTAllowedDomains(domains []string) error {
+	for _, raw := range domains {
+		host := raw
+		if strings.HasPrefix(host, "[") {
+			if end := strings.Index(host, "]"); end >= 0 {
+				host = host[1:end]
+			}
+		} else if i := strings.LastIndex(host, ":"); i >= 0 {
+			host = host[:i]
+		}
+		base := strings.TrimPrefix(strings.ToLower(host), "*.")
+		ip := net.ParseIP(base)
+		if raw == "*" || !domainPattern.MatchString(raw) || base == "localhost" || strings.HasSuffix(base, ".localhost") || (ip != nil && ip.IsLoopback()) {
+			return fmt.Errorf("config: executor.srt.allowedDomains: unsafe domain %q", raw)
+		}
+	}
+	return nil
 }
 
 // UnmarshalYAML rejects an executor.sandbox key that is explicitly
@@ -138,6 +167,9 @@ func (e *ExecutorConfig) UnmarshalYAML(node *yaml.Node) error {
 		return err
 	}
 	*e = ExecutorConfig(alias)
+	if e.SRT.AllowedDomains != nil {
+		return ValidateSRTAllowedDomains(*e.SRT.AllowedDomains)
+	}
 	return nil
 }
 
@@ -355,6 +387,19 @@ func (s *Store) ExecutorSandbox() (int, error) {
 		return 0, err
 	}
 	return int(cfg.Executor.Sandbox), nil
+}
+
+func (s *Store) SRTAllowedDomains() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := s.readConfig()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Executor.SRT.AllowedDomains == nil {
+		return []string{"api.anthropic.com", "platform.claude.com"}, nil
+	}
+	return append([]string{}, (*cfg.Executor.SRT.AllowedDomains)...), nil
 }
 
 // SetTheme validates t, then atomically persists it as the new theme.
