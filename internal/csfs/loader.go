@@ -290,7 +290,7 @@ func unsupportedHoldoutCases(factoryBoundary, suitePath, suite string) (errs []U
 		}
 
 		cmd := mappingChild(caseDoc, "command")
-		if cmd == nil || isExplicitNull(cmd) || !isScalarString(cmd) || cmd.Value == "" {
+		if !isYAMLString(cmd) || !hasNonWhitespace(cmd.Value) {
 			out = append(out, UnsupportedError{File: rootDocFile, Field: field})
 		}
 	}

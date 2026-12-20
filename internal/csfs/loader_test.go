@@ -330,6 +330,10 @@ func TestLoad_HoldoutCaseCommandVariants_Rejected(t *testing.T) {
 		{"Null", "title: Case\nacceptance: It works.\ncommand: null\n"},
 		{"Empty", "title: Case\nacceptance: It works.\ncommand: \"\"\n"},
 		{"NonString", "title: Case\nacceptance: It works.\ncommand: [make, test]\n"},
+		{"Int", "title: Case\nacceptance: It works.\ncommand: 42\n"},
+		{"Bool", "title: Case\nacceptance: It works.\ncommand: true\n"},
+		{"Float", "title: Case\nacceptance: It works.\ncommand: 1.5\n"},
+		{"WhitespaceOnly", "title: Case\nacceptance: It works.\ncommand: \"   \"\n"},
 	}
 
 	for _, tt := range tests {
@@ -357,5 +361,26 @@ func TestLoad_HoldoutCaseCommandVariants_Rejected(t *testing.T) {
 				t.Errorf("unsupported[0].Field = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestLoad_HoldoutCaseCommandQuotedNumber_Accepted(t *testing.T) {
+	dir := filepath.Join("testdata", "valid", "multi-stage-holdout")
+	onriseHome := t.TempDir()
+
+	suiteDir := filepath.Join(onriseHome, "scenarios", "multi-stage-factory", "regression")
+	writeFile(t, filepath.Join(suiteDir, "suite.yaml"), "name: regression\nminSatisfaction: 0.9\ncases: [smoke]\n")
+	writeFile(t, filepath.Join(suiteDir, "cases", "smoke.yaml"),
+		"title: Smoke case\nacceptance: It still works.\ncommand: \"42\"\n")
+
+	_, errs, unsupported, err := Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 0 {
+		t.Fatalf("Load unsupported = %v, want empty: a quoted \"42\" is a YAML string and must pass as a command", unsupported)
 	}
 }

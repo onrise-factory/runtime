@@ -63,6 +63,23 @@ func isExplicitNull(n *yaml.Node) bool {
 	return n != nil && n.Tag == "!!null"
 }
 
+// isYAMLString reports whether n resolved to the YAML string type
+// (tag !!str), unlike isScalarString, which only tells a scalar apart
+// from a mapping or sequence and so also accepts an int, bool, float
+// or null scalar that merely looks like one. A quoted scalar always
+// resolves to !!str regardless of its content; a plain scalar does
+// not when it reads as another type.
+func isYAMLString(n *yaml.Node) bool {
+	return n != nil && n.Kind == yaml.ScalarNode && n.Tag == "!!str"
+}
+
+// hasNonWhitespace reports whether s contains at least one character
+// that is not whitespace, matching the \S the CSFS case schema's
+// nonEmptyString pattern requires of command.
+func hasNonWhitespace(s string) bool {
+	return strings.TrimSpace(s) != ""
+}
+
 // decodeString returns n's scalar value, or "" if n is nil or not a
 // scalar.
 func decodeString(n *yaml.Node) string {
