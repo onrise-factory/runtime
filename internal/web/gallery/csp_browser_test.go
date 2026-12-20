@@ -80,7 +80,7 @@ func TestGalleryPages_NoCSPViolations(t *testing.T) {
 		t.Fatalf("listen for violations: %v", err)
 	}
 
-	pages := []string{"/", "/g/layout", "/g/status", "/g/run-detail", "/g/actions"}
+	pages := []string{"/", "/g/layout", "/g/status", "/g/data", "/g/run-detail", "/g/actions"}
 	themes := []string{"light", "dark"}
 
 	for _, page := range pages {
