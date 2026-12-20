@@ -191,6 +191,68 @@ func TestRun_Validate_JSONFlagPrintsArray(t *testing.T) {
 	}
 }
 
+func TestRun_Validate_JSONFlagPrintsErrorsArray(t *testing.T) {
+	dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "invalid", "schema-violation")
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir, "--json"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	var items []struct {
+		File         string `json:"file"`
+		InstancePath string `json:"instancePath"`
+		Message      string `json:"message"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &items); err != nil {
+		t.Fatalf("Unmarshal: %v, stdout = %s", err, stdout.String())
+	}
+	if len(items) == 0 {
+		t.Fatalf("items = %v, want at least one", items)
+	}
+	for _, item := range items {
+		if item.File == "" || item.Message == "" {
+			t.Errorf("item = %+v, want non-empty file and message", item)
+		}
+	}
+}
+
+func TestRun_Validate_JSONFlagPrintsUnsupportedArray(t *testing.T) {
+	dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "unsupported", "secrets")
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir, "--json"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	var items []struct {
+		File  string `json:"file"`
+		Field string `json:"field"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &items); err != nil {
+		t.Fatalf("Unmarshal: %v, stdout = %s", err, stdout.String())
+	}
+	want := []struct {
+		File  string `json:"file"`
+		Field string `json:"field"`
+	}{{File: "software-factory.yaml", Field: "secrets"}}
+	if len(items) != len(want) || items[0] != want[0] {
+		t.Errorf("items = %+v, want %+v", items, want)
+	}
+}
+
 func TestRun_Validate_NoRootExitsTwoWithExactMessage(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ONRISE_HOME", t.TempDir())

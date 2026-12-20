@@ -1,0 +1,35 @@
+csfsVersion: "0.1"
+name: multi-stage-factory
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
+pipeline:
+  agent: lead
+  start:
+    to: draft
+  stages:
+    draft:
+      agent: lead
+      prompt: Draft the change.
+      to: review
+    review:
+      agent: lead
+      prompt: Review the change.
+      approvals:
+        diff_signoff:
+          kind: diff
+          prompt: Review the diff for correctness and scope.
+          outputs: "'approved' or 'revise'"
+      checks:
+        lint:
+          command: [make, lint]
+      to: evaluate
+    evaluate:
+      agent: lead
+      prompt: Evaluate the change against the holdout suite.
+      holdout:
+        suite: regression
+        minSatisfaction: 0.9
+      to: end

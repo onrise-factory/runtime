@@ -1,0 +1,36 @@
+{
+  "Name": "x-key-factory",
+  "CSFSVersion": "0.1",
+  "Pipeline": {
+    "LeadAgent": {
+      "Name": "lead",
+      "Role": "lead",
+      "Model": "claude-sonnet-4-6",
+      "Harness": {
+        "Type": "",
+        "Model": "",
+        "ReasoningLevel": "",
+        "Auth": "",
+        "X": null
+      },
+      "X": null
+    },
+    "Stages": [
+      {
+        "Name": "work",
+        "Agent": "lead",
+        "Prompt": "Do the work.",
+        "Approvals": null,
+        "Checks": null,
+        "Holdout": null,
+        "X": {
+          "x-acme": "stage-value"
+        }
+      }
+    ],
+    "X": null
+  },
+  "X": {
+    "x-acme": "root-value"
+  }
+}

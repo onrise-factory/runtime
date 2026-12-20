@@ -68,6 +68,63 @@ func TestLoad_LinearPipeline_MapsStagesInPathOrder(t *testing.T) {
 	}
 }
 
+func TestLoad_MultiStageWithApprovalsChecksAndHoldout_MapsFactory(t *testing.T) {
+	dir := filepath.Join("testdata", "valid", "multi-stage-holdout")
+	onriseHome := t.TempDir()
+
+	suiteDir := filepath.Join(onriseHome, "scenarios", "multi-stage-factory", "regression")
+	writeFile(t, filepath.Join(suiteDir, "suite.yaml"), "name: regression\nminSatisfaction: 0.9\ncases: [smoke]\n")
+	writeFile(t, filepath.Join(suiteDir, "cases", "smoke.yaml"),
+		"title: Smoke case\nacceptance: It still works.\ncommand: make test\n")
+
+	factory, errs, unsupported, err := Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 0 {
+		t.Fatalf("Load unsupported = %v, want empty", unsupported)
+	}
+
+	stages := factory.Pipeline.Stages
+	if len(stages) != 3 {
+		t.Fatalf("Stages = %v, want exactly three", stages)
+	}
+	evaluate := stages[2]
+	if evaluate.Name != "evaluate" {
+		t.Fatalf("Stages[2].Name = %q, want %q", evaluate.Name, "evaluate")
+	}
+	if evaluate.Holdout == nil {
+		t.Fatalf("Stages[2].Holdout = nil, want a binding")
+	}
+	if evaluate.Holdout.Suite != "regression" || !evaluate.Holdout.HasMinSatisfaction || evaluate.Holdout.MinSatisfaction != 0.9 {
+		t.Errorf("Stages[2].Holdout = %+v, want Suite=regression MinSatisfaction=0.9", evaluate.Holdout)
+	}
+
+	golden, err := os.ReadFile(filepath.Join(dir, "golden.json")) //nolint:gosec // dir is a fixed testdata path, not external input
+	if err != nil {
+		t.Fatalf("ReadFile golden: %v", err)
+	}
+	var want Factory
+	if err := json.Unmarshal(golden, &want); err != nil {
+		t.Fatalf("Unmarshal golden: %v", err)
+	}
+
+	gotJSON, err := json.MarshalIndent(factory, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal factory: %v", err)
+	}
+	wantJSON, err := json.MarshalIndent(want, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal want: %v", err)
+	}
+	if !bytes.Equal(gotJSON, wantJSON) {
+		t.Errorf("factory JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+}
+
 func TestResolveAgent_AgentLevelModelOverridesDefaultHarness(t *testing.T) {
 	defaults, err := parseYAMLDocument([]byte("harness:\n  type: claude-code\n  model: claude-opus-4-6\n"))
 	if err != nil {
@@ -235,5 +292,26 @@ func TestLoad_XKeysSurviveAtRootAndNestedObject(t *testing.T) {
 	}
 	if got := factory.Pipeline.Stages[0].X["x-acme"]; got != "stage-value" {
 		t.Errorf("Stages[0].X[x-acme] = %v, want %q", got, "stage-value")
+	}
+
+	golden, err := os.ReadFile(filepath.Join(dir, "golden.json")) //nolint:gosec // dir is a fixed testdata path, not external input
+	if err != nil {
+		t.Fatalf("ReadFile golden: %v", err)
+	}
+	var want Factory
+	if err := json.Unmarshal(golden, &want); err != nil {
+		t.Fatalf("Unmarshal golden: %v", err)
+	}
+
+	gotJSON, err := json.MarshalIndent(factory, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal factory: %v", err)
+	}
+	wantJSON, err := json.MarshalIndent(want, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal want: %v", err)
+	}
+	if !bytes.Equal(gotJSON, wantJSON) {
+		t.Errorf("factory JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
 	}
 }
