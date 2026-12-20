@@ -65,26 +65,38 @@ type ExecutorConfig struct {
 
 // UnmarshalYAML rejects an executor.sandbox key that is explicitly
 // present but null or empty (e.g. "sandbox: null", "sandbox: ~", or a
-// bare "sandbox:"). yaml.v3 does not call SandboxLevel's own
-// UnmarshalYAML for a !!null node at all -- it leaves the field at its
-// Go zero value -- so without this check, an explicit null would be
-// silently indistinguishable from an absent key (which is the one
-// shape that is supposed to mean 0). A key that is genuinely absent
-// from the mapping is untouched here and keeps its zero value.
+// bare "sandbox:"), on top of everything the plain struct decoder
+// already enforces for every other shape (a non-mapping executor
+// block, or a duplicate sandbox key, are still errors). yaml.v3 does
+// not call SandboxLevel's own UnmarshalYAML for a !!null node at all
+// -- it leaves the field at its Go zero value -- so without this
+// extra check, an explicit null would be silently indistinguishable
+// from an absent key (which is the one shape that is supposed to mean
+// 0). The pre-check only scans a mapping node's own keys for null; it
+// never decodes anything itself, so it cannot short-circuit the
+// duplicate-key detection or the type checking the alias decode below
+// still does. A key that is genuinely absent from the mapping is
+// untouched here and keeps its zero value.
 func (e *ExecutorConfig) UnmarshalYAML(node *yaml.Node) error {
-	if node.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value != "sandbox" {
-			continue
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if node.Content[i].Value == "sandbox" && node.Content[i+1].Tag == "!!null" {
+				return fmt.Errorf("%w (got null)", ErrInvalidSandbox)
+			}
 		}
-		value := node.Content[i+1]
-		if value.Tag == "!!null" {
-			return fmt.Errorf("%w (got null)", ErrInvalidSandbox)
-		}
-		return value.Decode(&e.Sandbox)
 	}
+
+	// executorConfigAlias is a distinct named type with the same
+	// fields as ExecutorConfig but none of its methods, so decoding
+	// into it uses yaml.v3's plain reflection-based struct decode
+	// (non-mapping values and duplicate keys rejected, as for any
+	// other struct) instead of recursing back into this method.
+	type executorConfigAlias ExecutorConfig
+	var alias executorConfigAlias
+	if err := node.Decode(&alias); err != nil {
+		return err
+	}
+	*e = ExecutorConfig(alias)
 	return nil
 }
 

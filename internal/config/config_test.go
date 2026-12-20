@@ -383,6 +383,21 @@ var badSandboxYAMLs = map[string]string{
 	"empty value":   "executor:\n  sandbox:\n",
 }
 
+// badExecutorBlockYAMLs are executor-block shapes the round-2 review
+// flagged as a regression in ExecutorConfig.UnmarshalYAML: a
+// non-mapping executor value, and a duplicate sandbox key. Neither
+// produces ErrInvalidSandbox -- they are generic YAML decode errors,
+// exactly as every other malformed config.yaml already fails -- so
+// they get their own table rather than badSandboxYAMLs, which asserts
+// the "0, 1, 2" wording specific to a rejected sandbox value.
+var badExecutorBlockYAMLs = map[string]string{
+	"non-mapping sequence": "executor: []\n",
+	"non-mapping string":   "executor: \"bad\"\n",
+	"duplicate sandbox key": "executor:\n" +
+		"  sandbox: 0\n" +
+		"  sandbox: 3\n",
+}
+
 func TestLoad_InvalidExecutorSandbox_NamesFileKeyAndAllowedValues(t *testing.T) {
 	for name, seed := range badSandboxYAMLs {
 		t.Run(name, func(t *testing.T) {
@@ -430,6 +445,54 @@ func TestLoad_CheckExecutorSandbox_InvalidValueNamesFileKeyAndAllowedValues(t *t
 				if !strings.Contains(got, want) {
 					t.Errorf("CheckExecutorSandbox error = %q, want it to contain %q", got, want)
 				}
+			}
+		})
+	}
+}
+
+// TestLoad_InvalidExecutorBlock_NamesFilePath covers the round-2
+// review fix: a non-mapping executor value, or a duplicate sandbox
+// key, must still be rejected -- ExecutorConfig.UnmarshalYAML must not
+// silently succeed on either just because it added its own null
+// pre-check.
+func TestLoad_InvalidExecutorBlock_NamesFilePath(t *testing.T) {
+	for name, seed := range badExecutorBlockYAMLs {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			_, err := Load(WithHome(dir))
+			if err == nil {
+				t.Fatal("Load: want error, got nil")
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("Load error = %q, want it to contain the config path %q", err.Error(), path)
+			}
+		})
+	}
+}
+
+// TestLoad_CheckExecutorSandbox_InvalidExecutorBlock_NamesFilePath is
+// TestLoad_InvalidExecutorBlock_NamesFilePath's CheckExecutorSandbox
+// counterpart.
+func TestLoad_CheckExecutorSandbox_InvalidExecutorBlock_NamesFilePath(t *testing.T) {
+	for name, seed := range badExecutorBlockYAMLs {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			err := CheckExecutorSandbox(WithHome(dir))
+			if err == nil {
+				t.Fatal("CheckExecutorSandbox: want error, got nil")
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("CheckExecutorSandbox error = %q, want it to contain the config path %q", err.Error(), path)
 			}
 		})
 	}
