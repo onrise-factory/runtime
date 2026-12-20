@@ -1,0 +1,175 @@
+// Package config reads and writes ONRISE_HOME/config.yaml: the
+// runtime's own settings file, currently holding only the UI theme
+// choice (D16). The choice persists across browser sessions and
+// "onrise ui" restarts because it lives in this file, not only in the
+// browser.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// configFileName is the file Load reads and writes under the resolved
+// ONRISE_HOME directory.
+const configFileName = "config.yaml"
+
+// The one built-in theme ID, and the three theme modes. See design.md:
+// no other theme or mode exists yet.
+const (
+	ThemeOnrise = "onrise"
+
+	ModeLight  = "light"
+	ModeDark   = "dark"
+	ModeSystem = "system"
+)
+
+// ErrUnknownTheme and ErrUnknownMode are returned (wrapped, so
+// errors.Is matches) by Store.SetTheme when given a theme ID or mode
+// other than the known ones above. Neither call makes any filesystem
+// change.
+var (
+	ErrUnknownTheme = errors.New("config: unknown theme id")
+	ErrUnknownMode  = errors.New("config: unknown theme mode")
+)
+
+// Theme is the persisted UI theme choice: a built-in theme ID and a
+// light/dark/system mode.
+type Theme struct {
+	ID   string `yaml:"id"`
+	Mode string `yaml:"mode"`
+}
+
+// Config is the typed shape of config.yaml.
+type Config struct {
+	Theme Theme `yaml:"theme"`
+}
+
+// defaultConfig is written to config.yaml the first time Load finds it
+// missing.
+func defaultConfig() Config {
+	return Config{Theme: Theme{ID: ThemeOnrise, Mode: ModeSystem}}
+}
+
+// options holds Load's configuration, built up by Option functions.
+type options struct {
+	home         string
+	logger       *slog.Logger
+	beforeRename func() error
+}
+
+// Option configures Load.
+type Option func(*options)
+
+// WithHome overrides the directory Load uses instead of resolving
+// ONRISE_HOME (env var) or ~/.onrise (default). Tests pass a
+// t.TempDir().
+func WithHome(dir string) Option {
+	return func(o *options) { o.home = dir }
+}
+
+// withBeforeRenameHook sets a hook atomicWriteFile runs just before its
+// rename, letting a white-box test in this package simulate a failure
+// between the temp-file write and the rename (acceptance criterion 8).
+// Unexported: production code never sets it, and no package outside
+// internal/config can reach it, so it is always nil in production.
+func withBeforeRenameHook(fn func() error) Option {
+	return func(o *options) { o.beforeRename = fn }
+}
+
+// Store is a loaded config.yaml, bound to the ONRISE_HOME directory
+// Load resolved. Its methods are safe to call from multiple goroutines.
+type Store struct {
+	dir          string
+	mu           sync.Mutex
+	beforeRename func() error
+}
+
+// Load resolves ONRISE_HOME (WithHome option > $ONRISE_HOME >
+// ~/.onrise, same precedence as internal/signer/file,
+// internal/blob/fs and internal/store/sqlite), ensures that directory
+// exists at mode 0700, then reads config.yaml: if missing, it writes
+// the defaults (ThemeOnrise, ModeSystem) atomically at mode 0600 and
+// returns a *Store over them; if present, it is parsed and returned
+// unchanged. A config.yaml present but failing to parse makes Load
+// return a non-nil error naming the file's path and wrapping the
+// underlying parse error, never silently falling back to defaults.
+func Load(opts ...Option) (*Store, error) {
+	o := &options{logger: slog.Default()}
+	for _, opt := range opts {
+		opt(o)
+	}
+
+	dir, err := resolveHome(o.home)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureDir(dir, o.logger); err != nil {
+		return nil, err
+	}
+
+	store := &Store{dir: dir, beforeRename: o.beforeRename}
+
+	path := filepath.Join(dir, configFileName)
+	if _, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("config: stat %s: %w", path, err)
+		}
+		if err := store.writeConfig(defaultConfig()); err != nil {
+			return nil, err
+		}
+		return store, nil
+	}
+
+	if _, err := store.readConfig(); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+// readConfig reads and parses config.yaml from s.dir.
+func (s *Store) readConfig() (Config, error) {
+	path := filepath.Join(s.dir, configFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: read %s: %w", path, err)
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// writeConfig marshals cfg and atomically writes it to config.yaml
+// under s.dir at mode 0600.
+func (s *Store) writeConfig(cfg Config) error {
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("config: marshal config: %w", err)
+	}
+	if err := atomicWriteFile(s.dir, configFileName, data, 0o600, s.beforeRename); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Theme returns the currently stored theme choice, re-reading
+// config.yaml from disk.
+func (s *Store) Theme() (Theme, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := s.readConfig()
+	if err != nil {
+		return Theme{}, err
+	}
+	return cfg.Theme, nil
+}
