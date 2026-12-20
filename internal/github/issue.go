@@ -1,8 +1,10 @@
 package github
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -40,4 +42,47 @@ func ParseIssueURL(raw string) (owner, repo string, number int, err error) {
 	}
 
 	return owner, repo, number, nil
+}
+
+// Issue is the subset of a GitHub issue's fields this client reads.
+type Issue struct {
+	Owner   string
+	Repo    string
+	Number  int
+	Title   string
+	Body    string
+	State   string
+	HTMLURL string
+}
+
+// issueWire is the subset of GitHub's issue JSON payload GetIssue decodes.
+type issueWire struct {
+	Number  int    `json:"number"`
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	State   string `json:"state"`
+	HTMLURL string `json:"html_url"`
+}
+
+// GetIssue fetches one issue. Every call goes through the same request
+// helper as every other Client method, so it always carries ctx wrapped
+// with the client's timeout and the resolved token, and a rate-limit
+// response always becomes *RateLimitError.
+func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (Issue, error) {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number)
+
+	var wire issueWire
+	if err := c.do(ctx, http.MethodGet, path, &wire); err != nil {
+		return Issue{}, err
+	}
+
+	return Issue{
+		Owner:   owner,
+		Repo:    repo,
+		Number:  wire.Number,
+		Title:   wire.Title,
+		Body:    wire.Body,
+		State:   wire.State,
+		HTMLURL: wire.HTMLURL,
+	}, nil
 }
