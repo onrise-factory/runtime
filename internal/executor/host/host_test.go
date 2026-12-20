@@ -1464,3 +1464,86 @@ func TestRun_IdleTimeoutResetsOnOutput(t *testing.T) {
 		t.Errorf("Run() took %s, want roughly the full ~200ms emission time (an early return suggests the idle watchdog tripped)", elapsed)
 	}
 }
+
+// TestRun_CancelPrecedesTokenLimit covers AC6's required minimum: an
+// external ctx cancellation takes precedence over an already-tripped
+// token watchdog. ctx is cancelled before Run is even called, so
+// ctx.Done() is ready for the whole call; the fake CLI's first line
+// already crosses a tiny configured token limit, and it sleeps long
+// enough afterward that only a watchdog or the cancellation -- never a
+// natural exit -- can explain Run returning. Status must be
+// StepCancelled, never StepTokenLimit, regardless of which channel a
+// non-deterministic select happens to observe ready first.
+func TestRun_CancelPrecedesTokenLimit(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+	}})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	result, err := executor.Run(ctx, core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-cancel-precedes-token-limit",
+		StepID:    "step-cancel-precedes-token-limit",
+		AttemptID: "attempt-cancel-precedes-token-limit",
+	})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want wrapping context.Canceled", err)
+	}
+	if result.Status != core.StepCancelled {
+		t.Fatalf("Status = %q, want %q (cancel must take precedence over an already-tripped token watchdog)", result.Status, core.StepCancelled)
+	}
+}
+
+// TestRun_TimeoutPrecedesTokenLimit covers the same precedence mechanism
+// for the wall-clock step timeout, which the cascade places ahead of
+// the token-limit branch (design.md §6). The configured timeout is
+// effectively instantaneous, so it has always fired by the time the
+// select loop is first evaluated, regardless of whether the
+// near-instant token-limit trip also raced into readiness.
+func TestRun_TimeoutPrecedesTokenLimit(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+	}})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithTimeout(1*time.Nanosecond),
+		host.WithGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-timeout-precedes-token-limit",
+		StepID:    "step-timeout-precedes-token-limit",
+		AttemptID: "attempt-timeout-precedes-token-limit",
+	})
+
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil (a step-owned timeout returns a nil error)", err)
+	}
+	if result.Status != core.StepTimeout {
+		t.Fatalf("Status = %q, want %q (the wall-clock timeout must take precedence over an already-tripped token watchdog)", result.Status, core.StepTimeout)
+	}
+}

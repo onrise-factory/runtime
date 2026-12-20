@@ -261,8 +261,14 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		state, _ = handle.Wait()
 	}()
 
-	timer := time.NewTimer(e.timeout)
-	defer timer.Stop()
+	// timedOut closes exactly once, the moment e.timeout elapses. A
+	// closed channel (unlike time.Timer.C's single delivered value) stays
+	// readable forever after, which the classify-after-wake cascade below
+	// relies on to re-check it idempotently regardless of which select
+	// case actually woke the loop.
+	timedOut := make(chan struct{})
+	timeoutTimer := time.AfterFunc(e.timeout, func() { close(timedOut) })
+	defer timeoutTimer.Stop()
 
 	select {
 	case <-waitDone:
@@ -280,7 +286,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		case <-ctx.Done():
 			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
 			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
-		case <-timer.C:
+		case <-timedOut:
 			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
 			return core.StepResult{Status: core.StepTimeout}, nil
 		case <-time.After(e.drainGrace):
@@ -288,22 +294,37 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 			return e.finish(ctx, input, sink, tail, state, cliVersion)
 		}
 	case <-ctx.Done():
-		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
-		<-waitDone
-		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
-	case <-timer.C:
-		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
-		<-waitDone
-		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-		return core.StepResult{Status: core.StepTimeout}, nil
+	case <-timedOut:
 	case <-sink.tokenLimitCh():
-		// The token watchdog tripped: the step's running usage tally,
-		// updated on every recognized mid-stream usage event (not only
-		// the final result event), exceeded the configured limit.
-		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
-		<-waitDone
-		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+	case <-idle.tripped():
+	case <-sink.fatalCh():
+	}
+
+	// classify-after-wake: the select above only decided that the
+	// process-still-running branch should stop; which single case
+	// happened to wake it is not itself meaningful, since Go's select
+	// picks uniformly at random among every case that is ready at once,
+	// and by this point several of ctx.Done()/timedOut/tokenLimitCh/
+	// idle.tripped() can be ready simultaneously. This fixed-order,
+	// non-blocking recheck decides *why* to report, so an external
+	// cancellation is never shadowed by an internal watchdog that
+	// happened to also be ready at the same instant (design.md §6).
+	_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+	<-waitDone
+	e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+
+	select {
+	case <-ctx.Done():
+		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+	default:
+	}
+	select {
+	case <-timedOut:
+		return core.StepResult{Status: core.StepTimeout}, nil
+	default:
+	}
+	select {
+	case <-sink.tokenLimitCh():
 		counts := sink.usage()
 		return core.StepResult{
 			Status:       core.StepTokenLimit,
@@ -311,27 +332,20 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 			CachedTokens: counts.Cached,
 			OutputTokens: counts.Output,
 		}, nil
-	case <-idle.tripped():
-		// No stream output arrived for e.idleTimeout: the deadline is
-		// reset on every complete line (sink.onLine), so this means the
-		// process has gone silent, not merely slow between two already-
-		// seen lines.
-		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
-		<-waitDone
-		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-		return core.StepResult{Status: core.StepIdleTimeout}, nil
-	case <-sink.fatalCh():
-		// The transcript capture hit something (currently: an oversized
-		// line) that makes it untrustworthy, and claude may still be
-		// writing with nothing draining it, which can block it on a
-		// full pipe and leave it unable to exit on its own. Stop it
-		// immediately rather than waiting for the step timeout to do it
-		// instead.
-		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
-		<-waitDone
-		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-		return core.StepResult{}, sink.err()
+	default:
 	}
+	select {
+	case <-idle.tripped():
+		return core.StepResult{Status: core.StepIdleTimeout}, nil
+	default:
+	}
+	// The transcript capture hit something (currently: an oversized
+	// line) that makes it untrustworthy, and claude may still be
+	// writing with nothing draining it, which can block it on a full
+	// pipe and leave it unable to exit on its own; that is why this
+	// stop sequence runs immediately rather than waiting for the step
+	// timeout to do it instead.
+	return core.StepResult{}, sink.err()
 }
 
 // idleWatchdog trips if no complete stdout line arrives for its
