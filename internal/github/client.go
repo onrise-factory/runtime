@@ -167,7 +167,7 @@ func (c *Client) sanitizeRequestErr(err error) error {
 	}
 	if ue, ok := err.(*url.Error); ok {
 		return &url.Error{
-			Op:  ue.Op,
+			Op:  c.redact(ue.Op),
 			URL: c.redact(ue.URL),
 			Err: c.sanitizeRequestErr(ue.Err),
 		}

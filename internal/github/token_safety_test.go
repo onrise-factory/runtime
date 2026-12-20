@@ -150,6 +150,64 @@ func TestClient_TokenNeverInErrors(t *testing.T) {
 			t.Fatalf("errors.As extracted a *url.Error whose URL field contains the token: %q", ue.URL)
 		}
 	})
+
+	t.Run("network failure where a nested *url.Error's Op and URL contain the token", func(t *testing.T) {
+		// A RoundTripper can itself return a *url.Error (e.g. from a
+		// lower-level HTTP client it wraps); http.Client.Do then wraps
+		// that in its OWN *url.Error, producing a nested chain. Both
+		// levels' Op and URL fields must come out clean, not just the
+		// outer one.
+		srv := newFakeServer(t)
+		baseURL := srv.URL + "/" + token
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		hc := &http.Client{Transport: newLoopbackTransport(t, nestedURLErrorRoundTripper{token: token})}
+		c, err := New(context.Background(), WithBaseURL(baseURL), WithToken(token), WithHTTPClient(hc), WithLogger(logger))
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+
+		_, getErr := c.GetIssue(context.Background(), "acme", "widget", 1)
+		if getErr == nil {
+			t.Fatal("GetIssue() returned nil error, want one for this failure case")
+		}
+
+		// Walk every level, checking Error() and, for any *url.Error
+		// found at any depth (not just the outermost), its Op and URL
+		// fields directly.
+		for level, err := 0, error(getErr); err != nil; level++ {
+			if strings.Contains(err.Error(), token) {
+				t.Fatalf("error chain level %d Error() contains the token: %q", level, err.Error())
+			}
+			if ue, ok := err.(*url.Error); ok {
+				if strings.Contains(ue.Op, token) {
+					t.Fatalf("error chain level %d *url.Error.Op contains the token: %q", level, ue.Op)
+				}
+				if strings.Contains(ue.URL, token) {
+					t.Fatalf("error chain level %d *url.Error.URL contains the token: %q", level, ue.URL)
+				}
+			}
+			err = errors.Unwrap(err)
+		}
+		if strings.Contains(logBuf.String(), token) {
+			t.Fatalf("log output contains the token: %q", logBuf.String())
+		}
+	})
+}
+
+// nestedURLErrorRoundTripper fails with a *url.Error whose own Op and URL
+// already contain the token, simulating a lower-level client that itself
+// produces a *url.Error. http.Client.Do wraps this in another *url.Error,
+// so the resulting chain has the shape to redact at two levels, not one.
+type nestedURLErrorRoundTripper struct{ token string }
+
+func (rt nestedURLErrorRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, &url.Error{
+		Op:  "Dial-" + rt.token,
+		URL: "http://" + rt.token + ".internal/",
+		Err: errors.New("simulated inner transport failure"),
+	}
 }
 
 // TestClient_DeadlineAndCancelStillDetectable confirms that redacting the
