@@ -1,0 +1,96 @@
+package pipeline
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/procs"
+	_ "modernc.org/sqlite"
+)
+
+func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) error {
+	if !validPart(runID) {
+		return errors.New("pipeline: invalid run ID")
+	}
+	if load.Err != nil {
+		return fmt.Errorf("pipeline: load factory: %w", load.Err)
+	}
+	if len(load.Errors) > 0 || len(load.Unsupported) > 0 {
+		return errors.New("pipeline: factory rejected by loader")
+	}
+	var run core.Run
+	if err := p.options.Store.WithTx(ctx, func(tx core.StoreTx) error { var err error; run, err = tx.GetRun(ctx, runID); return err }); err != nil {
+		return err
+	}
+	if run.State.IsTerminal() || run.State == core.RunNeedsReconcile {
+		return nil
+	}
+	attempts, err := p.attempts(ctx, runID)
+	if err != nil {
+		return err
+	}
+	for _, attempt := range attempts {
+		path, err := attemptFile(p.options.Home, runID, attempt, identitiesFile)
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		ids, loadErr := procs.LoadIdentities(f)
+		closeErr := f.Close()
+		if loadErr != nil {
+			return loadErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		stale, err := procs.FindStale(ids, procs.DefaultLookup)
+		if err != nil {
+			return err
+		}
+		for _, id := range stale {
+			if err := procs.StopIdentity(ctx, id, procs.StopOptions{}); err != nil && !errors.Is(err, procs.ErrStaleIdentity) {
+				return err
+			}
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {
+	db, err := sql.Open("sqlite", filepath.Join(p.options.Home, "onrise.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := db.QueryContext(ctx, "SELECT id FROM attempts WHERE run_id = ? ORDER BY started_at, id", runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if !validPart(id) {
+			return nil, errors.New("pipeline: invalid attempt ID")
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

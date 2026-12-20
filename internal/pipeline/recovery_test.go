@@ -1,0 +1,134 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/procs"
+	"github.com/onrise-factory/runtime/internal/store/sqlite"
+	"github.com/onrise-factory/runtime/internal/worktree"
+)
+
+func recoveryFixture(t *testing.T, state core.RunState, attempts ...string) (*Pipeline, string, *worktree.Manager) {
+	t.Helper()
+	ctx := context.Background()
+	home, _, manager := repoFixture(t)
+	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	base := gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD")
+	err = store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run1", Factory: "demo", State: core.RunQueued, CreatedAt: time.Now(), Version: 1}); err != nil {
+			return err
+		}
+		for _, id := range attempts {
+			if err := tx.RecordAttemptIntent(ctx, "run1", core.Attempt{ID: core.AttemptID(id), BaseCommit: base, StartedAt: time.Now()}); err != nil {
+				return err
+			}
+		}
+		if state == core.RunQueued {
+			return nil
+		}
+		if err := tx.UpdateRunState(ctx, "run1", 1, core.RunRunning); err != nil {
+			return err
+		}
+		if state == core.RunRunning {
+			return nil
+		}
+		return tx.UpdateRunState(ctx, "run1", 2, state)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: &editingAgent{}, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, home, manager
+}
+func recordIdentity(t *testing.T, home, attempt string, ids ...procs.Identity) {
+	t.Helper()
+	path, err := attemptFile(home, "run1", attempt, identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := procs.SaveIdentities(&buf, ids); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+func liveProcess(t *testing.T) procs.Identity {
+	t.Helper()
+	cmd := exec.Command("sleep", "30") //nolint:gosec // fixed test command
+	handle, err := procs.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handle.Stop(context.Background(), procs.StopOptions{}) })
+	go func() { _, _ = handle.Wait() }()
+	return handle.Identity()
+}
+func TestRecover_StopsMatchingIdentitiesAcrossAttempts(t *testing.T) {
+	p, home, _ := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	first, second, untouched := liveProcess(t), liveProcess(t), liveProcess(t)
+	recordIdentity(t, home, "attempt1", first)
+	mismatched := untouched
+	mismatched.StartTime++
+	recordIdentity(t, home, "attempt2", second, mismatched)
+	if err := p.Recover(context.Background(), LoadResult{}, "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if procs.IsAlive(first.PID) || procs.IsAlive(second.PID) {
+		t.Fatal("recorded processes survived")
+	}
+	if !procs.IsAlive(untouched.PID) {
+		t.Fatal("mismatched identity was stopped")
+	}
+	for _, id := range []string{"attempt1", "attempt2"} {
+		path, _ := attemptFile(home, "run1", id, identitiesFile)
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("identity file %s remains: %v", id, err)
+		}
+	}
+}
+func TestRecover_NoStepRecordIsNoOp(t *testing.T) {
+	p, home, _ := recoveryFixture(t, core.RunRunning, "attempt1")
+	dir := filepath.Join(home, "worktrees", "run1")
+	if err := os.WriteFile(filepath.Join(dir, "untracked"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), LoadResult{}, "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "untracked")); err != nil {
+		t.Fatal(err)
+	}
+	var run core.Run
+	_ = p.options.Store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		var err error
+		run, err = tx.GetRun(context.Background(), "run1")
+		return err
+	})
+	if run.State != core.RunRunning {
+		t.Fatalf("state = %s", run.State)
+	}
+}
+func recoveryLoad() LoadResult { return LoadResult{Factory: csfs.Factory{Name: "demo"}} }
+
+var _ = reflect.DeepEqual
