@@ -88,6 +88,20 @@ func Load(path, onriseHome string) (Factory, Errors, []UnsupportedError, error) 
 	return factory, nil, nil, nil
 }
 
+// ONRISEHome returns the ONRISE_HOME directory: the ONRISE_HOME
+// environment variable if set and non-empty, otherwise "~/.onrise". It
+// does not create the directory or check it exists.
+func ONRISEHome() (string, error) {
+	if home := os.Getenv("ONRISE_HOME"); home != "" {
+		return home, nil
+	}
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, ".onrise"), nil
+}
+
 // translateErrors converts the validator's own Errors (which carry a
 // SchemaPath and Keyword this package's CLI line has no place for) into
 // this package's Errors.

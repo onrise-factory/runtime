@@ -56,3 +56,14 @@ func TestUnsupportedIn_ReportsField(t *testing.T) {
 		})
 	}
 }
+
+func TestSupportedSubset_SupportedAndRejectionReadSameValue(t *testing.T) {
+	original := SupportedSubset
+	defer func() { SupportedSubset = original }()
+
+	SupportedSubset = []SubsetItem{{Name: "probe-item", Supported: false, Field: "probe-field"}}
+
+	if got := fieldFor("probe-item"); got != "probe-field" {
+		t.Errorf("fieldFor(%q) = %q, want %q: the rejection walk must read the live SupportedSubset value, not a copy", "probe-item", got, "probe-field")
+	}
+}
