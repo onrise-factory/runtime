@@ -119,6 +119,25 @@ func (h *Handle) Identity() Identity {
 	return h.identity
 }
 
+// IsAlive reports whether pid is a live, running process, treating a
+// zombie (already exited, only waiting for whoever is now its parent to
+// reap it) as not alive -- the same distinction this package's own Stop
+// draws, and which groupIsEmpty relies on to avoid waiting on reaping it
+// has no control over. A caller that only checks a bare kill(pid, 0)
+// liveness probe would see a zombie as alive, even though it is already
+// gone in every sense that matters. pid not existing at all is reported
+// as (false, nil), not an error.
+func IsAlive(pid int) (bool, error) {
+	zombie, err := isZombie(pid)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return false, nil
+		}
+		return false, err
+	}
+	return !zombie, nil
+}
+
 // Wait reaps the directly-started process for a Handle that was allowed to
 // exit on its own, without going through Stop.
 func (h *Handle) Wait() (*os.ProcessState, error) {

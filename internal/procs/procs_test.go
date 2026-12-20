@@ -82,6 +82,43 @@ func TestStart_ReadStartTimeFails_KillsAndReapsBeforeReturning(t *testing.T) {
 	}
 }
 
+func TestGroupIsEmpty_ZombieOnlyGroupCountsAsEmpty(t *testing.T) {
+	// A process this test never calls Wait on stays an unreaped zombie
+	// after it exits: still signalable (kill(pid, 0) and kill(-pgid, 0)
+	// both still succeed for it), but not alive. groupIsEmpty must treat
+	// a group holding only such zombies as empty -- that's the whole
+	// point of the fix -- rather than waiting for something else to
+	// reap them first, which this test deliberately never does until
+	// after the assertion.
+	cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	h, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pid := h.Identity().PID
+	pgid := h.Identity().GroupID
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		zombie, zerr := isZombie(pid)
+		if zerr == nil && zombie {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d never became a zombie", pid)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if !groupIsEmpty(pgid) {
+		t.Errorf("groupIsEmpty(%d) = false, want true for a zombie-only group", pgid)
+	}
+
+	// Reap it now so this test does not leak a zombie into the rest of
+	// the run.
+	_, _ = h.Wait()
+}
+
 func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing.T) {
 	h, _ := startReadyHelper(t, "sleep-ignore-term")
 	ensureHandleCleanup(t, h)
@@ -105,30 +142,16 @@ func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing
 }
 
 func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t *testing.T) {
-	// AC4 names a group member that ignores SIGTERM and is not the
-	// directly-tracked process -- the nested "spawn-grandchild" scenario
-	// (already covered for correctness, with no timing assertion, by
-	// TestStop_ChildWithGrandchild_NoSurvivors) is one instance of that,
-	// but it makes this specific test flaky under load for a reason that
-	// has nothing to do with Stop's own speed: once "spawn-grandchild"'s
-	// own process dies from SIGTERM, its still-ignoring child is orphaned
-	// and reparented to whatever ancestor happens to be above this test
-	// binary in the process tree. Stop only returns once that descendant
-	// is fully reaped (groupIsEmpty polls kill(-pgid, 0) for ESRCH), and
-	// on a busy host that ancestor can take seconds to get around to
-	// reaping an adopted zombie it has no other reason to care about.
-	// Starting the ignoring process directly from this test, in the same
-	// group, means the test itself is always its real parent and reaps it
-	// the instant it exits, so the measured elapsed time reflects only
-	// what Stop is actually responsible for.
-	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	// AC4 names a GRANDCHILD that ignores SIGTERM, not the direct child:
+	// use spawn-grandchild so the timing bound is measured against the
+	// actual scenario the acceptance criterion describes. Once the
+	// grandchild is SIGKILLed, groupIsEmpty counts it as gone as soon as
+	// it is a zombie -- it does not wait for whichever ancestor ends up
+	// adopting and reaping it once its own immediate parent has already
+	// exited, which is what used to make this test flaky under load.
+	h, line := startReadyHelper(t, "spawn-grandchild")
 	ensureHandleCleanup(t, h)
-
-	descendant, descendantDone := startReadyDescendantInGroup(t, "sleep-ignore-term", h.Identity().GroupID)
-	t.Cleanup(func() {
-		_ = syscall.Kill(descendant.Process.Pid, syscall.SIGKILL)
-		<-descendantDone
-	})
+	grandchildPID := parseDescendantPID(t, line)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -147,10 +170,8 @@ func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t
 	if !processGone(h.Identity().PID) {
 		t.Errorf("child %d still alive after Stop", h.Identity().PID)
 	}
-	select {
-	case <-descendantDone:
-	default:
-		t.Errorf("descendant %d still alive after Stop", descendant.Process.Pid)
+	if !processGone(grandchildPID) {
+		t.Errorf("grandchild %d still alive after Stop", grandchildPID)
 	}
 }
 
@@ -272,7 +293,21 @@ func ensureHandleCleanup(t *testing.T, h *Handle) {
 	})
 }
 
+// processGone reports whether pid is no longer alive: either fully gone
+// (ESRCH) or an unreaped zombie. A zombie still answers kill(pid, 0)
+// successfully, but it is not alive -- the same distinction groupIsEmpty
+// draws for Stop itself -- so a caller that only checked ESRCH here could
+// see a false "still alive" purely because whichever process has adopted
+// an orphaned zombie has not yet gotten around to reaping it, which is
+// not something this package's own Stop call waits on any more either.
 func processGone(pid int) bool {
 	err := syscall.Kill(pid, 0)
-	return errors.Is(err, syscall.ESRCH)
+	if errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	zombie, zerr := isZombie(pid)
+	return zerr == nil && zombie
 }

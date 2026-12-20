@@ -24,7 +24,7 @@ var readStartTime = readStartTimeLinux
 // belongs to isZombie, used only by the liveness lookup
 // (FindStale/StopIdentity), not here.
 func readStartTimeLinux(pid int) (int64, error) {
-	_, start, err := readProcStat(pid)
+	_, start, _, err := readProcStat(pid)
 	return start, err
 }
 
@@ -36,19 +36,19 @@ var isZombie = isZombieLinux
 // reaped (proc(5) state Z or X): a zombie's starttime field still reads
 // back unchanged, so this is a separate check from readStartTime.
 func isZombieLinux(pid int) (bool, error) {
-	state, _, err := readProcStat(pid)
+	state, _, _, err := readProcStat(pid)
 	if err != nil {
 		return false, err
 	}
 	return state == "Z" || state == "X", nil
 }
 
-// readProcStat reads /proc/<pid>/stat and returns its state (field 3) and
-// starttime (field 22) fields.
-func readProcStat(pid int) (state string, startTime int64, err error) {
+// readProcStat reads /proc/<pid>/stat and returns its state (field 3),
+// starttime (field 22) and pgrp (field 5, the process group id) fields.
+func readProcStat(pid int) (state string, startTime int64, pgrp int, err error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)) //nolint:gosec // pid is caller-controlled, not attacker-controlled input
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 
 	// comm (field 2) is parenthesized and may itself contain spaces or
@@ -57,21 +57,27 @@ func readProcStat(pid int) (state string, startTime int64, err error) {
 	open := bytes.IndexByte(data, '(')
 	closeIdx := bytes.LastIndexByte(data, ')')
 	if open < 0 || closeIdx < 0 || closeIdx < open {
-		return "", 0, fmt.Errorf("procs: unexpected /proc/%d/stat format", pid)
+		return "", 0, 0, fmt.Errorf("procs: unexpected /proc/%d/stat format", pid)
 	}
 
 	// The remainder after the closing paren starts at field 3 (state);
-	// field 22 (starttime) is therefore at index 22-3 = 19.
+	// field 5 (pgrp) and field 22 (starttime) are therefore at indices
+	// 5-3=2 and 22-3=19.
 	rest := strings.Fields(string(data[closeIdx+1:]))
 	const stateIndex = 0
+	const pgrpIndex = 5 - 3
 	const starttimeIndex = 22 - 3
 	if len(rest) <= starttimeIndex {
-		return "", 0, fmt.Errorf("procs: /proc/%d/stat has too few fields", pid)
+		return "", 0, 0, fmt.Errorf("procs: /proc/%d/stat has too few fields", pid)
 	}
 
+	pgrpVal, err := strconv.Atoi(rest[pgrpIndex])
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("procs: parse pgrp for pid %d: %w", pid, err)
+	}
 	start, err := strconv.ParseInt(rest[starttimeIndex], 10, 64)
 	if err != nil {
-		return "", 0, fmt.Errorf("procs: parse starttime for pid %d: %w", pid, err)
+		return "", 0, 0, fmt.Errorf("procs: parse starttime for pid %d: %w", pid, err)
 	}
-	return rest[stateIndex], start, nil
+	return rest[stateIndex], start, pgrpVal, nil
 }
