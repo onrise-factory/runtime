@@ -10,10 +10,6 @@ import (
 	"github.com/csfs-dev/csfs/validator"
 )
 
-// Factory is an in-subset CSFS tree, mapped from software-factory.yaml and
-// its agents/ directory.
-type Factory struct{}
-
 // RootNotFoundError is returned by FindRoot and Load when no
 // software-factory.yaml exists at or above the given path.
 type RootNotFoundError struct{ Path string }
@@ -85,7 +81,11 @@ func Load(path, onriseHome string) (Factory, Errors, []UnsupportedError, error) 
 	}
 
 	_ = onriseHome
-	return Factory{}, nil, nil, nil
+	factory, err := mapFactory(root, doc)
+	if err != nil {
+		return Factory{}, nil, nil, err
+	}
+	return factory, nil, nil, nil
 }
 
 // translateErrors converts the validator's own Errors (which carry a

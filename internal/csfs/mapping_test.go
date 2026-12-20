@@ -1,0 +1,67 @@
+package csfs
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoad_LinearPipeline_MapsStagesInPathOrder(t *testing.T) {
+	dir := filepath.Join("testdata", "valid", "linear-two-stage")
+
+	factory, errs, unsupported, err := Load(dir, t.TempDir())
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 0 {
+		t.Fatalf("Load unsupported = %v, want empty", unsupported)
+	}
+
+	gotNames := make([]string, len(factory.Pipeline.Stages))
+	for i, s := range factory.Pipeline.Stages {
+		gotNames[i] = s.Name
+	}
+	wantNames := []string{"draft", "review"}
+	if len(gotNames) != len(wantNames) {
+		t.Fatalf("stage names = %v, want %v", gotNames, wantNames)
+	}
+	for i := range wantNames {
+		if gotNames[i] != wantNames[i] {
+			t.Fatalf("stage names = %v, want %v", gotNames, wantNames)
+		}
+	}
+
+	review := factory.Pipeline.Stages[1]
+	if len(review.Approvals) != 1 || review.Approvals[0].Name != "diff_signoff" {
+		t.Errorf("review.Approvals = %+v, want one gate named diff_signoff", review.Approvals)
+	}
+	if len(review.Checks) != 1 || review.Checks[0].Name != "lint" {
+		t.Errorf("review.Checks = %+v, want one check named lint", review.Checks)
+	}
+
+	golden, err := os.ReadFile(filepath.Join(dir, "golden.json")) //nolint:gosec // dir is a fixed testdata path, not external input
+	if err != nil {
+		t.Fatalf("ReadFile golden: %v", err)
+	}
+	var want Factory
+	if err := json.Unmarshal(golden, &want); err != nil {
+		t.Fatalf("Unmarshal golden: %v", err)
+	}
+
+	gotJSON, err := json.MarshalIndent(factory, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal factory: %v", err)
+	}
+	wantJSON, err := json.MarshalIndent(want, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal want: %v", err)
+	}
+	if !bytes.Equal(gotJSON, wantJSON) {
+		t.Errorf("factory JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+}

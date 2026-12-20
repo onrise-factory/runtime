@@ -1,6 +1,8 @@
 package csfs
 
 import (
+	"strings"
+
 	yaml "go.yaml.in/yaml/v3"
 )
 
@@ -51,4 +53,36 @@ func mappingKeys(n *yaml.Node) []string {
 // forms.
 func isScalarString(n *yaml.Node) bool {
 	return n != nil && n.Kind == yaml.ScalarNode
+}
+
+// decodeString returns n's scalar value, or "" if n is nil or not a
+// scalar.
+func decodeString(n *yaml.Node) string {
+	if n == nil || n.Kind != yaml.ScalarNode {
+		return ""
+	}
+	return n.Value
+}
+
+// xValues returns the "x-" prefixed keys directly under n, decoded to Go
+// values, for criterion 6's x- key preservation.
+func xValues(n *yaml.Node) map[string]any {
+	if n == nil || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	var out map[string]any
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key := n.Content[i].Value
+		if !strings.HasPrefix(key, "x-") {
+			continue
+		}
+		if out == nil {
+			out = map[string]any{}
+		}
+		var v any
+		if err := n.Content[i+1].Decode(&v); err == nil {
+			out[key] = v
+		}
+	}
+	return out
 }
