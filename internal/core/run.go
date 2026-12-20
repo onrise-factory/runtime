@@ -119,4 +119,10 @@ type Run struct {
 	Factory   string
 	State     RunState
 	CreatedAt time.Time
+	// Version is the optimistic-concurrency version a Store
+	// implementation keeps for this run. StoreTx.GetRun returns the
+	// run's current Version; StoreTx.UpdateRunState takes the Version
+	// the caller last read, and on success the stored run's Version
+	// advances by exactly one.
+	Version int
 }
