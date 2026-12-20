@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -654,6 +655,75 @@ func TestOpenOrCreateLockFile_RetriesTransientNotExistOnFallbackOpen(t *testing.
 
 	if calls < 2 {
 		t.Errorf("openExistingLockFile called %d times, want at least 2 (one transient failure, then a retry that succeeds)", calls)
+	}
+}
+
+// TestOpenOrCreateLockFile_RetriesTransientNotExistOnCreateCall exercises
+// the failure CI actually observed on darwin (onrise-factory/runtime#40,
+// Actions run 50607166614): the exclusive-create open itself — not the
+// fallback open TestOpenOrCreateLockFile_RetriesTransientNotExistOnFallbackOpen
+// exercises — returning a transient fs.ErrNotExist.
+func TestOpenOrCreateLockFile_RetriesTransientNotExistOnCreateCall(t *testing.T) {
+	dir := t.TempDir()
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	prev := createLockFileExclusive
+	defer func() { createLockFileExclusive = prev }()
+	calls := 0
+	createLockFileExclusive = func(r *os.Root) (*os.File, error) {
+		calls++
+		if calls <= 3 {
+			return nil, fmt.Errorf("openat %s: %w", tokenLockFileName, fs.ErrNotExist)
+		}
+		return prev(r)
+	}
+
+	f, err := openOrCreateLockFile(root)
+	if err != nil {
+		t.Fatalf("openOrCreateLockFile: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if calls != 4 {
+		t.Errorf("createLockFileExclusive called %d times, want exactly 4 (3 transient failures, then a retry that succeeds)", calls)
+	}
+}
+
+// TestOpenOrCreateLockFile_GivesUpAfterPersistentNotExistOnCreateCall
+// asserts the bounded retry loop still gives up, with a wrapped
+// fs.ErrNotExist, when the exclusive-create open never stops failing
+// with ENOENT — the loop must not spin forever.
+func TestOpenOrCreateLockFile_GivesUpAfterPersistentNotExistOnCreateCall(t *testing.T) {
+	dir := t.TempDir()
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	prev := createLockFileExclusive
+	defer func() { createLockFileExclusive = prev }()
+	calls := 0
+	createLockFileExclusive = func(_ *os.Root) (*os.File, error) {
+		calls++
+		return nil, fmt.Errorf("openat %s: %w", tokenLockFileName, fs.ErrNotExist)
+	}
+
+	_, err = openOrCreateLockFile(root)
+	if err == nil {
+		t.Fatal("openOrCreateLockFile: want an error after persistent ENOENT, got nil")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("openOrCreateLockFile error = %v, want it to wrap fs.ErrNotExist", err)
+	}
+	if calls != lockFileOpenRetries {
+		t.Errorf("createLockFileExclusive called %d times, want exactly %d (the bounded retry count)", calls, lockFileOpenRetries)
 	}
 }
 

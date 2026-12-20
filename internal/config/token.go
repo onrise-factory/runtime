@@ -251,51 +251,77 @@ const lockFileOpenRetries = 20
 // development host). openat(2) with O_CREAT is supposed to be a
 // single atomic kernel operation with no open-then-create-exclusive
 // race in Go's os.Root implementation (both darwin and linux route
-// through the same rootOpenFileNolog, itself one openat syscall); the
-// ENOENT CI observed is the same class of transient create/open race
-// this package's own internal/signer/file/keyfile.go already guards
-// against with its claimOrOpen pattern (an exclusive-create winner
-// publishes; a loser opens what the winner just created), and the
-// same shape Go's own os.Root.MkdirAll uses internally ("Try again on
-// EEXIST, because the directory may have been created by another
-// process or thread between the rootOpenDir and mkdirat calls").
-// openOrCreateLockFile is that same idiom, applied to the lock file,
-// with a bounded retry covering both directions of the race (EEXIST
-// on the exclusive create, ENOENT on the fallback open) so a repeat
-// of either failure mode, on any platform, recovers instead of
-// erroring out. It does not change the lock protocol itself: the
+// through the same rootOpenFileNolog, itself one openat syscall), and
+// reading that implementation does not turn up a two-step sequence in
+// this Go version that would explain the ENOENT CI saw; this fix
+// treats it as a real but unexplained transient failure, defended
+// against the same way this package's own
+// internal/signer/file/keyfile.go already guards an analogous
+// create/open race with its claimOrOpen pattern (an exclusive-create
+// winner publishes; a loser opens what the winner just created), and
+// the same shape Go's own os.Root.MkdirAll uses internally ("Try
+// again on EEXIST, because the directory may have been created by
+// another process or thread between the rootOpenDir and mkdirat
+// calls"). openOrCreateLockFile is that same idiom, applied to the
+// lock file, with a bounded retry covering every direction of the
+// race this package has seen or can construct: EEXIST on the
+// exclusive create (another caller just created it), ENOENT on the
+// fallback open (that caller's own create had not yet become visible
+// to this fallback open), and — the shape CI's failure actually took
+// — ENOENT on the exclusive create itself. The first two are an
+// ordinary create/open handoff race; the third has no such story in
+// this Go version's source, so it is retried defensively rather than
+// explained. None of this changes the lock protocol itself: the
 // returned *os.File is locked by the caller via lockFile exactly as
 // before.
 func openOrCreateLockFile(root *os.Root) (*os.File, error) {
 	var lastErr error
 	for range lockFileOpenRetries {
-		f, err := root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := createLockFileExclusive(root)
 		if err == nil {
 			return f, nil
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return nil, fmt.Errorf("config: create %s: %w", tokenLockFileName, err)
 		}
 
-		f, err = openExistingLockFile(root)
-		if err == nil {
-			return f, nil
+		switch {
+		case errors.Is(err, fs.ErrExist):
+			f, err = openExistingLockFile(root)
+			if err == nil {
+				return f, nil
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("config: open %s: %w", tokenLockFileName, err)
+			}
+			lastErr = err
+		case errors.Is(err, fs.ErrNotExist):
+			lastErr = err
+		default:
+			return nil, fmt.Errorf("config: create %s: %w", tokenLockFileName, err)
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("config: open %s: %w", tokenLockFileName, err)
-		}
-		lastErr = err
 	}
 	return nil, fmt.Errorf("config: open %s: gave up after %d attempts: %w", tokenLockFileName, lockFileOpenRetries, lastErr)
+}
+
+// createLockFileExclusive is openOrCreateLockFile's exclusive-create
+// attempt: the winner of a race against every other first caller gets
+// *os.File from this call, everyone else gets fs.ErrExist (handled by
+// falling back to openExistingLockFile) or, per this function's own
+// doc comment, an occasionally observed fs.ErrNotExist (handled by
+// retrying this same call). It is a package-level var, not a plain
+// function call, so a white-box test can inject either transient
+// error — including the fs.ErrNotExist shape CI actually hit — to
+// prove openOrCreateLockFile's retry loop recovers from it without
+// needing the real OS-level race to fire on the test host.
+var createLockFileExclusive = func(root *os.Root) (*os.File, error) {
+	return root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
 // openExistingLockFile opens the lock file a concurrent caller is
 // expected to have just created (the exclusive-create step observed
 // fs.ErrExist). It is a package-level var, not a plain function call,
 // so a white-box test can inject exactly one transient fs.ErrNotExist
-// — the failure mode CI observed — to prove openOrCreateLockFile's
-// retry loop recovers from it without needing the real OS-level race
-// to fire on the test host.
+// — the failure mode CI observed on this call's fallback path — to
+// prove openOrCreateLockFile's retry loop recovers from it without
+// needing the real OS-level race to fire on the test host.
 var openExistingLockFile = func(root *os.Root) (*os.File, error) {
 	return root.OpenFile(tokenLockFileName, os.O_RDWR, 0)
 }
