@@ -94,10 +94,14 @@ func parseLinkHeader(h string) (next string, ok bool) {
 }
 
 // maxCommentPages bounds how many pages FindCommentByMarker will follow
-// via the Link header before giving up with an error, so a repeating (or
-// merely very long) chain of next links can never loop forever when the
-// caller's own ctx carries no deadline of its own.
-const maxCommentPages = 100
+// via the Link header before giving up with an error, so a repeating chain
+// of next links can never loop forever when the caller's own ctx carries
+// no deadline of its own. It is set far beyond any realistic issue or PR
+// (1000 pages of 100 comments each is 100,000 comments) so it never cuts
+// off a legitimate search — AC2 requires searching every page, not just
+// the first 100 — while the repeated-page guard below is what actually
+// catches a cyclic or self-referencing Link header quickly.
+const maxCommentPages = 1000
 
 // sameOriginPath reports whether next (an absolute URL, as the Link
 // header's rel="next" entry must be) has the same scheme and host
@@ -153,7 +157,7 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 			return Comment{}, false, fmt.Errorf("github: comment search exceeded %d pages without finding the marker", maxCommentPages)
 		}
 		if seen[path] {
-			return Comment{}, false, fmt.Errorf("github: comment search Link header repeated page %q", path)
+			return Comment{}, false, fmt.Errorf("github: comment search Link header repeated page %q", c.redact(path))
 		}
 		seen[path] = true
 
@@ -180,7 +184,7 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 		}
 		nextPath, ok := sameOriginPath(c.baseURL, next)
 		if !ok {
-			return Comment{}, false, fmt.Errorf("github: Link header next URL %q is not same-origin with the API host", next)
+			return Comment{}, false, fmt.Errorf("github: Link header next URL %q is not same-origin with the API host", c.redact(next))
 		}
 		path = nextPath
 	}
