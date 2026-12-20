@@ -237,12 +237,20 @@ func dumpEnv() int {
 // so it sleeps the same FAKECLAUDE_SLEEP duration, letting
 // TestRun_CancelKillsWholeTree verify the whole process tree — not just
 // the directly-started process — is gone after Run returns.
+//
+// FAKECLAUDE_CHILD_SLEEP, when set, overrides the child's own sleep
+// duration instead of inheriting the parent's FAKECLAUDE_SLEEP, so a
+// test can make the parent exit immediately while the child keeps
+// running on its own.
 func spawnChild() {
 	self, err := os.Executable()
 	if err != nil {
 		self = os.Args[0]
 	}
 	env := append(os.Environ(), "FAKECLAUDE_SPAWN_CHILD=0")
+	if childSleep := os.Getenv("FAKECLAUDE_CHILD_SLEEP"); childSleep != "" {
+		env = append(env, "FAKECLAUDE_SLEEP="+childSleep)
+	}
 	cmd := exec.Command(self) //nolint:gosec // self-reexec as a tracked grandchild; fixed, harness-controlled env, no attacker-controlled input
 	cmd.Env = env
 	if err := cmd.Start(); err != nil {

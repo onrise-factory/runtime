@@ -1899,3 +1899,185 @@ func TestRun_WatchdogStopKillsWholeTree(t *testing.T) {
 		t.Errorf("spawned child pid %d is still alive after the token-limit stop", childPID)
 	}
 }
+
+// TestRun_ExitPathPrecedence is a table-driven test over the "direct
+// process already exited" branch of Run: every scenario here has the
+// fake CLI exit on its own (no sleep keeping it alive), and differs only
+// in how slow the BlobStore's Put is relative to the watchdog windows,
+// exercising both halves of the exit path's precedence contract --
+// a watchdog that truly tripped before exit must still be reported
+// (even if persistence afterward is slow enough to miss drainGrace),
+// and persistence alone being slow must never manufacture a watchdog
+// trip for a process that already finished cleanly.
+func TestRun_ExitPathPrecedence(t *testing.T) {
+	type exitPathCase struct {
+		name  string
+		setup func(t *testing.T) (*host.Executor, core.StepInput)
+		check func(t *testing.T, result core.StepResult, err error)
+	}
+
+	cases := []exitPathCase{
+		{
+			// Bug: the drainGrace branch (forceStopAndClose then
+			// finish()) never checked the watchdogs, so a transcript
+			// Put slower than drainGrace for the limit-crossing line
+			// let a token-limit stop be reported as a plain result.
+			name: "slow_put_past_drain_grace_still_reports_token_limit",
+			setup: func(t *testing.T) (*host.Executor, core.StepInput) {
+				scriptPath := writeScript(t, fakeScript{Lines: []string{
+					assistantLine(t, map[string]any{"input_tokens": 100}),
+				}})
+				blobs := &slowBlobStore{BlobStore: newFakeBlobStore(), delay: 300 * time.Millisecond}
+				executor := host.New(blobs,
+					host.WithClaudePath(fakeClaudeBin),
+					host.WithMaxTokensPerStep(1),
+					host.WithDrainGrace(30*time.Millisecond),
+					host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+				)
+				return executor, core.StepInput{
+					WorkDir: t.TempDir(), Prompt: "go",
+					RunID: "run-exit-drain-grace", StepID: "step-exit-drain-grace", AttemptID: "attempt-exit-drain-grace",
+				}
+			},
+			check: func(t *testing.T, result core.StepResult, err error) {
+				if err != nil {
+					t.Fatalf("Run() error = %v, want nil", err)
+				}
+				if result.Status != core.StepTokenLimit {
+					t.Fatalf("Status = %q, want %q (a watchdog trip must survive persistence slower than drainGrace)", result.Status, core.StepTokenLimit)
+				}
+			},
+		},
+		{
+			// Bug: idle kept ticking through the post-exit drain, so a
+			// transcript Put slower than the idle window flipped a
+			// normal completion into idle_timeout even though the CLI
+			// had already finished.
+			name: "slow_put_after_normal_completion_does_not_report_idle",
+			setup: func(t *testing.T) (*host.Executor, core.StepInput) {
+				scriptPath := writeScript(t, fakeScript{Lines: []string{
+					resultLine(t, map[string]any{"is_error": false, "result": "done", "session_id": "sess-exit-idle"}),
+				}})
+				blobs := &slowBlobStore{BlobStore: newFakeBlobStore(), delay: 300 * time.Millisecond}
+				executor := host.New(blobs,
+					host.WithClaudePath(fakeClaudeBin),
+					host.WithIdleTimeout(50*time.Millisecond),
+					host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+				)
+				return executor, core.StepInput{
+					WorkDir: t.TempDir(), Prompt: "go",
+					RunID: "run-exit-idle-false-positive", StepID: "step-exit-idle-false-positive", AttemptID: "attempt-exit-idle-false-positive",
+				}
+			},
+			check: func(t *testing.T, result core.StepResult, err error) {
+				if err != nil {
+					t.Fatalf("Run() error = %v, want nil", err)
+				}
+				if result.Status != core.StepSucceeded {
+					t.Fatalf("Status = %q, want %q (slow post-exit persistence must not retroactively trip idle; idle only applies while the process is alive)", result.Status, core.StepSucceeded)
+				}
+			},
+		},
+		{
+			// Baseline: a fast, unremarkable completion on the exit
+			// path must keep reporting success, proving the two fixes
+			// above did not change the common case.
+			name: "fast_normal_completion_reports_succeeded",
+			setup: func(t *testing.T) (*host.Executor, core.StepInput) {
+				scriptPath := writeScript(t, fakeScript{Lines: []string{
+					resultLine(t, map[string]any{"is_error": false, "result": "done", "session_id": "sess-exit-fast"}),
+				}})
+				executor := host.New(newFakeBlobStore(),
+					host.WithClaudePath(fakeClaudeBin),
+					host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+				)
+				return executor, core.StepInput{
+					WorkDir: t.TempDir(), Prompt: "go",
+					RunID: "run-exit-fast", StepID: "step-exit-fast", AttemptID: "attempt-exit-fast",
+				}
+			},
+			check: func(t *testing.T, result core.StepResult, err error) {
+				if err != nil {
+					t.Fatalf("Run() error = %v, want nil", err)
+				}
+				if result.Status != core.StepSucceeded {
+					t.Fatalf("Status = %q, want %q", result.Status, core.StepSucceeded)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, input := tc.setup(t)
+			result, err := executor.Run(context.Background(), input)
+			tc.check(t, result, err)
+		})
+	}
+}
+
+// TestRun_ExitPathStopsSpawnedChildOnTokenLimit covers AC3's "process
+// tree" on the exit path specifically: the parent writes an over-limit
+// line and exits immediately (no sleep), while a child it spawned
+// closes its own stdout/stderr (so drained() can fire without waiting
+// on it) and keeps running on its own. The exit-path watchdog branch
+// must still stop the whole process group, not just report the status.
+func TestRun_ExitPathStopsSpawnedChildOnTokenLimit(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+	}})
+	const grace = 100 * time.Millisecond
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithGrace(grace),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SPAWN_CHILD=1",
+			"FAKECLAUDE_CHILD_SLEEP=5s",
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-exit-path-kills-child",
+		StepID:    "step-exit-path-kills-child",
+		AttemptID: "attempt-exit-path-kills-child",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepTokenLimit {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepTokenLimit)
+	}
+
+	const key = "runs/run-exit-path-kills-child/steps/step-exit-path-kills-child/attempts/attempt-exit-path-kills-child/transcript.jsonl"
+	b, ok := blobs.get(key)
+	if !ok {
+		t.Fatalf("transcript blob %q not found", key)
+	}
+	var childPID int
+	for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		var spawned struct {
+			Type string `json:"type"`
+			PID  int    `json:"pid"`
+		}
+		if json.Unmarshal([]byte(line), &spawned) == nil && spawned.Type == "spawned_child" {
+			childPID = spawned.PID
+		}
+	}
+	if childPID == 0 {
+		t.Fatal("transcript did not contain a spawned_child line")
+	}
+
+	deadline := time.Now().Add(grace + 2*time.Second)
+	for pidAlive(childPID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pidAlive(childPID) {
+		t.Errorf("spawned child pid %d is still alive after the exit-path token-limit stop", childPID)
+	}
+}

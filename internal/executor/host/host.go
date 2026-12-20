@@ -272,40 +272,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 
 	select {
 	case <-waitDone:
-		// The direct process has exited, but a grandchild that
-		// inherited a pipe end can still be holding it open, in which
-		// case the read side never sees EOF on its own. Keep honoring
-		// ctx and the step timer while waiting to drain; if none of
-		// those settle it within a short bounded grace either, force
-		// the issue by stopping whatever remains of the process group
-		// (which also reaches a lingering grandchild in the same
-		// group) and closing the read ends ourselves.
-		select {
-		case <-drained(stdoutDone, stderrDone):
-			// The process exited on its own, but a watchdog may have
-			// already tripped on usage or silence seen before it did:
-			// a quick, otherwise-successful exit must not let that
-			// signal go unreported (AC3/AC5 apply regardless of how the
-			// process eventually stopped). Token limit takes the same
-			// precedence over idle here as it does in the cascade below.
-			switch {
-			case isClosed(sink.tokenLimitCh()):
-				return e.watchdogResult(ctx, input, sink, tail, core.StepTokenLimit)
-			case isClosed(idle.tripped()):
-				return e.watchdogResult(ctx, input, sink, tail, core.StepIdleTimeout)
-			default:
-				return e.finish(ctx, input, sink, tail, state, cliVersion)
-			}
-		case <-ctx.Done():
-			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
-		case <-timedOut:
-			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-			return core.StepResult{Status: core.StepTimeout}, nil
-		case <-time.After(e.drainGrace):
-			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-			return e.finish(ctx, input, sink, tail, state, cliVersion)
-		}
+		return e.onProcessExited(ctx, input, sink, tail, state, cliVersion, handle, idle, stdoutR, stderrR, stdoutDone, stderrDone, timedOut)
 	case <-ctx.Done():
 	case <-timedOut:
 	case <-sink.tokenLimitCh():
@@ -353,6 +320,78 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		// why this stop sequence ran immediately rather than waiting for
 		// the step timeout to do it instead.
 		return core.StepResult{}, sink.err()
+	}
+}
+
+// onProcessExited handles every return path once the direct process has
+// already exited on its own (waitDone fired first in Run's main select).
+// A grandchild that inherited a pipe end can still be holding it open, in
+// which case the read side never sees EOF by itself; this keeps honoring
+// ctx and the step timer while waiting to drain, and if none of those
+// settle it within a short bounded grace either, forces the issue by
+// stopping whatever remains of the process group and closing the read
+// ends.
+//
+// Idle is disarmed immediately, before any of that drain-time delay: idle
+// only applies while the process is alive, and once it has exited, slow
+// transcript persistence or stderr draining must never be able to
+// retroactively turn a completed step into an idle timeout. idle.stop()
+// reports whether it fired strictly before this call, which is the only
+// idle state onProcessExited (and the helpers it calls) ever consults
+// again.
+func (e *Executor) onProcessExited(
+	ctx context.Context,
+	input core.StepInput,
+	sink *transcriptSink,
+	tail *stderrTail,
+	state *os.ProcessState,
+	cliVersion string,
+	handle *procs.Handle,
+	idle *idleWatchdog,
+	stdoutR, stderrR *os.File,
+	stdoutDone, stderrDone <-chan struct{},
+	timedOut <-chan struct{},
+) (core.StepResult, error) {
+	idleTrippedBeforeExit := !idle.stop()
+
+	select {
+	case <-drained(stdoutDone, stderrDone):
+		return e.exitOutcome(ctx, input, sink, tail, state, cliVersion, handle, idleTrippedBeforeExit)
+	case <-ctx.Done():
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+	case <-timedOut:
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepTimeout}, nil
+	case <-time.After(e.drainGrace):
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return e.exitOutcome(ctx, input, sink, tail, state, cliVersion, handle, idleTrippedBeforeExit)
+	}
+}
+
+// exitOutcome is the single reporting path for every case where the
+// direct process has already exited and its pipes are now fully drained
+// (whether drained() closed on its own or forceStopAndClose was needed
+// first): it checks sink.err() first, applies the token-over-idle
+// precedence the still-running cascade also uses, stops the whole
+// process group before reporting a watchdog status (a grandchild that
+// closed its own stdout/stderr right away would otherwise outlive the
+// step, violating AC3), and persists the stderr tail through
+// watchdogResult where the contract requires it. A plain, otherwise-
+// successful exit still goes through finish() unchanged.
+func (e *Executor) exitOutcome(ctx context.Context, input core.StepInput, sink *transcriptSink, tail *stderrTail, state *os.ProcessState, cliVersion string, handle *procs.Handle, idleTrippedBeforeExit bool) (core.StepResult, error) {
+	if err := sink.err(); err != nil {
+		return core.StepResult{}, err
+	}
+	switch {
+	case isClosed(sink.tokenLimitCh()):
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		return e.watchdogResult(ctx, input, sink, tail, core.StepTokenLimit)
+	case idleTrippedBeforeExit:
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		return e.watchdogResult(ctx, input, sink, tail, core.StepIdleTimeout)
+	default:
+		return e.finish(ctx, input, sink, tail, state, cliVersion)
 	}
 }
 
