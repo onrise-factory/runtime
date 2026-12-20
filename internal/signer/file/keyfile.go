@@ -33,7 +33,7 @@ const (
 // opened on keyDir, so a key name cannot be swapped for a symlink
 // pointing elsewhere between a check and its use. It never overwrites a
 // file that already exists at keyPath.
-func loadOrCreateKey(keyDir, displayPath string, logger *log.Logger, _ OwnerCheckFunc) (ed25519.PrivateKey, error) {
+func loadOrCreateKey(keyDir, displayPath string, logger *log.Logger, ownerCheck OwnerCheckFunc) (ed25519.PrivateKey, error) {
 	displayDir := filepath.Dir(displayPath)
 
 	dirInfo, err := os.Stat(keyDir)
@@ -68,6 +68,9 @@ func loadOrCreateKey(keyDir, displayPath string, logger *log.Logger, _ OwnerChec
 	}
 	if merr := checkMode(info.Mode(), displayPath, "file", 0o600); merr != nil {
 		return nil, merr
+	}
+	if oerr := checkOwner(f, displayPath, ownerCheck); oerr != nil {
+		return nil, oerr
 	}
 
 	data, err := readKeyBytes(f, displayPath)
