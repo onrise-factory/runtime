@@ -25,7 +25,7 @@ type SubsetItem struct {
 // and the subset-rejection walk reads from.
 var SupportedSubset = []SubsetItem{
 	{Name: "linear bare-string `to` pipeline", Supported: true},
-	{Name: "Claude Code / Codex agents (model or harness)", Supported: true},
+	{Name: "agents with harness.type claude-code or codex, or bare model prefix claude-, gpt-, or codex-", Supported: true},
 	{Name: "stage prompt files", Supported: true},
 	{Name: "approval gates without `when`", Supported: true},
 	{Name: "check gates", Supported: true},
