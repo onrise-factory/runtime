@@ -107,11 +107,21 @@ func (s *fakeBlobStore) get(key string) ([]byte, bool) {
 type slowBlobStore struct {
 	core.BlobStore
 	delay time.Duration
+	transcriptWritten chan struct{}
 }
 
 func (s *slowBlobStore) Put(ctx context.Context, key string, data io.Reader) error {
 	time.Sleep(s.delay)
-	return s.BlobStore.Put(ctx, key, data)
+	if err := s.BlobStore.Put(ctx, key, data); err != nil {
+		return err
+	}
+	if s.transcriptWritten != nil && strings.HasSuffix(key, "/transcript.jsonl") {
+		select {
+		case s.transcriptWritten <- struct{}{}:
+		default:
+		}
+	}
+	return nil
 }
 
 // fakeScript mirrors testdata/fakeclaude's own fakeScript JSON shape.
@@ -749,7 +759,8 @@ func TestRun_CancelNeverLosesOutputEmittedBeforeDeath(t *testing.T) {
 		finalLine := fmt.Sprintf("final-line-before-exit-%d", i)
 
 		inner := newFakeBlobStore()
-		executor := host.New(&slowBlobStore{BlobStore: inner, delay: 30 * time.Millisecond},
+		transcriptWritten := make(chan struct{}, 1)
+		executor := host.New(&slowBlobStore{BlobStore: inner, delay: 30 * time.Millisecond, transcriptWritten: transcriptWritten},
 			host.WithClaudePath(fakeClaudeBin),
 			host.WithGrace(200*time.Millisecond),
 			host.WithEnv(baseEnv(
@@ -774,12 +785,15 @@ func TestRun_CancelNeverLosesOutputEmittedBeforeDeath(t *testing.T) {
 			})
 		}()
 
-		// Cancel after the setup lines are certainly already written and
-		// the child is sleeping (process startup plus writing 5 short
-		// lines takes low single-digit milliseconds), but well before the
-		// reader -- gated behind slowBlobStore's 30ms-per-line Put --
-		// could possibly have drained all 5 of them (that takes ~150ms).
-		time.Sleep(50 * time.Millisecond)
+		// The version check and metadata Put precede process startup and
+		// can exceed a fixed sleep on a loaded runner. Wait until the first
+		// setup line is persisted, while the remaining lines still occupy
+		// the pipe and the reader is slowed by later Put calls.
+		select {
+		case <-transcriptWritten:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: first setup line was not persisted", i)
+		}
 		cancel()
 
 		select {
