@@ -66,27 +66,66 @@ func (claudeCLI) buildArgv(core.StepInput) []string {
 	return []string{"-p", "--output-format", "stream-json", "--verbose"}
 }
 
-// parseLine recognizes only Claude's final "result" line; every other
-// line (including "system", "assistant" and "user" lines, and anything
-// that is not valid JSON) is left as plain transcript bytes.
+// parseLine recognizes Claude's final "result" line and its mid-stream
+// "assistant" lines (for the token watchdog's running tally, AC3); every
+// other line (including "system" and "user" lines, and anything that is
+// not valid JSON) is left as plain transcript bytes.
 func (claudeCLI) parseLine(data []byte) (lineEvent, bool) {
-	ev, ok := parseResultEvent(data)
-	if !ok {
-		return lineEvent{}, false
+	if ev, ok := parseResultEvent(data); ok {
+		cost := 0.0
+		if ev.TotalCostUSD != nil {
+			cost = *ev.TotalCostUSD
+		}
+		return lineEvent{result: &runResult{
+			Failed:       ev.IsError || strings.HasPrefix(ev.Subtype, "error"),
+			FinalText:    ev.Result,
+			SessionID:    ev.SessionID,
+			CostUSD:      cost,
+			InputTokens:  ev.Usage.InputTokens,
+			CachedTokens: ev.Usage.CacheCreationInputTokens + ev.Usage.CacheReadInputTokens,
+			OutputTokens: ev.Usage.OutputTokens,
+		}}, true
 	}
-	cost := 0.0
-	if ev.TotalCostUSD != nil {
-		cost = *ev.TotalCostUSD
+	if usage, ok := parseAssistantUsage(data); ok {
+		return lineEvent{usage: usage}, true
 	}
-	return lineEvent{result: &runResult{
-		Failed:       ev.IsError || strings.HasPrefix(ev.Subtype, "error"),
-		FinalText:    ev.Result,
-		SessionID:    ev.SessionID,
-		CostUSD:      cost,
-		InputTokens:  ev.Usage.InputTokens,
-		CachedTokens: ev.Usage.CacheCreationInputTokens + ev.Usage.CacheReadInputTokens,
-		OutputTokens: ev.Usage.OutputTokens,
-	}}, true
+	return lineEvent{}, false
+}
+
+// assistantEvent is Claude Code's --output-format stream-json
+// "assistant" line: one model turn, carrying the Anthropic Messages
+// API's own per-call usage object scoped to that turn (not a running
+// total). Summing it across every "assistant" line seen reconstructs the
+// step's running total without reading the final "result" line's own
+// cumulative usage into the same tally (which would double-count).
+type assistantEvent struct {
+	Type    string `json:"type"`
+	Message struct {
+		Usage struct {
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+}
+
+// parseAssistantUsage reports whether data decodes as a stream-json
+// "assistant" line, returning its turn-scoped usage delta.
+func parseAssistantUsage(data []byte) (tokenUsage, bool) {
+	var ev assistantEvent
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return tokenUsage{}, false
+	}
+	if ev.Type != "assistant" {
+		return tokenUsage{}, false
+	}
+	u := ev.Message.Usage
+	return tokenUsage{
+		Input:  u.InputTokens,
+		Cached: u.CacheCreationInputTokens + u.CacheReadInputTokens,
+		Output: u.OutputTokens,
+	}, true
 }
 
 // resultEvent is Claude Code's --output-format stream-json final "result"

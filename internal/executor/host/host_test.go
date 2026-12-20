@@ -315,6 +315,22 @@ func resultLine(t *testing.T, fields map[string]any) string {
 	return string(b)
 }
 
+// assistantLine returns a JSON-encoded stream-json "assistant" line
+// carrying a nested message.usage object, mirroring Claude's own
+// per-turn usage event shape.
+func assistantLine(t *testing.T, usage map[string]any) string {
+	t.Helper()
+	merged := map[string]any{
+		"type":    "assistant",
+		"message": map[string]any{"usage": usage},
+	}
+	b, err := json.Marshal(merged)
+	if err != nil {
+		t.Fatalf("marshal assistant line: %v", err)
+	}
+	return string(b)
+}
+
 func TestRun_ParsesResultEvent(t *testing.T) {
 	cost := 0.05
 	lines := []string{
@@ -1309,5 +1325,57 @@ func TestRun_StderrTailKeepsBlankLines(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("line %d = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+// TestRun_TokenLimitStopsStep covers AC3: usage reported mid-stream
+// (never only the final result event) that crosses the configured limit
+// stops the process tree and reports core.StepTokenLimit with the
+// tallied counts. The script sleeps well past the token limit's own
+// crossing point, so only the watchdog -- not a natural exit -- can
+// explain Run returning promptly.
+func TestRun_TokenLimitStopsStep(t *testing.T) {
+	lines := []string{
+		assistantLine(t, map[string]any{"input_tokens": 10, "output_tokens": 10}),
+		assistantLine(t, map[string]any{"input_tokens": 20, "output_tokens": 20}),
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+	const grace = 50 * time.Millisecond
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(50),
+		host.WithGrace(grace),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=5s",
+		)),
+	)
+
+	start := time.Now()
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-token-limit",
+		StepID:    "step-token-limit",
+		AttemptID: "attempt-token-limit",
+	})
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil (a token-limit stop returns a nil error)", err)
+	}
+	if result.Status != core.StepTokenLimit {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepTokenLimit)
+	}
+	if result.InputTokens != 30 {
+		t.Errorf("InputTokens = %d, want 30 (10+20 tallied across both assistant lines)", result.InputTokens)
+	}
+	if result.OutputTokens != 30 {
+		t.Errorf("OutputTokens = %d, want 30 (10+20 tallied across both assistant lines)", result.OutputTokens)
+	}
+	if elapsed > grace+2*time.Second {
+		t.Errorf("Run() took %s, want under grace(%s)+2s (the 5s sleep must never be the reason Run returned)", elapsed, grace)
 	}
 }

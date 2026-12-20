@@ -40,20 +40,26 @@ const (
 	// forcing the issue (stopping whatever remains of the process group
 	// and closing the read ends itself).
 	defaultDrainGrace = 2 * time.Second
+
+	// defaultMaxTokensPerStep is the token watchdog's default limit
+	// (input + cached input + output, summed across the step). Matches
+	// the future config key executor.max_tokens_per_step.
+	defaultMaxTokensPerStep int64 = 2_000_000
 )
 
 // Executor runs claude -p with streaming JSON output and persists its
 // transcript through a core.BlobStore.
 type Executor struct {
-	blobs         core.BlobStore
-	cli           cliHooks
-	timeout       time.Duration
-	grace         time.Duration
-	drainGrace    time.Duration
-	claudePath    string
-	env           []string
-	maxLineSize   int
-	stderrLineCap int
+	blobs            core.BlobStore
+	cli              cliHooks
+	timeout          time.Duration
+	grace            time.Duration
+	drainGrace       time.Duration
+	claudePath       string
+	env              []string
+	maxLineSize      int
+	stderrLineCap    int
+	maxTokensPerStep int64
 }
 
 // Option configures an Executor.
@@ -102,6 +108,19 @@ func WithStderrLineCap(n int) Option {
 	return func(e *Executor) { e.stderrLineCap = n }
 }
 
+// WithMaxTokensPerStep overrides the default 2,000,000-token limit
+// (input + cached input + output, summed across the step) the token
+// watchdog stops a step at. n <= 0 leaves the default in place: the
+// watchdog cannot be turned off. Names the future config key
+// executor.max_tokens_per_step.
+func WithMaxTokensPerStep(n int64) Option {
+	return func(e *Executor) {
+		if n > 0 {
+			e.maxTokensPerStep = n
+		}
+	}
+}
+
 // WithEnv overrides the base environment passed to the claude process.
 // Default is os.Environ(). GITHUB_TOKEN and GH_TOKEN are always removed
 // from it before starting claude, since the runtime pushes and opens
@@ -113,12 +132,13 @@ func WithEnv(env []string) Option {
 // New returns an Executor that persists transcripts through blobs.
 func New(blobs core.BlobStore, opts ...Option) *Executor {
 	e := &Executor{
-		blobs:         blobs,
-		cli:           claudeCLI{},
-		timeout:       defaultTimeout,
-		drainGrace:    defaultDrainGrace,
-		stderrLineCap: defaultStderrLineCap,
-		env:           os.Environ(),
+		blobs:            blobs,
+		cli:              claudeCLI{},
+		timeout:          defaultTimeout,
+		drainGrace:       defaultDrainGrace,
+		stderrLineCap:    defaultStderrLineCap,
+		maxTokensPerStep: defaultMaxTokensPerStep,
+		env:              os.Environ(),
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -195,7 +215,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, fmt.Errorf("host: starting claude: %w", err)
 	}
 
-	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize, e.cli)
+	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize, e.cli, e.maxTokensPerStep)
 	stdoutDone := make(chan struct{})
 	go func() {
 		defer close(stdoutDone)
@@ -254,6 +274,20 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		<-waitDone
 		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
 		return core.StepResult{Status: core.StepTimeout}, nil
+	case <-sink.tokenLimitCh():
+		// The token watchdog tripped: the step's running usage tally,
+		// updated on every recognized mid-stream usage event (not only
+		// the final result event), exceeded the configured limit.
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		counts := sink.usage()
+		return core.StepResult{
+			Status:       core.StepTokenLimit,
+			InputTokens:  counts.Input,
+			CachedTokens: counts.Cached,
+			OutputTokens: counts.Output,
+		}, nil
 	case <-sink.fatalCh():
 		// The transcript capture hit something (currently: an oversized
 		// line) that makes it untrustworthy, and claude may still be
