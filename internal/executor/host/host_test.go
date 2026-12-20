@@ -779,3 +779,51 @@ func TestRun_CancelNeverLosesOutputEmittedBeforeDeath(t *testing.T) {
 		}
 	}
 }
+
+// TestRun_TruncatedFinalLineNotPersistedAsComplete writes a complete
+// result line, then a final fragment with no trailing newline (as a
+// killed or otherwise-interrupted process would leave behind). AC2
+// requires the transcript blob to hold every complete line received;
+// an incomplete final fragment must never be persisted as if it were
+// one.
+func TestRun_TruncatedFinalLineNotPersistedAsComplete(t *testing.T) {
+	resultLine := resultLine(t, map[string]any{
+		"type": "result", "subtype": "success", "is_error": false,
+		"result": "ok", "session_id": "sess-14",
+	})
+	partial := "this fragment has no trailing newline and must be dropped"
+	scriptPath := writeScript(t, fakeScript{Lines: []string{resultLine}})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_TRAILING_PARTIAL="+partial,
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir: t.TempDir(), Prompt: "go",
+		RunID: "run-15", StepID: "step-15", AttemptID: "attempt-15",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Status != core.StepSucceeded {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepSucceeded)
+	}
+
+	b, ok := blobs.get("runs/run-15/steps/step-15/attempts/attempt-15/transcript.jsonl")
+	if !ok {
+		t.Fatal("transcript blob was never written")
+	}
+	got := string(b)
+	if strings.Contains(got, partial) {
+		t.Fatalf("transcript contains the truncated final fragment, want it dropped: %q", got)
+	}
+	want := resultLine + "\n"
+	if got != want {
+		t.Fatalf("transcript = %q, want %q", got, want)
+	}
+}

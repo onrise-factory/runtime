@@ -53,6 +53,17 @@ func (s *transcriptSink) consume(r io.Reader) {
 	tr := transcript.NewReader(r, transcript.Options{})
 	for {
 		line, err := tr.Next()
+		if line.Truncated {
+			// A final line with no trailing newline is an incomplete
+			// write -- the process was killed, or otherwise closed
+			// stdout, mid-line -- and is never a complete line. AC2
+			// requires every COMPLETE line received to be persisted, so
+			// it is intentionally dropped rather than stored (there is
+			// nothing more to read after this: transcript.Reader never
+			// returns another line once it has returned one marked
+			// Truncated).
+			return
+		}
 		if err == nil {
 			s.appendLine(line.Data)
 			continue

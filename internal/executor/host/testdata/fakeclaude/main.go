@@ -121,6 +121,14 @@ func runScript() int {
 		fmt.Fprintln(os.Stderr, line)
 	}
 
+	// Written with no trailing newline, simulating a process that was
+	// killed (or otherwise closed stdout) mid-line, leaving a final
+	// incomplete fragment behind.
+	if partial := os.Getenv("FAKECLAUDE_TRAILING_PARTIAL"); partial != "" {
+		fmt.Fprint(w, partial)
+		_ = w.Flush()
+	}
+
 	// Sleeping here (after writing the script's own lines, rather than
 	// before) lets a test emit some output immediately and then go idle,
 	// so a signal that arrives during the sleep has real, already-written
