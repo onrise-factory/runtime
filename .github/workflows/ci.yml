@@ -33,7 +33,7 @@ jobs:
         run: go test ./internal/web/static/... -run TestVendorChecksums -v
       - name: evidence record verifies with the independent dsse tool
         run: |
-          ONRISE_EVIDENCE_FIXTURE_OUT_DIR=/tmp/evidence-fixture-out go test ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
+          ONRISE_EVIDENCE_FIXTURE_OUT_DIR=/tmp/evidence-fixture-out go test -count=1 ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
           go build -o /tmp/dsse-demo ./spike/dsse/cmd/dsse-demo
           out=$(/tmp/dsse-demo --verify --envelope /tmp/evidence-fixture-out/envelope.json --public-key /tmp/evidence-fixture-out/public-key.hex)
           test "$out" = "valid: accepted"
