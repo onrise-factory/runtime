@@ -72,7 +72,7 @@ func TestStart_RunsStepToCompletion_ObservesSucceededRun(t *testing.T) {
 	run := createRun(t, store, "run-ac1")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
-	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
+	if err := eng.Start(context.Background(), run.ID, attempt); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
@@ -89,7 +89,7 @@ func TestStart_StepFails_ObservesFailedRun(t *testing.T) {
 	run := createRun(t, store, "run-failed")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
-	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
+	if err := eng.Start(context.Background(), run.ID, attempt); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
@@ -109,7 +109,7 @@ func TestSend_DeliversApproval_RunResumes(t *testing.T) {
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
 	startDone := make(chan error, 1)
-	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
+	go func() { startDone <- eng.Start(engine.WithGate(context.Background(), "g1"), run.ID, attempt) }()
 
 	select {
 	case err := <-startDone:
@@ -150,7 +150,7 @@ func TestSend_MismatchedRunOrGate_DoesNotResume(t *testing.T) {
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
 	startDone := make(chan error, 1)
-	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
+	go func() { startDone <- eng.Start(engine.WithGate(context.Background(), "g1"), run.ID, attempt) }()
 	if err := <-startDone; err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestCancel_WaitingRun_ReachesCancelledWithin1s_LaterApprovalIgnored(t *test
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
 	startDone := make(chan error, 1)
-	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
+	go func() { startDone <- eng.Start(engine.WithGate(context.Background(), "g1"), run.ID, attempt) }()
 	if err := <-startDone; err != nil {
 		t.Fatalf("Start: %v", err)
 	}

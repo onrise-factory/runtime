@@ -51,6 +51,27 @@ const runAgentCheckName = "run_agent"
 // run to resume.
 var ErrNoMatchingWait = errors.New("engine: no matching wait for this run, gate and attempt")
 
+// gateContextKey is the context.Context key WithGate/GateFromContext use.
+// design.md's public API fixes Start's signature to (ctx, runID,
+// attempt) with no gate parameter, so the gate a new attempt waits at
+// once its step succeeds travels on ctx instead — ctx is already Start's
+// first parameter, so this adds no new exported argument.
+type gateContextKey struct{}
+
+// WithGate returns a copy of ctx carrying gate, for a subsequent Start
+// call to read (see GateFromContext). Passing a ctx with no gate set, or
+// gate == "", makes the new attempt reach a terminal state as soon as
+// its step finishes, with no approval wait (AC1's path).
+func WithGate(ctx context.Context, gate string) context.Context {
+	return context.WithValue(ctx, gateContextKey{}, gate)
+}
+
+// GateFromContext returns the gate WithGate set on ctx, or "" if none.
+func GateFromContext(ctx context.Context) string {
+	gate, _ := ctx.Value(gateContextKey{}).(string)
+	return gate
+}
+
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
 // point, and always (via its deferred signal) once the workflow function
@@ -163,18 +184,20 @@ func (e *Engine) ensureLaunched() error {
 
 // Start begins a new run: it records this package's own attempt
 // bookkeeping and the Store's attempt intent, then launches the DBOS
-// workflow keyed by attempt.ID. gate is the approval gate this attempt
-// waits at once its step succeeds; an empty gate means the attempt
-// reaches a terminal state as soon as its step finishes, with no approval
-// wait (AC1's path). Start returns once the workflow reaches a durable
-// waiting-for-approval point or a terminal state — never blocking on an
-// approval that may arrive in a much later process.
-func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, gate string) error {
+// workflow keyed by attempt.ID. The approval gate this attempt waits at
+// once its step succeeds comes from ctx (see WithGate), not from a
+// parameter here, so this method's exported signature matches
+// design.md's public API exactly; an empty or absent gate means the
+// attempt reaches a terminal state as soon as its step finishes, with no
+// approval wait (AC1's path). Start returns once the workflow reaches a
+// durable waiting-for-approval point or a terminal state — never
+// blocking on an approval that may arrive in a much later process.
+func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt) error {
 	attemptID := string(attempt.ID)
 	row := attemptRow{
 		AttemptID:  attemptID,
 		RunID:      runID,
-		Gate:       gate,
+		Gate:       GateFromContext(ctx),
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	}
