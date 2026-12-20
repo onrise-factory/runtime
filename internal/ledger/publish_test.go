@@ -498,3 +498,47 @@ func TestPublish_RejectsMismatchedExistingEvidence(t *testing.T) {
 		}
 	})
 }
+
+// TestPublish_RejectsSubjectMismatch proves Publish checks the signed
+// envelope's own subject before taking any effect: an envelope whose
+// subject[0].digest.gitCommit does not name in.ChangeCommit must be
+// refused outright, with no local file, no commit, no push and no
+// comment — never published as if it were evidence for a change it
+// does not actually name.
+func TestPublish_RejectsSubjectMismatch(t *testing.T) {
+	_, cloneDir, changeCommit := setupWorktreeFixture(t, "onrise/run-7")
+	signer := realKeyIDSigner(t)
+
+	// The envelope's subject names a different commit than the
+	// worktree's actual change commit.
+	const wrongCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	env := signedEnvelopeForCommit(t, signer, wrongCommit)
+
+	srv := newFakePublishServer(t)
+	gh := newTestGithubClient(t, srv)
+	home := t.TempDir()
+	w, err := ledger.NewWriter(ledger.WithHome(home))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+
+	in := basePublishInput("run-7", 0, env, cloneDir, "onrise/run-7", changeCommit)
+	if _, err := ledger.Publish(context.Background(), w, gh, in); err == nil {
+		t.Fatal("Publish: want error, got nil")
+	}
+
+	if _, err := os.Stat(filepath.Join(home, "evidence", "run-7", "0.dsse.json")); err == nil {
+		t.Error("local evidence file was written despite the subject mismatch")
+	}
+	log := mustRunGit(t, cloneDir, "log", "--format=%H", "HEAD")
+	if commits := strings.Fields(log); len(commits) != 1 {
+		t.Errorf("commits on branch = %v, want still just the one change commit", commits)
+	}
+	remoteTip := strings.TrimSpace(mustRunGit(t, cloneDir, "ls-remote", "origin", "refs/heads/onrise/run-7"))
+	if !strings.HasPrefix(remoteTip, changeCommit) {
+		t.Errorf("remote tip = %q, want unchanged %q", remoteTip, changeCommit)
+	}
+	if got := srv.PostCount(); got != 0 {
+		t.Errorf("PostCount = %d, want 0", got)
+	}
+}

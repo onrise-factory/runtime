@@ -3,6 +3,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,6 +76,10 @@ type PublishResult struct {
 func Publish(ctx context.Context, w *Writer, gh *github.Client, in PublishInput) (PublishResult, error) {
 	var result PublishResult
 
+	if err := checkSubjectMatchesChangeCommit(in.Envelope, in.ChangeCommit); err != nil {
+		return result, err
+	}
+
 	envelopeData, err := json.Marshal(in.Envelope)
 	if err != nil {
 		return result, fmt.Errorf("ledger: publish: marshal envelope: %w", err)
@@ -108,6 +113,32 @@ func Publish(ctx context.Context, w *Writer, gh *github.Client, in PublishInput)
 	result.CommentPosted = created
 
 	return result, nil
+}
+
+// checkSubjectMatchesChangeCommit decodes env's payload and requires
+// its subject[0].digest.gitCommit to name changeCommit (case-insensitive,
+// matching Build's own lowercasing and Verify's own commit check): a
+// caller must never be able to publish an envelope as evidence for a
+// change commit it does not actually name. It runs before any of
+// Publish's four effects, so a mismatch leaves no file, no commit, no
+// push and no comment.
+func checkSubjectMatchesChangeCommit(env Envelope, changeCommit string) error {
+	payload, err := base64.StdEncoding.DecodeString(env.Payload)
+	if err != nil {
+		return fmt.Errorf("ledger: publish: decode envelope payload: %w", err)
+	}
+	var stmt Statement
+	if err := json.Unmarshal(payload, &stmt); err != nil {
+		return fmt.Errorf("ledger: publish: unmarshal statement: %w", err)
+	}
+	if len(stmt.Subject) == 0 || !strings.EqualFold(stmt.Subject[0].Digest.GitCommit, changeCommit) {
+		got := ""
+		if len(stmt.Subject) > 0 {
+			got = stmt.Subject[0].Digest.GitCommit
+		}
+		return fmt.Errorf("ledger: publish: envelope subject gitCommit %q does not match the change commit %q", got, changeCommit)
+	}
+	return nil
 }
 
 // writeLocalEvidence writes env to the local evidence store, treating
