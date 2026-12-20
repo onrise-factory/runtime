@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/onrise-factory/runtime/internal/core"
 	_ "modernc.org/sqlite"
 )
 
@@ -85,6 +86,11 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("sqlite: chmod %s: %w", dbPath, err)
 	}
 
+	if err := migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
 	return &Store{db: db}, nil
 }
 
@@ -92,4 +98,20 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 // returns the same error sql.DB.Close would on an already-closed DB.
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// WithTx implements core.Store.
+func (s *Store) WithTx(ctx context.Context, fn func(tx core.StoreTx) error) error {
+	sqlTx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin transaction: %w", err)
+	}
+	if err := fn(&storeTx{tx: sqlTx}); err != nil {
+		_ = sqlTx.Rollback()
+		return err
+	}
+	if err := sqlTx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit transaction: %w", err)
+	}
+	return nil
 }
