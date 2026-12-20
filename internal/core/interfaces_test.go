@@ -22,6 +22,12 @@ func TestStepInput_NoCredentialField(t *testing.T) {
 	}
 }
 
+func TestStepStatus_TimeoutString(t *testing.T) {
+	if string(StepTimeout) != "timeout" {
+		t.Fatalf("string(StepTimeout) = %q, want %q", string(StepTimeout), "timeout")
+	}
+}
+
 func TestSentinelErrors_WrapAndUnwrap(t *testing.T) {
 	notFound := fmt.Errorf("get run %q: %w", "run-1", ErrNotFound)
 	if !errors.Is(notFound, ErrNotFound) {
