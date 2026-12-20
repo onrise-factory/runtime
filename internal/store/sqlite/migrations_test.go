@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +30,52 @@ func TestOpen_MigratesEmptyDatabaseUnderOneSecond(t *testing.T) {
 
 	if count := schemaMigrationsCount(t, root); count != 1 {
 		t.Errorf("schema_migrations count = %d, want 1", count)
+	}
+}
+
+// TestOpen_MigratesPreExistingEmptyFileUnderOneSecond covers AC5's other
+// starting condition: not a missing path (the sibling test above) but a
+// pre-existing, zero-byte database file — as sqlite itself would leave
+// one after, say, a process that created the file but crashed before
+// writing anything.
+func TestOpen_MigratesPreExistingEmptyFileUnderOneSecond(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "onrise.db"), nil, 0o600); err != nil {
+		t.Fatalf("WriteFile (pre-existing empty db): %v", err)
+	}
+
+	start := time.Now()
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if elapsed > time.Second {
+		t.Errorf("Open took %s, want < 1s", elapsed)
+	}
+	countAfterFirstOpen := schemaMigrationsCount(t, root)
+	if countAfterFirstOpen != 1 {
+		t.Errorf("schema_migrations count = %d, want 1", countAfterFirstOpen)
+	}
+	schemaAfterFirstOpen := sqliteMasterSchema(t, root)
+
+	store2, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
+	if err != nil {
+		t.Fatalf("Open (second): %v", err)
+	}
+	if err := store2.Close(); err != nil {
+		t.Fatalf("Close (second): %v", err)
+	}
+
+	if countAfterSecondOpen := schemaMigrationsCount(t, root); countAfterSecondOpen != countAfterFirstOpen {
+		t.Errorf("schema_migrations count changed on reopen: before=%d after=%d", countAfterFirstOpen, countAfterSecondOpen)
+	}
+	if schemaAfterSecondOpen := sqliteMasterSchema(t, root); schemaAfterSecondOpen != schemaAfterFirstOpen {
+		t.Errorf("sqlite_master schema changed on reopen:\nbefore=%s\nafter=%s", schemaAfterFirstOpen, schemaAfterSecondOpen)
 	}
 }
 

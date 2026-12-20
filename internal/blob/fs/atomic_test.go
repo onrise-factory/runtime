@@ -49,6 +49,14 @@ func TestPut_RenameHookFailureLeavesPriorContentIntact(t *testing.T) {
 		if !bytes.Equal(got, original) {
 			t.Errorf("Get after failed Put = %q, want original %q (not truncated, not new)", got, original)
 		}
+
+		exists, err := store.Exists(context.Background(), "key")
+		if err != nil {
+			t.Fatalf("Exists after failed Put: %v", err)
+		}
+		if !exists {
+			t.Error("Exists after failed Put = false, want true (the complete prior blob is still there)")
+		}
 	})
 
 	t.Run("no prior blob", func(t *testing.T) {
@@ -66,6 +74,14 @@ func TestPut_RenameHookFailureLeavesPriorContentIntact(t *testing.T) {
 		_, err = store.Get(context.Background(), "key")
 		if !errors.Is(err, core.ErrNotFound) {
 			t.Fatalf("Get after failed Put = %v, want errors.Is(err, core.ErrNotFound)", err)
+		}
+
+		exists, err := store.Exists(context.Background(), "key")
+		if err != nil {
+			t.Fatalf("Exists after failed Put: %v", err)
+		}
+		if exists {
+			t.Error("Exists after failed Put = true, want false (there was no prior blob)")
 		}
 	})
 }
