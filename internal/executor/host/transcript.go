@@ -33,18 +33,19 @@ type transcriptSink struct {
 	blobs       core.BlobStore
 	key         string
 	maxLineSize int
+	cli         cliHooks
 
 	mu       sync.Mutex
 	buf      []byte
-	result   *resultEvent
+	result   *runResult
 	firstErr error
 
 	fatal     chan struct{}
 	fatalOnce sync.Once
 }
 
-func newTranscriptSink(blobs core.BlobStore, key string, maxLineSize int) *transcriptSink {
-	return &transcriptSink{blobs: blobs, key: key, maxLineSize: maxLineSize, fatal: make(chan struct{})}
+func newTranscriptSink(blobs core.BlobStore, key string, maxLineSize int, cli cliHooks) *transcriptSink {
+	return &transcriptSink{blobs: blobs, key: key, maxLineSize: maxLineSize, cli: cli, fatal: make(chan struct{})}
 }
 
 // consume reads r line by line until EOF, a read error, or a line over
@@ -107,8 +108,8 @@ func (s *transcriptSink) appendLine(data []byte) {
 	s.buf = append(s.buf, data...)
 	s.buf = append(s.buf, '\n')
 	buf := append([]byte(nil), s.buf...)
-	if ev, ok := parseResultEvent(data); ok {
-		s.result = &ev
+	if ev, ok := s.cli.parseLine(data); ok && ev.result != nil {
+		s.result = ev.result
 	}
 	s.mu.Unlock()
 
@@ -127,12 +128,12 @@ func (s *transcriptSink) recordErr(err error) {
 	s.mu.Unlock()
 }
 
-// resultEvent returns the last "result" event seen, if any.
-func (s *transcriptSink) resultEvent() (resultEvent, bool) {
+// lastResult returns the last terminal event seen, if any.
+func (s *transcriptSink) lastResult() (runResult, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.result == nil {
-		return resultEvent{}, false
+		return runResult{}, false
 	}
 	return *s.result, true
 }

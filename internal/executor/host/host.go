@@ -46,6 +46,7 @@ const (
 // transcript through a core.BlobStore.
 type Executor struct {
 	blobs         core.BlobStore
+	cli           cliHooks
 	timeout       time.Duration
 	grace         time.Duration
 	drainGrace    time.Duration
@@ -113,6 +114,7 @@ func WithEnv(env []string) Option {
 func New(blobs core.BlobStore, opts ...Option) *Executor {
 	e := &Executor{
 		blobs:         blobs,
+		cli:           claudeCLI{},
 		timeout:       defaultTimeout,
 		drainGrace:    defaultDrainGrace,
 		stderrLineCap: defaultStderrLineCap,
@@ -193,7 +195,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, fmt.Errorf("host: starting claude: %w", err)
 	}
 
-	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize)
+	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize, e.cli)
 	stdoutDone := make(chan struct{})
 	go func() {
 		defer close(stdoutDone)
@@ -319,7 +321,7 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 		return core.StepResult{}, err
 	}
 
-	ev, ok := sink.resultEvent()
+	ev, ok := sink.lastResult()
 	if !ok {
 		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
 			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
@@ -328,22 +330,16 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 	}
 
 	status := core.StepSucceeded
-	if ev.IsError || strings.HasPrefix(ev.Subtype, "error") {
-		// is_error alone is not a reliable failure signal: an abnormal
-		// stop (e.g. subtype "error_max_turns") can arrive with is_error
-		// absent, which decodes as its zero value, false.
+	if ev.Failed {
 		status = core.StepFailed
-	}
-	cost := 0.0
-	if ev.TotalCostUSD != nil {
-		cost = *ev.TotalCostUSD
 	}
 	return core.StepResult{
 		Status:       status,
-		InputTokens:  ev.Usage.InputTokens,
-		OutputTokens: ev.Usage.OutputTokens,
-		CostUSD:      cost,
-		FinalText:    ev.Result,
+		InputTokens:  ev.InputTokens,
+		CachedTokens: ev.CachedTokens,
+		OutputTokens: ev.OutputTokens,
+		CostUSD:      ev.CostUSD,
+		FinalText:    ev.FinalText,
 		SessionID:    ev.SessionID,
 		CLIVersion:   cliVersion,
 		ExitCode:     exitCode,
@@ -357,7 +353,7 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 func (e *Executor) captureVersion(ctx context.Context, claudePath string) string {
 	vctx, cancel := context.WithTimeout(ctx, versionCheckTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(vctx, claudePath, "--version") //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	cmd := exec.CommandContext(vctx, claudePath, e.cli.versionArgs()...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
 	cmd.Env = filterEnv(e.env)
 	out, err := cmd.Output()
 	if err != nil {
@@ -389,7 +385,7 @@ func stderrTailKey(input core.StepInput) string {
 // graceful (*procs.Handle).Stop, not by exec.CommandContext's own
 // immediate, group-unaware Process.Kill().
 func (e *Executor) buildCmd(claudePath string, input core.StepInput) *exec.Cmd {
-	cmd := exec.Command(claudePath, "-p", "--output-format", "stream-json", "--verbose") //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	cmd := exec.Command(claudePath, e.cli.buildArgv(input)...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
 	cmd.Dir = input.WorkDir
 	cmd.Stdin = strings.NewReader(input.Prompt)
 	cmd.Env = filterEnv(e.env)
@@ -404,7 +400,7 @@ func (e *Executor) resolveClaudePath() (string, error) {
 	if e.claudePath != "" {
 		return e.claudePath, nil
 	}
-	path, err := lookPathInEnv(e.env, "claude")
+	path, err := lookPathInEnv(e.env, e.cli.binaryName())
 	if err != nil {
 		return "", fmt.Errorf("%w: run `onrise doctor`", ErrClaudeNotFound)
 	}
