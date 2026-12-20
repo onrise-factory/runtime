@@ -93,6 +93,23 @@ func (s *fakeBlobStore) get(key string) ([]byte, bool) {
 	return b, ok
 }
 
+// slowBlobStore wraps a core.BlobStore and sleeps before every Put,
+// simulating a real (non-instant) store. This widens the window between
+// "data has arrived in the pipe" and "our reader has actually drained
+// it," which is exactly the window a premature pipe close needs to lose
+// data in: without it, an in-memory fake's Put is so fast the reader is
+// almost always back at its next Read call before any racing Wait call
+// could possibly close the pipe out from under it.
+type slowBlobStore struct {
+	core.BlobStore
+	delay time.Duration
+}
+
+func (s *slowBlobStore) Put(ctx context.Context, key string, data io.Reader) error {
+	time.Sleep(s.delay)
+	return s.BlobStore.Put(ctx, key, data)
+}
+
 // fakeScript mirrors testdata/fakeclaude's own fakeScript JSON shape.
 type fakeScript struct {
 	Lines  []string `json:"lines"`
@@ -677,5 +694,88 @@ func TestRun_StripsGitHubTokenEnv(t *testing.T) {
 	}
 	if !strings.Contains(got, "ORDINARY_VAR=survives") {
 		t.Error("transcript does not contain ORDINARY_VAR=survives: the filter must remove only GITHUB_TOKEN/GH_TOKEN, not the whole environment")
+	}
+}
+
+// TestRun_CancelNeverLosesOutputEmittedBeforeDeath repeatedly cancels a
+// run whose fake CLI writes a few "setup" lines immediately, then catches
+// SIGTERM and writes one final line before exiting. A slowBlobStore
+// keeps the reading goroutine busy inside Put for each setup line, so
+// cancelling moments after start reliably lands while the reader is
+// still working through the setup lines -- long before it would get back
+// to reading the final line sitting in the pipe. This surfaces a race
+// between (*procs.Handle).Stop's internal Wait call -- which, per
+// exec.Cmd.Wait's own documented contract, closes any pipe cmd created as
+// soon as it sees the process exit -- and the still-draining reader: if
+// Stop's Wait runs first, it closes the pipe out from under the reader
+// and the final line is lost.
+func TestRun_CancelNeverLosesOutputEmittedBeforeDeath(t *testing.T) {
+	const iterations = 5
+	for i := 0; i < iterations; i++ {
+		setup := []string{"setup-0", "setup-1", "setup-2", "setup-3", "setup-4"}
+		scriptPath := writeScript(t, fakeScript{Lines: setup})
+		finalLine := fmt.Sprintf("final-line-before-exit-%d", i)
+
+		inner := newFakeBlobStore()
+		executor := host.New(&slowBlobStore{BlobStore: inner, delay: 30 * time.Millisecond},
+			host.WithClaudePath(fakeClaudeBin),
+			host.WithGrace(200*time.Millisecond),
+			host.WithEnv(baseEnv(
+				"FAKECLAUDE_SCRIPT="+scriptPath,
+				"FAKECLAUDE_SLEEP=5s",
+				"FAKECLAUDE_WRITE_ON_TERM="+finalLine,
+			)),
+		)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		var result core.StepResult
+		var runErr error
+		go func() {
+			defer close(done)
+			result, runErr = executor.Run(ctx, core.StepInput{
+				WorkDir:   t.TempDir(),
+				Prompt:    "go",
+				RunID:     fmt.Sprintf("run-13-%d", i),
+				StepID:    "step-13",
+				AttemptID: "attempt-13",
+			})
+		}()
+
+		// Cancel after the setup lines are certainly already written and
+		// the child is sleeping (process startup plus writing 5 short
+		// lines takes low single-digit milliseconds), but well before the
+		// reader -- gated behind slowBlobStore's 30ms-per-line Put --
+		// could possibly have drained all 5 of them (that takes ~150ms).
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: Run did not return after cancel", i)
+		}
+
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("iteration %d: Run() error = %v, want wrapping context.Canceled", i, runErr)
+		}
+		if result.Status != core.StepCancelled {
+			t.Fatalf("iteration %d: Status = %q, want %q", i, result.Status, core.StepCancelled)
+		}
+
+		key := fmt.Sprintf("runs/run-13-%d/steps/step-13/attempts/attempt-13/transcript.jsonl", i)
+		b, ok := inner.get(key)
+		if !ok {
+			t.Fatalf("iteration %d: transcript blob was never written", i)
+		}
+		got := string(b)
+		for _, line := range setup {
+			if !strings.Contains(got, line) {
+				t.Fatalf("iteration %d: transcript missing setup line %q: %q", i, line, got)
+			}
+		}
+		if !strings.Contains(got, finalLine) {
+			t.Fatalf("iteration %d: transcript does not contain %q, output emitted right before the process died was lost: %q", i, finalLine, got)
+		}
 	}
 }

@@ -37,6 +37,10 @@ func run() int {
 		}
 	}
 
+	if line := os.Getenv("FAKECLAUDE_WRITE_ON_TERM"); line != "" {
+		installWriteOnTerm(line)
+	}
+
 	if os.Getenv("FAKECLAUDE_IGNORE_TERM") == "1" {
 		signal.Ignore(syscall.SIGTERM)
 	}
@@ -49,13 +53,22 @@ func run() int {
 		return dumpEnv()
 	}
 
-	if sleepStr := os.Getenv("FAKECLAUDE_SLEEP"); sleepStr != "" {
-		if d, err := time.ParseDuration(sleepStr); err == nil {
-			time.Sleep(d)
-		}
-	}
-
 	return runScript()
+}
+
+// installWriteOnTerm catches (rather than the default-terminates-on)
+// SIGTERM: on receipt, it writes line to stdout and exits immediately,
+// simulating a CLI that produces one last bit of output right as it is
+// being torn down by a stop request. Used to verify Run never loses
+// output that was emitted right up to the moment the process died.
+func installWriteOnTerm(line string) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM)
+	go func() {
+		<-ch
+		fmt.Println(line)
+		os.Exit(0)
+	}()
 }
 
 func versionString() string {
@@ -106,6 +119,17 @@ func runScript() int {
 
 	for _, line := range script.Stderr {
 		fmt.Fprintln(os.Stderr, line)
+	}
+
+	// Sleeping here (after writing the script's own lines, rather than
+	// before) lets a test emit some output immediately and then go idle,
+	// so a signal that arrives during the sleep has real, already-written
+	// output sitting in the pipe for the reading side to still be
+	// draining when it lands.
+	if sleepStr := os.Getenv("FAKECLAUDE_SLEEP"); sleepStr != "" {
+		if d, err := time.ParseDuration(sleepStr); err == nil {
+			time.Sleep(d)
+		}
 	}
 
 	exit := 0
