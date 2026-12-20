@@ -2,11 +2,13 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // askpassTokenEnv is the environment variable the askpass helper reads the
@@ -66,4 +68,65 @@ func writeAskpassHelper() (path string, cleanup func(), err error) {
 		return "", nil, fmt.Errorf("github: chmod askpass helper: %w", err)
 	}
 	return path, cleanup, nil
+}
+
+// ErrPushRejected is wrapped into the error Push returns when git push
+// rejects the push (non-fast-forward outside onrise/*, or a stale
+// --force-with-lease on an onrise/* branch).
+var ErrPushRejected = errors.New("github: push rejected")
+
+// pushTimeout bounds the git push subprocess, so it can never hang
+// forever even when the caller's own ctx carries no deadline. A test
+// shortens this var for the duration of its run.
+var pushTimeout = 60 * time.Second
+
+// pushRejectionMarkers are substrings of git's own English push-rejection
+// messages that identify a divergence rejection, as opposed to any other
+// push failure (bad credentials, unreachable remote, a worktree path that
+// isn't a git repository).
+var pushRejectionMarkers = []string{"rejected", "non-fast-forward", "fetch first", "stale info"}
+
+// Push pushes branch from the repository at worktreeDir to the "origin"
+// remote using the git CLI, authenticating via GIT_ASKPASS so the token
+// never appears in argv or in the remote URL. For a branch with the
+// "onrise/" prefix, expectedCommit is required and the push uses
+// --force-with-lease=refs/heads/<branch>:<expectedCommit>; expectedCommit
+// is ignored for any other branch, which is pushed without forcing and
+// fails (wrapping ErrPushRejected) if the remote has diverged.
+func (c *Client) Push(ctx context.Context, worktreeDir, branch, expectedCommit string) error {
+	ctx, cancel := context.WithTimeout(ctx, pushTimeout)
+	defer cancel()
+
+	if strings.HasPrefix(branch, "onrise/") && expectedCommit == "" {
+		return fmt.Errorf("github: push to %s: an onrise/ branch requires an expected commit", branch)
+	}
+
+	askpassPath, cleanup, err := writeAskpassHelper()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	cmd := buildPushCmd(ctx, worktreeDir, branch, expectedCommit, c.token, askpassPath)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+
+	// exec.CommandContext kills the process on ctx expiry but (with
+	// WaitDelay left unset) does not itself wrap ctx.Err() into the
+	// returned error, so check it directly: a push killed by its own
+	// deadline is "github: git push failed: signal: killed" otherwise,
+	// not identifiable via errors.Is(err, context.DeadlineExceeded).
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("github: git push timed out: %w", ctxErr)
+	}
+
+	msg := c.redact(string(out))
+	for _, marker := range pushRejectionMarkers {
+		if strings.Contains(msg, marker) {
+			return fmt.Errorf("%w: %s", ErrPushRejected, msg)
+		}
+	}
+	return fmt.Errorf("github: git push failed: %w: %s", err, msg)
 }
