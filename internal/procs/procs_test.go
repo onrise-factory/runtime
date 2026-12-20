@@ -82,14 +82,10 @@ func TestStart_ReadStartTimeFails_KillsAndReapsBeforeReturning(t *testing.T) {
 	}
 }
 
-func TestGroupIsEmpty_ZombieOnlyGroupCountsAsEmpty(t *testing.T) {
+func TestGroupIsEmpty_ZombieOnlyGroup_StrictDuringGraceAfterKillOnceSIGKILLed(t *testing.T) {
 	// A process this test never calls Wait on stays an unreaped zombie
 	// after it exits: still signalable (kill(pid, 0) and kill(-pgid, 0)
-	// both still succeed for it), but not alive. groupIsEmpty must treat
-	// a group holding only such zombies as empty -- that's the whole
-	// point of the fix -- rather than waiting for something else to
-	// reap them first, which this test deliberately never does until
-	// after the assertion.
+	// both still succeed for it), but not alive.
 	cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	h, err := Start(cmd)
 	if err != nil {
@@ -110,8 +106,23 @@ func TestGroupIsEmpty_ZombieOnlyGroupCountsAsEmpty(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	if !groupIsEmpty(pgid) {
-		t.Errorf("groupIsEmpty(%d) = false, want true for a zombie-only group", pgid)
+	// groupIsEmpty is the strict, pre-SIGKILL check used during grace: a
+	// zombie still answers kill(-pgid, 0) successfully, so it must NOT
+	// treat this zombie-only group as empty. Scanning for zombies before
+	// SIGKILL has been sent is not safe (a live member could still fork
+	// a new child the scan would miss), which is exactly why that check
+	// stays strict.
+	if groupIsEmpty(pgid) {
+		t.Errorf("groupIsEmpty(%d) = true, want false during grace for a zombie-only group", pgid)
+	}
+
+	// groupIsEmptyAfterKill is used only once SIGKILL has already been
+	// sent to the whole group, and must treat a zombie-only group as
+	// empty -- that's the whole point of the fix -- rather than waiting
+	// for something else to reap it first, which this test deliberately
+	// never does until after the assertion.
+	if !groupIsEmptyAfterKill(pgid) {
+		t.Errorf("groupIsEmptyAfterKill(%d) = false, want true for a zombie-only group", pgid)
 	}
 
 	// Reap it now so this test does not leak a zombie into the rest of
@@ -145,10 +156,11 @@ func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t
 	// AC4 names a GRANDCHILD that ignores SIGTERM, not the direct child:
 	// use spawn-grandchild so the timing bound is measured against the
 	// actual scenario the acceptance criterion describes. Once the
-	// grandchild is SIGKILLed, groupIsEmpty counts it as gone as soon as
-	// it is a zombie -- it does not wait for whichever ancestor ends up
-	// adopting and reaping it once its own immediate parent has already
-	// exited, which is what used to make this test flaky under load.
+	// grandchild is SIGKILLed, groupIsEmptyAfterKill counts it as gone as
+	// soon as it is a zombie -- it does not wait for whichever ancestor
+	// ends up adopting and reaping it once its own immediate parent has
+	// already exited, which is what used to make this test flaky under
+	// load.
 	h, line := startReadyHelper(t, "spawn-grandchild")
 	ensureHandleCleanup(t, h)
 	grandchildPID := parseDescendantPID(t, line)
@@ -295,8 +307,9 @@ func ensureHandleCleanup(t *testing.T, h *Handle) {
 
 // processGone reports whether pid is no longer alive: either fully gone
 // (ESRCH) or an unreaped zombie. A zombie still answers kill(pid, 0)
-// successfully, but it is not alive -- the same distinction groupIsEmpty
-// draws for Stop itself -- so a caller that only checked ESRCH here could
+// successfully, but it is not alive -- the same distinction
+// groupIsEmptyAfterKill draws for Stop itself, once SIGKILL has already
+// been sent -- so a caller that only checked ESRCH here could
 // see a false "still alive" purely because whichever process has adopted
 // an orphaned zombie has not yet gotten around to reaping it, which is
 // not something this package's own Stop call waits on any more either.

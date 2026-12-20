@@ -96,7 +96,7 @@ func Start(cmd *exec.Cmd) (*Handle, error) {
 			close(reaped)
 		}()
 		deadline := time.Now().Add(5 * time.Second)
-		for !groupIsEmpty(pid) && time.Now().Before(deadline) {
+		for !groupIsEmptyAfterKill(pid) && time.Now().Before(deadline) {
 			time.Sleep(pollInterval)
 		}
 		<-reaped
@@ -121,21 +121,19 @@ func (h *Handle) Identity() Identity {
 
 // IsAlive reports whether pid is a live, running process, treating a
 // zombie (already exited, only waiting for whoever is now its parent to
-// reap it) as not alive -- the same distinction this package's own Stop
-// draws, and which groupIsEmpty relies on to avoid waiting on reaping it
-// has no control over. A caller that only checks a bare kill(pid, 0)
-// liveness probe would see a zombie as alive, even though it is already
-// gone in every sense that matters. pid not existing at all is reported
-// as (false, nil), not an error.
-func IsAlive(pid int) (bool, error) {
+// reap it) as not alive -- the same distinction groupIsEmptyAfterKill
+// draws. Only a definite not-exist result, or a confirmed zombie, counts
+// as not alive: a pid that exists but could not be read for some other
+// reason (a hidepid policy, a permission error) is conservatively
+// reported as alive, the same rule groupMembersAllZombieOrGone applies to
+// an unreadable group member, so that a caller never concludes a process
+// is gone when it simply could not be read.
+func IsAlive(pid int) bool {
 	zombie, err := isZombie(pid)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-			return false, nil
-		}
-		return false, err
+		return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ESRCH)
 	}
-	return !zombie, nil
+	return !zombie
 }
 
 // Wait reaps the directly-started process for a Handle that was allowed to
@@ -262,10 +260,13 @@ func pollGroupEmpty(ctx context.Context, pgid int, timeout time.Duration) (bool,
 }
 
 // pollGroupEmptyNoDeadline polls with no timeout other than ctx. Used after
-// SIGKILL, which resolves in low tens of milliseconds in practice.
+// SIGKILL, which resolves in low tens of milliseconds in practice. It uses
+// groupIsEmptyAfterKill, not groupIsEmpty: SIGKILL has already been sent to
+// the whole group by the time this is called, which is what makes the
+// zombie-aware scan that function does safe (see its comment).
 func pollGroupEmptyNoDeadline(ctx context.Context, pgid int) error {
 	for {
-		if groupIsEmpty(pgid) {
+		if groupIsEmptyAfterKill(pgid) {
 			return nil
 		}
 		select {

@@ -633,9 +633,7 @@ func TestRun_CancelKillsWholeTree(t *testing.T) {
 	// tell an unreaped zombie from a still-running process and would
 	// depend on however long it takes whichever process ends up
 	// adopting the zombie to reap it.
-	if alive, err := procs.IsAlive(childPID); err != nil {
-		t.Errorf("checking spawned child pid %d: %v", childPID, err)
-	} else if alive {
+	if procs.IsAlive(childPID) {
 		t.Errorf("spawned child pid %d is still alive after cancel", childPID)
 	}
 }
