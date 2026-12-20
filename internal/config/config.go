@@ -74,6 +74,14 @@ func WithHome(dir string) Option {
 	return func(o *options) { o.home = dir }
 }
 
+// WithLogger overrides the default slog.Default() logger used for
+// ensureDir's one possible warning (ONRISE_HOME directory permissions
+// wider than 0700). Tests pass a logger writing into a buffer, to
+// assert nothing sensitive is ever logged.
+func WithLogger(logger *slog.Logger) Option {
+	return func(o *options) { o.logger = logger }
+}
+
 // withBeforeRenameHook sets a hook atomicWriteFile runs just before its
 // rename, letting a white-box test in this package simulate a failure
 // between the temp-file write and the rename (acceptance criterion 8).
