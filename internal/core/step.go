@@ -21,8 +21,10 @@ const (
 	// replaying it after an interrupted attempt leaves no residue from the
 	// interrupted run.
 	StepPrepareWorktree StepKind = "prepare_worktree"
-	// StepRunAgent starts the coding agent; an interrupted attempt is
-	// replayed before any external effect (commit, push, comment) exists.
+	// StepRunAgent starts the coding agent. In the MVP step order it
+	// runs before commit, push, ensure_draft_pull_request and
+	// post_status_comment, so an interrupted attempt is replayed before
+	// any of those external effects exist.
 	StepRunAgent StepKind = "run_agent"
 	// StepCommit checks the branch's trailer for this attempt's ID before
 	// committing, so replaying it does not create a duplicate commit.
@@ -40,10 +42,10 @@ const (
 
 // StepLabels maps every declared StepKind to its label. The six MVP kinds
 // are all StepReplaySafe (Decision B): prepare_worktree resets cleanly to
-// the base commit; run_agent precedes any external effect; commit, push,
-// ensure_draft_pull_request and post_status_comment are each idempotent on
-// retry (trailer check, --force-with-lease, existing-PR lookup, hidden
-// marker search).
+// the base commit; run_agent runs before commit, push,
+// ensure_draft_pull_request and post_status_comment in the MVP step
+// order; those four are each idempotent on retry (trailer check,
+// --force-with-lease, existing-PR lookup, hidden marker search).
 var StepLabels = map[StepKind]StepLabel{
 	StepPrepareWorktree: StepReplaySafe,
 	StepRunAgent:        StepReplaySafe,

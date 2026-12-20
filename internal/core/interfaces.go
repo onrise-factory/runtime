@@ -63,19 +63,15 @@ type StoreTx interface {
 	// by exactly one), or an error satisfying errors.Is(err, ErrNotFound)
 	// if id does not exist.
 	//
-	// Retrying with the same, original version after a *ConflictError is
-	// always safe: it can never apply a second write, because that
-	// version will not match the run's current Version again, whether
-	// the caller's own earlier call actually landed or a different
-	// writer's did. A *ConflictError does not say which of those
-	// happened — reread the run with GetRun to find out. Rereading the
-	// Version and then repeating the exact same transition is not a safe
-	// way to confirm it happened: if the write already landed, the run
-	// is now in state 'to', and Decision A disallows a state
-	// transitioning to itself, so the repeat returns
-	// *InvalidTransitionError (with From == To == 'to') instead of
-	// succeeding again. That specific error is itself the signal that
-	// the transition already took effect.
+	// Retrying with the same, original version never applies a second
+	// write: that version will not match the run's current Version
+	// again once it has advanced, whatever caused the earlier
+	// *ConflictError. A *ConflictError and a same-state
+	// *InvalidTransitionError (From == To == 'to') both mean the run is
+	// already in state 'to' by the time of the call; either way,
+	// rereading the run with GetRun shows that current state and
+	// Version, not which caller's write put it there — UpdateRunState
+	// does not track who wrote a run.
 	UpdateRunState(ctx context.Context, id string, version int, to RunState) error
 
 	// RecordCheckAttempt stores one check or scenario attempt result.
