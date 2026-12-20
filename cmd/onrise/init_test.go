@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/onrise-factory/runtime/internal/csfs"
 )
 
 func initGitRepo(t *testing.T, dir string) {
@@ -269,5 +271,79 @@ func TestRun_Init_RepositoriesWrittenAndValid(t *testing.T) {
 				t.Errorf("validate exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
 			}
 		})
+	}
+}
+
+func TestRun_Init_GeneratedTreeValidates(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	t.Chdir(dir)
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var initOut, initErr bytes.Buffer
+	if code := run([]string{"init"}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init exit code = %d, want 0 (stderr=%q)", code, initErr.String())
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("validate exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), "unsupported:") {
+		t.Errorf("stdout = %q, want no unsupported: line", stdout.String())
+	}
+}
+
+func TestRun_Init_SamplePipelineShape(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	t.Chdir(dir)
+	onriseHome := t.TempDir()
+	t.Setenv("ONRISE_HOME", onriseHome)
+
+	var initOut, initErr bytes.Buffer
+	if code := run([]string{"init"}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init exit code = %d, want 0 (stderr=%q)", code, initErr.String())
+	}
+
+	factory, errs, unsupported, err := csfs.Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("csfs.Load: %v", err)
+	}
+	if len(errs) > 0 {
+		t.Fatalf("csfs.Load errs = %v, want none", errs)
+	}
+	if len(unsupported) > 0 {
+		t.Fatalf("csfs.Load unsupported = %v, want none", unsupported)
+	}
+
+	wantStages := []string{"draft", "review"}
+	if len(factory.Pipeline.Stages) != len(wantStages) {
+		t.Fatalf("stages = %+v, want %d stages named %v", factory.Pipeline.Stages, len(wantStages), wantStages)
+	}
+	for i, want := range wantStages {
+		if factory.Pipeline.Stages[i].Name != want {
+			t.Errorf("stage %d name = %q, want %q", i, factory.Pipeline.Stages[i].Name, want)
+		}
+	}
+
+	if factory.Pipeline.LeadAgent.Harness.Type != "claude-code" {
+		t.Errorf("LeadAgent.Harness.Type = %q, want %q", factory.Pipeline.LeadAgent.Harness.Type, "claude-code")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "to:") {
+			continue
+		}
+		if strings.Contains(trimmed, "[") || strings.Contains(trimmed, "{") {
+			t.Errorf("to: line %q looks like a list/map form, want a bare string", trimmed)
+		}
 	}
 }
