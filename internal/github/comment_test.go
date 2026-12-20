@@ -85,3 +85,51 @@ func TestFindCommentByMarker_IgnoresOtherAuthor(t *testing.T) {
 		t.Fatalf("FindCommentByMarker() found = true (comment %+v), want false: marker authored by a different user", comment)
 	}
 }
+
+func TestPostComment_SkipsIfMarkerFound(t *testing.T) {
+	const total = 110
+	const markerIndex = 75
+	run, step, attempt := "run-1", "step-1", "1"
+	marker := Marker(run, step, attempt)
+
+	store := &commentFixtureStore{comments: buildCommentFixture(total, markerIndex, marker, 7)}
+	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
+	c := newTestClient(t, srv)
+
+	comment, created, err := c.PostComment(context.Background(), "o", "r", 1, run, step, attempt, "hello")
+	if err != nil {
+		t.Fatalf("PostComment() unexpected error: %v", err)
+	}
+	if created {
+		t.Fatal("PostComment() created = true, want false: marker already present")
+	}
+	if comment.ID != int64(markerIndex+1) {
+		t.Fatalf("comment.ID = %d, want %d", comment.ID, markerIndex+1)
+	}
+	if got := store.PostCount(); got != 0 {
+		t.Fatalf("store.PostCount() = %d, want 0", got)
+	}
+}
+
+func TestPostComment_CreatesWhenAbsent(t *testing.T) {
+	run, step, attempt := "run-1", "step-1", "1"
+	marker := Marker(run, step, attempt)
+
+	store := &commentFixtureStore{}
+	srv := newCommentFixtureServer(t, ghUser{ID: 7, Login: "onrise-bot"}, store)
+	c := newTestClient(t, srv)
+
+	comment, created, err := c.PostComment(context.Background(), "o", "r", 1, run, step, attempt, "hello")
+	if err != nil {
+		t.Fatalf("PostComment() unexpected error: %v", err)
+	}
+	if !created {
+		t.Fatal("PostComment() created = false, want true: no existing marker")
+	}
+	if !strings.HasPrefix(comment.Body, marker) {
+		t.Fatalf("comment.Body = %q, want prefix %q", comment.Body, marker)
+	}
+	if got := store.PostCount(); got != 1 {
+		t.Fatalf("store.PostCount() = %d, want 1", got)
+	}
+}

@@ -33,6 +33,14 @@ const commentFixturePageSize = 50
 type commentFixtureStore struct {
 	mu       sync.Mutex
 	comments []commentWire
+	posts    int
+}
+
+// PostCount returns how many POSTs handleCreate has served so far.
+func (s *commentFixtureStore) PostCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.posts
 }
 
 // handleList serves one page of s.comments, keyed by the "page" query
@@ -81,6 +89,7 @@ func (s *commentFixtureStore) handleCreate(w http.ResponseWriter, r *http.Reques
 	s.mu.Lock()
 	rec := commentWire{ID: int64(len(s.comments) + 1), Body: in.Body}
 	s.comments = append(s.comments, rec)
+	s.posts++
 	s.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")

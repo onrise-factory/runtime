@@ -86,3 +86,37 @@ func (c *Client) FindCommentByMarker(ctx context.Context, owner, repo string, nu
 		path = strings.TrimPrefix(next, c.baseURL)
 	}
 }
+
+// PostComment posts body, prefixed with Marker(run, step, attempt), to
+// owner/repo's issue #number conversation — unless FindCommentByMarker
+// already finds that marker authored by the token's own user, in which
+// case it returns the existing comment and created=false without making a
+// POST.
+func (c *Client) PostComment(ctx context.Context, owner, repo string, number int, run, step, attempt, body string) (Comment, bool, error) {
+	marker := Marker(run, step, attempt)
+
+	existing, found, err := c.FindCommentByMarker(ctx, owner, repo, number, marker)
+	if err != nil {
+		return Comment{}, false, err
+	}
+	if found {
+		return existing, false, nil
+	}
+
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number)
+	reqBody := struct {
+		Body string `json:"body"`
+	}{Body: marker + "\n" + body}
+
+	var wire commentWire
+	if _, err := c.request(ctx, http.MethodPost, path, reqBody, &wire); err != nil {
+		return Comment{}, false, err
+	}
+
+	return Comment{
+		ID:          wire.ID,
+		Body:        wire.Body,
+		AuthorID:    wire.User.ID,
+		AuthorLogin: wire.User.Login,
+	}, true, nil
+}
