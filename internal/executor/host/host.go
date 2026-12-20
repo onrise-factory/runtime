@@ -28,6 +28,9 @@ import (
 // on PATH. errors.Is(err, ErrClaudeNotFound) reports true.
 var ErrClaudeNotFound = errors.New("host: claude not found on PATH")
 
+// ErrCodexNotFound is returned, wrapped, when codex cannot be resolved.
+var ErrCodexNotFound = errors.New("host: codex not found on PATH")
+
 const (
 	defaultTimeout      = 60 * time.Minute
 	versionCheckTimeout = 10 * time.Second
@@ -66,6 +69,7 @@ type Executor struct {
 	grace            time.Duration
 	drainGrace       time.Duration
 	claudePath       string
+	codexPath        string
 	env              []string
 	maxLineSize      int
 	stderrLineCap    int
@@ -94,6 +98,12 @@ func WithGrace(d time.Duration) Option {
 func WithClaudePath(path string) Option {
 	return func(e *Executor) { e.claudePath = path }
 }
+
+// WithCodex selects Codex for this executor.
+func WithCodex() Option { return func(e *Executor) { e.cli = codexCLI{} } }
+
+// WithCodexPath sets the Codex executable without selecting it.
+func WithCodexPath(path string) Option { return func(e *Executor) { e.codexPath = path } }
 
 // WithDrainGrace overrides the default 2-second bound on how long Run
 // waits for the stdout/stderr drainers once the direct process has
@@ -698,12 +708,12 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 	if err := sink.err(); err != nil {
 		return core.StepResult{}, err
 	}
+	if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+		return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+	}
 
 	ev, ok := sink.lastResult()
 	if !ok {
-		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
-			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
-		}
 		return core.StepResult{Status: core.StepFailed, ExitCode: exitCode, CLIVersion: cliVersion}, nil
 	}
 
@@ -766,7 +776,7 @@ func stderrTailKey(input core.StepInput) string {
 // file and appends "--settings <path>" as the argv's last two entries.
 func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd, error) {
 	argv := e.cli.buildArgv(input)
-	if e.settingsRoot != "" {
+	if e.settingsRoot != "" && e.cli.binaryName() == "claude" {
 		runDir, err := validateRunID(e.settingsRoot, input.RunID)
 		if err != nil {
 			return nil, err
@@ -789,11 +799,19 @@ func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd,
 // tests never touch the real PATH), else a lookup of "claude" against
 // e.env's own PATH value.
 func (e *Executor) resolveClaudePath() (string, error) {
-	if e.claudePath != "" {
+	name := e.cli.binaryName()
+	if name == "codex" {
+		if e.codexPath != "" {
+			return e.codexPath, nil
+		}
+	} else if e.claudePath != "" {
 		return e.claudePath, nil
 	}
-	path, err := lookPathInEnv(e.env, e.cli.binaryName())
+	path, err := lookPathInEnv(e.env, name)
 	if err != nil {
+		if name == "codex" {
+			return "", fmt.Errorf("%w: run `onrise doctor`", ErrCodexNotFound)
+		}
 		return "", fmt.Errorf("%w: run `onrise doctor`", ErrClaudeNotFound)
 	}
 	return path, nil

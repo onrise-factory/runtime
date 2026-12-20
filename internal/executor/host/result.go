@@ -30,8 +30,11 @@ type cliHooks interface {
 // value if the line carries none), and, only on the CLI's terminal event,
 // the result to report.
 type lineEvent struct {
-	usage  tokenUsage
-	result *runResult
+	usage         tokenUsage
+	result        *runResult
+	sessionID     string
+	finalText     string
+	absoluteUsage bool
 }
 
 // tokenUsage is one usage delta: tokens to add to the running per-step
@@ -44,13 +47,14 @@ type tokenUsage struct {
 
 // runResult is the CLI-neutral outcome of a step's terminal event.
 type runResult struct {
-	Failed       bool // the CLI's own convention for an abnormal/error outcome
-	FinalText    string
-	SessionID    string
-	CostUSD      float64
-	InputTokens  int64
-	CachedTokens int64
-	OutputTokens int64
+	usageFromSink bool
+	Failed        bool // the CLI's own convention for an abnormal/error outcome
+	FinalText     string
+	SessionID     string
+	CostUSD       float64
+	InputTokens   int64
+	CachedTokens  int64
+	OutputTokens  int64
 }
 
 // claudeCLI is the cliHooks implementation for Claude Code's CLI. It is

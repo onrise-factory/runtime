@@ -40,6 +40,7 @@ type transcriptSink struct {
 	mu                                   sync.Mutex
 	buf                                  []byte
 	result                               *runResult
+	sessionID, finalText                 string
 	usageInput, usageCached, usageOutput int64
 	firstErr                             error
 
@@ -124,12 +125,28 @@ func (s *transcriptSink) appendLine(data []byte) {
 	s.buf = append(s.buf, '\n')
 	buf := append([]byte(nil), s.buf...)
 	ev, _ := s.cli.parseLine(data)
+	if ev.sessionID != "" {
+		s.sessionID = ev.sessionID
+	}
+	if ev.finalText != "" {
+		s.finalText = ev.finalText
+	}
 	if ev.result != nil {
+		if ev.result.SessionID == "" {
+			ev.result.SessionID = s.sessionID
+		}
+		if ev.result.FinalText == "" {
+			ev.result.FinalText = s.finalText
+		}
 		s.result = ev.result
 	}
-	s.usageInput += ev.usage.Input
-	s.usageCached += ev.usage.Cached
-	s.usageOutput += ev.usage.Output
+	if ev.absoluteUsage {
+		s.usageInput, s.usageCached, s.usageOutput = ev.usage.Input, ev.usage.Cached, ev.usage.Output
+	} else {
+		s.usageInput += ev.usage.Input
+		s.usageCached += ev.usage.Cached
+		s.usageOutput += ev.usage.Output
+	}
 	exceeded := s.usageInput+s.usageCached+s.usageOutput > s.maxTokensPerStep
 	s.mu.Unlock()
 
@@ -164,7 +181,11 @@ func (s *transcriptSink) lastResult() (runResult, bool) {
 	if s.result == nil {
 		return runResult{}, false
 	}
-	return *s.result, true
+	result := *s.result
+	if result.usageFromSink {
+		result.InputTokens, result.CachedTokens, result.OutputTokens = s.usageInput, s.usageCached, s.usageOutput
+	}
+	return result, true
 }
 
 // err returns the first error recorded, if any (a Put failure, or an

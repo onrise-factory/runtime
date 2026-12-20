@@ -23,7 +23,7 @@ import (
 
 // fakeClaudeBin is the path to the fakeclaude binary, built once by
 // TestMain.
-var fakeClaudeBin string
+var fakeClaudeBin, fakeCodexBin string
 
 func TestMain(m *testing.M) {
 	// os.Exit does not run deferred calls, so cleanup must happen
@@ -40,6 +40,14 @@ func TestMain(m *testing.M) {
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "fakeclaude: build failed:", err)
+		_ = os.RemoveAll(dir)
+		os.Exit(1)
+	}
+	fakeCodexBin = filepath.Join(dir, "fakecodex")
+	cmd = exec.Command("go", "build", "-o", fakeCodexBin, "./testdata/fakecodex") //nolint:gosec // test fixture
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "fakecodex: build failed:", err)
 		_ = os.RemoveAll(dir)
 		os.Exit(1)
 	}
@@ -107,7 +115,7 @@ func (s *fakeBlobStore) get(key string) ([]byte, bool) {
 // could possibly close the pipe out from under it.
 type slowBlobStore struct {
 	core.BlobStore
-	delay time.Duration
+	delay             time.Duration
 	transcriptWritten chan struct{}
 }
 
