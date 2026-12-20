@@ -18,14 +18,18 @@ type Comment struct {
 	Body        string
 	AuthorID    int64
 	AuthorLogin string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 // commentWire is the subset of GitHub's issue/PR comment JSON payload this
 // package decodes.
 type commentWire struct {
-	ID   int64  `json:"id"`
-	Body string `json:"body"`
-	User ghUser `json:"user"`
+	ID        int64     `json:"id"`
+	Body      string    `json:"body"`
+	User      ghUser    `json:"user"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // ErrInvalidMarkerField is wrapped into the error ValidateMarkerFields

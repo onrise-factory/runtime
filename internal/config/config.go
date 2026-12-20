@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -56,6 +57,46 @@ type Theme struct {
 type Config struct {
 	Theme    Theme          `yaml:"theme"`
 	Executor ExecutorConfig `yaml:"executor"`
+	Events   EventsConfig   `yaml:"events,omitempty"`
+}
+
+// EventsConfig holds polling settings.
+type EventsConfig struct {
+	PollInterval time.Duration `yaml:"poll_interval,omitempty"`
+}
+
+func (e *EventsConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("events.poll_interval: expected mapping")
+	}
+	present := false
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "poll_interval" {
+			present = true
+		}
+		if node.Content[i].Value == "poll_interval" && node.Content[i+1].Tag != "!!str" {
+			return fmt.Errorf("events.poll_interval: expected duration string")
+		}
+	}
+	type raw struct {
+		PollInterval string `yaml:"poll_interval"`
+	}
+	var v raw
+	if err := node.Decode(&v); err != nil {
+		return fmt.Errorf("events.poll_interval: %w", err)
+	}
+	if v.PollInterval == "" {
+		if present {
+			return fmt.Errorf("events.poll_interval: expected duration string")
+		}
+		return nil
+	}
+	d, err := time.ParseDuration(v.PollInterval)
+	if err != nil || d < 30*time.Second || d > 60*time.Second {
+		return fmt.Errorf("events.poll_interval must be 30s through 60s")
+	}
+	e.PollInterval = d
+	return nil
 }
 
 // ExecutorConfig is config.yaml's "executor" key.
@@ -129,6 +170,20 @@ func (s *SandboxLevel) UnmarshalYAML(node *yaml.Node) error {
 // missing.
 func defaultConfig() Config {
 	return Config{Theme: Theme{ID: ThemeOnrise, Mode: ModeSystem}}
+}
+
+// PollInterval returns the configured interval, or 45s when absent.
+func (s *Store) PollInterval() (time.Duration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := s.readConfig()
+	if err != nil {
+		return 0, err
+	}
+	if cfg.Events.PollInterval == 0 {
+		return 45 * time.Second, nil
+	}
+	return cfg.Events.PollInterval, nil
 }
 
 // options holds Load's configuration, built up by Option functions.

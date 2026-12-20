@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestCheckGitVersion_RejectsOlderGit(t *testing.T) {
+func TestGitVersionCheck_RejectsOlderGit(t *testing.T) {
 	fakeGitOldVersion(t, "2.9.0")
 
 	err := checkGitVersion(context.Background())
@@ -25,7 +25,7 @@ func TestCheckGitVersion_RejectsOlderGit(t *testing.T) {
 	}
 }
 
-func TestCheckGitVersion_AcceptsCurrentGit(t *testing.T) {
+func TestGitVersionCheck_AcceptsCurrentGit(t *testing.T) {
 	if err := checkGitVersion(context.Background()); err != nil {
 		t.Fatalf("checkGitVersion with real installed git: %v", err)
 	}

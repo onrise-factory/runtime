@@ -12,7 +12,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: onrise --version | onrise validate [path] [--json] [--supported] | onrise init [--force] | onrise key public [--json] | onrise verify <file> --key <path> [--commit <sha>]\n"
+const usage = "usage: onrise --version | onrise validate [path] [--json] [--supported] | onrise init [--force] | onrise key public [--json] | onrise doctor [--json] | onrise verify <file> --key <path> [--commit <sha>]\n"
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == "--version" {
@@ -32,6 +32,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) >= 1 && args[0] == "verify" {
 		return runVerify(stdout, stderr, args[1:])
+	}
+	if len(args) >= 1 && args[0] == "doctor" {
+		return runDoctor(args[1:], stdout, stderr)
 	}
 	_, _ = fmt.Fprint(stderr, usage)
 	return 2
