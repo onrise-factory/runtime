@@ -34,7 +34,10 @@ var (
 // even if the wall clock does, and seq resets to zero whenever nanos
 // advances and otherwise increases — except when seq is already at its
 // maximum value, in which case nanos is advanced by one instead of
-// letting seq wrap back to zero at the same nanos. Either way, two calls
+// letting seq wrap back to zero at the same nanos. If nanos is already
+// at its own maximum (math.MaxInt64) when seq is also at its maximum,
+// there is no stamp left to advance to without nanos wrapping backwards,
+// so nextAttemptStamp panics instead. Short of that panic, two calls
 // serialized by the lock always get a (nanos, seq) pair that compares
 // greater for the call that acquired the lock later.
 func nextAttemptStamp() (nanos int64, seq uint32, order uint64) {
@@ -47,6 +50,9 @@ func nextAttemptStamp() (nanos int64, seq uint32, order uint64) {
 		attemptLastNs = now
 		attemptSeq = 0
 	case attemptSeq == math.MaxUint32:
+		if attemptLastNs == math.MaxInt64 {
+			panic("core: attempt ID stamp space exhausted: timestamp already at math.MaxInt64 ns and sequence already at math.MaxUint32")
+		}
 		attemptLastNs++
 		attemptSeq = 0
 	default:
@@ -82,15 +88,19 @@ func encodeAttemptID(nanos int64, seq uint32) AttemptID {
 // does) and the sequence resetting whenever the clock advances. If the
 // sequence would otherwise wrap at an unchanging timestamp, the
 // timestamp component is advanced by one nanosecond instead, so the
-// sequence never wraps back to a value that would sort before it. So
-// whichever call acquires that lock first, including under concurrent
+// sequence never wraps back to a value that would sort before it.
+// Whichever call acquires that lock first, including under concurrent
 // calls, calls in the same nanosecond, and a sequence that would
-// otherwise overflow, returns an ID that sorts strictly before every ID
-// obtained later in the same process — unconditionally, with no
-// exception. Across process restarts, ordering is only as good as the
-// wall clock: a clock that steps backwards between restarts can produce
-// an ID that sorts before one from the prior process. In every case —
-// within or across processes — the returned ID is unique.
+// otherwise overflow, returns an ID that sorts strictly before every
+// later ID — for every ID NewAttemptID actually returns, with no
+// exception. It panics instead of returning an ID once the stamp space
+// is exhausted (the timestamp already at math.MaxInt64 nanoseconds and
+// the sequence already at math.MaxUint32), which requires a clock at or
+// past the int64 nanosecond limit — the year 2262. Across process
+// restarts, ordering is only as good as the wall clock: a clock that
+// steps backwards between restarts can produce an ID that sorts before
+// one from the prior process. Every ID NewAttemptID returns, within or
+// across processes, is unique.
 func NewAttemptID() AttemptID {
 	nanos, seq, _ := nextAttemptStamp()
 	return encodeAttemptID(nanos, seq)

@@ -161,3 +161,67 @@ func TestNextAttemptStamp_SequenceOverflowAdvancesTimestamp(t *testing.T) {
 		t.Fatalf("AttemptID after sequence overflow (%q) does not sort after the stamp it follows (%q)", nextID, previousID)
 	}
 }
+
+// TestNextAttemptStamp_LastValidAdvanceSortsAfterPredecessor pins the
+// package's internal clock state one nanosecond short of the int64 limit,
+// with the sequence at its maximum: the last stamp nextAttemptStamp can
+// still advance to without exhausting the stamp space. It asserts that
+// advance still lands on math.MaxInt64 with seq reset to 0, and that the
+// resulting ID still sorts after the one it follows.
+func TestNextAttemptStamp_LastValidAdvanceSortsAfterPredecessor(t *testing.T) {
+	const pinnedNanos = math.MaxInt64 - 1
+
+	attemptMu.Lock()
+	savedLastNs, savedSeq, savedOrder := attemptLastNs, attemptSeq, attemptOrder
+	attemptLastNs = pinnedNanos
+	attemptSeq = math.MaxUint32
+	attemptMu.Unlock()
+	defer func() {
+		attemptMu.Lock()
+		attemptLastNs, attemptSeq, attemptOrder = savedLastNs, savedSeq, savedOrder
+		attemptMu.Unlock()
+	}()
+
+	previousID := encodeAttemptID(pinnedNanos, math.MaxUint32)
+
+	nanos, seq, _ := nextAttemptStamp()
+	if nanos != math.MaxInt64 {
+		t.Fatalf("nextAttemptStamp() at the last valid advance returned nanos=%d, want %d (math.MaxInt64)", nanos, int64(math.MaxInt64))
+	}
+	if seq != 0 {
+		t.Fatalf("nextAttemptStamp() at the last valid advance returned seq=%d, want 0", seq)
+	}
+
+	nextID := encodeAttemptID(nanos, seq)
+	if nextID <= previousID {
+		t.Fatalf("AttemptID at the last valid advance (%q) does not sort after the stamp it follows (%q)", nextID, previousID)
+	}
+}
+
+// TestNextAttemptStamp_PanicsAtStampSpaceExhaustion pins the package's
+// internal clock state at the exact point where the timestamp is already
+// at math.MaxInt64 and the sequence is already at math.MaxUint32: there is
+// no stamp left to advance to without the timestamp wrapping backwards. It
+// asserts nextAttemptStamp panics instead of producing a stamp that would
+// sort before its predecessor.
+func TestNextAttemptStamp_PanicsAtStampSpaceExhaustion(t *testing.T) {
+	attemptMu.Lock()
+	savedLastNs, savedSeq, savedOrder := attemptLastNs, attemptSeq, attemptOrder
+	attemptLastNs = math.MaxInt64
+	attemptSeq = math.MaxUint32
+	attemptMu.Unlock()
+	defer func() {
+		attemptMu.Lock()
+		attemptLastNs, attemptSeq, attemptOrder = savedLastNs, savedSeq, savedOrder
+		attemptMu.Unlock()
+	}()
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("nextAttemptStamp() did not panic when the stamp space is exhausted (timestamp at math.MaxInt64, sequence at math.MaxUint32)")
+			}
+		}()
+		nextAttemptStamp()
+	}()
+}
