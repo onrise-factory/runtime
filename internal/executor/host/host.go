@@ -255,10 +255,19 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	}()
 
 	var state *os.ProcessState
+	var exitTime time.Time
 	waitDone := make(chan struct{})
 	go func() {
 		defer close(waitDone)
 		state, _ = handle.Wait()
+		// Recorded here, in real time, the instant Wait returns --
+		// before close(waitDone) signals it to Run's own goroutine --
+		// so it reflects when the process actually exited regardless
+		// of how long Run's goroutine later takes to notice and act on
+		// that. onProcessExited compares it against idle's own
+		// independently-recorded fire time instead of trusting
+		// whichever of the two a scheduling delay let it observe first.
+		exitTime = time.Now()
 	}()
 
 	// timedOut closes exactly once, the moment e.timeout elapses. A
@@ -272,7 +281,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 
 	select {
 	case <-waitDone:
-		return e.onProcessExited(ctx, input, sink, tail, state, cliVersion, handle, idle, stdoutR, stderrR, stdoutDone, stderrDone, timedOut)
+		return e.onProcessExited(ctx, input, sink, tail, state, cliVersion, handle, idle, exitTime, stdoutR, stderrR, stdoutDone, stderrDone, timedOut)
 	case <-ctx.Done():
 	case <-timedOut:
 	case <-sink.tokenLimitCh():
@@ -335,10 +344,16 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 // Idle is disarmed immediately, before any of that drain-time delay: idle
 // only applies while the process is alive, and once it has exited, slow
 // transcript persistence or stderr draining must never be able to
-// retroactively turn a completed step into an idle timeout. idle.stop()
-// reports whether it fired strictly before this call, which is the only
-// idle state onProcessExited (and the helpers it calls) ever consults
-// again.
+// retroactively turn a completed step into an idle timeout. Whether idle
+// counts as tripped is decided by comparing exitTime against idle's own
+// independently-recorded fire time (idle.firedBefore), not by whether
+// idle.stop() still managed to win a race against the timer: Run's own
+// goroutine can be arbitrarily delayed in reaching this point after the
+// process has already exited (GC pause, scheduler contention, or simply
+// a slow drain/ctx/timedOut branch below), during which idle's unrelated
+// timer can independently fire -- stop()'s return value conflates that
+// scheduling delay with whether idle genuinely elapsed before exit,
+// which the timestamp comparison does not.
 func (e *Executor) onProcessExited(
 	ctx context.Context,
 	input core.StepInput,
@@ -348,11 +363,16 @@ func (e *Executor) onProcessExited(
 	cliVersion string,
 	handle *procs.Handle,
 	idle *idleWatchdog,
+	exitTime time.Time,
 	stdoutR, stderrR *os.File,
 	stdoutDone, stderrDone <-chan struct{},
 	timedOut <-chan struct{},
 ) (core.StepResult, error) {
-	idleTrippedBeforeExit := !idle.stop()
+	if testHookOnProcessExited != nil {
+		testHookOnProcessExited()
+	}
+	idle.stop()
+	idleTrippedBeforeExit := idle.firedBefore(exitTime)
 
 	select {
 	case <-drained(stdoutDone, stderrDone):
@@ -461,19 +481,43 @@ func (e *Executor) watchdogResult(ctx context.Context, input core.StepInput, sin
 	return result, nil
 }
 
+// testHookOnProcessExited, when non-nil, runs synchronously as the very
+// first step of onProcessExited, after the direct process has already
+// exited but before idle is consulted. It exists only so an internal
+// test in this package can make deterministic the race onProcessExited
+// must get right: delaying Run's own handling of a normal exit past the
+// idle deadline, while the true exit time and any idle fire time are
+// still recorded independently, in real time, by the goroutines that
+// actually observed them.
+var testHookOnProcessExited func()
+
 // idleWatchdog trips if no complete stdout line arrives for its
 // configured duration, reset on every line (recognized or not) via
 // reset. tripped's channel closes exactly once, the first time the
-// timer fires with no intervening reset.
+// timer fires with no intervening reset. firedAt records, independently
+// of whichever goroutine later calls stop() or checks tripped(), the
+// real time at which that first fire happened, so a caller can compare
+// it against some other event's own independently-recorded time instead
+// of relying on who-got-there-first between the two.
 type idleWatchdog struct {
 	timer *time.Timer
 	ch    chan struct{}
 	once  sync.Once
+
+	mu      sync.Mutex
+	firedAt time.Time
 }
 
 func newIdleWatchdog(d time.Duration) *idleWatchdog {
 	w := &idleWatchdog{ch: make(chan struct{})}
-	w.timer = time.AfterFunc(d, func() { w.once.Do(func() { close(w.ch) }) })
+	w.timer = time.AfterFunc(d, func() {
+		w.once.Do(func() {
+			w.mu.Lock()
+			w.firedAt = time.Now()
+			w.mu.Unlock()
+			close(w.ch)
+		})
+	})
 	return w
 }
 
@@ -482,6 +526,13 @@ func (w *idleWatchdog) reset(d time.Duration) { w.timer.Reset(d) }
 func (w *idleWatchdog) tripped() <-chan struct{} { return w.ch }
 
 func (w *idleWatchdog) stop() bool { return w.timer.Stop() }
+
+// firedBefore reports whether idle had already fired strictly before t.
+func (w *idleWatchdog) firedBefore(t time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.firedAt.IsZero() && w.firedAt.Before(t)
+}
 
 // drained returns a channel that closes once both stdoutDone and
 // stderrDone have closed.
