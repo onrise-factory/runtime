@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -475,4 +476,92 @@ func TestRun_Timeout(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Errorf("Run() took %s, want well under the fake's 2s sleep (timeout should have stopped it early)", elapsed)
 	}
+}
+
+func TestRun_CancelKillsWholeTree(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{})
+	const grace = 100 * time.Millisecond
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithGrace(grace),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=5s",
+			"FAKECLAUDE_SPAWN_CHILD=1",
+			"FAKECLAUDE_IGNORE_TERM=1",
+		)),
+	)
+
+	const key = "runs/run-8/steps/step-8/attempts/attempt-8/transcript.jsonl"
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var result core.StepResult
+	var runErr error
+	go func() {
+		defer close(done)
+		result, runErr = executor.Run(ctx, core.StepInput{
+			WorkDir:   t.TempDir(),
+			Prompt:    "go",
+			RunID:     "run-8",
+			StepID:    "step-8",
+			AttemptID: "attempt-8",
+		})
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for childPID == 0 {
+		if b, ok := blobs.get(key); ok {
+			for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+				var spawned struct {
+					Type string `json:"type"`
+					PID  int    `json:"pid"`
+				}
+				if json.Unmarshal([]byte(line), &spawned) == nil && spawned.Type == "spawned_child" {
+					childPID = spawned.PID
+				}
+			}
+		}
+		if childPID != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the spawned-child transcript line")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancelTime := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	elapsed := time.Since(cancelTime)
+
+	if !errors.Is(runErr, context.Canceled) {
+		t.Errorf("Run() error = %v, want wrapping context.Canceled", runErr)
+	}
+	if result.Status != core.StepCancelled {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepCancelled)
+	}
+	if elapsed > grace+2*time.Second {
+		t.Errorf("Run() took %s after cancel, want under grace(%s)+2s", elapsed, grace)
+	}
+
+	if pidAlive(childPID) {
+		t.Errorf("spawned child pid %d is still alive after cancel", childPID)
+	}
+}
+
+// pidAlive reports whether pid answers a liveness probe (signal 0).
+func pidAlive(pid int) bool {
+	if pid == 0 {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
 }
