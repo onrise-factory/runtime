@@ -1335,6 +1335,138 @@ func TestCreate_RollbackOnAddFailureDoesNotPruneUnrelatedStaleEntry(t *testing.T
 	}
 }
 
+// --- Review round 5 fixes ---
+
+// Issue 1: a stale registration at this run's own path must be forced
+// over only if it is genuinely this run's own branch — never a
+// different branch or a detached checkout.
+
+func TestCreate_RefusesForceOverDifferentBranchAtSamePath(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := runGit(ctx, repoDir, "branch", "other-branch", "main"); err != nil {
+		t.Fatalf("create other-branch: %v", err)
+	}
+	runRoot := filepath.Join(m.worktreeDir, "run-1")
+	if _, err := runGit(ctx, repoDir, "worktree", "add", runRoot, "other-branch"); err != nil {
+		t.Fatalf("register run-1's path to a different branch: %v", err)
+	}
+	if err := os.RemoveAll(runRoot); err != nil {
+		t.Fatalf("remove run-1 dir: %v", err)
+	}
+
+	if _, err := m.Create(ctx, "run-1", "main"); err == nil {
+		t.Fatal("Create with its path registered to a different branch: want error, got nil")
+	}
+
+	listing, err := runGit(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("worktree list: %v", err)
+	}
+	if !strings.Contains(listing, "branch refs/heads/other-branch") {
+		t.Errorf("other-branch's registration was removed:\n%s", listing)
+	}
+}
+
+// Issue 2a: a root whose resolved path contains a newline or other
+// control character must be rejected before any git command runs,
+// since it would make this run's own path ambiguous in the
+// line-oriented output of `git worktree list --porcelain`.
+
+func TestCreate_RejectsRootPathContainingNewline(t *testing.T) {
+	repoDir, _ := initTestRepo(t)
+	base := t.TempDir()
+	root := filepath.Join(base, "weird\nroot")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatalf("mkdir root containing a newline: %v", err)
+	}
+	m, err := New(repoDir, WithRoot(root))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := m.Create(ctx, "run-1", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Errorf("Create error = %v, want errors.Is(err, ErrUnsafeRoot)", err)
+	}
+
+	listing, err := runGit(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("worktree list: %v", err)
+	}
+	if strings.Contains(listing, "run-1") {
+		t.Errorf("a worktree was registered despite the newline in root:\n%s", listing)
+	}
+}
+
+// Issue 2b: parseWorktreeList must separate records correctly and
+// capture detached/bare/locked/prunable, not just path and branch.
+
+func TestParseWorktreeList_HandlesLockedPrunableDetachedBareRecords(t *testing.T) {
+	listing := "worktree /repo\n" +
+		"HEAD aaaa000000000000000000000000000000000a\n" +
+		"bare\n" +
+		"\n" +
+		"worktree /repo/worktrees/run-1\n" +
+		"HEAD bbbb000000000000000000000000000000000b\n" +
+		"branch refs/heads/onrise/run-1\n" +
+		"\n" +
+		"worktree /repo/worktrees/run-2\n" +
+		"HEAD cccc000000000000000000000000000000000c\n" +
+		"detached\n" +
+		"\n" +
+		"worktree /repo/worktrees/run-3\n" +
+		"HEAD dddd000000000000000000000000000000000d\n" +
+		"branch refs/heads/onrise/run-3\n" +
+		"locked some reason\n" +
+		"\n" +
+		"worktree /repo/worktrees/run-4\n" +
+		"HEAD eeee000000000000000000000000000000000e\n" +
+		"branch refs/heads/onrise/run-4\n" +
+		"prunable gitdir file points to non-existent location\n" +
+		"\n"
+
+	entries := parseWorktreeList(listing)
+	if len(entries) != 5 {
+		t.Fatalf("len(entries) = %d, want 5: %+v", len(entries), entries)
+	}
+
+	byPath := make(map[string]worktreeEntry, len(entries))
+	for _, e := range entries {
+		byPath[e.path] = e
+	}
+
+	bareEntry := byPath["/repo"]
+	if !bareEntry.bare || bareEntry.branch != "" {
+		t.Errorf("bare entry = %+v, want bare=true, branch=\"\"", bareEntry)
+	}
+
+	run1 := byPath["/repo/worktrees/run-1"]
+	if run1.branch != "refs/heads/onrise/run-1" || run1.detached || run1.locked || run1.prunable {
+		t.Errorf("run-1 entry = %+v, want only branch set", run1)
+	}
+
+	run2 := byPath["/repo/worktrees/run-2"]
+	if !run2.detached || run2.branch != "" {
+		t.Errorf("run-2 entry = %+v, want detached=true, branch=\"\"", run2)
+	}
+
+	run3 := byPath["/repo/worktrees/run-3"]
+	if run3.branch != "refs/heads/onrise/run-3" || !run3.locked {
+		t.Errorf("run-3 entry = %+v, want branch set and locked=true", run3)
+	}
+
+	run4 := byPath["/repo/worktrees/run-4"]
+	if run4.branch != "refs/heads/onrise/run-4" || !run4.prunable {
+		t.Errorf("run-4 entry = %+v, want branch set and prunable=true", run4)
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {

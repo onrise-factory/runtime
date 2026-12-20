@@ -92,8 +92,27 @@ func contains(b, a string) bool {
 	return rel == "." || !strings.HasPrefix(rel, "..")
 }
 
+// containsControlChar reports whether s contains a newline or any
+// other ASCII control character (0x00-0x1F or 0x7F). addWorktree
+// parses `git worktree list --porcelain` line by line rather than with
+// its NUL-terminated -z form, which needs git >= 2.36 — above this
+// package's MinGitVersion floor, chosen to match Ubuntu 22.04's git
+// 2.34 (see the package doc comment's threat-model note). A path
+// containing a newline would appear as more than one line in that
+// output, so validateRoot refuses to let this run's own path ever
+// become one.
+func containsControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // validateRoot rejects root if, after resolving symlinks, it is inside
-// or contains any of the given protected directories. Each protected
+// or contains any of the given protected directories, or its resolved
+// path contains a newline or other control character. Each protected
 // directory is resolved the same deepest-existing-ancestor way as root,
 // so a protected directory that does not exist yet cannot be raced past
 // validation performed before it was created.
@@ -101,6 +120,9 @@ func validateRoot(root string, protected ...string) error {
 	resolvedRoot, err := resolveDeepExisting(root)
 	if err != nil {
 		return err
+	}
+	if containsControlChar(resolvedRoot) {
+		return fmt.Errorf("worktree: resolved root %s contains a newline or other control character: %w", resolvedRoot, ErrUnsafeRoot)
 	}
 
 	for _, p := range protected {

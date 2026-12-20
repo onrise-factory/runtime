@@ -41,6 +41,17 @@
 // authoritatively recorded; this package only returns the base commit
 // so a caller can do that.
 //
+// addWorktree parses `git worktree list --porcelain` line by line (see
+// containsControlChar) rather than with its -z form, so every path
+// this package itself creates is kept free of newlines and other
+// control characters by validateRoot. A newline in some OTHER
+// registration's path could still make that registration's own record
+// ambiguous in the listing, but producing one requires writing to the
+// same repository's git directory — again a same-OS-user capability,
+// already out of scope above. addWorktree's "branch already checked
+// out elsewhere" safeguard is therefore best-effort against a
+// registration tampered with that way, not a guarantee.
+//
 // Residual TOCTOU: Create validates the worktree root and run
 // directory against the protected directories before running `git
 // worktree add`, then re-validates both immediately after `git
@@ -331,9 +342,9 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 		wroteRecord = true
 	}
 
-	createdBranch, err := m.addWorktree(ctx, runID, runRoot, baseRef, resolved)
+	createdBranch, attemptedAdd, err := m.addWorktree(ctx, runID, runRoot, baseRef, resolved)
 	if err != nil {
-		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
+		return m.failCreate(ctx, runID, runRoot, createdBranch, attemptedAdd, wroteRecord, err)
 	}
 
 	// Re-validate after the fact: the git CLI gives this package no way
@@ -345,20 +356,20 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 		postProtected = append(append([]string{}, protected...), postAddExtraProtected()...)
 	}
 	if err := validateRoot(m.worktreeDir, postProtected...); err != nil {
-		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
+		return m.failCreate(ctx, runID, runRoot, createdBranch, attemptedAdd, wroteRecord, err)
 	}
 	if err := validateRoot(runRoot, postProtected...); err != nil {
-		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
+		return m.failCreate(ctx, runID, runRoot, createdBranch, attemptedAdd, wroteRecord, err)
 	}
 
 	head, err := runGit(ctx, runRoot, "rev-parse", "HEAD")
 	if err != nil {
-		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
+		return m.failCreate(ctx, runID, runRoot, createdBranch, attemptedAdd, wroteRecord, err)
 	}
 	head = strings.TrimSpace(head)
 	if head != resolved {
 		err := fmt.Errorf("worktree: run %s's newly created worktree HEAD is %s, not the requested base %s", runID, head, resolved)
-		return m.failCreate(ctx, runID, runRoot, createdBranch, wroteRecord, err)
+		return m.failCreate(ctx, runID, runRoot, createdBranch, attemptedAdd, wroteRecord, err)
 	}
 
 	return head, nil
@@ -366,27 +377,59 @@ func (m *Manager) Create(ctx context.Context, runID, baseRef string) (string, er
 
 // worktreeEntry is one block of `git worktree list --porcelain`.
 type worktreeEntry struct {
-	path   string
-	branch string // full ref, e.g. "refs/heads/onrise/run-1"; empty if detached or bare
+	path     string
+	head     string
+	branch   string // full ref, e.g. "refs/heads/onrise/run-1"; empty if detached or bare
+	detached bool
+	bare     bool
+	locked   bool
+	prunable bool
 }
 
+// parseWorktreeList parses `git worktree list --porcelain`'s
+// line-oriented output strictly: a record starts at a line beginning
+// with "worktree ", its "HEAD "/"branch "/"detached"/"locked"/
+// "prunable"/"bare" fields belong to that record until a blank line
+// ends it. This is parsed line by line rather than with the -z,
+// NUL-terminated form (see containsControlChar's doc comment for why),
+// so callers must never hand it a path containing a newline — anything
+// this package itself creates is kept line-safe by validateRoot's own
+// control-character check; a newline in another registration's path
+// can only come from tampering by a process sharing this one's OS
+// user, which the package doc comment's threat model already puts out
+// of scope, so matching this run's own path and branch here is
+// best-effort against that case, not a guarantee.
 func parseWorktreeList(output string) []worktreeEntry {
 	var entries []worktreeEntry
 	var current worktreeEntry
+	started := false
 	flush := func() {
-		if current.path != "" {
+		if started {
 			entries = append(entries, current)
 		}
 		current = worktreeEntry{}
+		started = false
 	}
 	for _, line := range strings.Split(output, "\n") {
 		switch {
 		case line == "":
 			flush()
 		case strings.HasPrefix(line, "worktree "):
+			flush()
 			current.path = strings.TrimPrefix(line, "worktree ")
+			started = true
+		case strings.HasPrefix(line, "HEAD "):
+			current.head = strings.TrimPrefix(line, "HEAD ")
 		case strings.HasPrefix(line, "branch "):
 			current.branch = strings.TrimPrefix(line, "branch ")
+		case line == "detached":
+			current.detached = true
+		case line == "bare":
+			current.bare = true
+		case line == "locked" || strings.HasPrefix(line, "locked "):
+			current.locked = true
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			current.prunable = true
 		}
 	}
 	flush()
@@ -397,37 +440,49 @@ func parseWorktreeList(output string) []worktreeEntry {
 // from baseRef, which the caller has already resolved to resolvedBase.
 // It never runs a repository-wide `git worktree prune` (see the
 // package doc comment's state invariants): instead it lists existing
-// worktrees and, if runRoot itself is already registered — stale from
-// an earlier attempt whose directory was later removed outside this
+// worktrees and, only if runRoot itself is already registered to
+// exactly this run's own branch, "onrise/<runID>" — stale from an
+// earlier attempt whose directory was later removed outside this
 // package, which is the only way Create reaches this function with
 // such an entry still present — passes `--force` to overwrite only
-// that one entry. It also refuses to proceed, before creating
-// anything, if branch "onrise/<runID>" is checked out at some OTHER
-// path: `--force` must never be used to override that safeguard.
+// that one entry. A registration at runRoot for anything else (a
+// different branch, or a detached checkout) is refused outright,
+// before creating anything: `--force` is never used to overwrite a
+// registration this call does not recognize as its own. It likewise
+// refuses, before creating anything, if branch "onrise/<runID>" is
+// checked out at some OTHER path: `--force` must never be used to
+// override that safeguard either.
 //
 // Otherwise it either reuses the existing branch "onrise/<runID>" —
 // only if its tip is exactly resolvedBase, checked before any worktree
 // is created, so a mismatch leaves nothing behind to roll back — or
-// creates it fresh with -b. The returned bool is true only when this
-// call itself created the branch (false when it reused one that
+// creates it fresh with -b. createdBranch is true only when this call
+// itself created the branch (false when it reused one that
 // pre-existed), so the caller's rollback can tell whether deleting the
-// branch is safe.
-func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef, resolvedBase string) (createdBranch bool, err error) {
+// branch is safe. attempted is true only once this call has actually
+// run `git worktree add` (whether that then succeeds or fails) — every
+// error returned before that point leaves nothing at runRoot for this
+// call to have created, so the caller's rollback must not touch
+// runRoot's registration at all in that case: it may belong entirely
+// to another run or attempt.
+func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef, resolvedBase string) (createdBranch, attempted bool, err error) {
 	branch := "onrise/" + runID
 	fullBranchRef := "refs/heads/" + branch
 
 	listing, err := runGit(ctx, m.sourceRepo, "worktree", "list", "--porcelain")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	cleanRunRoot := filepath.Clean(runRoot)
 	ownEntryExists := false
 	for _, e := range parseWorktreeList(listing) {
 		switch {
-		case filepath.Clean(e.path) == cleanRunRoot:
+		case filepath.Clean(e.path) == cleanRunRoot && e.branch == fullBranchRef:
 			ownEntryExists = true
+		case filepath.Clean(e.path) == cleanRunRoot:
+			return false, false, fmt.Errorf("worktree: %s is already registered as a worktree, but not on branch %s: %w", runRoot, branch, ErrBaseMismatch)
 		case e.branch == fullBranchRef:
-			return false, fmt.Errorf("worktree: branch %s is already checked out at %s: %w", branch, e.path, ErrBaseMismatch)
+			return false, false, fmt.Errorf("worktree: branch %s is already checked out at %s: %w", branch, e.path, ErrBaseMismatch)
 		}
 	}
 
@@ -435,57 +490,63 @@ func (m *Manager) addWorktree(ctx context.Context, runID, runRoot, baseRef, reso
 	if verifyErr == nil {
 		tip = strings.TrimSpace(tip)
 		if tip != resolvedBase {
-			return false, fmt.Errorf("worktree: branch %s already exists at %s, not the requested base %s: %w", branch, tip, resolvedBase, ErrBaseMismatch)
+			return false, false, fmt.Errorf("worktree: branch %s already exists at %s, not the requested base %s: %w", branch, tip, resolvedBase, ErrBaseMismatch)
 		}
 		if ownEntryExists {
 			if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", "--force", runRoot, branch); err != nil {
-				return false, err
+				return false, true, err
 			}
-			return false, nil
+			return false, true, nil
 		}
 		if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", runRoot, branch); err != nil {
-			return false, err
+			return false, true, err
 		}
-		return false, nil
+		return false, true, nil
 	}
 
 	if ownEntryExists {
 		if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", "--force", runRoot, "-b", branch, baseRef); err != nil {
-			return true, err
+			return true, true, err
 		}
-		return true, nil
+		return true, true, nil
 	}
 	if _, err := runGit(ctx, m.sourceRepo, "worktree", "add", runRoot, "-b", branch, baseRef); err != nil {
-		return true, err
+		return true, true, err
 	}
-	return true, nil
+	return true, true, nil
 }
 
 // failCreate rolls back what this Create call created and returns
 // cause, combined with the rollback's own error if that also failed.
-func (m *Manager) failCreate(ctx context.Context, runID, runRoot string, createdBranch, wroteRecord bool, cause error) (string, error) {
-	if rbErr := m.rollbackCreate(ctx, runID, runRoot, createdBranch, wroteRecord); rbErr != nil {
+func (m *Manager) failCreate(ctx context.Context, runID, runRoot string, createdBranch, attemptedAdd, wroteRecord bool, cause error) (string, error) {
+	if rbErr := m.rollbackCreate(ctx, runID, runRoot, createdBranch, attemptedAdd, wroteRecord); rbErr != nil {
 		return "", fmt.Errorf("%w (rollback also failed: %v)", cause, rbErr)
 	}
 	return "", cause
 }
 
-// rollbackCreate undoes a `worktree add` this specific Create call
-// made: it removes the worktree at runRoot, deletes the branch only if
-// this call created it (createdBranch), and removes the recorded base
-// only if this call wrote it (wroteRecord) — never a branch, admin
-// entry or record that pre-dated the call, since that state may belong
-// to another still-valid attempt (see the package doc comment's state
-// invariants). If `worktree remove` itself fails, rollbackCreate does
-// not fall back to a repository-wide `worktree prune` — that would
-// drop every other run's stale administrative entry too, not only
-// this one's; the error is returned instead, and the next Create for
-// this runID repairs the leftover entry via addWorktree's own targeted
+// rollbackCreate undoes what this specific Create call did: if it ever
+// actually ran `git worktree add` (attemptedAdd), it removes whatever
+// ended up registered at runRoot; it deletes the branch only if this
+// call created it (createdBranch), and removes the recorded base only
+// if this call wrote it (wroteRecord) — never a branch, admin entry or
+// record that pre-dated the call, since that state may belong to
+// another still-valid attempt (see the package doc comment's state
+// invariants). When attemptedAdd is false, addWorktree refused before
+// creating anything, so rollbackCreate does not touch runRoot's
+// registration at all: whatever is there belongs entirely to something
+// else. If `worktree remove` itself fails, rollbackCreate does not
+// fall back to a repository-wide `worktree prune` — that would drop
+// every other run's stale administrative entry too, not only this
+// one's; the error is returned instead, and the next Create for this
+// runID repairs the leftover entry via addWorktree's own targeted
 // handling.
-func (m *Manager) rollbackCreate(ctx context.Context, runID, runRoot string, createdBranch, wroteRecord bool) error {
+func (m *Manager) rollbackCreate(ctx context.Context, runID, runRoot string, createdBranch, attemptedAdd, wroteRecord bool) error {
 	var rollbackErr error
-	if _, err := runGit(ctx, m.sourceRepo, "worktree", "remove", "--force", runRoot); err != nil {
-		rollbackErr = fmt.Errorf("remove worktree %s during rollback: %w", runRoot, err)
+	if attemptedAdd {
+		if _, err := runGit(ctx, m.sourceRepo, "worktree", "remove", "--force", runRoot); err != nil {
+			rollbackErr = fmt.Errorf("remove worktree %s during rollback: %w", runRoot, err)
+		}
 	}
 	if createdBranch {
 		_, _ = runGit(ctx, m.sourceRepo, "branch", "-D", "onrise/"+runID)
