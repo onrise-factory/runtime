@@ -1,7 +1,11 @@
 package ledger_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -200,6 +204,61 @@ func TestWriter_StatFailureRemovesFileByPathAndAllowsRetry(t *testing.T) {
 	}
 }
 
+// TestWriter_PartialLeftoverIsCompletedOnRetry simulates what a kill
+// between Write's old create-in-place and its fsync+close left behind:
+// a file at the final path holding only a byte-for-byte prefix of the
+// complete, intended envelope encoding. A rerun with the same envelope
+// must converge to exactly one complete, correct file rather than
+// treating the truncated leftover as a permanent conflict.
+func TestWriter_PartialLeftoverIsCompletedOnRetry(t *testing.T) {
+	home := t.TempDir()
+	w, err := ledger.NewWriter(ledger.WithHome(home))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	const runID = "run-partial-leftover"
+	env := signedEnvelope(t, runID)
+
+	data, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	dir := filepath.Join(home, "evidence", runID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir evidence run dir: %v", err)
+	}
+	path := filepath.Join(dir, "0.dsse.json")
+	truncated := data[:len(data)/2]
+	if err := os.WriteFile(path, truncated, 0o600); err != nil {
+		t.Fatalf("write simulated partial leftover: %v", err)
+	}
+
+	digest, err := w.Write(runID, 0, env)
+	if err != nil {
+		t.Fatalf("Write after partial leftover: %v", err)
+	}
+
+	final, err := os.ReadFile(path) //nolint:gosec // path is this test's own t.TempDir()-rooted fixture path
+	if err != nil {
+		t.Fatalf("read final file: %v", err)
+	}
+	if !bytes.Equal(final, data) {
+		t.Errorf("final file bytes differ from the complete envelope encoding: got %d bytes, want %d", len(final), len(data))
+	}
+	sum := sha256.Sum256(final)
+	if wantDigest := hex.EncodeToString(sum[:]); digest != wantDigest {
+		t.Errorf("Write returned digest %q, want sha256(final file) %q", digest, wantDigest)
+	}
+
+	// A further call is now the ordinary idempotent case: the file is
+	// complete and matches, so it must report ErrExists, never rewrite
+	// or re-link again.
+	if _, err := w.Write(runID, 0, env); !errors.Is(err, ledger.ErrExists) {
+		t.Errorf("second Write after convergence: err = %v, want errors.Is(err, ErrExists)", err)
+	}
+}
+
 func TestWriter_ReportsCleanupFailureJoinedWithOriginalError(t *testing.T) {
 	home := t.TempDir()
 	writeErr := errors.New("boom: simulated write failure")
@@ -224,5 +283,46 @@ func TestWriter_ReportsCleanupFailureJoinedWithOriginalError(t *testing.T) {
 	}
 	if !errors.Is(err, removeErr) {
 		t.Errorf("Write: err = %v, want errors.Is(err, removeErr): a cleanup failure must never be silently swallowed", err)
+	}
+}
+
+// TestWriter_ReportsCleanupFailureAfterLinkFailure simulates, via
+// closeHook, another writer completing the same record (final name) in
+// the gap between this call finishing its own temp file and attempting
+// its own link — so this call's own Link fails with ErrExist — and,
+// via removeHook, that call's own cleanup of its now-useless temp file
+// also failing. The returned error must report both: the link having
+// already existed, and the cleanup failure, never swallowing the
+// latter the way a bare "_ = runRoot.Remove(tmpName)" would.
+func TestWriter_ReportsCleanupFailureAfterLinkFailure(t *testing.T) {
+	home := t.TempDir()
+	const runID = "run-link-failure-cleanup"
+	env := signedEnvelope(t, runID)
+
+	removeErr := errors.New("boom: simulated removal failure")
+	w, err := ledger.NewWriter(
+		ledger.WithHome(home),
+		ledger.WithCloseHookForTest(func() error {
+			path := filepath.Join(home, "evidence", runID, "0.dsse.json")
+			if err := os.WriteFile(path, []byte(`{"payloadType":"other"}`), 0o600); err != nil { //nolint:gosec // path is this test's own t.TempDir()
+				t.Fatalf("plant a competing complete record: %v", err)
+			}
+			return nil
+		}),
+		ledger.WithRemoveHookForTest(func() error { return removeErr }),
+	)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+
+	_, err = w.Write(runID, 0, env)
+	if err == nil {
+		t.Fatal("Write: want error, got nil")
+	}
+	if !errors.Is(err, ledger.ErrExists) {
+		t.Errorf("Write: err = %v, want errors.Is(err, ErrExists)", err)
+	}
+	if !errors.Is(err, removeErr) {
+		t.Errorf("Write: err = %v, want errors.Is(err, removeErr): a cleanup failure after a link failure must never be silently swallowed", err)
 	}
 }

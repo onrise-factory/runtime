@@ -115,6 +115,15 @@ func requireFinite(v float64, pointer string) error {
 	return nil
 }
 
+// ValidateStatementJSON validates already-marshaled Statement JSON bytes
+// against the compiled $defs/statement schema, the same check Build and
+// Sign already apply internally. It is exported so a caller that holds
+// only decoded-but-unverified payload bytes (Verify) can reuse exactly
+// this check without duplicating it.
+func ValidateStatementJSON(data []byte) error {
+	return validateStatementJSON(data)
+}
+
 // validateStatementJSON validates already-marshaled Statement JSON bytes
 // against the compiled $defs/statement schema. It exists separately from
 // validateStatement so tests can exercise schema rejection against a

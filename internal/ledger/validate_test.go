@@ -1,6 +1,7 @@
 package ledger_test
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"testing"
@@ -120,6 +121,50 @@ func TestBuild_RejectsInvalidTypedInput(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestValidateStatementJSON_RejectsMissingRequiredField proves the
+// exported ValidateStatementJSON (in-scope item 3) rejects exactly what
+// the package's own unexported schema validation already rejects: it
+// marshals a valid Statement, deletes one required key from its decoded
+// JSON tree, and calls the exported entry point directly, without going
+// through Build.
+func TestValidateStatementJSON_RejectsMissingRequiredField(t *testing.T) {
+	stmt, err := ledger.Build(baseValidInput())
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	data, err := json.Marshal(stmt)
+	if err != nil {
+		t.Fatalf("marshal statement: %v", err)
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(data, &tree); err != nil {
+		t.Fatalf("unmarshal statement: %v", err)
+	}
+	predicate, ok := tree["predicate"].(map[string]any)
+	if !ok {
+		t.Fatalf("tree[\"predicate\"] is not a JSON object")
+	}
+	delete(predicate, "stage")
+
+	mutated, err := json.Marshal(tree)
+	if err != nil {
+		t.Fatalf("marshal mutated tree: %v", err)
+	}
+
+	verr := ledger.ValidateStatementJSON(mutated)
+	if verr == nil {
+		t.Fatalf("ValidateStatementJSON: want error, got nil")
+	}
+	var ve *ledger.ValidationError
+	if !errors.As(verr, &ve) {
+		t.Fatalf("ValidateStatementJSON: want *ValidationError, got %T: %v", verr, verr)
+	}
+	const want = "/predicate"
+	if ve.Pointer != want {
+		t.Errorf("Pointer = %q, want %q", ve.Pointer, want)
 	}
 }
 
