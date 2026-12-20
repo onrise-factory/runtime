@@ -1156,3 +1156,58 @@ func TestRun_OversizedLineDoesNotStallUntilTimeout(t *testing.T) {
 		t.Errorf("Run took %v, want well under the 5s step timeout", elapsed)
 	}
 }
+
+// TestRun_StderrTailCapsOversizedLineMemory uses a small configured
+// stderr line cap and a line well over it, followed by normal lines.
+// bufio.Reader.ReadString (the previous approach) buffers a whole line
+// before returning it, so a single huge line, or an endless stream
+// with no newline, has unbounded memory; the tail must instead keep
+// only a bounded prefix of any one line (plus a truncation marker)
+// while still reading -- and discarding -- the rest, with the 50-line
+// tail semantics unaffected.
+func TestRun_StderrTailCapsOversizedLineMemory(t *testing.T) {
+	const lineCap = 64
+	huge := strings.Repeat("y", 10*lineCap)
+	stderrLines := []string{huge, "after-1", "after-2"}
+	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}, Stderr: stderrLines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithStderrLineCap(lineCap),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath, "FAKECLAUDE_EXIT=1")),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir: t.TempDir(), Prompt: "go",
+		RunID: "run-23", StepID: "step-23", AttemptID: "attempt-23",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepFailed {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepFailed)
+	}
+
+	b, ok := blobs.get("runs/run-23/steps/step-23/attempts/attempt-23/stderr-tail.txt")
+	if !ok {
+		t.Fatal("stderr-tail blob was never written")
+	}
+	got := strings.Split(string(b), "\n")
+	if len(got) != 3 {
+		t.Fatalf("got %d lines, want 3: %v", len(got), got)
+	}
+	if len(got[0]) > lineCap+64 {
+		// generous slack for a short truncation marker
+		t.Errorf("capped line is %d bytes, want roughly capped at %d: %q", len(got[0]), lineCap, got[0])
+	}
+	if strings.Contains(got[0], strings.Repeat("y", 10*lineCap)) {
+		t.Error("capped line still contains the full oversized content, want it truncated")
+	}
+	if !strings.HasPrefix(got[0], strings.Repeat("y", lineCap)) {
+		t.Errorf("capped line = %q, want it to keep the first %d bytes", got[0], lineCap)
+	}
+	if got[1] != "after-1" || got[2] != "after-2" {
+		t.Errorf("later lines = %v, want [after-1 after-2]", got[1:])
+	}
+}

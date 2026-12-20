@@ -153,34 +153,66 @@ func (s *transcriptSink) fatalCh() <-chan struct{} {
 	return s.fatal
 }
 
-// stderrTail keeps only the last max lines written to it.
+// stderrTail keeps only the last max lines written to it, and no more
+// than lineCap bytes of any one of those lines.
 type stderrTail struct {
-	max int
+	max     int
+	lineCap int
 
 	mu    sync.Mutex
 	lines []string
 }
 
-func newStderrTail(max int) *stderrTail {
-	return &stderrTail{max: max}
+func newStderrTail(max, lineCap int) *stderrTail {
+	return &stderrTail{max: max, lineCap: lineCap}
 }
 
-// consume reads r line by line with no maximum line length: a
-// bufio.Scanner (the previous approach) stops entirely, losing every
-// line after it, the first time a single token exceeds its configured
-// buffer, which would defeat AC5's "actual last 50 lines" guarantee
-// for the sake of one oversized line. bufio.Reader.ReadString has no
-// such hard cap -- it grows its buffer as needed -- so no line, however
-// long, can cut the tail short.
+// consume reads r line by line with no maximum line length to read: a
+// bufio.Scanner (an earlier approach) stops entirely, losing every line
+// after it, the first time a single token exceeds its configured
+// buffer, which would defeat AC5's "actual last 50 lines" guarantee for
+// the sake of one oversized line. But keeping an unbounded
+// bufio.Reader.ReadString result (a later approach) buffers a whole
+// line before returning it, which is unbounded memory for a single
+// huge line, or an endless stream with no newline. readCappedLine reads
+// -- and keeps reading, to stay draining -- every byte of a line, but
+// only ever retains up to lineCap of them, so no line, however long,
+// can either cut the tail short or grow its memory use unbounded.
 func (t *stderrTail) consume(r io.Reader) {
 	br := bufio.NewReader(r)
 	for {
-		line, err := br.ReadString('\n')
-		if line != "" {
-			t.append(strings.TrimRight(line, "\n"))
+		line, truncated, err := t.readCappedLine(br)
+		if len(line) > 0 || truncated {
+			text := string(line)
+			if truncated {
+				text += fmt.Sprintf("...(truncated, line exceeded %d bytes)", t.lineCap)
+			}
+			t.append(text)
 		}
 		if err != nil {
 			return
+		}
+	}
+}
+
+// readCappedLine reads one line (up to and including its trailing
+// newline, which is not returned) from br, keeping at most t.lineCap
+// bytes of it; truncated reports whether any bytes beyond the cap were
+// discarded. err is nil unless the underlying read failed or reached
+// EOF, in which case any bytes already read are still returned.
+func (t *stderrTail) readCappedLine(br *bufio.Reader) (line []byte, truncated bool, err error) {
+	for {
+		b, rerr := br.ReadByte()
+		if rerr != nil {
+			return line, truncated, rerr
+		}
+		if b == '\n' {
+			return line, truncated, nil
+		}
+		if len(line) < t.lineCap {
+			line = append(line, b)
+		} else {
+			truncated = true
 		}
 	}
 }

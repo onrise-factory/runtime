@@ -28,6 +28,12 @@ const (
 	versionCheckTimeout = 10 * time.Second
 	stderrTailLines     = 50
 
+	// defaultStderrLineCap bounds how many bytes of any single stderr
+	// line are kept in memory for the tail: the rest of an oversized
+	// line is still read (so draining is never interrupted) and
+	// discarded, never buffered.
+	defaultStderrLineCap = 64 * 1024
+
 	// defaultDrainGrace bounds how long Run waits for the stdout/stderr
 	// drainers to finish once the direct process has exited, before
 	// assuming a lingering grandchild is holding a pipe end open and
@@ -39,13 +45,14 @@ const (
 // Executor runs claude -p with streaming JSON output and persists its
 // transcript through a core.BlobStore.
 type Executor struct {
-	blobs       core.BlobStore
-	timeout     time.Duration
-	grace       time.Duration
-	drainGrace  time.Duration
-	claudePath  string
-	env         []string
-	maxLineSize int
+	blobs         core.BlobStore
+	timeout       time.Duration
+	grace         time.Duration
+	drainGrace    time.Duration
+	claudePath    string
+	env           []string
+	maxLineSize   int
+	stderrLineCap int
 }
 
 // Option configures an Executor.
@@ -86,6 +93,14 @@ func WithMaxLineSize(n int) Option {
 	return func(e *Executor) { e.maxLineSize = n }
 }
 
+// WithStderrLineCap overrides the default 64 KiB bound on how many
+// bytes of any single stderr line are kept in memory for the tail.
+// Tests use a small value to exercise the cap without constructing a
+// multi-kilobyte line.
+func WithStderrLineCap(n int) Option {
+	return func(e *Executor) { e.stderrLineCap = n }
+}
+
 // WithEnv overrides the base environment passed to the claude process.
 // Default is os.Environ(). GITHUB_TOKEN and GH_TOKEN are always removed
 // from it before starting claude, since the runtime pushes and opens
@@ -97,10 +112,11 @@ func WithEnv(env []string) Option {
 // New returns an Executor that persists transcripts through blobs.
 func New(blobs core.BlobStore, opts ...Option) *Executor {
 	e := &Executor{
-		blobs:      blobs,
-		timeout:    defaultTimeout,
-		drainGrace: defaultDrainGrace,
-		env:        os.Environ(),
+		blobs:         blobs,
+		timeout:       defaultTimeout,
+		drainGrace:    defaultDrainGrace,
+		stderrLineCap: defaultStderrLineCap,
+		env:           os.Environ(),
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -185,7 +201,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		sink.consume(stdoutR)
 	}()
 
-	tail := newStderrTail(stderrTailLines)
+	tail := newStderrTail(stderrTailLines, e.stderrLineCap)
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
