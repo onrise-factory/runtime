@@ -38,6 +38,29 @@ body {
 	display: none;
 }
 
+/*
+ * Basecoat's vendored off-canvas sidebar-drawer component styles any
+ * "<aside class="sidebar"><nav>" as a full-viewport-height fixed overlay
+ * (".sidebar>nav{position:fixed;inset-block:0;z-index:50;width:var(
+ * --sidebar-width,16rem)}", plus "left:0"), since this app's own sidebar
+ * happens to reuse that same class/element shape for an unrelated, inline
+ * (non-overlay) layout. Left unchecked, that overlay sits on top of
+ * .sidebar-collapse-toggle (unclickable by a real pointer) and forces the
+ * nav to Basecoat's own 256px default instead of this app's 216px/56px
+ * box. app.css loads after the vendored stylesheet, so an equal-
+ * specificity ".sidebar>nav" rule here wins the cascade and neutralises
+ * every property that rule sets, leaving nav as a normal, visible,
+ * in-flow child that simply fills its parent's width.
+ */
+.sidebar > nav {
+	position: static;
+	inset: auto;
+	left: auto;
+	z-index: auto;
+	width: 100%;
+	translate: none;
+}
+
 .sidebar-collapse-toggle {
 	border: none;
 	background: transparent;
