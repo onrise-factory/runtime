@@ -5,12 +5,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	_ "modernc.org/sqlite"
@@ -18,20 +16,6 @@ import (
 
 // dbFileName is the database file Open creates under the resolved root.
 const dbFileName = "onrise.db"
-
-// ErrNestedTx is returned by WithTx when ctx is already in the middle of
-// an in-progress WithTx call on this Store: calling WithTx again with
-// that same ctx value, from inside fn, would otherwise block forever
-// waiting for this Store's single connection, which the outer call
-// already holds. core.StoreTx's methods take the ctx the caller already
-// has, with no way for WithTx to hand fn a distinguishable derived
-// context (fn's signature carries no ctx parameter), so detection keys
-// on ctx's own identity rather than a context.Value marker: callers that
-// make unrelated, concurrent top-level WithTx calls should each use
-// their own ctx (as real request-scoped contexts normally are), not a
-// single shared value such as context.Background() reused unchanged
-// across goroutines.
-var ErrNestedTx = errors.New("sqlite: nested WithTx call on the same context")
 
 // options holds Open's configuration, built up by Option functions.
 type options struct {
@@ -57,16 +41,15 @@ func WithLogger(logger *slog.Logger) Option {
 // Store implements core.Store on a modernc.org/sqlite-backed database file.
 type Store struct {
 	db *sql.DB
-
-	// inTx tracks, by ctx identity, which contexts currently have an
-	// open WithTx call on this Store, so WithTx can detect and reject a
-	// nested call per ErrNestedTx.
-	inTx sync.Map // map[context.Context]struct{}
 }
 
 // dsn builds the DSN Open uses: WAL journal mode, a 5000ms busy_timeout,
 // foreign_keys on, and _txlock=immediate so a plain db.Begin() already
-// issues BEGIN IMMEDIATE.
+// issues BEGIN IMMEDIATE. The busy_timeout is what serializes concurrent
+// writers safely now that the connection pool itself allows more than
+// one connection (see Open): a BEGIN IMMEDIATE that cannot take SQLite's
+// write lock blocks, retrying, for up to busy_timeout before returning
+// SQLITE_BUSY, instead of failing immediately.
 func dsn(dbPath string) string {
 	return fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on&_txlock=immediate", dbPath)
 }
@@ -95,7 +78,15 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: open %s: %w", dbPath, err)
 	}
-	db.SetMaxOpenConns(1)
+	// Deliberately no SetMaxOpenConns(1): a single-connection pool would
+	// make two unrelated, concurrent WithTx calls that happen to share
+	// one ctx (context.Background(), or any request ctx fanned out to
+	// several goroutines — the normal case) wait on each other at the
+	// Go level the same way a genuinely nested call would, with no way
+	// to tell the two apart from ctx alone. Concurrent writers instead
+	// each get their own connection and serialize at the SQLite level
+	// via _txlock=immediate's BEGIN IMMEDIATE plus busy_timeout (see
+	// dsn and WithTx).
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
@@ -122,20 +113,20 @@ func (s *Store) Close() error {
 }
 
 // WithTx implements core.Store. If fn panics, the transaction is rolled
-// back before the panic propagates, so the connection WithTx holds (this
-// Store has at most one, per SetMaxOpenConns(1)) is always released.
+// back before the panic propagates, so the connection WithTx holds is
+// always released back to the pool.
 //
-// Calling WithTx again with the same ctx value, from inside fn — a
-// nested call on the same goroutine's call chain — returns ErrNestedTx
-// immediately instead of blocking: the outer call already holds this
-// Store's one connection, so a nested BeginTx would otherwise wait for
-// it forever.
+// Calling WithTx again from inside fn — a nested call on the same
+// goroutine's call chain — is not supported: the outer call's BEGIN
+// IMMEDIATE already holds SQLite's write lock, so the nested BeginTx
+// blocks retrying for up to the DSN's busy_timeout (5000ms, see dsn)
+// before returning a SQLITE_BUSY error, never hanging forever even when
+// ctx itself carries no deadline. This is deliberately indistinguishable
+// from two unrelated callers briefly contending for the same lock: there
+// is no way to tell "nested" from "concurrent" from ctx or the
+// connection alone without tracking goroutine identity, which this Store
+// does not do.
 func (s *Store) WithTx(ctx context.Context, fn func(tx core.StoreTx) error) (err error) {
-	if _, nested := s.inTx.LoadOrStore(ctx, struct{}{}); nested {
-		return ErrNestedTx
-	}
-	defer s.inTx.Delete(ctx)
-
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: begin transaction: %w", err)

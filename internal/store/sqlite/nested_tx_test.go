@@ -2,7 +2,6 @@ package sqlite_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -10,13 +9,13 @@ import (
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
-// TestWithTx_NestedCallReturnsErrNestedTxWithoutBlocking proves that
+// TestWithTx_NestedCallReturnsBoundedErrorWithoutHanging proves that
 // calling WithTx again, with the same ctx, from inside an in-progress
-// WithTx's fn returns sqlite.ErrNestedTx promptly instead of blocking
-// forever waiting for the Store's single connection (which the outer
-// call already holds) — ctx here deliberately carries no deadline, so a
-// hang would never resolve on its own.
-func TestWithTx_NestedCallReturnsErrNestedTxWithoutBlocking(t *testing.T) {
+// WithTx's fn fails within the DSN's busy_timeout instead of hanging
+// forever — ctx here deliberately carries no deadline, so a true hang
+// would never resolve on its own. The outer call still commits once the
+// nested call gives up.
+func TestWithTx_NestedCallReturnsBoundedErrorWithoutHanging(t *testing.T) {
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -31,33 +30,44 @@ func TestWithTx_NestedCallReturnsErrNestedTxWithoutBlocking(t *testing.T) {
 		Version:   1,
 	}
 
-	// Deliberately no deadline: proves the fix avoids a real hang, not
-	// just a timeout-bounded one.
+	// Deliberately no deadline: proves the bound comes from the DSN's
+	// busy_timeout, not from ctx.
 	ctx := context.Background()
 	var nestedErr error
+	var nestedFnRan bool
 
+	start := time.Now()
 	done := make(chan error, 1)
 	go func() {
 		done <- store.WithTx(ctx, func(tx core.StoreTx) error {
 			nestedErr = store.WithTx(ctx, func(core.StoreTx) error {
-				t.Error("nested WithTx's fn ran; it must be rejected before starting a transaction")
+				nestedFnRan = true
 				return nil
 			})
 			return tx.CreateRun(ctx, run)
 		})
 	}()
 
+	// The busy_timeout is 5000ms (see dsn); allow generous slack above
+	// that before concluding the nested call actually hung.
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("outer WithTx: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("WithTx with a nested call hung instead of returning sqlite.ErrNestedTx promptly")
+	case <-time.After(15 * time.Second):
+		t.Fatal("WithTx with a nested call hung well past the busy_timeout instead of returning a bounded error")
 	}
+	elapsed := time.Since(start)
 
-	if !errors.Is(nestedErr, sqlite.ErrNestedTx) {
-		t.Fatalf("nested WithTx = %v, want errors.Is(err, sqlite.ErrNestedTx)", nestedErr)
+	if nestedFnRan {
+		t.Error("nested WithTx's fn ran; it must fail to begin its transaction before starting one")
+	}
+	if nestedErr == nil {
+		t.Fatal("nested WithTx = nil, want a bounded error (the outer call still holds the write lock)")
+	}
+	if elapsed < 4*time.Second {
+		t.Errorf("nested WithTx returned after only %s, want roughly the 5000ms busy_timeout (proves it waited for the lock, not that it failed immediately)", elapsed)
 	}
 
 	var got core.Run

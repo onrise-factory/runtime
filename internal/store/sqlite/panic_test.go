@@ -12,9 +12,9 @@ import (
 
 // TestWithTx_PanicRollsBackAndReleasesConnection proves that a panic
 // inside WithTx's fn is rolled back, not left open: a following WithTx
-// call must succeed promptly rather than hang waiting for the (single,
-// per Store.SetMaxOpenConns(1)) connection a leaked transaction would
-// still be holding.
+// call must succeed promptly rather than wait out the busy_timeout for
+// SQLite's write lock, which a leaked transaction would still be
+// holding.
 func TestWithTx_PanicRollsBackAndReleasesConnection(t *testing.T) {
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
 	if err != nil {
