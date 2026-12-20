@@ -177,3 +177,185 @@ func TestLoad_HoldoutSuiteSymlink_RejectedAsMissing(t *testing.T) {
 		t.Errorf("unsupported[0].Field = %q, want %q: a symlinked suite.yaml must not be read as a regular file", got.Field, want)
 	}
 }
+
+const wantMissingEvalSuite = `stages/work/holdout/suite: holdout suite "eval" not found in ONRISE_HOME/scenarios/holdout-cases-without-command-factory/`
+
+func TestLoad_HoldoutSymlinkedFactoryDir_RejectedAsMissing(t *testing.T) {
+	dir := filepath.Join("testdata", "holdout-cases-without-command")
+	onriseHome := t.TempDir()
+
+	elsewhere := filepath.Join(onriseHome, "elsewhere")
+	writeFile(t, filepath.Join(elsewhere, "eval", "suite.yaml"), "name: eval\nminSatisfaction: 0.8\ncases: [good]\n")
+	writeFile(t, filepath.Join(elsewhere, "eval", "cases", "good.yaml"),
+		"title: Good case\nacceptance: It works.\ncommand: make test\n")
+
+	if err := os.MkdirAll(filepath.Join(onriseHome, "scenarios"), 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(onriseHome, "scenarios", "holdout-cases-without-command-factory")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	_, errs, unsupported, err := Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+	}
+	if got := unsupported[0].Field; got != wantMissingEvalSuite {
+		t.Errorf("unsupported[0].Field = %q, want %q: a symlinked factory directory must not be followed outside ONRISE_HOME/scenarios", got, wantMissingEvalSuite)
+	}
+}
+
+func TestLoad_HoldoutSymlinkedSuiteDir_RejectedAsMissing(t *testing.T) {
+	dir := filepath.Join("testdata", "holdout-cases-without-command")
+	onriseHome := t.TempDir()
+
+	elsewhere := filepath.Join(onriseHome, "elsewhere-eval")
+	writeFile(t, filepath.Join(elsewhere, "suite.yaml"), "name: eval\nminSatisfaction: 0.8\ncases: [good]\n")
+	writeFile(t, filepath.Join(elsewhere, "cases", "good.yaml"),
+		"title: Good case\nacceptance: It works.\ncommand: make test\n")
+
+	factoryDir := filepath.Join(onriseHome, "scenarios", "holdout-cases-without-command-factory")
+	if err := os.MkdirAll(factoryDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(factoryDir, "eval")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	_, errs, unsupported, err := Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+	}
+	if got := unsupported[0].Field; got != wantMissingEvalSuite {
+		t.Errorf("unsupported[0].Field = %q, want %q: a symlinked suite directory must not be followed outside ONRISE_HOME/scenarios", got, wantMissingEvalSuite)
+	}
+}
+
+func TestLoad_HoldoutSymlinkedCasesDir_RejectedAsMissingCommand(t *testing.T) {
+	dir := filepath.Join("testdata", "holdout-cases-without-command")
+	onriseHome := t.TempDir()
+
+	suiteDir := filepath.Join(onriseHome, "scenarios", "holdout-cases-without-command-factory", "eval")
+	writeFile(t, filepath.Join(suiteDir, "suite.yaml"), "name: eval\nminSatisfaction: 0.8\ncases: [good]\n")
+
+	elsewhereCases := filepath.Join(onriseHome, "elsewhere-cases")
+	writeFile(t, filepath.Join(elsewhereCases, "good.yaml"), "title: Good case\nacceptance: It works.\ncommand: make test\n")
+	if err := os.Symlink(elsewhereCases, filepath.Join(suiteDir, "cases")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	_, errs, unsupported, err := Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+	}
+
+	got := unsupported[0]
+	if got.File != "software-factory.yaml" {
+		t.Errorf("unsupported[0].File = %q, want %q", got.File, "software-factory.yaml")
+	}
+	want := "scenarios/eval/cases/good/command"
+	if got.Field != want {
+		t.Errorf("unsupported[0].Field = %q, want %q: a symlinked cases directory must not be followed outside ONRISE_HOME/scenarios", got.Field, want)
+	}
+}
+
+func TestLoad_HoldoutSuiteWithEmptyCasesList_RejectedAsMissing(t *testing.T) {
+	dir := filepath.Join("testdata", "holdout-cases-without-command")
+	onriseHome := t.TempDir()
+
+	suiteDir := filepath.Join(onriseHome, "scenarios", "holdout-cases-without-command-factory", "eval")
+	writeFile(t, filepath.Join(suiteDir, "suite.yaml"), "name: eval\nminSatisfaction: 0.8\ncases: []\n")
+
+	_, errs, unsupported, err := Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+	}
+	if got := unsupported[0].Field; got != wantMissingEvalSuite {
+		t.Errorf("unsupported[0].Field = %q, want %q: an empty cases list makes the suite as unusable as a missing one", got, wantMissingEvalSuite)
+	}
+}
+
+func TestLoad_HoldoutSuiteWithNoCasesKey_RejectedAsMissing(t *testing.T) {
+	dir := filepath.Join("testdata", "holdout-cases-without-command")
+	onriseHome := t.TempDir()
+
+	suiteDir := filepath.Join(onriseHome, "scenarios", "holdout-cases-without-command-factory", "eval")
+	writeFile(t, filepath.Join(suiteDir, "suite.yaml"), "name: eval\nminSatisfaction: 0.8\n")
+
+	_, errs, unsupported, err := Load(dir, onriseHome)
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+	}
+	if got := unsupported[0].Field; got != wantMissingEvalSuite {
+		t.Errorf("unsupported[0].Field = %q, want %q: a missing cases key makes the suite as unusable as a missing one", got, wantMissingEvalSuite)
+	}
+}
+
+func TestLoad_HoldoutCaseCommandVariants_Rejected(t *testing.T) {
+	tests := []struct {
+		name        string
+		caseContent string
+	}{
+		{"Missing", "title: Case\nacceptance: It works.\n"},
+		{"Null", "title: Case\nacceptance: It works.\ncommand: null\n"},
+		{"Empty", "title: Case\nacceptance: It works.\ncommand: \"\"\n"},
+		{"NonString", "title: Case\nacceptance: It works.\ncommand: [make, test]\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join("testdata", "holdout-cases-without-command")
+			onriseHome := t.TempDir()
+
+			suiteDir := filepath.Join(onriseHome, "scenarios", "holdout-cases-without-command-factory", "eval")
+			writeFile(t, filepath.Join(suiteDir, "suite.yaml"), "name: eval\nminSatisfaction: 0.8\ncases: [bad]\n")
+			writeFile(t, filepath.Join(suiteDir, "cases", "bad.yaml"), tt.caseContent)
+
+			_, errs, unsupported, err := Load(dir, onriseHome)
+			if err != nil {
+				t.Fatalf("Load: unexpected error %v", err)
+			}
+			if len(errs) != 0 {
+				t.Fatalf("Load errs = %v, want empty", errs)
+			}
+			if len(unsupported) != 1 {
+				t.Fatalf("Load unsupported = %v, want exactly one entry", unsupported)
+			}
+
+			want := "scenarios/eval/cases/bad/command"
+			if got := unsupported[0].Field; got != want {
+				t.Errorf("unsupported[0].Field = %q, want %q", got, want)
+			}
+		})
+	}
+}

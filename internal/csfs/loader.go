@@ -131,12 +131,36 @@ func scenariosInRepoError(factoryName string) UnsupportedError {
 // unsupportedHoldoutSuites checks every stage that declares holdout
 // against ONRISE_HOME/scenarios/<factory>/<suite>/suite.yaml, regardless
 // of any other subset violation already found, so a missing suite is
-// always caught before a stage could run (criterion 9). suite.yaml must
-// be a regular file: a directory or a symlink (which could point
-// outside ONRISE_HOME) is treated the same as a missing suite rather
-// than read.
+// always caught before a stage could run (criterion 9). suite.yaml, and
+// every path component leading to it, must resolve (after symlinks) to
+// a regular file that stays inside ONRISE_HOME/scenarios/<factory>/: a
+// directory, a missing file, or anything reached only by a symlinked
+// ancestor (the factory directory, the suite directory, or a cases
+// directory) escaping that boundary is treated the same as a missing
+// suite rather than read.
 func unsupportedHoldoutSuites(onriseHome, factoryName string, doc *yaml.Node) ([]UnsupportedError, error) {
 	stages := mappingChild(mappingChild(doc, "pipeline"), "stages")
+
+	// Resolve only the shared ONRISE_HOME/scenarios parent, not the
+	// factory directory itself: the boundary every file must stay
+	// inside is this resolved parent plus the factory name taken
+	// literally, so a <factory> directory that is itself a symlink is
+	// caught the same way a symlinked <suite> or cases directory is,
+	// instead of quietly becoming the new trusted root.
+	var scenariosParentResolved string
+	var scenariosParentOK bool
+	if pathComponentSafe(factoryName) {
+		resolved, err := filepath.EvalSymlinks(filepath.Join(onriseHome, "scenarios"))
+		switch {
+		case err == nil:
+			scenariosParentResolved, scenariosParentOK = resolved, true
+		case os.IsNotExist(err):
+			// No suites at all under ONRISE_HOME yet; every
+			// binding below falls through to "missing".
+		default:
+			return nil, err
+		}
+	}
 
 	var out []UnsupportedError
 	for _, name := range mappingKeys(stages) {
@@ -147,19 +171,20 @@ func unsupportedHoldoutSuites(onriseHome, factoryName string, doc *yaml.Node) ([
 		suite := decodeString(mappingChild(holdout, "suite"))
 
 		found := false
-		if pathComponentSafe(factoryName) && pathComponentSafe(suite) {
-			suitePath := filepath.Join(onriseHome, "scenarios", factoryName, suite, "suite.yaml")
-			regular, err := isRegularFile(suitePath)
+		if scenariosParentOK && pathComponentSafe(suite) {
+			factoryBoundary := filepath.Join(scenariosParentResolved, factoryName)
+			suitePath := filepath.Join(factoryBoundary, suite, "suite.yaml")
+			regular, err := regularFileWithinBoundary(factoryBoundary, suitePath)
 			if err != nil {
 				return nil, err
 			}
 			if regular {
-				found = true
-				if isRejected("holdout cases without command") {
-					caseErrs, err := unsupportedHoldoutCases(suitePath, suite)
-					if err != nil {
-						return nil, err
-					}
+				caseErrs, usable, err := unsupportedHoldoutCases(factoryBoundary, suitePath, suite)
+				if err != nil {
+					return nil, err
+				}
+				if usable {
+					found = true
 					out = append(out, caseErrs...)
 				}
 			}
@@ -178,10 +203,27 @@ func unsupportedHoldoutSuites(onriseHome, factoryName string, doc *yaml.Node) ([
 	return out, nil
 }
 
-// isRegularFile reports whether path exists and is a regular file,
-// without following a symlink at path itself.
-func isRegularFile(path string) (bool, error) {
-	info, err := os.Lstat(path) //nolint:gosec // every caller builds path from segments already checked by pathComponentSafe
+// regularFileWithinBoundary reports whether path, once every symlink in
+// it is resolved, is a regular file that stays inside boundary (an
+// unresolved, literal path: the comparison is against what boundary
+// says, not against where boundary itself might resolve to, since
+// boundary can itself be a symlinked directory under attack). A
+// missing path, or one that resolves outside boundary through any
+// symlinked ancestor, is reported as false rather than as an error:
+// both are "not usable", for the same reason a plain missing file is.
+func regularFileWithinBoundary(boundary, path string) (bool, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if resolved != boundary && !strings.HasPrefix(resolved, boundary+string(filepath.Separator)) {
+		return false, nil
+	}
+
+	info, err := os.Lstat(resolved) //nolint:gosec // resolved is the fully symlink-resolved form of path, already confirmed to stay inside boundary
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -194,20 +236,27 @@ func isRegularFile(path string) (bool, error) {
 // unsupportedHoldoutCases reads suitePath's cases (a list of case
 // slugs; each case's own content lives in a sibling
 // cases/<case>.yaml) and reports one UnsupportedError per case whose
-// file is missing, not a regular file, or has no command.
-func unsupportedHoldoutCases(suitePath, suite string) ([]UnsupportedError, error) {
-	data, err := os.ReadFile(suitePath) //nolint:gosec // suitePath's components are checked by pathComponentSafe and confirmed a regular file by isRegularFile above
+// file is missing, not a regular file, or has no non-empty string
+// command. usable is false when suitePath has no non-empty cases list
+// at all (schema-invalid on its own), in which case the suite as a
+// whole is not usable and errs is always nil: the caller reports the
+// suite itself as missing instead.
+func unsupportedHoldoutCases(factoryBoundary, suitePath, suite string) (errs []UnsupportedError, usable bool, err error) {
+	data, err := os.ReadFile(suitePath) //nolint:gosec // suitePath is confirmed by regularFileWithinBoundary to be a regular file inside factoryBoundary
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	suiteDoc, err := parseYAMLDocument(data)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	casesNode := mappingChild(suiteDoc, "cases")
-	if casesNode == nil || casesNode.Kind != yaml.SequenceNode {
-		return nil, nil
+	if casesNode == nil || casesNode.Kind != yaml.SequenceNode || len(casesNode.Content) == 0 {
+		return nil, false, nil
+	}
+	if !isRejected("holdout cases without command") {
+		return nil, true, nil
 	}
 
 	suiteDir := filepath.Dir(suitePath)
@@ -222,28 +271,30 @@ func unsupportedHoldoutCases(suitePath, suite string) ([]UnsupportedError, error
 		}
 
 		casePath := filepath.Join(suiteDir, "cases", caseName+".yaml")
-		regular, err := isRegularFile(casePath)
+		regular, err := regularFileWithinBoundary(factoryBoundary, casePath)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !regular {
 			out = append(out, UnsupportedError{File: rootDocFile, Field: field})
 			continue
 		}
 
-		caseData, err := os.ReadFile(casePath) //nolint:gosec // casePath's case name is checked by pathComponentSafe and confirmed a regular file by isRegularFile above
+		caseData, err := os.ReadFile(casePath) //nolint:gosec // casePath is confirmed by regularFileWithinBoundary to be a regular file inside factoryBoundary
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		caseDoc, err := parseYAMLDocument(caseData)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if mappingChild(caseDoc, "command") == nil {
+
+		cmd := mappingChild(caseDoc, "command")
+		if cmd == nil || isExplicitNull(cmd) || !isScalarString(cmd) || cmd.Value == "" {
 			out = append(out, UnsupportedError{File: rootDocFile, Field: field})
 		}
 	}
-	return out, nil
+	return out, true, nil
 }
 
 // ONRISEHome returns the ONRISE_HOME directory: the ONRISE_HOME
