@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // TokenByteLength is the number of random bytes (256 bits) crypto/rand
@@ -108,20 +109,99 @@ func isValidTokenHex(data []byte) bool {
 	return true
 }
 
-// recreateToken generates a fresh token and publishes it to
-// tokenFileName. This naive version (slice 1) is not yet safe under
-// concurrent callers racing from the same stale observation; the
-// lock-guarded protocol that closes that race is added in slice 2.
+// recreateToken performs the lock-guarded recovery that makes two
+// callers racing from the same stale observation (missing file, or
+// corrupt content) converge on one published value instead of
+// returning two different ones:
+//
+//  1. Open ONRISE_HOME through an *os.Root (symlink-safe).
+//  2. Open (or create, once, forever) tokenLockFileName and block on
+//     lockFile until this call holds the exclusive kernel advisory
+//     lock on it. Exactly one caller is ever inside steps 3-4 below
+//     for a given directory at a time.
+//  3. Re-verify with readValidToken *under the lock*, not against
+//     whatever this call observed before it held the lock: if the
+//     file is valid now (a caller that held the lock earlier already
+//     fixed it), return that value without writing anything.
+//  4. Only on a genuine miss does this call generate a candidate and
+//     publish it via writeAndPublishToken, whose only write to
+//     tokenFileName is a single atomic rename.
+//
+// The lock is released (and the lock file closed) before returning,
+// letting the next waiter, if any, proceed to its own step 3. The
+// lock file itself is never removed.
 func (s *TokenStore) recreateToken() (string, error) {
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return "", fmt.Errorf("config: open %s: %w", s.dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	lockHandle, err := root.OpenFile(tokenLockFileName, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("config: open %s: %w", filepath.Join(s.dir, tokenLockFileName), err)
+	}
+	defer func() { _ = lockHandle.Close() }()
+
+	if err := lockFile(lockHandle); err != nil {
+		return "", fmt.Errorf("config: lock %s: %w", filepath.Join(s.dir, tokenLockFileName), err)
+	}
+	defer func() { _ = unlockFile(lockHandle) }()
+
+	if tok, ok := readValidToken(s.dir); ok {
+		return tok, nil
+	}
+
+	return writeAndPublishToken(root)
+}
+
+// writeAndPublishToken generates TokenByteLength random bytes, writes
+// their hex encoding to a uniquely named temp file within root (an
+// exclusive create, so even two publishes inside the same lock epoch
+// can never collide on the temp name), syncs and closes it, then
+// root.Renames it onto tokenFileName: one atomic syscall that replaces
+// whatever was there (missing or corrupt). Callers must hold the
+// tokenLockFileName lock before calling this.
+func writeAndPublishToken(root *os.Root) (string, error) {
 	buf := make([]byte, TokenByteLength)
 	if _, err := rand.Read(buf); err != nil {
 		return "", fmt.Errorf("config: generate token: %w", err)
 	}
 	tok := hex.EncodeToString(buf)
 
-	path := filepath.Join(s.dir, tokenFileName)
-	if err := os.WriteFile(path, []byte(tok), 0o600); err != nil { //nolint:gosec // path is s.dir (resolved once at LoadTokenStore) joined with the fixed tokenFileName constant
-		return "", fmt.Errorf("config: write %s: %w", path, err)
+	tmpName := fmt.Sprintf("%s.tmp-%d-%d", tokenFileName, os.Getpid(), time.Now().UnixNano())
+	f, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("config: create temp token file %s: %w", tmpName, err)
 	}
+
+	if werr := writeSyncCloseToken(f, tmpName, tok); werr != nil {
+		_ = root.Remove(tmpName)
+		return "", werr
+	}
+
+	if rerr := root.Rename(tmpName, tokenFileName); rerr != nil {
+		_ = root.Remove(tmpName)
+		return "", fmt.Errorf("config: rename %s to %s: %w", tmpName, tokenFileName, rerr)
+	}
+
 	return tok, nil
+}
+
+// writeSyncCloseToken writes tok to f, syncs it, then closes it. It
+// does no cleanup of its own; the caller removes the temp file on any
+// error this returns.
+func writeSyncCloseToken(f *os.File, displayName, tok string) error {
+	if _, err := f.Write([]byte(tok)); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("config: write %s: %w", displayName, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("config: sync %s: %w", displayName, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("config: close %s: %w", displayName, err)
+	}
+	return nil
 }
