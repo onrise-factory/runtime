@@ -1,0 +1,18 @@
+csfsVersion: "0.1"
+name: x-key-factory
+x-acme: root-value
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
+pipeline:
+  agent: lead
+  start:
+    to: work
+  stages:
+    work:
+      agent: lead
+      prompt: Do the work.
+      x-acme: stage-value
+      to: end

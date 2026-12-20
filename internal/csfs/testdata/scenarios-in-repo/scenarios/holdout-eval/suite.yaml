@@ -1,0 +1,4 @@
+name: holdout-eval
+minSatisfaction: 0.8
+cases:
+  - demo

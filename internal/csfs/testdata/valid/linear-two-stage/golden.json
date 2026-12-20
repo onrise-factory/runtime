@@ -1,0 +1,64 @@
+{
+  "Name": "linear-two-stage",
+  "CSFSVersion": "0.1",
+  "Pipeline": {
+    "LeadAgent": {
+      "Name": "lead",
+      "Role": "lead",
+      "Model": "claude-sonnet-4-6",
+      "Harness": {
+        "Type": "",
+        "Model": "",
+        "ReasoningLevel": "",
+        "Auth": "",
+        "X": null
+      },
+      "X": null
+    },
+    "Stages": [
+      {
+        "Name": "draft",
+        "Agent": "lead",
+        "Prompt": "Draft the change.",
+        "Approvals": null,
+        "Checks": null,
+        "Holdout": null,
+        "X": null
+      },
+      {
+        "Name": "review",
+        "Agent": "lead",
+        "Prompt": "Review the change.",
+        "Approvals": [
+          {
+            "Name": "diff_signoff",
+            "Kind": "diff",
+            "Prompt": "Review the diff for correctness and scope.",
+            "Outputs": "'approved' or 'revise'",
+            "RequiredApprovers": 1,
+            "X": null
+          }
+        ],
+        "Checks": [
+          {
+            "Name": "lint",
+            "Command": [
+              "make",
+              "lint"
+            ],
+            "WorkingDirectory": "",
+            "TimeoutSeconds": 0,
+            "RetriesMax": 0,
+            "RetriesBackoffSeconds": 0,
+            "OnFailure": "block",
+            "X": null
+          }
+        ],
+        "Holdout": null,
+        "X": null
+      }
+    ],
+    "X": null
+  },
+  "X": null
+}

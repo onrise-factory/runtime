@@ -1,0 +1,10 @@
+csfsVersion: "0.1"
+name: test-factory
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
+pipeline:
+  import:
+    source: git+https://example.com/shared-pipeline.git
