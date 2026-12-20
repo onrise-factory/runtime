@@ -99,6 +99,12 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				if _, err := e.options.GitHub.OpenDraftPR(ctx, e.options.Owner, e.options.Repo, "onrise/"+e.runID, e.options.BaseBranch, e.options.PRTitle, e.options.PRBody); err != nil {
 					return core.StepResult{}, err
 				}
+			case core.StepPostStatus:
+				stepID := strconv.Itoa(i) + "/" + string(kind)
+				body := fmt.Sprintf("Stage %s completed", stage.Name)
+				if _, _, err := e.options.GitHub.PostComment(ctx, e.options.Owner, e.options.Repo, e.options.IssueNumber, e.runID, stepID, string(e.attempt.ID), body); err != nil {
+					return core.StepResult{}, err
+				}
 			}
 		}
 	}

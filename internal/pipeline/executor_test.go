@@ -144,8 +144,9 @@ func TestExecutor_AgentWithoutChangesFails(t *testing.T) {
 }
 
 type recordingGitHub struct {
-	pushes []string
-	prs    []github.PullRequest
+	pushes   []string
+	prs      []github.PullRequest
+	comments []string
 }
 
 func (g *recordingGitHub) Push(ctx context.Context, dir, branch, expected string) error {
@@ -168,8 +169,16 @@ func (g *recordingGitHub) OpenDraftPR(_ context.Context, _, _, head, _, _, _ str
 	return pr, nil
 }
 
-func (g *recordingGitHub) PostComment(context.Context, string, string, int, string, string, string, string) (github.Comment, bool, error) {
-	return github.Comment{}, false, nil
+func (g *recordingGitHub) PostComment(_ context.Context, _, _ string, _ int, run, step, attempt, body string) (github.Comment, bool, error) {
+	marker := github.Marker(run, step, attempt)
+	for i, comment := range g.comments {
+		if strings.Contains(comment, marker) {
+			return github.Comment{ID: int64(i + 1), Body: comment}, false, nil
+		}
+	}
+	comment := marker + "\n" + body
+	g.comments = append(g.comments, comment)
+	return github.Comment{ID: int64(len(g.comments)), Body: comment}, true, nil
 }
 
 func TestExecutor_PushAndEnsureDraftPROnce(t *testing.T) {

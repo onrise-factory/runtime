@@ -4,14 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	blobfs "github.com/onrise-factory/runtime/internal/blob/fs"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
+	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
 	"github.com/onrise-factory/runtime/internal/worktree"
 	_ "modernc.org/sqlite"
 )
@@ -104,6 +111,114 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("run did not finish")
+	}
+}
+
+func newIntegrationPipeline(t *testing.T, home string, manager *worktree.Manager, agent core.Executor, gh GitHub) *Pipeline {
+	t.Helper()
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	p, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: gh, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", PRBody: "body", IssueNumber: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestRun_ExecutesLinearStagesAndPostsOnce(t *testing.T) {
+	home, bare, manager := repoFixture(t)
+	agent := &editingAgent{edit: true}
+	gh := &recordingGitHub{}
+	p := newIntegrationPipeline(t, home, manager, agent, gh)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "first", Prompt: "one"}, {Name: "second", Prompt: "two"}}}}}
+	result, err := p.Run(context.Background(), load, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunSucceeded {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+	dir := filepath.Join(home, "worktrees", "run1")
+	log := gitTest(t, dir, "log", "--format=%B", "HEAD")
+	if strings.Index(log, "Onrise-Stage: 1") > strings.Index(log, "Onrise-Stage: 0") || !strings.Contains(log, "Onrise-Stage: 0") {
+		t.Fatalf("stage commits out of order: %q", log)
+	}
+	if gitTest(t, bare, "rev-parse", "refs/heads/onrise/run1") != gitTest(t, dir, "rev-parse", "HEAD") {
+		t.Fatal("remote tip differs from local HEAD")
+	}
+	if len(gh.prs) != 1 || !gh.prs[0].Draft || len(gh.comments) != 2 {
+		t.Fatalf("PRs = %+v, comments = %v", gh.prs, gh.comments)
+	}
+	for i := range 2 {
+		if !strings.Contains(gh.comments[i], github.Marker("run1", string(rune('0'+i))+"/post_status_comment", string(result.Attempt.ID))) {
+			t.Fatalf("comment %d = %q", i, gh.comments[i])
+		}
+	}
+	replay := &compositeExecutor{options: p.options, factory: load.Factory, runID: "run1", attempt: result.Attempt}
+	if got, err := replay.Run(context.Background(), core.StepInput{WorkDir: dir}); err != nil || got.Status != core.StepSucceeded {
+		t.Fatalf("replay = %+v, %v", got, err)
+	}
+	if agent.calls != 2 || len(gh.prs) != 1 || len(gh.comments) != 2 || gitTest(t, dir, "rev-list", "--count", "HEAD") != "3" {
+		t.Fatalf("replay duplicated effects: calls %d, PRs %d, comments %d", agent.calls, len(gh.prs), len(gh.comments))
+	}
+}
+
+type failingAgent struct{ result core.StepResult }
+
+func (a failingAgent) Run(context.Context, core.StepInput) (core.StepResult, error) {
+	return a.result, nil
+}
+
+func TestRun_NonzeroExitFailsBeforePR(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	gh := &recordingGitHub{}
+	p := newIntegrationPipeline(t, home, manager, failingAgent{core.StepResult{Status: core.StepFailed, ExitCode: 37}}, gh)
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one"}}}}}, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunFailed || !strings.Contains(result.Reason, "37") || len(gh.prs) != 0 {
+		t.Fatalf("result = %+v, PRs %v, err %v", result, gh.prs, err)
+	}
+}
+
+func TestRun_AgentWithoutChangesFails(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	gh := &recordingGitHub{}
+	p := newIntegrationPipeline(t, home, manager, &editingAgent{}, gh)
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one"}}}}}, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunFailed || result.Reason != "agent produced no changes" || len(gh.prs) != 0 {
+		t.Fatalf("result = %+v, PRs %v, err %v", result, gh.prs, err)
+	}
+}
+
+func TestRun_HostExecutesFakeAgent(t *testing.T) {
+	home, bare, manager := repoFixture(t)
+	binary := filepath.Join(t.TempDir(), "fakeagent")
+	cmd := exec.Command("go", "build", "-o", binary, "../testkit/fakeagent/cmd/fakeagent")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fakeagent: %v: %s", err, out)
+	}
+	script := filepath.Join(t.TempDir(), "script.json")
+	content := `{"steps":[{"kind":"edit","path":"change.txt","content":"changed"},{"kind":"jsonl","line":{"type":"result","subtype":"success","is_error":false,"result":"ok"}}]}`
+	if err := os.WriteFile(script, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(launcher, []byte(fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\nexec %q \"$@\"\n", binary)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := host.New(blobs, host.WithClaudePath(launcher), host.WithEnv(append(os.Environ(), fakeagent.ScriptEnv+"="+script)))
+	gh := &recordingGitHub{}
+	p := newIntegrationPipeline(t, home, manager, agent, gh)
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunSucceeded || len(gh.prs) != 1 || len(gh.comments) != 1 {
+		t.Fatalf("result = %+v, PRs %d, comments %d, err %v", result, len(gh.prs), len(gh.comments), err)
+	}
+	if gitTest(t, bare, "rev-parse", "refs/heads/onrise/run1") != gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD") {
+		t.Fatal("fake agent commit not pushed")
 	}
 }
 
