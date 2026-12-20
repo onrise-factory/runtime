@@ -348,3 +348,55 @@ func TestRun_RecordsCLIVersion(t *testing.T) {
 		t.Errorf("metadata cli_version = %q, want %q", meta.CLIVersion, "9.9.9 (fakeclaude)")
 	}
 }
+
+func TestRun_NoResultEvent_UsesExitCode(t *testing.T) {
+	stderrLines := make([]string, 0, 60)
+	for i := 0; i < 60; i++ {
+		stderrLines = append(stderrLines, fmt.Sprintf("stderr line %d", i))
+	}
+	scriptPath := writeScript(t, fakeScript{
+		Lines:  []string{`{"type":"system","subtype":"init"}`},
+		Stderr: stderrLines,
+	})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_EXIT=3",
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-5",
+		StepID:    "step-5",
+		AttemptID: "attempt-5",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil (normal exit returns nil error per core.Executor)", err)
+	}
+	if result.Status != core.StepFailed {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepFailed)
+	}
+	if result.ExitCode != 3 {
+		t.Errorf("ExitCode = %d, want 3", result.ExitCode)
+	}
+
+	b, ok := blobs.get("runs/run-5/steps/step-5/attempts/attempt-5/stderr-tail.txt")
+	if !ok {
+		t.Fatal("stderr-tail blob was never written")
+	}
+	got := strings.Split(string(b), "\n")
+	if len(got) != 50 {
+		t.Fatalf("stderr-tail has %d lines, want 50", len(got))
+	}
+	wantTail := stderrLines[len(stderrLines)-50:]
+	for i, line := range got {
+		if line != wantTail[i] {
+			t.Errorf("stderr-tail line %d = %q, want %q", i, line, wantTail[i])
+		}
+	}
+}
