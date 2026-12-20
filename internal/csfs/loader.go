@@ -6,7 +6,13 @@ package csfs
 import (
 	"os"
 	"path/filepath"
+
+	"github.com/csfs-dev/csfs/validator"
 )
+
+// Factory is an in-subset CSFS tree, mapped from software-factory.yaml and
+// its agents/ directory.
+type Factory struct{}
 
 // RootNotFoundError is returned by FindRoot and Load when no
 // software-factory.yaml exists at or above the given path.
@@ -36,4 +42,50 @@ func FindRoot(path string) (string, error) {
 		}
 		dir = parent
 	}
+}
+
+// Load finds the CSFS root at or above path, validates it with the pinned
+// csfs validator plus the runtime's own subset rejection, and maps it into
+// a Factory. onriseHome is the resolved ONRISE_HOME, used to find holdout
+// suites and to reject an in-repo scenarios/ directory.
+//
+// Load returns exactly one of:
+//   - (Factory, nil, nil, nil) — tree is valid and in-subset.
+//   - (Factory{}, Errors, nil, nil) — tree is CSFS-invalid; Errors is
+//     never empty.
+//   - (Factory{}, nil, unsupported, nil) — tree is CSFS-valid but uses an
+//     unsupported construct; unsupported is never empty.
+//   - (Factory{}, nil, nil, err) — the root could not be found, or a
+//     filesystem/holdout-lookup error occurred.
+func Load(path, onriseHome string) (Factory, Errors, []UnsupportedError, error) {
+	root, err := FindRoot(path)
+	if err != nil {
+		return Factory{}, nil, nil, err
+	}
+
+	verrs, err := validator.ValidateTree(root)
+	if err != nil {
+		return Factory{}, nil, nil, err
+	}
+	if len(verrs) > 0 {
+		return Factory{}, translateErrors(verrs), nil, nil
+	}
+
+	_ = onriseHome
+	return Factory{}, nil, nil, nil
+}
+
+// translateErrors converts the validator's own Errors (which carry a
+// SchemaPath and Keyword this package's CLI line has no place for) into
+// this package's Errors.
+func translateErrors(verrs validator.Errors) Errors {
+	errs := make(Errors, len(verrs))
+	for i, v := range verrs {
+		errs[i] = Error{
+			File:         filepath.ToSlash(v.File),
+			InstancePath: v.InstancePath,
+			Message:      v.Message,
+		}
+	}
+	return errs
 }

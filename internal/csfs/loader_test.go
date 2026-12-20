@@ -10,10 +10,10 @@ func TestFindRoot_WalksUpToSoftwareFactoryYAML(t *testing.T) {
 	tmp := t.TempDir()
 	root := filepath.Join(tmp, "a")
 	leaf := filepath.Join(root, "b", "c")
-	if err := os.MkdirAll(leaf, 0o755); err != nil {
+	if err := os.MkdirAll(leaf, 0o750); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "software-factory.yaml"), []byte("csfsVersion: \"0.1\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "software-factory.yaml"), []byte("csfsVersion: \"0.1\"\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
