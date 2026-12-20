@@ -4,8 +4,6 @@ go 1.27.5
 
 require (
 	github.com/a-h/templ v0.3.1118
-	github.com/chromedp/cdproto v0.161.4
-	github.com/chromedp/chromedp v0.24.8
 	github.com/csfs-dev/csfs v0.1.0
 	github.com/dbos-inc/dbos-transact-golang v1.11.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
@@ -23,7 +21,6 @@ require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/fatih/color v1.19.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
-	github.com/go-json-experiment/json v0.0.0-20260213210345-44df1a37e875 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/jackc/pgerrcode v0.0.0-20250907135507-afb5586c32a6 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
