@@ -16,7 +16,7 @@ func TestAtomicWriteFile_WritesNewFileAtExactPerm(t *testing.T) {
 	}
 
 	path := filepath.Join(dir, "config.yaml")
-	got, err := os.ReadFile(path)
+	got, err := os.ReadFile(path) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestAtomicWriteFile_OverwritesExistingAtomically(t *testing.T) {
 		t.Fatalf("atomicWriteFile (second): %v", err)
 	}
 
-	got, err := os.ReadFile(filepath.Join(dir, name))
+	got, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestAtomicWriteFile_BeforeRenameHookErrorLeavesPreviousFileIntact(t *testin
 		t.Errorf("dir entries = %v, want exactly [%s]", entries, name)
 	}
 
-	got, rferr := os.ReadFile(filepath.Join(dir, name))
+	got, rferr := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if rferr != nil {
 		t.Fatalf("ReadFile: %v", rferr)
 	}

@@ -136,7 +136,7 @@ func Load(opts ...Option) (*Store, error) {
 // readConfig reads and parses config.yaml from s.dir.
 func (s *Store) readConfig() (Config, error) {
 	path := filepath.Join(s.dir, configFileName)
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // path is s.dir (resolved once at Load) joined with the fixed configFileName constant, not external input
 	if err != nil {
 		return Config{}, fmt.Errorf("config: read %s: %w", path, err)
 	}

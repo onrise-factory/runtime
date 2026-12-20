@@ -52,7 +52,7 @@ func TestLoad_ReadsExistingConfig(t *testing.T) {
 		t.Errorf("Theme = %+v, want {ID: %q, Mode: %q}", theme, ThemeOnrise, ModeDark)
 	}
 
-	got, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	got, err := os.ReadFile(filepath.Join(dir, "config.yaml")) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -112,7 +112,7 @@ func TestStore_SetTheme_RejectsUnknownThemeID(t *testing.T) {
 	}
 
 	path := filepath.Join(dir, "config.yaml")
-	before, err := os.ReadFile(path)
+	before, err := os.ReadFile(path) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestStore_SetTheme_RejectsUnknownThemeID(t *testing.T) {
 		t.Fatalf("SetTheme error = %v, want wrapping %v", err, ErrUnknownTheme)
 	}
 
-	after, err := os.ReadFile(path)
+	after, err := os.ReadFile(path) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestStore_SetTheme_RejectsUnknownMode(t *testing.T) {
 	}
 
 	path := filepath.Join(dir, "config.yaml")
-	before, err := os.ReadFile(path)
+	before, err := os.ReadFile(path) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestStore_SetTheme_RejectsUnknownMode(t *testing.T) {
 		t.Fatalf("SetTheme error = %v, want wrapping %v", err, ErrUnknownMode)
 	}
 
-	after, err := os.ReadFile(path)
+	after, err := os.ReadFile(path) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestStore_ConcurrentSetTheme_RaceSafe(t *testing.T) {
 	}
 	wg.Wait()
 
-	data, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	data, err := os.ReadFile(filepath.Join(dir, "config.yaml")) //nolint:gosec // test-only: path built from t.TempDir(), no attacker-controlled input
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
