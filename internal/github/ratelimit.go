@@ -2,10 +2,17 @@ package github
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
 )
+
+// maxRetryAfterSeconds is the largest Retry-After value, in seconds, that
+// can be converted to a time.Duration (int64 nanoseconds) without
+// overflow. A value beyond this is treated as unparseable rather than
+// silently wrapping into a bogus (possibly negative) reset time.
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
 
 // RateLimitError is returned by any Client method whose response is rate
 // limited. Reset is when the limit is expected to clear.
@@ -73,9 +80,13 @@ func rateLimitResetHeader(resp *http.Response) (time.Time, bool) {
 }
 
 // parseRetryAfter parses Retry-After as either an integer number of
-// seconds relative to now, or an HTTP date.
+// seconds relative to now, or an HTTP date. A seconds value that would
+// overflow time.Duration (or is negative) is treated as unparseable.
 func parseRetryAfter(raw string, now time.Time) (time.Time, bool) {
-	if secs, err := strconv.Atoi(raw); err == nil {
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs < 0 || secs > maxRetryAfterSeconds {
+			return time.Time{}, false
+		}
 		return now.Add(time.Duration(secs) * time.Second), true
 	}
 	if when, err := http.ParseTime(raw); err == nil {

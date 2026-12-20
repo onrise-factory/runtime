@@ -196,6 +196,32 @@ func TestDo_RateLimit_Cases(t *testing.T) {
 		}
 	})
 
+	t.Run("Retry-After large enough to overflow is not mistaken for a valid rate limit", func(t *testing.T) {
+		srv := newFakeServer(t)
+		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
+			// math.MaxInt64 seconds: parses fine as an int64, but
+			// multiplying by time.Second to build a time.Duration
+			// overflows, so this must not silently produce a bogus
+			// *RateLimitError.Reset.
+			w.Header().Set("Retry-After", "9223372036854775807")
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		c := newTestClient(t, srv)
+
+		_, err := c.GetIssue(context.Background(), "acme", "widget", 1)
+
+		var statusErr *StatusError
+		if !errors.As(err, &statusErr) {
+			t.Fatalf("GetIssue() error = %v, want *StatusError for an overflowing Retry-After", err)
+		}
+		if statusErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("StatusError.StatusCode = %d, want %d", statusErr.StatusCode, http.StatusTooManyRequests)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("fake server received %d requests, want exactly 1", got)
+		}
+	})
+
 	t.Run("429 with neither shape is a StatusError", func(t *testing.T) {
 		srv := newFakeServer(t)
 		srv.SetHandler(func(w http.ResponseWriter, r *http.Request) {
