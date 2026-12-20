@@ -76,6 +76,7 @@ type Executor struct {
 	maxTokensPerStep int64
 	idleTimeout      time.Duration
 	settingsRoot     string
+	commandWrapper   func(string, []string) (string, []string)
 }
 
 // Option configures an Executor.
@@ -163,6 +164,10 @@ func WithIdleTimeout(d time.Duration) Option {
 // keeps today's unrestricted argv, for every existing test.
 func WithSettingsRoot(dir string) Option {
 	return func(e *Executor) { e.settingsRoot = dir }
+}
+
+func WithCommandWrapper(wrap func(string, []string) (string, []string)) Option {
+	return func(e *Executor) { e.commandWrapper = wrap }
 }
 
 // WithEnv overrides the base environment passed to the claude process.
@@ -787,7 +792,10 @@ func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd,
 		}
 		argv = append(argv, "--settings", settingsPath)
 	}
-	cmd := exec.Command(claudePath, argv...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	if e.commandWrapper != nil {
+		claudePath, argv = e.commandWrapper(claudePath, argv)
+	}
+	cmd := exec.Command(claudePath, argv...) //nolint:gosec // path is resolved or provided by the trusted wrapper option
 	cmd.Dir = input.WorkDir
 	cmd.Stdin = strings.NewReader(input.Prompt)
 	cmd.Env = filterEnv(e.env)

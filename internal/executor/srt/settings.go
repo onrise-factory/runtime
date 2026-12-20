@@ -1,0 +1,117 @@
+package srt
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/onrise-factory/runtime/internal/config"
+)
+
+type settings struct {
+	Filesystem struct {
+		AllowWrite []string `json:"allowWrite"`
+		DenyRead   []string `json:"denyRead"`
+		AllowRead  []string `json:"allowRead"`
+	} `json:"filesystem"`
+	Network struct {
+		AllowedDomains []string `json:"allowedDomains"`
+	} `json:"network"`
+}
+
+func WriteSettings(home, runID, workDir string, domains []string) (string, error) {
+	if err := config.ValidateSRTAllowedDomains(domains); err != nil {
+		return "", err
+	}
+	if runID == "" || runID == "." || runID == ".." || strings.ContainsAny(runID, "/\\") {
+		return "", fmt.Errorf("srt: invalid run ID")
+	}
+	root, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", err
+	}
+	work, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return "", err
+	}
+	expected := filepath.Join(root, "worktrees", runID)
+	if work != expected {
+		return "", fmt.Errorf("srt: worktree does not belong to run")
+	}
+	runDir := filepath.Join(root, "runs", runID)
+	if info, err := os.Lstat(runDir); err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("srt: run directory is redirected")
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.MkdirAll(runDir, 0700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(runDir, 0700); err != nil { //nolint:gosec // run directory requires owner access
+		return "", err
+	}
+	resolvedRun, err := filepath.EvalSymlinks(runDir)
+	if err != nil || resolvedRun != runDir {
+		return "", fmt.Errorf("srt: run directory is redirected")
+	}
+	path := filepath.Join(runDir, "srt-settings.json")
+	state := os.Getenv("CLAUDE_CONFIG_DIR")
+	if state == "" {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		state = filepath.Join(user, ".claude")
+	}
+	state, err = filepath.Abs(state)
+	if err != nil {
+		return "", err
+	}
+	if resolved, e := filepath.EvalSymlinks(state); e == nil {
+		state = resolved
+	}
+	var cfg settings
+	cfg.Filesystem.AllowWrite = []string{work, state}
+	cfg.Filesystem.AllowRead = []string{work}
+	realHome := os.Getenv("ONRISE_HOME")
+	if realHome == "" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		realHome = filepath.Join(userHome, ".onrise")
+	}
+	if resolved, e := filepath.EvalSymlinks(realHome); e == nil {
+		realHome = resolved
+	}
+	cfg.Filesystem.DenyRead = []string{filepath.Join(root, "scenarios"), filepath.Join(root, "keys"), filepath.Join(realHome, "scenarios"), filepath.Join(realHome, "keys"), filepath.Join(root, "worktrees")}
+	cfg.Network.AllowedDomains = append([]string{}, domains...)
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(runDir, ".srt-settings-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	if err := file.Chmod(0600); err != nil {
+		_ = file.Close()
+		return "", err
+	}
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return "", err
+	}
+	if err := file.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
