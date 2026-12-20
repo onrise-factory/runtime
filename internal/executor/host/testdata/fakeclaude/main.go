@@ -68,6 +68,10 @@ func run() int {
 		spawnChild()
 	}
 
+	if os.Getenv("FAKECLAUDE_SPAWN_DETACHED_CHILD") == "1" {
+		spawnDetachedChild()
+	}
+
 	if os.Getenv("FAKECLAUDE_DUMP_ENV") == "1" {
 		return dumpEnv()
 	}
@@ -140,6 +144,31 @@ func runScript() int {
 		fmt.Fprintln(os.Stderr, line)
 	}
 
+	// Keeps writing short stdout lines well past any typical kernel pipe
+	// buffer, ignoring SIGPIPE and retrying a failed write forever
+	// instead of giving up, so this process can only ever stop if
+	// something still drains stdout or stops it outright -- used to
+	// verify that a reader which has stopped draining does not leave
+	// this process stuck unable to finish.
+	if n := os.Getenv("FAKECLAUDE_KEEP_WRITING_LINES"); n != "" {
+		signal.Ignore(syscall.SIGPIPE)
+		if count, err := strconv.Atoi(n); err == nil {
+			for i := 0; i < count; i++ {
+				line := fmt.Sprintf("keep-writing-%d-%s\n", i, strings.Repeat("x", 80))
+				for {
+					_, writeErr := io.WriteString(w, line)
+					if writeErr == nil {
+						writeErr = w.Flush()
+					}
+					if writeErr == nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+		}
+	}
+
 	// Written with no trailing newline, simulating a process that was
 	// killed (or otherwise closed stdout) mid-line, leaving a final
 	// incomplete fragment behind.
@@ -206,4 +235,28 @@ func spawnChild() {
 		return
 	}
 	fmt.Printf(`{"type":"spawned_child","pid":%d}`+"\n", cmd.Process.Pid)
+}
+
+// spawnDetachedChild re-execs this binary as a background grandchild
+// that inherits this process's stdout/stderr file descriptors
+// directly -- unlike spawnChild's tracked grandchild, which gets its
+// own /dev/null -- then returns without waiting for it. Used to verify
+// Run does not hang, or exceed its timeout, when a lingering
+// grandchild still holds a pipe end open after the direct process has
+// already exited.
+func spawnDetachedChild() {
+	self, err := os.Executable()
+	if err != nil {
+		self = os.Args[0]
+	}
+	env := append(os.Environ(), "FAKECLAUDE_SPAWN_DETACHED_CHILD=0", "FAKECLAUDE_SLEEP=30s")
+	cmd := exec.Command(self) //nolint:gosec // self-reexec as a background grandchild; fixed, harness-controlled env, no attacker-controlled input
+	cmd.Env = env
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "fakeclaude: spawning detached child:", err)
+		return
+	}
+	fmt.Printf(`{"type":"spawned_detached_child","pid":%d}`+"\n", cmd.Process.Pid)
 }

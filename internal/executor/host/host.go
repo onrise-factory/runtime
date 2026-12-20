@@ -27,6 +27,13 @@ const (
 	defaultTimeout      = 60 * time.Minute
 	versionCheckTimeout = 10 * time.Second
 	stderrTailLines     = 50
+
+	// defaultDrainGrace bounds how long Run waits for the stdout/stderr
+	// drainers to finish once the direct process has exited, before
+	// assuming a lingering grandchild is holding a pipe end open and
+	// forcing the issue (stopping whatever remains of the process group
+	// and closing the read ends itself).
+	defaultDrainGrace = 2 * time.Second
 )
 
 // Executor runs claude -p with streaming JSON output and persists its
@@ -35,6 +42,7 @@ type Executor struct {
 	blobs       core.BlobStore
 	timeout     time.Duration
 	grace       time.Duration
+	drainGrace  time.Duration
 	claudePath  string
 	env         []string
 	maxLineSize int
@@ -61,6 +69,15 @@ func WithClaudePath(path string) Option {
 	return func(e *Executor) { e.claudePath = path }
 }
 
+// WithDrainGrace overrides the default 2-second bound on how long Run
+// waits for the stdout/stderr drainers once the direct process has
+// exited, before forcing the issue. Tests use a small value so a
+// lingering-grandchild scenario doesn't have to wait out the real
+// default.
+func WithDrainGrace(d time.Duration) Option {
+	return func(e *Executor) { e.drainGrace = d }
+}
+
 // WithMaxLineSize overrides the maximum size, in bytes, of a single
 // transcript stdout line. Zero (the default) means
 // transcript.DefaultMaxLineSize. Tests use a small value to exercise
@@ -80,9 +97,10 @@ func WithEnv(env []string) Option {
 // New returns an Executor that persists transcripts through blobs.
 func New(blobs core.BlobStore, opts ...Option) *Executor {
 	e := &Executor{
-		blobs:   blobs,
-		timeout: defaultTimeout,
-		env:     os.Environ(),
+		blobs:      blobs,
+		timeout:    defaultTimeout,
+		drainGrace: defaultDrainGrace,
+		env:        os.Environ(),
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -187,22 +205,88 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 
 	select {
 	case <-waitDone:
-		<-stdoutDone
-		<-stderrDone
-		return e.finish(ctx, input, sink, tail, state, cliVersion)
+		// The direct process has exited, but a grandchild that
+		// inherited a pipe end can still be holding it open, in which
+		// case the read side never sees EOF on its own. Keep honoring
+		// ctx and the step timer while waiting to drain; if none of
+		// those settle it within a short bounded grace either, force
+		// the issue by stopping whatever remains of the process group
+		// (which also reaches a lingering grandchild in the same
+		// group) and closing the read ends ourselves.
+		select {
+		case <-drained(stdoutDone, stderrDone):
+			return e.finish(ctx, input, sink, tail, state, cliVersion)
+		case <-ctx.Done():
+			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+		case <-timer.C:
+			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+			return core.StepResult{Status: core.StepTimeout}, nil
+		case <-time.After(e.drainGrace):
+			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+			return e.finish(ctx, input, sink, tail, state, cliVersion)
+		}
 	case <-ctx.Done():
 		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
 		<-waitDone
-		<-stdoutDone
-		<-stderrDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
 		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
 	case <-timer.C:
 		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
 		<-waitDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepTimeout}, nil
+	case <-sink.fatalCh():
+		// The transcript capture hit something (currently: an oversized
+		// line) that makes it untrustworthy, and claude may still be
+		// writing with nothing draining it, which can block it on a
+		// full pipe and leave it unable to exit on its own. Stop it
+		// immediately rather than waiting for the step timeout to do it
+		// instead.
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{}, sink.err()
+	}
+}
+
+// drained returns a channel that closes once both stdoutDone and
+// stderrDone have closed.
+func drained(stdoutDone, stderrDone <-chan struct{}) <-chan struct{} {
+	c := make(chan struct{})
+	go func() {
+		defer close(c)
 		<-stdoutDone
 		<-stderrDone
-		return core.StepResult{Status: core.StepTimeout}, nil
+	}()
+	return c
+}
+
+// waitDrainWithGrace waits for the drainers to finish, but only for a
+// short bounded grace, before forcing the issue the same way
+// forceStopAndClose does. Used on the cancel/timeout paths, where the
+// process group has already been signaled to stop: this is a second
+// safety net for the same lingering-grandchild scenario, in case that
+// signal did not reach every holder of a pipe end.
+func (e *Executor) waitDrainWithGrace(handle *procs.Handle, stdoutR, stderrR *os.File, stdoutDone, stderrDone <-chan struct{}) {
+	select {
+	case <-drained(stdoutDone, stderrDone):
+	case <-time.After(e.drainGrace):
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
 	}
+}
+
+// forceStopAndClose stops whatever remains of the process group and
+// force-closes the read ends of both pipes, then waits for the
+// drainers to see that and finish. Closing a pipe's read end while a
+// goroutine is blocked reading it makes that read return an error
+// immediately, which is what guarantees the drainers end here even if
+// a lingering grandchild never gives up its copy of the write end.
+func (e *Executor) forceStopAndClose(handle *procs.Handle, stdoutR, stderrR *os.File, stdoutDone, stderrDone <-chan struct{}) {
+	_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+	_ = stdoutR.Close()
+	_ = stderrR.Close()
+	<-drained(stdoutDone, stderrDone)
 }
 
 // finish builds the StepResult for a process that exited on its own

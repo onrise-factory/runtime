@@ -38,10 +38,13 @@ type transcriptSink struct {
 	buf      []byte
 	result   *resultEvent
 	firstErr error
+
+	fatal     chan struct{}
+	fatalOnce sync.Once
 }
 
 func newTranscriptSink(blobs core.BlobStore, key string, maxLineSize int) *transcriptSink {
-	return &transcriptSink{blobs: blobs, key: key, maxLineSize: maxLineSize}
+	return &transcriptSink{blobs: blobs, key: key, maxLineSize: maxLineSize, fatal: make(chan struct{})}
 }
 
 // consume reads r line by line until EOF, a read error, or a line over
@@ -84,7 +87,15 @@ func (s *transcriptSink) consume(r io.Reader) {
 			// continuing past lost data; stop consuming, since anything
 			// read after this point can no longer be trusted to be
 			// positioned correctly relative to what was dropped.
+			//
+			// Stopping here alone is not enough: if claude keeps writing
+			// after this line, and nothing else is draining stdout, its
+			// writes can block on a full pipe, so it never exits on its
+			// own. fatal tells Run to stop the process immediately
+			// instead of waiting for that to happen (or for the step's
+			// own timeout to eventually do it instead).
 			s.recordErr(fmt.Errorf("host: transcript line %d exceeds the %d-byte limit and was not persisted: %w", tooLong.Number, tooLong.Max, err))
+			s.fatalOnce.Do(func() { close(s.fatal) })
 			return
 		}
 		return
@@ -132,6 +143,14 @@ func (s *transcriptSink) err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.firstErr
+}
+
+// fatalCh closes once consume has hit a condition that makes the
+// transcript capture untrustworthy and that can leave claude unable to
+// exit on its own (currently: an oversized line), so the caller should
+// stop the process immediately rather than waiting for it.
+func (s *transcriptSink) fatalCh() <-chan struct{} {
+	return s.fatal
 }
 
 // stderrTail keeps only the last max lines written to it.

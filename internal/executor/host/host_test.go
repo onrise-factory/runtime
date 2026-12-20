@@ -1015,3 +1015,144 @@ func TestRun_StderrTailSurvivesOversizedLine(t *testing.T) {
 		}
 	}
 }
+
+// TestRun_GrandchildHoldingPipeDoesNotBlockRun spawns a background
+// grandchild that inherits stdout/stderr directly (so it holds the
+// pipe's write end open) and exits the direct process immediately
+// after. The direct process exiting closes only its own copy of the
+// pipe; without stopping the rest of the process group, the read side
+// never sees EOF and Run can hang or exceed its timeout waiting to
+// drain. Run must return promptly, well under the step timeout, with
+// the lines the direct process emitted before it exited, and leave no
+// surviving process.
+func TestRun_GrandchildHoldingPipeDoesNotBlockRun(t *testing.T) {
+	lines := []string{`{"type":"system","subtype":"init"}`}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithTimeout(5*time.Second),
+		host.WithGrace(50*time.Millisecond),
+		host.WithDrainGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SPAWN_DETACHED_CHILD=1",
+		)),
+	)
+
+	done := make(chan struct{})
+	var result core.StepResult
+	var runErr error
+	start := time.Now()
+	go func() {
+		defer close(done)
+		result, runErr = executor.Run(context.Background(), core.StepInput{
+			WorkDir: t.TempDir(), Prompt: "go",
+			RunID: "run-21", StepID: "step-21", AttemptID: "attempt-21",
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s: a lingering grandchild holding the pipe open blocked it")
+	}
+	elapsed := time.Since(start)
+
+	if runErr != nil {
+		t.Fatalf("Run() error = %v, want nil", runErr)
+	}
+	if result.Status != core.StepFailed {
+		// no result event: exit-code path (AC5).
+		t.Errorf("Status = %q, want %q", result.Status, core.StepFailed)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Run took %v, want well under the 5s step timeout", elapsed)
+	}
+
+	b, ok := blobs.get("runs/run-21/steps/step-21/attempts/attempt-21/transcript.jsonl")
+	if !ok || !strings.Contains(string(b), `"subtype":"init"`) {
+		t.Fatalf("transcript = %q, want it to contain the line emitted before the direct process exited", string(b))
+	}
+
+	var childPID int
+	for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		var spawned struct {
+			Type string `json:"type"`
+			PID  int    `json:"pid"`
+		}
+		if json.Unmarshal([]byte(line), &spawned) == nil && spawned.Type == "spawned_detached_child" {
+			childPID = spawned.PID
+		}
+	}
+	if childPID == 0 {
+		t.Fatal("transcript never reported the spawned detached child's PID")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for pidAlive(childPID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pidAlive(childPID) {
+		t.Errorf("detached grandchild pid %d is still alive after Run returned", childPID)
+	}
+}
+
+// TestRun_OversizedLineDoesNotStallUntilTimeout writes one oversized
+// line, then keeps writing thousands more short lines in a tight loop
+// (well past a typical kernel pipe buffer), so the CLI can only finish
+// if something is still draining stdout or the process is stopped
+// outright. If the reader simply stops draining on the oversized line
+// (and nothing else intervenes), the CLI blocks in write() and Run
+// would have to wait out the full step timeout; it must instead return
+// StepFailed promptly, with the oversized-line error recorded.
+func TestRun_OversizedLineDoesNotStallUntilTimeout(t *testing.T) {
+	const maxLineSize = 64
+	oversized := strings.Repeat("x", maxLineSize+1)
+	scriptPath := writeScript(t, fakeScript{Lines: []string{oversized}})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxLineSize(maxLineSize),
+		host.WithTimeout(5*time.Second),
+		host.WithGrace(50*time.Millisecond),
+		host.WithDrainGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_KEEP_WRITING_LINES=50000",
+		)),
+	)
+
+	done := make(chan struct{})
+	var result core.StepResult
+	var runErr error
+	start := time.Now()
+	go func() {
+		defer close(done)
+		result, runErr = executor.Run(context.Background(), core.StepInput{
+			WorkDir: t.TempDir(), Prompt: "go",
+			RunID: "run-22", StepID: "step-22", AttemptID: "attempt-22",
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s: the oversized line appears to have stalled the CLI on a full pipe")
+	}
+	elapsed := time.Since(start)
+
+	if runErr == nil {
+		t.Fatal("Run() error = nil, want the oversized-line error")
+	}
+	if !strings.Contains(runErr.Error(), "exceeds") {
+		t.Errorf("Run() error = %v, want it to mention the line exceeding the limit", runErr)
+	}
+	if result.Status != "" {
+		t.Errorf("Status = %q, want the zero value (Run returned a bare error, not a StepResult)", result.Status)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Run took %v, want well under the 5s step timeout", elapsed)
+	}
+}
