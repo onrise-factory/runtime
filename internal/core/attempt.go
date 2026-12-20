@@ -95,8 +95,10 @@ func encodeAttemptID(nanos int64, seq uint32) AttemptID {
 // later ID — for every ID NewAttemptID actually returns, with no
 // exception. It panics instead of returning an ID once the stamp space
 // is exhausted (the timestamp already at math.MaxInt64 nanoseconds and
-// the sequence already at math.MaxUint32), which requires a clock at or
-// past the int64 nanosecond limit — the year 2262. Across process
+// the sequence already at math.MaxUint32), which can only happen once
+// the timestamp component has reached the int64 nanosecond limit
+// (around the year 2262), whether through the wall clock or through
+// sequence overflow advancing it. Across process
 // restarts, ordering is only as good as the wall clock: a clock that
 // steps backwards between restarts can produce an ID that sorts before
 // one from the prior process. Every ID NewAttemptID returns, within or

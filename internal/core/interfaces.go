@@ -64,14 +64,14 @@ type StoreTx interface {
 	// if id does not exist.
 	//
 	// Retrying with the same, original version never applies a second
-	// write: that version will not match the run's current Version
-	// again once it has advanced, whatever caused the earlier
-	// *ConflictError. A *ConflictError and a same-state
-	// *InvalidTransitionError (From == To == 'to') both mean the run is
-	// already in state 'to' by the time of the call; either way,
-	// rereading the run with GetRun shows that current state and
-	// Version, not which caller's write put it there — UpdateRunState
-	// does not track who wrote a run.
+	// write: once the run's Version has advanced, that version no longer
+	// matches. A *ConflictError means only that some write advanced the
+	// run's Version after the caller read it; the run may now be in 'to'
+	// or in whatever other state the winning writer moved it to. A
+	// same-state *InvalidTransitionError (From == To == 'to') means the
+	// run is already in state 'to'. In either case, reread the run with
+	// GetRun to see its current state and Version; UpdateRunState does
+	// not record which caller's write produced it.
 	UpdateRunState(ctx context.Context, id string, version int, to RunState) error
 
 	// RecordCheckAttempt stores one check or scenario attempt result.
