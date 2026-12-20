@@ -66,6 +66,7 @@ type Executor struct {
 	grace            time.Duration
 	drainGrace       time.Duration
 	claudePath       string
+	codexPath        string
 	env              []string
 	maxLineSize      int
 	stderrLineCap    int
@@ -94,6 +95,12 @@ func WithGrace(d time.Duration) Option {
 func WithClaudePath(path string) Option {
 	return func(e *Executor) { e.claudePath = path }
 }
+
+// WithCodex selects Codex for this executor.
+func WithCodex() Option { return func(e *Executor) { e.cli = codexCLI{} } }
+
+// WithCodexPath sets the Codex executable without selecting it.
+func WithCodexPath(path string) Option { return func(e *Executor) { e.codexPath = path } }
 
 // WithDrainGrace overrides the default 2-second bound on how long Run
 // waits for the stdout/stderr drainers once the direct process has
@@ -766,7 +773,7 @@ func stderrTailKey(input core.StepInput) string {
 // file and appends "--settings <path>" as the argv's last two entries.
 func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd, error) {
 	argv := e.cli.buildArgv(input)
-	if e.settingsRoot != "" {
+	if e.settingsRoot != "" && e.cli.binaryName() == "claude" {
 		runDir, err := validateRunID(e.settingsRoot, input.RunID)
 		if err != nil {
 			return nil, err
@@ -789,6 +796,9 @@ func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd,
 // tests never touch the real PATH), else a lookup of "claude" against
 // e.env's own PATH value.
 func (e *Executor) resolveClaudePath() (string, error) {
+	if e.cli.binaryName() == "codex" && e.codexPath != "" {
+		return e.codexPath, nil
+	}
 	if e.claudePath != "" {
 		return e.claudePath, nil
 	}
