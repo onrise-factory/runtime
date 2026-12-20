@@ -129,12 +129,14 @@ type Executor interface {
 	// error that wraps ctx.Err() (so errors.Is(err, context.Canceled) or
 	// errors.Is(err, context.DeadlineExceeded) reports true). On a normal
 	// exit Run returns a StepResult with Status StepSucceeded or
-	// StepFailed and a nil error. An error Run cannot attribute to ctx
-	// (for example, it could not start the process at all) is returned
-	// unwrapped, with a zero StepResult. Calling Run twice for the same
-	// StepInput starts two independent processes: Run itself is not
-	// idempotent — idempotency is each step kind's own responsibility
-	// (see StepLabels).
+	// StepFailed and a nil error. A step-owned timeout (distinct from ctx
+	// cancellation) is reported as Status StepTimeout with a nil error,
+	// once the process tree has fully exited. An error Run cannot
+	// attribute to ctx (for example, it could not start the process at
+	// all) is returned unwrapped, with a zero StepResult. Calling Run
+	// twice for the same StepInput starts two independent processes: Run
+	// itself is not idempotent — idempotency is each step kind's own
+	// responsibility (see StepLabels).
 	Run(ctx context.Context, input StepInput) (StepResult, error)
 }
 
@@ -145,6 +147,10 @@ type StepInput struct {
 	WorkDir    string
 	Args       []string
 	Transcript io.Writer
+	Prompt     string // delivered on stdin by the host executor
+	RunID      string // blob-key component
+	StepID     string // blob-key component
+	AttemptID  string // blob-key component
 }
 
 // StepStatus is the outcome of one Executor.Run call.
@@ -154,6 +160,10 @@ const (
 	StepSucceeded StepStatus = "succeeded"
 	StepFailed    StepStatus = "failed"
 	StepCancelled StepStatus = "cancelled"
+	// StepTimeout means the step ran longer than the executor's own
+	// configured timeout and its process tree was stopped as a result,
+	// distinct from StepCancelled (external ctx cancellation).
+	StepTimeout StepStatus = "timeout"
 )
 
 // StepResult is what an Executor reports after a step finishes or is
@@ -164,6 +174,10 @@ type StepResult struct {
 	OutputTokens int64
 	CachedTokens int64
 	CostUSD      float64
+	FinalText    string // the step's final result text, if any
+	SessionID    string // the CLI's own session ID, if any
+	CLIVersion   string // the CLI version string captured for this attempt
+	ExitCode     int    // the process's exit code, on any path where it exited by itself
 }
 
 // Signer signs evidence envelopes with a key the caller never sees in the

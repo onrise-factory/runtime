@@ -1,0 +1,460 @@
+// Package host runs Claude Code's CLI on the host, unsandboxed (sandbox
+// level 0; hardening is a later task), and persists its streamed
+// transcript through a core.BlobStore as it arrives.
+package host
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/procs"
+)
+
+// ErrClaudeNotFound is returned, wrapped, when claude cannot be resolved
+// on PATH. errors.Is(err, ErrClaudeNotFound) reports true.
+var ErrClaudeNotFound = errors.New("host: claude not found on PATH")
+
+const (
+	defaultTimeout      = 60 * time.Minute
+	versionCheckTimeout = 10 * time.Second
+	stderrTailLines     = 50
+
+	// defaultStderrLineCap bounds how many bytes of any single stderr
+	// line are kept in memory for the tail: the rest of an oversized
+	// line is still read (so draining is never interrupted) and
+	// discarded, never buffered.
+	defaultStderrLineCap = 64 * 1024
+
+	// defaultDrainGrace bounds how long Run waits for the stdout/stderr
+	// drainers to finish once the direct process has exited, before
+	// assuming a lingering grandchild is holding a pipe end open and
+	// forcing the issue (stopping whatever remains of the process group
+	// and closing the read ends itself).
+	defaultDrainGrace = 2 * time.Second
+)
+
+// Executor runs claude -p with streaming JSON output and persists its
+// transcript through a core.BlobStore.
+type Executor struct {
+	blobs         core.BlobStore
+	timeout       time.Duration
+	grace         time.Duration
+	drainGrace    time.Duration
+	claudePath    string
+	env           []string
+	maxLineSize   int
+	stderrLineCap int
+}
+
+// Option configures an Executor.
+type Option func(*Executor)
+
+// WithTimeout overrides the default 60-minute step timeout.
+func WithTimeout(d time.Duration) Option {
+	return func(e *Executor) { e.timeout = d }
+}
+
+// WithGrace overrides the grace period passed to procs.StopOptions when
+// stopping the process tree on cancel or timeout. Zero means procs' own
+// default.
+func WithGrace(d time.Duration) Option {
+	return func(e *Executor) { e.grace = d }
+}
+
+// WithClaudePath sets the path to the claude binary directly, skipping
+// the PATH lookup. Tests use this to point at the fake binary.
+func WithClaudePath(path string) Option {
+	return func(e *Executor) { e.claudePath = path }
+}
+
+// WithDrainGrace overrides the default 2-second bound on how long Run
+// waits for the stdout/stderr drainers once the direct process has
+// exited, before forcing the issue. Tests use a small value so a
+// lingering-grandchild scenario doesn't have to wait out the real
+// default.
+func WithDrainGrace(d time.Duration) Option {
+	return func(e *Executor) { e.drainGrace = d }
+}
+
+// WithMaxLineSize overrides the maximum size, in bytes, of a single
+// transcript stdout line. Zero (the default) means
+// transcript.DefaultMaxLineSize. Tests use a small value to exercise
+// the oversized-line path without constructing a multi-megabyte line.
+func WithMaxLineSize(n int) Option {
+	return func(e *Executor) { e.maxLineSize = n }
+}
+
+// WithStderrLineCap overrides the default 64 KiB bound on how many
+// bytes of any single stderr line are kept in memory for the tail.
+// Tests use a small value to exercise the cap without constructing a
+// multi-kilobyte line.
+func WithStderrLineCap(n int) Option {
+	return func(e *Executor) { e.stderrLineCap = n }
+}
+
+// WithEnv overrides the base environment passed to the claude process.
+// Default is os.Environ(). GITHUB_TOKEN and GH_TOKEN are always removed
+// from it before starting claude, since the runtime pushes and opens
+// pull requests itself and the agent does not need them.
+func WithEnv(env []string) Option {
+	return func(e *Executor) { e.env = env }
+}
+
+// New returns an Executor that persists transcripts through blobs.
+func New(blobs core.BlobStore, opts ...Option) *Executor {
+	e := &Executor{
+		blobs:         blobs,
+		timeout:       defaultTimeout,
+		drainGrace:    defaultDrainGrace,
+		stderrLineCap: defaultStderrLineCap,
+		env:           os.Environ(),
+	}
+	for _, opt := range opts {
+		opt(e)
+	}
+	return e
+}
+
+var _ core.Executor = (*Executor)(nil)
+
+// Run starts claude -p for input and blocks until it exits, is stopped by
+// ctx cancellation, or exceeds the executor's own timeout. See
+// core.Executor for its documented contract. A step-owned timeout (as
+// opposed to ctx cancellation) is reported as a StepResult with Status
+// StepTimeout and a nil error, once the process tree has fully exited.
+func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResult, error) {
+	claudePath, err := e.resolveClaudePath()
+	if err != nil {
+		return core.StepResult{}, err
+	}
+
+	cliVersion := e.captureVersion(ctx, claudePath)
+
+	metaKey := metadataKey(input)
+	metaBytes, err := json.Marshal(struct {
+		CLIVersion string `json:"cli_version"`
+	}{CLIVersion: cliVersion})
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: encoding metadata: %w", err)
+	}
+	if err := e.blobs.Put(ctx, metaKey, bytes.NewReader(metaBytes)); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", cerr)
+		}
+		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
+	}
+
+	cmd := e.buildCmd(claudePath, input)
+
+	// Plain os.Pipe() pairs, owned entirely by us, rather than
+	// cmd.StdoutPipe()/StderrPipe(): exec.Cmd.Wait's own documented
+	// contract is that it closes a pipe cmd created that way as soon as
+	// it sees the process exit, whoever calls Wait -- including
+	// (*procs.Handle).Stop's own internal reaper goroutine on the
+	// cancel/timeout paths below, which starts racing our drain the
+	// moment Stop is called. That race can close the pipe while a
+	// still-draining reader has not yet reached output emitted right up
+	// to the process's death, silently losing it. Wait has no authority
+	// to close an *os.File we assigned to cmd.Stdout/cmd.Stderr
+	// ourselves, so this dependency does not exist for these pipes at
+	// all, regardless of timing.
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: stdout pipe: %w", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return core.StepResult{}, fmt.Errorf("host: stderr pipe: %w", err)
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+
+	handle, err := procs.Start(cmd)
+	// Close our copy of the write ends unconditionally: the child (on
+	// success) keeps the pipe alive through its own inherited copy, and
+	// we must drop ours so EOF can ever reach the read side once the
+	// child's copy closes too.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return core.StepResult{}, fmt.Errorf("host: starting claude: %w", err)
+	}
+
+	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize)
+	stdoutDone := make(chan struct{})
+	go func() {
+		defer close(stdoutDone)
+		defer func() { _ = stdoutR.Close() }()
+		sink.consume(stdoutR)
+	}()
+
+	tail := newStderrTail(stderrTailLines, e.stderrLineCap)
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		defer func() { _ = stderrR.Close() }()
+		tail.consume(stderrR)
+	}()
+
+	var state *os.ProcessState
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		state, _ = handle.Wait()
+	}()
+
+	timer := time.NewTimer(e.timeout)
+	defer timer.Stop()
+
+	select {
+	case <-waitDone:
+		// The direct process has exited, but a grandchild that
+		// inherited a pipe end can still be holding it open, in which
+		// case the read side never sees EOF on its own. Keep honoring
+		// ctx and the step timer while waiting to drain; if none of
+		// those settle it within a short bounded grace either, force
+		// the issue by stopping whatever remains of the process group
+		// (which also reaches a lingering grandchild in the same
+		// group) and closing the read ends ourselves.
+		select {
+		case <-drained(stdoutDone, stderrDone):
+			return e.finish(ctx, input, sink, tail, state, cliVersion)
+		case <-ctx.Done():
+			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+		case <-timer.C:
+			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+			return core.StepResult{Status: core.StepTimeout}, nil
+		case <-time.After(e.drainGrace):
+			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+			return e.finish(ctx, input, sink, tail, state, cliVersion)
+		}
+	case <-ctx.Done():
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+	case <-timer.C:
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepTimeout}, nil
+	case <-sink.fatalCh():
+		// The transcript capture hit something (currently: an oversized
+		// line) that makes it untrustworthy, and claude may still be
+		// writing with nothing draining it, which can block it on a
+		// full pipe and leave it unable to exit on its own. Stop it
+		// immediately rather than waiting for the step timeout to do it
+		// instead.
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{}, sink.err()
+	}
+}
+
+// drained returns a channel that closes once both stdoutDone and
+// stderrDone have closed.
+func drained(stdoutDone, stderrDone <-chan struct{}) <-chan struct{} {
+	c := make(chan struct{})
+	go func() {
+		defer close(c)
+		<-stdoutDone
+		<-stderrDone
+	}()
+	return c
+}
+
+// waitDrainWithGrace waits for the drainers to finish, but only for a
+// short bounded grace, before forcing the issue the same way
+// forceStopAndClose does. Used on the cancel/timeout paths, where the
+// process group has already been signaled to stop: this is a second
+// safety net for the same lingering-grandchild scenario, in case that
+// signal did not reach every holder of a pipe end.
+func (e *Executor) waitDrainWithGrace(handle *procs.Handle, stdoutR, stderrR *os.File, stdoutDone, stderrDone <-chan struct{}) {
+	select {
+	case <-drained(stdoutDone, stderrDone):
+	case <-time.After(e.drainGrace):
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+	}
+}
+
+// forceStopAndClose stops whatever remains of the process group and
+// force-closes the read ends of both pipes, then waits for the
+// drainers to see that and finish. Closing a pipe's read end while a
+// goroutine is blocked reading it makes that read return an error
+// immediately, which is what guarantees the drainers end here even if
+// a lingering grandchild never gives up its copy of the write end.
+func (e *Executor) forceStopAndClose(handle *procs.Handle, stdoutR, stderrR *os.File, stdoutDone, stderrDone <-chan struct{}) {
+	_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+	_ = stdoutR.Close()
+	_ = stderrR.Close()
+	<-drained(stdoutDone, stderrDone)
+}
+
+// finish builds the StepResult for a process that exited on its own
+// (not via cancellation or timeout): from the transcript sink's last seen
+// "result" event if there was one, or from the process's exit code plus
+// a persisted stderr tail if there wasn't (AC5).
+func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *transcriptSink, tail *stderrTail, state *os.ProcessState, cliVersion string) (core.StepResult, error) {
+	exitCode := 0
+	if state != nil {
+		exitCode = state.ExitCode()
+	}
+
+	if err := sink.err(); err != nil {
+		return core.StepResult{}, err
+	}
+
+	ev, ok := sink.resultEvent()
+	if !ok {
+		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+		}
+		return core.StepResult{Status: core.StepFailed, ExitCode: exitCode, CLIVersion: cliVersion}, nil
+	}
+
+	status := core.StepSucceeded
+	if ev.IsError || strings.HasPrefix(ev.Subtype, "error") {
+		// is_error alone is not a reliable failure signal: an abnormal
+		// stop (e.g. subtype "error_max_turns") can arrive with is_error
+		// absent, which decodes as its zero value, false.
+		status = core.StepFailed
+	}
+	cost := 0.0
+	if ev.TotalCostUSD != nil {
+		cost = *ev.TotalCostUSD
+	}
+	return core.StepResult{
+		Status:       status,
+		InputTokens:  ev.Usage.InputTokens,
+		OutputTokens: ev.Usage.OutputTokens,
+		CostUSD:      cost,
+		FinalText:    ev.Result,
+		SessionID:    ev.SessionID,
+		CLIVersion:   cliVersion,
+		ExitCode:     exitCode,
+	}, nil
+}
+
+// captureVersion runs claude --version on a context derived from ctx,
+// capped at versionCheckTimeout so it is cancelled together with the step
+// and never outlives Run. If it fails, CLIVersion is reported as
+// "unknown" and the step continues.
+func (e *Executor) captureVersion(ctx context.Context, claudePath string) string {
+	vctx, cancel := context.WithTimeout(ctx, versionCheckTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, claudePath, "--version") //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	cmd.Env = filterEnv(e.env)
+	out, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// transcriptKey, metadataKey and stderrTailKey are the per-attempt blob
+// keys this package writes to. <run>/<step>/<attempt> are input's
+// RunID/StepID/AttemptID verbatim: callers are internal, not untrusted
+// input (core.Executor's own doc comment already says callers are
+// trusted).
+func transcriptKey(input core.StepInput) string {
+	return fmt.Sprintf("runs/%s/steps/%s/attempts/%s/transcript.jsonl", input.RunID, input.StepID, input.AttemptID)
+}
+
+func metadataKey(input core.StepInput) string {
+	return fmt.Sprintf("runs/%s/steps/%s/attempts/%s/metadata.json", input.RunID, input.StepID, input.AttemptID)
+}
+
+func stderrTailKey(input core.StepInput) string {
+	return fmt.Sprintf("runs/%s/steps/%s/attempts/%s/stderr-tail.txt", input.RunID, input.StepID, input.AttemptID)
+}
+
+// buildCmd constructs the claude -p command for input, without starting
+// it. It is a plain exec.Command, not exec.CommandContext: ctx
+// cancellation is handled explicitly by Run through procs' group-aware,
+// graceful (*procs.Handle).Stop, not by exec.CommandContext's own
+// immediate, group-unaware Process.Kill().
+func (e *Executor) buildCmd(claudePath string, input core.StepInput) *exec.Cmd {
+	cmd := exec.Command(claudePath, "-p", "--output-format", "stream-json", "--verbose") //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	cmd.Dir = input.WorkDir
+	cmd.Stdin = strings.NewReader(input.Prompt)
+	cmd.Env = filterEnv(e.env)
+	return cmd
+}
+
+// resolveClaudePath returns the path to the claude binary: e.claudePath
+// verbatim if WithClaudePath was given (skipping LookPath entirely, so
+// tests never touch the real PATH), else a lookup of "claude" against
+// e.env's own PATH value.
+func (e *Executor) resolveClaudePath() (string, error) {
+	if e.claudePath != "" {
+		return e.claudePath, nil
+	}
+	path, err := lookPathInEnv(e.env, "claude")
+	if err != nil {
+		return "", fmt.Errorf("%w: run `onrise doctor`", ErrClaudeNotFound)
+	}
+	return path, nil
+}
+
+// lookPathInEnv looks up file against the PATH value found in env,
+// rather than the current process's real PATH, so a test can control
+// resolution deterministically via WithEnv.
+func lookPathInEnv(env []string, file string) (string, error) {
+	pathVal := envValue(env, "PATH")
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := filepath.Join(dir, file)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+}
+
+// envValue returns the value of key in env ("KEY=VALUE" pairs), or "" if
+// not present.
+func envValue(env []string, key string) string {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+// filterEnv returns env with GITHUB_TOKEN and GH_TOKEN removed
+// (case-sensitive, matching how os.Environ() reports keys); every other
+// entry passes through unchanged, so the CLI can still find its own
+// login.
+func filterEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, ok := strings.Cut(kv, "=")
+		if ok && (key == "GITHUB_TOKEN" || key == "GH_TOKEN") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
