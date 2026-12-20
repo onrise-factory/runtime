@@ -131,6 +131,21 @@ func runScript() int {
 		}
 	}
 
+	writeStderr := func() {
+		for _, line := range script.Stderr {
+			fmt.Fprintln(os.Stderr, line)
+		}
+	}
+
+	// FAKECLAUDE_STDERR_FIRST writes the stderr lines before any stdout
+	// line: used by tests that kill this process partway through a
+	// delayed stdout Lines emission, to verify the stderr tail already
+	// written survives the stop even though not every stdout line does.
+	stderrFirst := os.Getenv("FAKECLAUDE_STDERR_FIRST") == "1"
+	if stderrFirst {
+		writeStderr()
+	}
+
 	w := bufio.NewWriter(os.Stdout)
 	for _, line := range script.Lines {
 		if delay > 0 {
@@ -140,8 +155,8 @@ func runScript() int {
 		_ = w.Flush()
 	}
 
-	for _, line := range script.Stderr {
-		fmt.Fprintln(os.Stderr, line)
+	if !stderrFirst {
+		writeStderr()
 	}
 
 	// Keeps writing short stdout lines well past any typical kernel pipe

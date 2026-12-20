@@ -325,6 +325,9 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	}
 	select {
 	case <-sink.tokenLimitCh():
+		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+		}
 		counts := sink.usage()
 		return core.StepResult{
 			Status:       core.StepTokenLimit,
@@ -336,6 +339,9 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	}
 	select {
 	case <-idle.tripped():
+		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+		}
 		return core.StepResult{Status: core.StepIdleTimeout}, nil
 	default:
 	}

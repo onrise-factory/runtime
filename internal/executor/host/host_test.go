@@ -1550,8 +1550,9 @@ func TestRun_TimeoutPrecedesTokenLimit(t *testing.T) {
 
 // TestRun_TranscriptSurvivesTokenLimit covers AC7 for the token
 // watchdog: every complete line received up through the line that
-// tripped the limit is persisted, and a line the fake CLI never got to
-// emit (because the process was stopped first) is not.
+// tripped the limit is persisted, a line the fake CLI never got to emit
+// (because the process was stopped first) is not, and the stderr tail
+// written before the stop is still persisted.
 func TestRun_TranscriptSurvivesTokenLimit(t *testing.T) {
 	lines := []string{
 		`{"type":"system","n":1}`,
@@ -1559,7 +1560,7 @@ func TestRun_TranscriptSurvivesTokenLimit(t *testing.T) {
 		assistantLine(t, map[string]any{"input_tokens": 100}),
 		`{"type":"system","n":3}`,
 	}
-	scriptPath := writeScript(t, fakeScript{Lines: lines})
+	scriptPath := writeScript(t, fakeScript{Lines: lines, Stderr: []string{"watchdog-stderr"}})
 
 	blobs := newFakeBlobStore()
 	executor := host.New(blobs,
@@ -1569,6 +1570,7 @@ func TestRun_TranscriptSurvivesTokenLimit(t *testing.T) {
 		host.WithEnv(baseEnv(
 			"FAKECLAUDE_SCRIPT="+scriptPath,
 			"FAKECLAUDE_EMIT_DELAY=100ms",
+			"FAKECLAUDE_STDERR_FIRST=1",
 			"FAKECLAUDE_SLEEP=2s",
 		)),
 	)
@@ -1608,17 +1610,26 @@ func TestRun_TranscriptSurvivesTokenLimit(t *testing.T) {
 	if strings.Contains(got, `"n":3`) {
 		t.Error("transcript contains the line emitted after the stop; the process should have been stopped before it was ever written")
 	}
+
+	tailBlob, ok := blobs.get("runs/run-transcript-token-limit/steps/step-transcript-token-limit/attempts/attempt-transcript-token-limit/stderr-tail.txt")
+	if !ok {
+		t.Fatal("stderr-tail blob was never written (AC7: the stderr tail must survive a watchdog stop)")
+	}
+	if !strings.Contains(string(tailBlob), "watchdog-stderr") {
+		t.Errorf("stderr-tail = %q, want it to contain %q", string(tailBlob), "watchdog-stderr")
+	}
 }
 
 // TestRun_TranscriptSurvivesIdleTimeout covers AC7 for the idle
 // watchdog: every complete line received before the process went
-// silent is persisted.
+// silent is persisted, and so is the stderr tail written before the
+// stop.
 func TestRun_TranscriptSurvivesIdleTimeout(t *testing.T) {
 	lines := []string{
 		`{"type":"system","n":1}`,
 		`{"type":"system","n":2}`,
 	}
-	scriptPath := writeScript(t, fakeScript{Lines: lines})
+	scriptPath := writeScript(t, fakeScript{Lines: lines, Stderr: []string{"watchdog-stderr"}})
 
 	blobs := newFakeBlobStore()
 	executor := host.New(blobs,
@@ -1662,5 +1673,13 @@ func TestRun_TranscriptSurvivesIdleTimeout(t *testing.T) {
 		if gotLines[i] != l {
 			t.Errorf("transcript line %d = %q, want %q", i, gotLines[i], l)
 		}
+	}
+
+	tailBlob, ok := blobs.get("runs/run-transcript-idle-timeout/steps/step-transcript-idle-timeout/attempts/attempt-transcript-idle-timeout/stderr-tail.txt")
+	if !ok {
+		t.Fatal("stderr-tail blob was never written (AC7: the stderr tail must survive a watchdog stop)")
+	}
+	if !strings.Contains(string(tailBlob), "watchdog-stderr") {
+		t.Errorf("stderr-tail = %q, want it to contain %q", string(tailBlob), "watchdog-stderr")
 	}
 }
