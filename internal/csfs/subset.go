@@ -176,9 +176,7 @@ func unsupportedInPipeline(pipeline *yaml.Node) []UnsupportedError {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("closesOn")})
 	}
 
-	if e := unsupportedToEdge(mappingChild(mappingChild(pipeline, "start"), "to"), "pipeline/start/to"); e != nil {
-		out = append(out, *e)
-	}
+	out = append(out, unsupportedToEdge(mappingChild(mappingChild(pipeline, "start"), "to"), "pipeline/start/to")...)
 
 	stages := mappingChild(pipeline, "stages")
 	for _, name := range mappingKeys(stages) {
@@ -200,9 +198,7 @@ func unsupportedInStage(name string, stage *yaml.Node) []UnsupportedError {
 	if isRejected("agentFrom") && mappingChild(stage, "agentFrom") != nil {
 		out = append(out, UnsupportedError{File: rootDocFile, Field: "stages/" + name + "/agentFrom"})
 	}
-	if e := unsupportedToEdge(mappingChild(stage, "to"), "stages/"+name+"/to"); e != nil {
-		out = append(out, *e)
-	}
+	out = append(out, unsupportedToEdge(mappingChild(stage, "to"), "stages/"+name+"/to")...)
 
 	approvals := mappingChild(stage, "approvals")
 	for _, gateName := range mappingKeys(approvals) {
@@ -233,26 +229,45 @@ var edgeCategories = []struct {
 	{"conditional to edges", "when"},
 }
 
-// unsupportedToEdge reports an UnsupportedError for to (a stage's or the
-// pipeline start's `to`) if it is a non-bare-string edge form whose
-// matching SupportedSubset entry is still rejected.
-func unsupportedToEdge(to *yaml.Node, field string) *UnsupportedError {
+// unsupportedToEdge reports one UnsupportedError per category present
+// in to (a stage's or the pipeline start's `to`) whose matching
+// SupportedSubset entry is still rejected. A single edge can belong to
+// more than one category at once (e.g. a fan-out branch that also
+// carries `when`), so every item is checked against every category
+// independently instead of stopping at the first match: an edge is
+// accepted only when every category it belongs to is supported.
+func unsupportedToEdge(to *yaml.Node, field string) []UnsupportedError {
 	if to == nil || isScalarString(to) {
 		return nil
 	}
-	if to.Kind == yaml.SequenceNode {
-		for _, cat := range edgeCategories {
-			for _, item := range to.Content {
-				if mappingChild(item, cat.key) != nil {
-					if isRejected(cat.tableName) {
-						return &UnsupportedError{File: rootDocFile, Field: field}
-					}
-					return nil
-				}
+	if to.Kind != yaml.SequenceNode {
+		return []UnsupportedError{{File: rootDocFile, Field: field}}
+	}
+
+	matched := false
+	var out []UnsupportedError
+	for _, cat := range edgeCategories {
+		present := false
+		for _, item := range to.Content {
+			if mappingChild(item, cat.key) != nil {
+				present = true
+				break
 			}
 		}
+		if !present {
+			continue
+		}
+		matched = true
+		if isRejected(cat.tableName) {
+			out = append(out, UnsupportedError{File: rootDocFile, Field: field})
+		}
 	}
-	return &UnsupportedError{File: rootDocFile, Field: field}
+	if !matched {
+		// An array form present but none of the four known edge
+		// categories: an unrecognized shape, rejected regardless.
+		return []UnsupportedError{{File: rootDocFile, Field: field}}
+	}
+	return out
 }
 
 // unsupportedDirs reports the MVP-unsupported resource directories

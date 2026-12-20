@@ -112,3 +112,56 @@ func TestSupportedSubset_DrivesRejectionAndSupportedListing(t *testing.T) {
 		t.Errorf("after flipping secrets' Supported to true, Load unsupported = %v, want empty: the rejection walk must consult SupportedSubset, not a hardcoded check", unsupported)
 	}
 }
+
+func TestUnsupportedToEdge_ClassifiesEveryCategoryIndependently(t *testing.T) {
+	original := SupportedSubset
+	defer func() { SupportedSubset = original }()
+
+	dir := filepath.Join("testdata", "unsupported", "mixed-fan-out-conditional-edge")
+
+	// Baseline: both fan-out and conditional edges are rejected, and
+	// this edge belongs to both categories at once, so both must be
+	// reported rather than the walk stopping at whichever it checks
+	// first.
+	_, errs, unsupported, err := Load(dir, t.TempDir())
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 2 {
+		t.Fatalf("baseline: Load unsupported = %v, want exactly two entries (one per rejected category this edge belongs to)", unsupported)
+	}
+	for _, u := range unsupported {
+		if u.File != "software-factory.yaml" || u.Field != "stages/work/to" {
+			t.Errorf("baseline: unsupported entry = %+v, want {software-factory.yaml stages/work/to}", u)
+		}
+	}
+
+	// Flip only fan-out edges to supported. The edge still belongs to
+	// the still-rejected conditional category, so it must still be
+	// reported — marking fan-out supported must not also admit a
+	// fan-out edge that carries `when`.
+	patched := append([]SubsetItem(nil), SupportedSubset...)
+	for i := range patched {
+		if patched[i].Name == "fan-out edges" {
+			patched[i].Supported = true
+		}
+	}
+	SupportedSubset = patched
+
+	_, errs, unsupported, err = Load(dir, t.TempDir())
+	if err != nil {
+		t.Fatalf("Load: unexpected error %v", err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("Load errs = %v, want empty", errs)
+	}
+	if len(unsupported) != 1 {
+		t.Fatalf("after flipping fan-out edges to supported: Load unsupported = %v, want exactly one entry (the still-rejected conditional category)", unsupported)
+	}
+	if got := unsupported[0]; got.File != "software-factory.yaml" || got.Field != "stages/work/to" {
+		t.Errorf("unsupported[0] = %+v, want {software-factory.yaml stages/work/to}", got)
+	}
+}
