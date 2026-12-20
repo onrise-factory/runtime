@@ -37,7 +37,7 @@ func TestOpen_SharesSQLiteFileWithStore(t *testing.T) {
 		t.Fatalf("CreateRun: %v", err)
 	}
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: "", StartedAt: time.Now().UTC()}
-	if err := eng.Start(context.Background(), run.ID, attempt); err != nil {
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 

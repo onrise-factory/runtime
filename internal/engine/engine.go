@@ -51,27 +51,6 @@ const runAgentCheckName = "run_agent"
 // run to resume.
 var ErrNoMatchingWait = errors.New("engine: no matching wait for this run, gate and attempt")
 
-// gateContextKey is the context.Context key WithGate/GateFromContext use.
-// design.md's public API fixes Start's signature to (ctx, runID,
-// attempt) with no gate parameter, so the gate a new attempt waits at
-// once its step succeeds travels on ctx instead — ctx is already Start's
-// first parameter, so this adds no new exported argument.
-type gateContextKey struct{}
-
-// WithGate returns a copy of ctx carrying gate, for a subsequent Start
-// call to read (see GateFromContext). Passing a ctx with no gate set, or
-// gate == "", makes the new attempt reach a terminal state as soon as
-// its step finishes, with no approval wait (AC1's path).
-func WithGate(ctx context.Context, gate string) context.Context {
-	return context.WithValue(ctx, gateContextKey{}, gate)
-}
-
-// GateFromContext returns the gate WithGate set on ctx, or "" if none.
-func GateFromContext(ctx context.Context) string {
-	gate, _ := ctx.Value(gateContextKey{}).(string)
-	return gate
-}
-
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
 // point, and always (via its deferred signal) once the workflow function
@@ -184,20 +163,21 @@ func (e *Engine) ensureLaunched() error {
 
 // Start begins a new run: it records this package's own attempt
 // bookkeeping and the Store's attempt intent, then launches the DBOS
-// workflow keyed by attempt.ID. The approval gate this attempt waits at
-// once its step succeeds comes from ctx (see WithGate), not from a
-// parameter here, so this method's exported signature matches
-// design.md's public API exactly; an empty or absent gate means the
-// attempt reaches a terminal state as soon as its step finishes, with no
-// approval wait (AC1's path). Start returns once the workflow reaches a
-// durable waiting-for-approval point or a terminal state — never
-// blocking on an approval that may arrive in a much later process.
-func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt) error {
+// workflow keyed by attempt.ID. gate is the approval gate this attempt
+// waits at once its step succeeds: a non-empty gate means the run sits
+// in core.RunWaitingApproval until Send delivers a decision for this
+// same run, gate and attempt ID (or Cancel stops it); an empty gate
+// means the attempt reaches a terminal state as soon as its step
+// finishes, with no approval wait (AC1's path). Start returns once the
+// workflow reaches a durable waiting-for-approval point or a terminal
+// state — never blocking on an approval that may arrive in a much later
+// process.
+func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, gate string) error {
 	attemptID := string(attempt.ID)
 	row := attemptRow{
 		AttemptID:  attemptID,
 		RunID:      runID,
-		Gate:       GateFromContext(ctx),
+		Gate:       gate,
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	}
@@ -421,42 +401,42 @@ func (e *Engine) getRun(ctx context.Context, runID string) (core.Run, error) {
 	return run, err
 }
 
-// updateRunState reads runID's current Version and moves it to to. It is
-// not retried on a *core.ConflictError: this package is the only writer
-// of a run's state while an attempt is in flight, so a conflict here
-// signals a genuine bug (or a second concurrent Engine on the same run),
-// not a benign race to retry past.
-func (e *Engine) updateRunState(ctx context.Context, runID string, to core.RunState) error {
-	return e.store.WithTx(ctx, func(tx core.StoreTx) error {
-		run, err := tx.GetRun(ctx, runID)
-		if err != nil {
-			return err
-		}
-		return tx.UpdateRunState(ctx, runID, run.Version, to)
-	})
-}
-
 func isNoRows(err error) bool {
 	return errors.Is(err, sql.ErrNoRows)
 }
 
-// ensureRunning moves runID to core.RunRunning if it is not already
-// there (RunQueued or RunNeedsReconcile are the two states that may
-// transition to RunRunning per core's transition table), and is a no-op
-// if it is. Used before a fresh RunWorkflow call, in Start and in
-// Recover's "intent recorded but no workflow yet" branch, never inside
-// the workflow function itself (a replay that is already waiting for
-// approval must never be moved back to RunRunning just because its
-// workflow function started executing again).
+// ensureRunning moves runID to core.RunRunning, idempotently (see
+// ensureState). Used before a fresh RunWorkflow call, in Start and in
+// Recover's "intent recorded but no workflow yet" branch.
 func (e *Engine) ensureRunning(ctx context.Context, runID string) error {
+	return e.ensureState(ctx, runID, core.RunRunning)
+}
+
+// ensureState moves runID to to if it is not already there, and is a
+// no-op if it is. This is what makes a plain-code state transition
+// inside the workflow function (runAttempt, finishRun,
+// recordApprovalAndFinish) safe to re-execute on a DBOS replay: unlike a
+// RunAsStep closure, ordinary Go code between steps runs again every
+// time the workflow function itself is replayed (after a real process
+// restart, or DBOS's own internal retry), even though a step it already
+// checkpointed is not rerun. Without this idempotency, a second
+// identical UpdateRunState call — e.g. RunWaitingApproval again, once
+// the first call already landed — would fail on core's own "no
+// transition from a state to itself" rule, turning a successful replay
+// into a permanently errored workflow. It is never called with to equal
+// a state another writer might legitimately still move away from (e.g.
+// never called with to=RunRunning from inside a replay that is
+// genuinely waiting for approval): callers choose to to match exactly
+// what their own code path is about to make durable.
+func (e *Engine) ensureState(ctx context.Context, runID string, to core.RunState) error {
 	run, err := e.getRun(ctx, runID)
 	if err != nil {
 		return err
 	}
-	if run.State == core.RunRunning {
+	if run.State == to {
 		return nil
 	}
 	return e.store.WithTx(ctx, func(tx core.StoreTx) error {
-		return tx.UpdateRunState(ctx, runID, run.Version, core.RunRunning)
+		return tx.UpdateRunState(ctx, runID, run.Version, to)
 	})
 }

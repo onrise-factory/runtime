@@ -118,6 +118,15 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 
 	row, err := e.loadAttemptRow(context.Background(), input.AttemptID)
 	if err != nil {
+		if isNoRows(err) {
+			// finishRun already deleted this attempt's bookkeeping row on
+			// an earlier execution that reached a terminal state (the
+			// documented atomicity gap, AC9: that execution's own result
+			// may not have been durably checkpointed by DBOS before a
+			// crash, so Launch() replays this function again). There is
+			// nothing left to do.
+			return attemptResult{Done: true}, nil
+		}
 		return attemptResult{}, fmt.Errorf("engine: workflow for attempt %s: %w", input.AttemptID, err)
 	}
 
@@ -142,7 +151,14 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		return attemptResult{Done: true}, nil
 	}
 
-	if err := e.updateRunState(context.Background(), row.RunID, core.RunWaitingApproval); err != nil {
+	// ensureState, not updateRunState: on a DBOS replay (a real process
+	// restart, or Launch()'s own recovery pass), this plain-code line
+	// re-executes every time before Recv is reached, even though the
+	// step above is not rerun — without the idempotent check, a second
+	// identical transition to a state the run is already durably in
+	// would fail core's "no transition from a state to itself" rule and
+	// the workflow would end up ERROR instead of still waiting.
+	if err := e.ensureState(context.Background(), row.RunID, core.RunWaitingApproval); err != nil {
 		return attemptResult{}, err
 	}
 	e.signalWaiter(input.AttemptID, waitSignal{waitingApproval: true})
@@ -205,11 +221,13 @@ func (e *Engine) runStep(row attemptRow) (core.StepResult, error) {
 	return result, nil
 }
 
-// finishRun moves row's run to its terminal state and drops this
-// package's own bookkeeping row for the attempt: once terminal, the
-// attempt is no longer "unfinished" for Recover's purposes.
+// finishRun moves row's run to its terminal state (idempotently: see
+// ensureState) and drops this package's own bookkeeping row for the
+// attempt: once terminal, the attempt is no longer "unfinished" for
+// Recover's purposes. deleteAttemptRow is itself a no-op if the row is
+// already gone.
 func (e *Engine) finishRun(ctx context.Context, row attemptRow, to core.RunState) error {
-	if err := e.updateRunState(ctx, row.RunID, to); err != nil {
+	if err := e.ensureState(ctx, row.RunID, to); err != nil {
 		return err
 	}
 	return e.deleteAttemptRow(ctx, row.AttemptID)
@@ -217,10 +235,14 @@ func (e *Engine) finishRun(ctx context.Context, row attemptRow, to core.RunState
 
 // recordApprovalAndFinish records the delivered decision as a counted
 // check (RecordCheckAttempt overwrites by (Name, Attempt), so redelivery
-// of the identical decision — e.g. a retried Send — never double-counts
-// it), moves the run back to RunRunning (the only state RunWaitingApproval
-// may transition to before a terminal state) and then to its terminal
-// state, and drops the bookkeeping row.
+// of the identical decision — e.g. a retried Send, or this same line
+// re-executing on a DBOS replay — never double-counts it), then moves
+// the run back to RunRunning (the only state RunWaitingApproval may
+// transition to before a terminal state) and on to its terminal state.
+// If the run is already terminal — an earlier execution of this same
+// decision already finished it, and only its own DBOS checkpoint never
+// landed before a crash (the documented atomicity gap, AC9) — this
+// skips straight to dropping the bookkeeping row.
 func (e *Engine) recordApprovalAndFinish(ctx context.Context, row attemptRow, decision approvalDecision, to core.RunState) error {
 	check := core.CheckAttempt{
 		Name:      "approval:" + decision.Gate,
@@ -234,7 +256,16 @@ func (e *Engine) recordApprovalAndFinish(ctx context.Context, row attemptRow, de
 	}); err != nil {
 		return err
 	}
-	if err := e.updateRunState(ctx, row.RunID, core.RunRunning); err != nil {
+
+	run, err := e.getRun(ctx, row.RunID)
+	if err != nil {
+		return err
+	}
+	if run.State.IsTerminal() {
+		return e.deleteAttemptRow(ctx, row.AttemptID)
+	}
+
+	if err := e.ensureState(ctx, row.RunID, core.RunRunning); err != nil {
 		return err
 	}
 	return e.finishRun(ctx, row, to)

@@ -72,7 +72,7 @@ func TestStart_RunsStepToCompletion_ObservesSucceededRun(t *testing.T) {
 	run := createRun(t, store, "run-ac1")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
-	if err := eng.Start(context.Background(), run.ID, attempt); err != nil {
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
@@ -89,7 +89,7 @@ func TestStart_StepFails_ObservesFailedRun(t *testing.T) {
 	run := createRun(t, store, "run-failed")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
-	if err := eng.Start(context.Background(), run.ID, attempt); err != nil {
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
@@ -109,7 +109,7 @@ func TestSend_DeliversApproval_RunResumes(t *testing.T) {
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
 	startDone := make(chan error, 1)
-	go func() { startDone <- eng.Start(engine.WithGate(context.Background(), "g1"), run.ID, attempt) }()
+	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
 
 	select {
 	case err := <-startDone:
@@ -150,7 +150,7 @@ func TestSend_MismatchedRunOrGate_DoesNotResume(t *testing.T) {
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
 	startDone := make(chan error, 1)
-	go func() { startDone <- eng.Start(engine.WithGate(context.Background(), "g1"), run.ID, attempt) }()
+	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
 	if err := <-startDone; err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestCancel_WaitingRun_ReachesCancelledWithin1s_LaterApprovalIgnored(t *test
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
 	startDone := make(chan error, 1)
-	go func() { startDone <- eng.Start(engine.WithGate(context.Background(), "g1"), run.ID, attempt) }()
+	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
 	if err := <-startDone; err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -278,6 +278,69 @@ func TestRecover_IntentWithoutWorkflow_Resumes(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("run state = %q, want %q", got.State, core.RunSucceeded)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestWaitingApproval_SurvivesCloseOpenRecover is a regression test for a
+// holdout E2E failure: a gated run reached succeeded instead of staying
+// in waiting_approval. A gated run must stay in core.RunWaitingApproval
+// across a real Close, a fresh Open over the same files, and Recover —
+// never silently finishing, and never erroring out of waiting_approval
+// — until Send (or Cancel) actually resolves it.
+func TestWaitingApproval_SurvivesCloseOpenRecover(t *testing.T) {
+	root := t.TempDir()
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	exec := &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}}
+
+	run := createRun(t, store, "run-survives-restart")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	first, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open (first): %v", err)
+	}
+	if err := first.Start(context.Background(), run.ID, attempt, "g1"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waiting := getRun(t, store, run.ID)
+	if waiting.State != core.RunWaitingApproval {
+		t.Fatalf("run state after Start = %q, want %q", waiting.State, core.RunWaitingApproval)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close (first): %v", err)
+	}
+
+	second, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open (second): %v", err)
+	}
+	defer func() { _ = second.Close() }()
+	if err := second.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	stillWaiting := getRun(t, store, run.ID)
+	if stillWaiting.State != core.RunWaitingApproval {
+		t.Fatalf("run state after Close+Open+Recover = %q, want unchanged %q", stillWaiting.State, core.RunWaitingApproval)
+	}
+
+	if err := second.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	deadline2 := time.Now().Add(2 * time.Second)
+	for {
+		got := getRun(t, store, run.ID)
+		if got.State == core.RunSucceeded {
+			break
+		}
+		if time.Now().After(deadline2) {
+			t.Fatalf("run state after Send = %q, want %q", got.State, core.RunSucceeded)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
