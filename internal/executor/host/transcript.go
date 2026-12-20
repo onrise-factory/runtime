@@ -30,21 +30,37 @@ import (
 // every line it received before the process was stopped, so persistence
 // cannot itself be cut short by the same cancellation that stops claude.
 type transcriptSink struct {
-	blobs       core.BlobStore
-	key         string
-	maxLineSize int
+	blobs            core.BlobStore
+	key              string
+	maxLineSize      int
+	cli              cliHooks
+	maxTokensPerStep int64
+	onLine           func() // called on every complete line; no-op default
 
-	mu       sync.Mutex
-	buf      []byte
-	result   *resultEvent
-	firstErr error
+	mu                                   sync.Mutex
+	buf                                  []byte
+	result                               *runResult
+	usageInput, usageCached, usageOutput int64
+	firstErr                             error
 
 	fatal     chan struct{}
 	fatalOnce sync.Once
+
+	tokenLimit     chan struct{}
+	tokenLimitOnce sync.Once
 }
 
-func newTranscriptSink(blobs core.BlobStore, key string, maxLineSize int) *transcriptSink {
-	return &transcriptSink{blobs: blobs, key: key, maxLineSize: maxLineSize, fatal: make(chan struct{})}
+func newTranscriptSink(blobs core.BlobStore, key string, maxLineSize int, cli cliHooks, maxTokensPerStep int64) *transcriptSink {
+	return &transcriptSink{
+		blobs:            blobs,
+		key:              key,
+		maxLineSize:      maxLineSize,
+		cli:              cli,
+		maxTokensPerStep: maxTokensPerStep,
+		onLine:           func() {},
+		fatal:            make(chan struct{}),
+		tokenLimit:       make(chan struct{}),
+	}
 }
 
 // consume reads r line by line until EOF, a read error, or a line over
@@ -107,13 +123,27 @@ func (s *transcriptSink) appendLine(data []byte) {
 	s.buf = append(s.buf, data...)
 	s.buf = append(s.buf, '\n')
 	buf := append([]byte(nil), s.buf...)
-	if ev, ok := parseResultEvent(data); ok {
-		s.result = &ev
+	ev, _ := s.cli.parseLine(data)
+	if ev.result != nil {
+		s.result = ev.result
 	}
+	s.usageInput += ev.usage.Input
+	s.usageCached += ev.usage.Cached
+	s.usageOutput += ev.usage.Output
+	exceeded := s.usageInput+s.usageCached+s.usageOutput > s.maxTokensPerStep
 	s.mu.Unlock()
 
+	// Persist before signalling: a watchdog return path checks err()
+	// before trusting a tripped channel, so the failure must already be
+	// recorded by the time either channel could close.
 	if err := s.blobs.Put(context.Background(), s.key, bytes.NewReader(buf)); err != nil {
 		s.recordErr(fmt.Errorf("host: writing transcript blob: %w", err))
+	}
+
+	s.onLine()
+
+	if exceeded {
+		s.tokenLimitOnce.Do(func() { close(s.tokenLimit) })
 	}
 }
 
@@ -127,12 +157,12 @@ func (s *transcriptSink) recordErr(err error) {
 	s.mu.Unlock()
 }
 
-// resultEvent returns the last "result" event seen, if any.
-func (s *transcriptSink) resultEvent() (resultEvent, bool) {
+// lastResult returns the last terminal event seen, if any.
+func (s *transcriptSink) lastResult() (runResult, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.result == nil {
-		return resultEvent{}, false
+		return runResult{}, false
 	}
 	return *s.result, true
 }
@@ -151,6 +181,21 @@ func (s *transcriptSink) err() error {
 // stop the process immediately rather than waiting for it.
 func (s *transcriptSink) fatalCh() <-chan struct{} {
 	return s.fatal
+}
+
+// usage returns the running token tally accumulated from every
+// "assistant" line seen so far.
+func (s *transcriptSink) usage() tokenUsage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return tokenUsage{Input: s.usageInput, Cached: s.usageCached, Output: s.usageOutput}
+}
+
+// tokenLimitCh closes the first time the running token tally exceeds
+// the configured per-step limit, so the caller should stop the process
+// immediately rather than waiting for it to exit on its own.
+func (s *transcriptSink) tokenLimitCh() <-chan struct{} {
+	return s.tokenLimit
 }
 
 // stderrTail keeps only the last max lines written to it, and no more

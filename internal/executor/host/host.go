@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -40,19 +42,32 @@ const (
 	// forcing the issue (stopping whatever remains of the process group
 	// and closing the read ends itself).
 	defaultDrainGrace = 2 * time.Second
+
+	// defaultMaxTokensPerStep is the token watchdog's default limit
+	// (input + cached input + output, summed across the step). Matches
+	// the future config key executor.max_tokens_per_step.
+	defaultMaxTokensPerStep int64 = 2_000_000
+
+	// defaultIdleTimeout is the idle watchdog's default: a step that
+	// produces no stdout line for this long is stopped. Matches the
+	// future config key executor.idle_timeout.
+	defaultIdleTimeout = 10 * time.Minute
 )
 
 // Executor runs claude -p with streaming JSON output and persists its
 // transcript through a core.BlobStore.
 type Executor struct {
-	blobs         core.BlobStore
-	timeout       time.Duration
-	grace         time.Duration
-	drainGrace    time.Duration
-	claudePath    string
-	env           []string
-	maxLineSize   int
-	stderrLineCap int
+	blobs            core.BlobStore
+	cli              cliHooks
+	timeout          time.Duration
+	grace            time.Duration
+	drainGrace       time.Duration
+	claudePath       string
+	env              []string
+	maxLineSize      int
+	stderrLineCap    int
+	maxTokensPerStep int64
+	idleTimeout      time.Duration
 }
 
 // Option configures an Executor.
@@ -101,6 +116,31 @@ func WithStderrLineCap(n int) Option {
 	return func(e *Executor) { e.stderrLineCap = n }
 }
 
+// WithMaxTokensPerStep overrides the default 2,000,000-token limit
+// (input + cached input + output, summed across the step) the token
+// watchdog stops a step at. n <= 0 leaves the default in place: the
+// watchdog cannot be turned off. Names the future config key
+// executor.max_tokens_per_step.
+func WithMaxTokensPerStep(n int64) Option {
+	return func(e *Executor) {
+		if n > 0 {
+			e.maxTokensPerStep = n
+		}
+	}
+}
+
+// WithIdleTimeout overrides the default 10-minute idle watchdog: a step
+// that produces no stdout line for this long is stopped. d <= 0 leaves
+// the default in place. Names the future config key
+// executor.idle_timeout.
+func WithIdleTimeout(d time.Duration) Option {
+	return func(e *Executor) {
+		if d > 0 {
+			e.idleTimeout = d
+		}
+	}
+}
+
 // WithEnv overrides the base environment passed to the claude process.
 // Default is os.Environ(). GITHUB_TOKEN and GH_TOKEN are always removed
 // from it before starting claude, since the runtime pushes and opens
@@ -112,11 +152,14 @@ func WithEnv(env []string) Option {
 // New returns an Executor that persists transcripts through blobs.
 func New(blobs core.BlobStore, opts ...Option) *Executor {
 	e := &Executor{
-		blobs:         blobs,
-		timeout:       defaultTimeout,
-		drainGrace:    defaultDrainGrace,
-		stderrLineCap: defaultStderrLineCap,
-		env:           os.Environ(),
+		blobs:            blobs,
+		cli:              claudeCLI{},
+		timeout:          defaultTimeout,
+		drainGrace:       defaultDrainGrace,
+		stderrLineCap:    defaultStderrLineCap,
+		maxTokensPerStep: defaultMaxTokensPerStep,
+		idleTimeout:      defaultIdleTimeout,
+		env:              os.Environ(),
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -193,7 +236,10 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, fmt.Errorf("host: starting claude: %w", err)
 	}
 
-	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize)
+	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize, e.cli, e.maxTokensPerStep)
+	idle := newIdleWatchdog(e.idleTimeout, time.Now())
+	defer idle.stop()
+	sink.onLine = func() { idle.onLine(time.Now()) }
 	stdoutDone := make(chan struct{})
 	go func() {
 		defer close(stdoutDone)
@@ -210,61 +256,378 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	}()
 
 	var state *os.ProcessState
+	var exitTime time.Time
 	waitDone := make(chan struct{})
 	go func() {
 		defer close(waitDone)
 		state, _ = handle.Wait()
+		// Recorded here, in real time, the instant Wait returns --
+		// before close(waitDone) signals it to Run's own goroutine --
+		// so it reflects when the process actually exited regardless
+		// of how long Run's goroutine later takes to notice and act on
+		// that. onProcessExited compares it against idle's own
+		// independently-recorded fire time instead of trusting
+		// whichever of the two a scheduling delay let it observe first.
+		exitTime = time.Now()
 	}()
 
-	timer := time.NewTimer(e.timeout)
-	defer timer.Stop()
+	// timedOut closes exactly once, the moment e.timeout elapses. A
+	// closed channel (unlike time.Timer.C's single delivered value) stays
+	// readable forever after, which the classify-after-wake cascade below
+	// relies on to re-check it idempotently regardless of which select
+	// case actually woke the loop.
+	timedOut := make(chan struct{})
+	timeoutTimer := time.AfterFunc(e.timeout, func() { close(timedOut) })
+	defer timeoutTimer.Stop()
 
-	select {
-	case <-waitDone:
-		// The direct process has exited, but a grandchild that
-		// inherited a pipe end can still be holding it open, in which
-		// case the read side never sees EOF on its own. Keep honoring
-		// ctx and the step timer while waiting to drain; if none of
-		// those settle it within a short bounded grace either, force
-		// the issue by stopping whatever remains of the process group
-		// (which also reaches a lingering grandchild in the same
-		// group) and closing the read ends ourselves.
+	for {
 		select {
-		case <-drained(stdoutDone, stderrDone):
-			return e.finish(ctx, input, sink, tail, state, cliVersion)
+		case <-waitDone:
+			return e.onProcessExited(ctx, input, sink, tail, state, cliVersion, handle, idle, exitTime, stdoutR, stderrR, stdoutDone, stderrDone, timedOut)
 		case <-ctx.Done():
-			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
-		case <-timer.C:
-			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-			return core.StepResult{Status: core.StepTimeout}, nil
-		case <-time.After(e.drainGrace):
-			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-			return e.finish(ctx, input, sink, tail, state, cliVersion)
+		case <-timedOut:
+		case <-sink.tokenLimitCh():
+		case <-idle.woke():
+		case <-sink.fatalCh():
 		}
-	case <-ctx.Done():
+
+		// classify-after-wake: the select above only decided that the
+		// process-still-running branch might need to stop; which single
+		// case happened to wake it is not itself meaningful, since Go's
+		// select picks uniformly at random among every case that is
+		// ready at once, and by this point several of ctx.Done()/
+		// timedOut/tokenLimitCh/idle's wake-up can be ready
+		// simultaneously -- and idle's wake-up in particular can also be
+		// a spurious nudge that does not mean idle genuinely tripped.
+		// This fixed-order, non-blocking recheck decides *why*, if at
+		// all, to report (design.md §6).
+		//
+		// The reason is frozen here, into reason, strictly before the
+		// stop and drain below run: handle.Stop can block for up to
+		// e.grace (a slow-to-terminate process ignoring SIGTERM), during
+		// which the wall-clock timer can elapse or ctx can be cancelled
+		// even though neither was the signal actually ready at wake
+		// time. Classifying only after that wait, as an earlier version
+		// of this code did, let a stop reason change out from under the
+		// caller mid-shutdown; reason fixes the answer to what was true
+		// at the moment Run decided to stop, which the reclassification
+		// below must honor even if other signals have since also become
+		// ready.
+		now := time.Now()
+		reason := classifyStopReason(ctx, timedOut, sink, idle, now)
+
+		if reason == stopNone {
+			// idle's wake-up fired, but trippedAt says the real deadline
+			// has not actually elapsed (a line arrived after the timer's
+			// prior schedule was set but before Run's goroutine noticed
+			// the nudge): re-arm for whatever time remains and keep
+			// waiting, rather than stop anything.
+			idle.rearm(now)
+			continue
+		}
+
 		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
 		<-waitDone
 		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
-	case <-timer.C:
-		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
-		<-waitDone
-		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-		return core.StepResult{Status: core.StepTimeout}, nil
-	case <-sink.fatalCh():
-		// The transcript capture hit something (currently: an oversized
-		// line) that makes it untrustworthy, and claude may still be
-		// writing with nothing draining it, which can block it on a
-		// full pipe and leave it unable to exit on its own. Stop it
-		// immediately rather than waiting for the step timeout to do it
-		// instead.
-		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
-		<-waitDone
-		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
-		return core.StepResult{}, sink.err()
+
+		switch reason {
+		case stopCancelled:
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+		case stopTimedOut:
+			return core.StepResult{Status: core.StepTimeout}, nil
+		case stopTokenLimit:
+			return e.watchdogResult(ctx, input, sink, tail, core.StepTokenLimit)
+		case stopIdle:
+			return e.watchdogResult(ctx, input, sink, tail, core.StepIdleTimeout)
+		default: // stopFatal: the transcript capture hit something
+			// (currently: an oversized line) that makes it untrustworthy,
+			// and claude may still be writing with nothing draining it,
+			// which can block it on a full pipe and leave it unable to
+			// exit on its own; that is why this stop sequence ran
+			// immediately rather than waiting for the step timeout to do
+			// it instead.
+			return core.StepResult{}, sink.err()
+		}
 	}
 }
+
+// onProcessExited handles every return path once the direct process has
+// already exited on its own (waitDone fired first in Run's main select).
+// A grandchild that inherited a pipe end can still be holding it open, in
+// which case the read side never sees EOF by itself; this keeps honoring
+// ctx and the step timer while waiting to drain, and if none of those
+// settle it within a short bounded grace either, forces the issue by
+// stopping whatever remains of the process group and closing the read
+// ends.
+//
+// Idle is disarmed immediately, before any of that drain-time delay: idle
+// only applies while the process is alive, and once it has exited, slow
+// transcript persistence or stderr draining must never be able to
+// retroactively turn a completed step into an idle timeout. Whether idle
+// counts as tripped is decided by idle.trippedAt(exitTime) -- the same
+// pure function of timestamps the still-running cascade uses, just
+// judged against the process's own recorded exit time instead of now --
+// never by whether wake() happened to run, or stop() happened to win a
+// race against it, before this call.
+func (e *Executor) onProcessExited(
+	ctx context.Context,
+	input core.StepInput,
+	sink *transcriptSink,
+	tail *stderrTail,
+	state *os.ProcessState,
+	cliVersion string,
+	handle *procs.Handle,
+	idle *idleWatchdog,
+	exitTime time.Time,
+	stdoutR, stderrR *os.File,
+	stdoutDone, stderrDone <-chan struct{},
+	timedOut <-chan struct{},
+) (core.StepResult, error) {
+	if hook := testHookOnProcessExited.Load(); hook != nil {
+		(*hook)()
+	}
+	idle.stop()
+	idleTrippedBeforeExit := idle.trippedAt(exitTime)
+
+	select {
+	case <-drained(stdoutDone, stderrDone):
+		return e.exitOutcome(ctx, input, sink, tail, state, cliVersion, handle, idleTrippedBeforeExit)
+	case <-ctx.Done():
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
+	case <-timedOut:
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepTimeout}, nil
+	case <-time.After(e.drainGrace):
+		e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return e.exitOutcome(ctx, input, sink, tail, state, cliVersion, handle, idleTrippedBeforeExit)
+	}
+}
+
+// exitOutcome is the single reporting path for every case where the
+// direct process has already exited and its pipes are now fully drained
+// (whether drained() closed on its own or forceStopAndClose was needed
+// first): it checks sink.err() first, applies the token-over-idle
+// precedence the still-running cascade also uses, stops the whole
+// process group before reporting a watchdog status (a grandchild that
+// closed its own stdout/stderr right away would otherwise outlive the
+// step, violating AC3), and persists the stderr tail through
+// watchdogResult where the contract requires it. A plain, otherwise-
+// successful exit still goes through finish() unchanged.
+func (e *Executor) exitOutcome(ctx context.Context, input core.StepInput, sink *transcriptSink, tail *stderrTail, state *os.ProcessState, cliVersion string, handle *procs.Handle, idleTrippedBeforeExit bool) (core.StepResult, error) {
+	if err := sink.err(); err != nil {
+		return core.StepResult{}, err
+	}
+	switch {
+	case isClosed(sink.tokenLimitCh()):
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		return e.watchdogResult(ctx, input, sink, tail, core.StepTokenLimit)
+	case idleTrippedBeforeExit:
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		return e.watchdogResult(ctx, input, sink, tail, core.StepIdleTimeout)
+	default:
+		return e.finish(ctx, input, sink, tail, state, cliVersion)
+	}
+}
+
+// stopReason is the frozen answer to *why* Run is stopping the process,
+// decided once at the moment the select loop woke (classifyStopReason),
+// before the stop/drain sequence that follows can take long enough for
+// other signals to also become ready. stopNone means none of them
+// actually apply yet: idle's wake-up nudge fired, but trippedAt says
+// idle has not genuinely elapsed (a line arrived in the meantime), so
+// Run must re-arm it and keep waiting rather than stop anything.
+type stopReason int
+
+const (
+	stopNone stopReason = iota
+	stopCancelled
+	stopTimedOut
+	stopTokenLimit
+	stopIdle
+	stopFatal
+)
+
+// classifyStopReason reports, in fixed precedence order (cancel > wall-
+// clock timeout > token limit > idle > fatal), which of these signals
+// genuinely applies right now. Every channel it checks (other than
+// idle's wake-up nudge) closes at most once and stays readable forever
+// after, so a non-blocking recheck here is safe regardless of which one
+// woke the caller's own select. Idle is judged by trippedAt(now), a
+// pure function of timestamps, never by whether its wake-up channel
+// happened to be the one that fired.
+func classifyStopReason(ctx context.Context, timedOut <-chan struct{}, sink *transcriptSink, idle *idleWatchdog, now time.Time) stopReason {
+	switch {
+	case isClosed(ctx.Done()):
+		return stopCancelled
+	case isClosed(timedOut):
+		return stopTimedOut
+	case isClosed(sink.tokenLimitCh()):
+		return stopTokenLimit
+	case idle.trippedAt(now):
+		return stopIdle
+	case isClosed(sink.fatalCh()):
+		return stopFatal
+	default:
+		return stopNone
+	}
+}
+
+// isClosed reports whether ch is ready without blocking.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// watchdogResult builds the StepResult for a stop attributed to the
+// token or idle watchdog. It checks sink.err() first: a transcript
+// write failure takes precedence over reporting a clean watchdog stop,
+// the same way finish() already favors sink.err() over a parsed result
+// event. It then persists the stderr tail (AC7) before reporting status.
+func (e *Executor) watchdogResult(ctx context.Context, input core.StepInput, sink *transcriptSink, tail *stderrTail, status core.StepStatus) (core.StepResult, error) {
+	if err := sink.err(); err != nil {
+		return core.StepResult{}, err
+	}
+	if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+		return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+	}
+	result := core.StepResult{Status: status}
+	if status == core.StepTokenLimit {
+		counts := sink.usage()
+		result.InputTokens = counts.Input
+		result.CachedTokens = counts.Cached
+		result.OutputTokens = counts.Output
+	}
+	return result, nil
+}
+
+// testHookOnProcessExited, when non-nil, runs synchronously as the very
+// first step of onProcessExited, after the direct process has already
+// exited but before idle is consulted. It exists only so an internal
+// test in this package can make deterministic a delay in Run's own
+// handling of a normal exit, well past the idle deadline, and confirm
+// the exit path still reports success when idle had genuinely not
+// tripped before the process exited. An atomic.Pointer, not a plain
+// var: every idleWatchdog's AfterFunc callback can still be in flight,
+// in its own goroutine, after the test that armed it has already moved
+// on to asserting and tearing down, so an unsynchronized var here would
+// race against that leftover goroutine's read.
+var testHookOnProcessExited atomic.Pointer[func()]
+
+// testHookIdleWake, when non-nil, runs synchronously at the very start
+// of idleWatchdog.wake -- the AfterFunc callback itself -- before it
+// notifies anyone that idle may have tripped. It exists only so an
+// internal test can make deterministic the mirror case: idle's wake-up
+// notification delayed well past the moment the process happens to
+// exit on its own, while the genuine idle deadline had already elapsed
+// before that exit. The exit path must still report idle_timeout, since
+// its verdict never depends on when (or whether) this notification
+// arrives. An atomic.Pointer for the same reason as
+// testHookOnProcessExited above.
+var testHookIdleWake atomic.Pointer[func()]
+
+// idleWatchdog's timer is only ever a wake-up nudge for Run's select:
+// whether idle has genuinely tripped is always decided afterward, as a
+// pure function of two independently-recorded timestamps -- lastLine
+// (the most recent stdout activity, or process start if none yet) and
+// whatever moment the caller is judging against (now, for the
+// still-running path, or the process's own recorded exit time, for the
+// exit path) -- so the verdict can never depend on how promptly any
+// goroutine reacts to the timer firing, nor on time.Timer.Stop's own
+// documented race with an AfterFunc callback already in flight (Stop
+// can return false after the callback has started but before it has
+// finished, which a version of this code once mistook for proof the
+// deadline had elapsed before some other event it was compared against).
+type idleWatchdog struct {
+	d time.Duration
+
+	mu       sync.Mutex
+	lastLine time.Time
+
+	timer *time.Timer
+	ch    chan struct{}
+}
+
+// newIdleWatchdog starts counting from start (callers pass the moment
+// the process started, so a step with no stdout line at all still
+// trips after d).
+func newIdleWatchdog(d time.Duration, start time.Time) *idleWatchdog {
+	w := &idleWatchdog{d: d, lastLine: start, ch: make(chan struct{}, 1)}
+	w.timer = time.AfterFunc(d, w.wake)
+	return w
+}
+
+// wake is the timer's only callback: a non-blocking, buffered nudge
+// that carries no verdict of its own -- a receive on woke() means only
+// "it may be time to check idle again," never "idle has tripped."
+func (w *idleWatchdog) wake() {
+	if hook := testHookIdleWake.Load(); hook != nil {
+		(*hook)()
+	}
+	select {
+	case w.ch <- struct{}{}:
+	default:
+	}
+}
+
+// woke returns the channel Run's select waits on to be nudged into
+// re-checking idle.
+func (w *idleWatchdog) woke() <-chan struct{} { return w.ch }
+
+// onLine records now as the most recent stdout activity and pushes the
+// wake-up timer out to fire d after it.
+func (w *idleWatchdog) onLine(now time.Time) {
+	w.mu.Lock()
+	w.lastLine = now
+	w.mu.Unlock()
+	w.timer.Reset(w.d)
+}
+
+// lastLineAt returns the most recently recorded stdout-activity
+// timestamp (or process start, if none yet).
+func (w *idleWatchdog) lastLineAt() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastLine
+}
+
+// idleTripped is the single pure function behind every idle verdict in
+// this package, on both the still-running and the exit path: whether at
+// least d has passed between lastLine and now. It takes no lock, starts
+// no timer and touches no shared state, so it can be exercised directly
+// with arbitrary timestamps, with no risk of racing any idleWatchdog
+// instance's own timer goroutine.
+func idleTripped(lastLine, now time.Time, d time.Duration) bool {
+	return now.Sub(lastLine) >= d
+}
+
+// trippedAt reports whether idle has genuinely elapsed as of now, via
+// idleTripped. This is the single source of truth for whether idle
+// tripped; nothing about wake() having run, or stop() having been
+// called, factors into it.
+func (w *idleWatchdog) trippedAt(now time.Time) bool {
+	return idleTripped(w.lastLineAt(), now, w.d)
+}
+
+// rearm re-schedules the wake-up timer for whatever time remains until
+// idle would next genuinely trip, given the most recently recorded
+// activity as of now. Used when a wake turns out to be spurious: a line
+// arrived, pushing the real deadline out, after the timer's prior
+// schedule had already been set but before Run's goroutine got around
+// to noticing the nudge.
+func (w *idleWatchdog) rearm(now time.Time) {
+	remaining := w.d - now.Sub(w.lastLineAt())
+	if remaining <= 0 {
+		remaining = time.Nanosecond
+	}
+	w.timer.Reset(remaining)
+}
+
+func (w *idleWatchdog) stop() { w.timer.Stop() }
 
 // drained returns a channel that closes once both stdoutDone and
 // stderrDone have closed.
@@ -319,7 +682,7 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 		return core.StepResult{}, err
 	}
 
-	ev, ok := sink.resultEvent()
+	ev, ok := sink.lastResult()
 	if !ok {
 		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
 			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
@@ -328,22 +691,16 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 	}
 
 	status := core.StepSucceeded
-	if ev.IsError || strings.HasPrefix(ev.Subtype, "error") {
-		// is_error alone is not a reliable failure signal: an abnormal
-		// stop (e.g. subtype "error_max_turns") can arrive with is_error
-		// absent, which decodes as its zero value, false.
+	if ev.Failed {
 		status = core.StepFailed
-	}
-	cost := 0.0
-	if ev.TotalCostUSD != nil {
-		cost = *ev.TotalCostUSD
 	}
 	return core.StepResult{
 		Status:       status,
-		InputTokens:  ev.Usage.InputTokens,
-		OutputTokens: ev.Usage.OutputTokens,
-		CostUSD:      cost,
-		FinalText:    ev.Result,
+		InputTokens:  ev.InputTokens,
+		CachedTokens: ev.CachedTokens,
+		OutputTokens: ev.OutputTokens,
+		CostUSD:      ev.CostUSD,
+		FinalText:    ev.FinalText,
 		SessionID:    ev.SessionID,
 		CLIVersion:   cliVersion,
 		ExitCode:     exitCode,
@@ -357,7 +714,7 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 func (e *Executor) captureVersion(ctx context.Context, claudePath string) string {
 	vctx, cancel := context.WithTimeout(ctx, versionCheckTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(vctx, claudePath, "--version") //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	cmd := exec.CommandContext(vctx, claudePath, e.cli.versionArgs()...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
 	cmd.Env = filterEnv(e.env)
 	out, err := cmd.Output()
 	if err != nil {
@@ -389,7 +746,7 @@ func stderrTailKey(input core.StepInput) string {
 // graceful (*procs.Handle).Stop, not by exec.CommandContext's own
 // immediate, group-unaware Process.Kill().
 func (e *Executor) buildCmd(claudePath string, input core.StepInput) *exec.Cmd {
-	cmd := exec.Command(claudePath, "-p", "--output-format", "stream-json", "--verbose") //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+	cmd := exec.Command(claudePath, e.cli.buildArgv(input)...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
 	cmd.Dir = input.WorkDir
 	cmd.Stdin = strings.NewReader(input.Prompt)
 	cmd.Env = filterEnv(e.env)
@@ -404,7 +761,7 @@ func (e *Executor) resolveClaudePath() (string, error) {
 	if e.claudePath != "" {
 		return e.claudePath, nil
 	}
-	path, err := lookPathInEnv(e.env, "claude")
+	path, err := lookPathInEnv(e.env, e.cli.binaryName())
 	if err != nil {
 		return "", fmt.Errorf("%w: run `onrise doctor`", ErrClaudeNotFound)
 	}
