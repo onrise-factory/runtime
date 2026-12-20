@@ -28,6 +28,9 @@ import (
 // on PATH. errors.Is(err, ErrClaudeNotFound) reports true.
 var ErrClaudeNotFound = errors.New("host: claude not found on PATH")
 
+// ErrCodexNotFound is returned, wrapped, when codex cannot be resolved.
+var ErrCodexNotFound = errors.New("host: codex not found on PATH")
+
 const (
 	defaultTimeout      = 60 * time.Minute
 	versionCheckTimeout = 10 * time.Second
@@ -796,14 +799,19 @@ func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd,
 // tests never touch the real PATH), else a lookup of "claude" against
 // e.env's own PATH value.
 func (e *Executor) resolveClaudePath() (string, error) {
-	if e.cli.binaryName() == "codex" && e.codexPath != "" {
-		return e.codexPath, nil
-	}
-	if e.claudePath != "" {
+	name := e.cli.binaryName()
+	if name == "codex" {
+		if e.codexPath != "" {
+			return e.codexPath, nil
+		}
+	} else if e.claudePath != "" {
 		return e.claudePath, nil
 	}
-	path, err := lookPathInEnv(e.env, e.cli.binaryName())
+	path, err := lookPathInEnv(e.env, name)
 	if err != nil {
+		if name == "codex" {
+			return "", fmt.Errorf("%w: run `onrise doctor`", ErrCodexNotFound)
+		}
 		return "", fmt.Errorf("%w: run `onrise doctor`", ErrClaudeNotFound)
 	}
 	return path, nil

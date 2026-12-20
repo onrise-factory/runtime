@@ -2,6 +2,7 @@ package host_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -198,5 +199,39 @@ func TestRun_CodexIdleDeadlineResetsPerLine(t *testing.T) {
 	}
 	if got.Status != core.StepIdleTimeout || time.Since(start) > 2100*time.Millisecond {
 		t.Errorf("silent result = %+v after %s", got, time.Since(start))
+	}
+}
+
+func TestRun_CodexEnvironmentAndMissingBinary(t *testing.T) {
+	root := t.TempDir()
+	config := filepath.Join(root, ".codex")
+	if err := os.Mkdir(config, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(config, 0o700) })
+	envOut := filepath.Join(t.TempDir(), "env")
+	e := host.New(newFakeBlobStore(), host.WithCodex(), host.WithCodexPath(fakeCodexBin), host.WithEnv(baseEnv(
+		"HOME="+root, "CODEX_HOME=/chosen/codex-home", "GITHUB_TOKEN=secret1", "GH_TOKEN=secret2", "FAKECODEX_ENV_OUT="+envOut,
+	)))
+	if _, err := e.Run(context.Background(), codexInput(t.TempDir())); err != nil {
+		t.Fatal(err)
+	}
+	env := "\n" + readCapture(t, envOut) + "\n"
+	if !strings.Contains(env, "\nCODEX_HOME=/chosen/codex-home\n") {
+		t.Error("CODEX_HOME changed or absent")
+	}
+	if strings.Contains(env, "\nGITHUB_TOKEN=") || strings.Contains(env, "\nGH_TOKEN=") {
+		t.Errorf("GitHub tokens leaked: %q", env)
+	}
+
+	missing := host.New(newFakeBlobStore(), host.WithCodex(), host.WithEnv(baseEnv("PATH=")))
+	_, err := missing.Run(context.Background(), codexInput(t.TempDir()))
+	if !errors.Is(err, host.ErrCodexNotFound) || !strings.Contains(err.Error(), "codex") || !strings.HasSuffix(err.Error(), "run `onrise doctor`") {
+		t.Errorf("missing codex error = %v", err)
+	}
+	claude := host.New(newFakeBlobStore(), host.WithEnv(baseEnv("PATH=")))
+	_, err = claude.Run(context.Background(), codexInput(t.TempDir()))
+	if !errors.Is(err, host.ErrClaudeNotFound) {
+		t.Errorf("missing claude error = %v", err)
 	}
 }
