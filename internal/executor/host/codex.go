@@ -21,6 +21,13 @@ func (codexCLI) parseLine(data []byte) (lineEvent, bool) {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"item"`
+		Info struct {
+			TotalTokenUsage struct {
+				InputTokens       int64 `json:"input_tokens"`
+				CachedInputTokens int64 `json:"cached_input_tokens"`
+				OutputTokens      int64 `json:"output_tokens"`
+			} `json:"total_token_usage"`
+		} `json:"info"`
 	}
 	if json.Unmarshal(data, &ev) != nil {
 		return lineEvent{}, false
@@ -33,9 +40,12 @@ func (codexCLI) parseLine(data []byte) (lineEvent, bool) {
 			return lineEvent{finalText: ev.Item.Text}, true
 		}
 	case "turn.completed":
-		return lineEvent{result: &runResult{}}, true
+		return lineEvent{result: &runResult{usageFromSink: true}}, true
 	case "turn.failed":
-		return lineEvent{result: &runResult{Failed: true}}, true
+		return lineEvent{result: &runResult{Failed: true, usageFromSink: true}}, true
+	case "token_count":
+		u := ev.Info.TotalTokenUsage
+		return lineEvent{usage: tokenUsage{Input: u.InputTokens, Cached: u.CachedInputTokens, Output: u.OutputTokens}, absoluteUsage: true}, true
 	}
 	return lineEvent{}, false
 }

@@ -95,3 +95,34 @@ func TestRun_CodexOutcomeEvents(t *testing.T) {
 		})
 	}
 }
+
+func TestRun_CodexCumulativeTokens(t *testing.T) {
+	lines := []string{
+		`{"type":"thread.started","thread_id":"t"}`,
+		`{"type":"token_count","info":{"total_token_usage":{"input_tokens":2,"cached_input_tokens":1,"output_tokens":3}}}`,
+		`{"type":"token_count","info":{"total_token_usage":{"input_tokens":5,"cached_input_tokens":2,"output_tokens":4}}}`,
+		`{"type":"token_count","info":{"total_token_usage":{"input_tokens":8,"cached_input_tokens":3,"output_tokens":6}}}`,
+		`{"type":"turn.completed"}`,
+	}
+	blobs := newFakeBlobStore()
+	e := host.New(blobs, host.WithCodex(), host.WithCodexPath(fakeCodexBin), host.WithEnv(baseEnv("FAKECODEX_SCRIPT="+writeScript(t, fakeScript{Lines: lines}))))
+	got, err := e.Run(context.Background(), codexInput(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != core.StepSucceeded || got.InputTokens != 8 || got.CachedTokens != 3 || got.OutputTokens != 6 {
+		t.Errorf("result = %+v, want succeeded and 8/3/6 tokens", got)
+	}
+	claude := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+writeScript(t, fakeScript{Lines: []string{
+		`{"type":"assistant","message":{"usage":{"input_tokens":2,"output_tokens":3}}}`,
+		`{"type":"assistant","message":{"usage":{"input_tokens":4,"output_tokens":5}}}`,
+		`{"type":"result","result":"done","usage":{"input_tokens":6,"output_tokens":8}}`,
+	}}))))
+	claudeResult, err := claude.Run(context.Background(), codexInput(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claudeResult.InputTokens != 6 || claudeResult.OutputTokens != 8 {
+		t.Errorf("Claude result = %+v", claudeResult)
+	}
+}
