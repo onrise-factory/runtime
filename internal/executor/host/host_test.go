@@ -400,3 +400,44 @@ func TestRun_NoResultEvent_UsesExitCode(t *testing.T) {
 		}
 	}
 }
+
+func TestRun_NonJSONLineTolerated(t *testing.T) {
+	lines := []string{
+		`{"type":"system","subtype":"init"}`,
+		"this is not json",
+		resultLine(t, map[string]any{"is_error": false, "result": "done", "session_id": "sess-6"}),
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-6",
+		StepID:    "step-6",
+		AttemptID: "attempt-6",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepSucceeded {
+		t.Errorf("Status = %q, want %q (a non-JSON line must not by itself fail the step)", result.Status, core.StepSucceeded)
+	}
+
+	b, ok := blobs.get("runs/run-6/steps/step-6/attempts/attempt-6/transcript.jsonl")
+	if !ok {
+		t.Fatal("transcript blob was never written")
+	}
+	got := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(got) != len(lines) {
+		t.Fatalf("transcript has %d lines, want %d", len(got), len(lines))
+	}
+	if got[1] != "this is not json" {
+		t.Errorf("transcript line 1 = %q, want %q", got[1], "this is not json")
+	}
+}
