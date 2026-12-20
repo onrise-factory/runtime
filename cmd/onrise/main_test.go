@@ -210,6 +210,102 @@ func TestRun_KeyPublic_CorruptKeyExitsOne(t *testing.T) {
 	}
 }
 
+// badSandboxConfigs are the executor.sandbox shapes AC2 (and the
+// explicit-null/empty follow-up) name as invalid, each written as
+// config.yaml under a fresh ONRISE_HOME.
+var badSandboxConfigs = map[string]string{
+	"quoted string": "executor:\n  sandbox: \"1\"\n",
+	"float":         "executor:\n  sandbox: 1.5\n",
+	"negative":      "executor:\n  sandbox: -1\n",
+	"out of range":  "executor:\n  sandbox: 3\n",
+	"explicit null": "executor:\n  sandbox: null\n",
+	"tilde null":    "executor:\n  sandbox: ~\n",
+	"empty value":   "executor:\n  sandbox:\n",
+}
+
+func TestRun_Validate_InvalidSandboxExitsTwo(t *testing.T) {
+	for name, seed := range badSandboxConfigs {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			configPath := filepath.Join(home, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			t.Setenv("ONRISE_HOME", home)
+
+			dir := t.TempDir()
+			writeValidTree(t, dir)
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"validate", dir}, &stdout, &stderr)
+
+			if code != 2 {
+				t.Errorf("exit code = %d, want 2", code)
+			}
+			if stdout.String() != "" {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+			got := stderr.String()
+			for _, want := range []string{configPath, "executor.sandbox", "0, 1, 2"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("stderr = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRun_KeyPublic_InvalidSandboxExitsTwo(t *testing.T) {
+	for name, seed := range badSandboxConfigs {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			configPath := filepath.Join(home, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			t.Setenv("ONRISE_HOME", home)
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"key", "public"}, &stdout, &stderr)
+
+			if code != 2 {
+				t.Errorf("exit code = %d, want 2", code)
+			}
+			if stdout.String() != "" {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+			got := stderr.String()
+			for _, want := range []string{configPath, "executor.sandbox", "0, 1, 2"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("stderr = %q, want it to contain %q", got, want)
+				}
+			}
+
+			if _, err := os.Stat(filepath.Join(home, "keys", "ed25519")); err == nil {
+				t.Error("key file was created under ONRISE_HOME despite the invalid executor.sandbox value")
+			}
+		})
+	}
+}
+
+func TestRun_Validate_Supported_UnaffectedByInvalidSandbox(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("executor:\n  sandbox: 3\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("ONRISE_HOME", home)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", "--supported"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+}
+
 func TestBuild_VersionLdflags(t *testing.T) {
 	binPath := filepath.Join(t.TempDir(), "onrise")
 

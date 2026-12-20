@@ -32,6 +32,10 @@ func runKeyPublic(stdout, stderr io.Writer, rest []string) int {
 		return 2
 	}
 
+	if code, bad := checkExecutorSandbox(stderr); bad {
+		return code
+	}
+
 	signer, err := file.New()
 	if err != nil {
 		return reportKeyError(stderr, err)

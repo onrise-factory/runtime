@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -322,5 +323,209 @@ func TestStore_SetTheme_ReadWhilePausedBeforeRenameSeesOnlyWholeValues(t *testin
 	}
 	if final.Mode != ModeDark {
 		t.Errorf("Theme.Mode after write = %q, want new value %q", final.Mode, ModeDark)
+	}
+}
+
+func TestLoad_ExecutorSandboxDefaultsToZero(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Load(WithHome(dir))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	got, err := store.ExecutorSandbox()
+	if err != nil {
+		t.Fatalf("ExecutorSandbox: %v", err)
+	}
+	if got != 0 {
+		t.Errorf("ExecutorSandbox = %d, want 0 (absent executor.sandbox)", got)
+	}
+}
+
+func TestLoad_ExecutorSandboxAcceptsZeroOneTwo(t *testing.T) {
+	for _, level := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {
+			dir := t.TempDir()
+			seed := []byte(fmt.Sprintf("executor:\n  sandbox: %d\n", level))
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), seed, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			store, err := Load(WithHome(dir))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			got, err := store.ExecutorSandbox()
+			if err != nil {
+				t.Fatalf("ExecutorSandbox: %v", err)
+			}
+			if got != level {
+				t.Errorf("ExecutorSandbox = %d, want %d", got, level)
+			}
+		})
+	}
+}
+
+// badSandboxYAMLs are the executor.sandbox shapes AC2 (and the
+// explicit-null/empty follow-up) name as invalid: a quoted string, a
+// float, an out-of-range int, and an explicitly present null or empty
+// value. An absent executor.sandbox key is handled separately (it
+// means 0, not an error) by TestLoad_ExecutorSandboxDefaultsToZero.
+var badSandboxYAMLs = map[string]string{
+	"quoted string": "executor:\n  sandbox: \"1\"\n",
+	"float":         "executor:\n  sandbox: 1.5\n",
+	"negative":      "executor:\n  sandbox: -1\n",
+	"out of range":  "executor:\n  sandbox: 3\n",
+	"explicit null": "executor:\n  sandbox: null\n",
+	"tilde null":    "executor:\n  sandbox: ~\n",
+	"empty value":   "executor:\n  sandbox:\n",
+}
+
+// badExecutorBlockYAMLs are executor-block shapes the round-2 review
+// flagged as a regression in ExecutorConfig.UnmarshalYAML: a
+// non-mapping executor value, and a duplicate sandbox key. Neither
+// produces ErrInvalidSandbox -- they are generic YAML decode errors,
+// exactly as every other malformed config.yaml already fails -- so
+// they get their own table rather than badSandboxYAMLs, which asserts
+// the "0, 1, 2" wording specific to a rejected sandbox value.
+var badExecutorBlockYAMLs = map[string]string{
+	"non-mapping sequence": "executor: []\n",
+	"non-mapping string":   "executor: \"bad\"\n",
+	"duplicate sandbox key": "executor:\n" +
+		"  sandbox: 0\n" +
+		"  sandbox: 3\n",
+}
+
+func TestLoad_InvalidExecutorSandbox_NamesFileKeyAndAllowedValues(t *testing.T) {
+	for name, seed := range badSandboxYAMLs {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			_, err := Load(WithHome(dir))
+			if err == nil {
+				t.Fatal("Load: want error, got nil")
+			}
+			if !errors.Is(err, ErrInvalidSandbox) {
+				t.Errorf("Load error = %v, want errors.Is(err, ErrInvalidSandbox)", err)
+			}
+			got := err.Error()
+			for _, want := range []string{path, "executor.sandbox", "0, 1, 2"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("Load error = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_CheckExecutorSandbox_InvalidValueNamesFileKeyAndAllowedValues(t *testing.T) {
+	for name, seed := range badSandboxYAMLs {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			err := CheckExecutorSandbox(WithHome(dir))
+			if err == nil {
+				t.Fatal("CheckExecutorSandbox: want error, got nil")
+			}
+			if !errors.Is(err, ErrInvalidSandbox) {
+				t.Errorf("CheckExecutorSandbox error = %v, want errors.Is(err, ErrInvalidSandbox)", err)
+			}
+			got := err.Error()
+			for _, want := range []string{path, "executor.sandbox", "0, 1, 2"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("CheckExecutorSandbox error = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestLoad_InvalidExecutorBlock_NamesFilePath covers the round-2
+// review fix: a non-mapping executor value, or a duplicate sandbox
+// key, must still be rejected -- ExecutorConfig.UnmarshalYAML must not
+// silently succeed on either just because it added its own null
+// pre-check.
+func TestLoad_InvalidExecutorBlock_NamesFilePath(t *testing.T) {
+	for name, seed := range badExecutorBlockYAMLs {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			_, err := Load(WithHome(dir))
+			if err == nil {
+				t.Fatal("Load: want error, got nil")
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("Load error = %q, want it to contain the config path %q", err.Error(), path)
+			}
+		})
+	}
+}
+
+// TestLoad_CheckExecutorSandbox_InvalidExecutorBlock_NamesFilePath is
+// TestLoad_InvalidExecutorBlock_NamesFilePath's CheckExecutorSandbox
+// counterpart.
+func TestLoad_CheckExecutorSandbox_InvalidExecutorBlock_NamesFilePath(t *testing.T) {
+	for name, seed := range badExecutorBlockYAMLs {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			err := CheckExecutorSandbox(WithHome(dir))
+			if err == nil {
+				t.Fatal("CheckExecutorSandbox: want error, got nil")
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("CheckExecutorSandbox error = %q, want it to contain the config path %q", err.Error(), path)
+			}
+		})
+	}
+}
+
+func TestCheckExecutorSandbox_AbsentConfigReturnsNilWithoutCreatingAnything(t *testing.T) {
+	dir := t.TempDir()
+
+	if err := CheckExecutorSandbox(WithHome(dir)); err != nil {
+		t.Fatalf("CheckExecutorSandbox: %v, want nil", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("dir has %d entries after CheckExecutorSandbox, want 0 (nothing created): %v", len(entries), entries)
+	}
+}
+
+func TestCheckExecutorSandbox_ValidValueReturnsNil(t *testing.T) {
+	for _, level := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {
+			dir := t.TempDir()
+			seed := []byte(fmt.Sprintf("executor:\n  sandbox: %d\n", level))
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), seed, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			if err := CheckExecutorSandbox(WithHome(dir)); err != nil {
+				t.Errorf("CheckExecutorSandbox: %v, want nil", err)
+			}
+		})
 	}
 }

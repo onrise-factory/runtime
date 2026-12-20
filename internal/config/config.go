@@ -39,6 +39,12 @@ var (
 	ErrUnknownMode  = errors.New("config: unknown theme mode")
 )
 
+// ErrInvalidSandbox is returned (wrapped, so errors.Is matches) when
+// executor.sandbox in config.yaml is anything other than 0, 1, or 2 —
+// including a quoted string, a float, or an out-of-range integer. Its
+// text names the allowed values as the literal substring "0, 1, 2".
+var ErrInvalidSandbox = errors.New("config: executor.sandbox must be one of 0, 1, 2")
+
 // Theme is the persisted UI theme choice: a built-in theme ID and a
 // light/dark/system mode.
 type Theme struct {
@@ -48,7 +54,75 @@ type Theme struct {
 
 // Config is the typed shape of config.yaml.
 type Config struct {
-	Theme Theme `yaml:"theme"`
+	Theme    Theme          `yaml:"theme"`
+	Executor ExecutorConfig `yaml:"executor"`
+}
+
+// ExecutorConfig is config.yaml's "executor" key.
+type ExecutorConfig struct {
+	Sandbox SandboxLevel `yaml:"sandbox"`
+}
+
+// UnmarshalYAML rejects an executor.sandbox key that is explicitly
+// present but null or empty (e.g. "sandbox: null", "sandbox: ~", or a
+// bare "sandbox:"), on top of everything the plain struct decoder
+// already enforces for every other shape (a non-mapping executor
+// block, or a duplicate sandbox key, are still errors). yaml.v3 does
+// not call SandboxLevel's own UnmarshalYAML for a !!null node at all
+// -- it leaves the field at its Go zero value -- so without this
+// extra check, an explicit null would be silently indistinguishable
+// from an absent key (which is the one shape that is supposed to mean
+// 0). The pre-check only scans a mapping node's own keys for null; it
+// never decodes anything itself, so it cannot short-circuit the
+// duplicate-key detection or the type checking the alias decode below
+// still does. A key that is genuinely absent from the mapping is
+// untouched here and keeps its zero value.
+func (e *ExecutorConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if node.Content[i].Value == "sandbox" && node.Content[i+1].Tag == "!!null" {
+				return fmt.Errorf("%w (got null)", ErrInvalidSandbox)
+			}
+		}
+	}
+
+	// executorConfigAlias is a distinct named type with the same
+	// fields as ExecutorConfig but none of its methods, so decoding
+	// into it uses yaml.v3's plain reflection-based struct decode
+	// (non-mapping values and duplicate keys rejected, as for any
+	// other struct) instead of recursing back into this method.
+	type executorConfigAlias ExecutorConfig
+	var alias executorConfigAlias
+	if err := node.Decode(&alias); err != nil {
+		return err
+	}
+	*e = ExecutorConfig(alias)
+	return nil
+}
+
+// SandboxLevel is executor.sandbox: 0, 1 or 2, default 0 (Go's own zero
+// value, so an absent key already means 0 with no extra code).
+type SandboxLevel int
+
+// UnmarshalYAML rejects every shape ErrInvalidSandbox names: a quoted
+// string ("1"), a float, and an in-range-type-but-out-of-range int (-1,
+// 3, ...) all produce the same ErrInvalidSandbox-wrapped error. The tag
+// check comes first because node.Decode alone is not strict enough: it
+// silently truncates a float node like 1.5 into the int 1 instead of
+// failing, so a plain Decode-then-range-check would accept "1.5".
+func (s *SandboxLevel) UnmarshalYAML(node *yaml.Node) error {
+	if node.Tag != "!!int" {
+		return fmt.Errorf("%w (got %q)", ErrInvalidSandbox, node.Value)
+	}
+	var raw int
+	if err := node.Decode(&raw); err != nil {
+		return fmt.Errorf("%w (got %q)", ErrInvalidSandbox, node.Value)
+	}
+	if raw < 0 || raw > 2 {
+		return fmt.Errorf("%w (got %d)", ErrInvalidSandbox, raw)
+	}
+	*s = SandboxLevel(raw)
+	return nil
 }
 
 // defaultConfig is written to config.yaml the first time Load finds it
@@ -133,6 +207,39 @@ func Load(opts ...Option) (*Store, error) {
 	return store, nil
 }
 
+// CheckExecutorSandbox reports whether ONRISE_HOME's config.yaml (if
+// any) has a valid executor.sandbox value, without ever creating
+// ONRISE_HOME or config.yaml when either is missing -- unlike Load,
+// which does both. It returns nil when config.yaml does not exist, or
+// parses with a valid (or absent) executor.sandbox, and the same
+// ErrInvalidSandbox-wrapped error Load would return for an invalid
+// value otherwise.
+func CheckExecutorSandbox(opts ...Option) error {
+	o := &options{logger: slog.Default()}
+	for _, opt := range opts {
+		opt(o)
+	}
+	dir, err := resolveHome(o.home)
+	if err != nil {
+		return err
+	}
+
+	path := filepath.Join(dir, configFileName)
+	data, err := os.ReadFile(path) //nolint:gosec // path is dir (resolveHome) joined with the fixed configFileName constant, not external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("config: read %s: %w", path, err)
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	return nil
+}
+
 // readConfig reads and parses config.yaml from s.dir.
 func (s *Store) readConfig() (Config, error) {
 	path := filepath.Join(s.dir, configFileName)
@@ -172,6 +279,19 @@ func (s *Store) Theme() (Theme, error) {
 		return Theme{}, err
 	}
 	return cfg.Theme, nil
+}
+
+// ExecutorSandbox returns the currently stored sandbox level (0, 1, or
+// 2), re-reading config.yaml from disk (same pattern as Theme).
+func (s *Store) ExecutorSandbox() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := s.readConfig()
+	if err != nil {
+		return 0, err
+	}
+	return int(cfg.Executor.Sandbox), nil
 }
 
 // SetTheme validates t, then atomically persists it as the new theme.

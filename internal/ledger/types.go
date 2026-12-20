@@ -27,6 +27,10 @@ type Input struct {
 type RunInput struct {
 	ID                 string
 	StartedAt, EndedAt time.Time
+	// SandboxLevel, when non-nil, is recorded as
+	// predicate["x-onrise"]["sandboxLevel"]. nil (every pre-existing
+	// caller) omits the x-onrise key entirely.
+	SandboxLevel *int
 }
 
 // FactoryInput names the factory and the CSFS version it was run against.
@@ -126,6 +130,7 @@ type Predicate struct {
 	Cost       PredCost       `json:"cost"`
 	ChangeRefs PredChangeRefs `json:"changeRefs"`
 	Supersedes *string        `json:"supersedes,omitempty"`
+	XOnrise    *PredXOnrise   `json:"x-onrise,omitempty"`
 }
 
 // PredFactory is predicate.factory.
@@ -207,4 +212,10 @@ type PredRepository struct {
 	CodeHost string `json:"codeHost,omitempty"`
 	Owner    string `json:"owner"`
 	Name     string `json:"name"`
+}
+
+// PredXOnrise is predicate["x-onrise"]: an onrise-specific extension the
+// CSFS evidence-0.1 schema allows via its "^x-" patternProperties.
+type PredXOnrise struct {
+	SandboxLevel int `json:"sandboxLevel"`
 }

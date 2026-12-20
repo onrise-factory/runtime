@@ -21,11 +21,12 @@ type StoreFactory func(t *testing.T) core.Store
 
 func newTestRun(id string) core.Run {
 	return core.Run{
-		ID:        id,
-		Factory:   "example-factory",
-		State:     core.RunQueued,
-		CreatedAt: time.Now().UTC().Truncate(time.Second),
-		Version:   1,
+		ID:           id,
+		Factory:      "example-factory",
+		State:        core.RunQueued,
+		CreatedAt:    time.Now().UTC().Truncate(time.Second),
+		SandboxLevel: 2,
+		Version:      1,
 	}
 }
 
@@ -56,6 +57,54 @@ func RunStore(t *testing.T, newStore StoreFactory) {
 		}
 		if got != run {
 			t.Errorf("GetRun = %+v, want %+v", got, run)
+		}
+	})
+
+	// CreateRun_SandboxLevelSurvivesConfigChange documents AC6's "never
+	// re-read from config" as a structural property of this package:
+	// no config is involved anywhere in this path (the store package
+	// never imports internal/config), so a run's stored SandboxLevel
+	// cannot change after CreateRun, no matter how many times -- or
+	// through how many other writes to the run -- it is read back.
+	t.Run("CreateRun_SandboxLevelSurvivesConfigChange", func(t *testing.T) {
+		store := newStore(t)
+		run := newTestRun("run-sandbox-level")
+		run.SandboxLevel = 2
+
+		err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.CreateRun(context.Background(), run)
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		readSandboxLevel := func() int {
+			t.Helper()
+			var got core.Run
+			err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+				var err error
+				got, err = tx.GetRun(context.Background(), run.ID)
+				return err
+			})
+			if err != nil {
+				t.Fatalf("GetRun: %v", err)
+			}
+			return got.SandboxLevel
+		}
+
+		if got := readSandboxLevel(); got != 2 {
+			t.Fatalf("SandboxLevel after CreateRun = %d, want 2", got)
+		}
+
+		err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+			return tx.UpdateRunState(context.Background(), run.ID, run.Version, core.RunRunning)
+		})
+		if err != nil {
+			t.Fatalf("UpdateRunState: %v", err)
+		}
+
+		if got := readSandboxLevel(); got != 2 {
+			t.Errorf("SandboxLevel after an unrelated UpdateRunState = %d, want unchanged 2", got)
 		}
 	})
 

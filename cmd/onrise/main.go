@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/onrise-factory/runtime/internal/config"
 	"github.com/onrise-factory/runtime/internal/csfs"
 )
 
@@ -60,6 +61,10 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 
 	if supported {
 		return printSupported(stdout, jsonOut)
+	}
+
+	if code, bad := checkExecutorSandbox(stderr); bad {
+		return code
 	}
 
 	home, err := csfs.ONRISEHome()
@@ -154,6 +159,21 @@ func printUnsupported(stdout io.Writer, unsupported []csfs.UnsupportedError, jso
 		_, _ = fmt.Fprintln(stdout, u.String())
 	}
 	return 1
+}
+
+// checkExecutorSandbox reports (via stderr and exit code 2) an invalid
+// executor.sandbox in ONRISE_HOME's config.yaml. Called only from the
+// two subcommands that already resolve ONRISE_HOME for real work --
+// validate's non- --supported path, and key public -- never from
+// --version, the no/unknown-args paths, "validate --supported", or
+// init (which does not resolve ONRISE_HOME today), so none of those
+// gain a new filesystem dependency.
+func checkExecutorSandbox(stderr io.Writer) (code int, bad bool) {
+	if err := config.CheckExecutorSandbox(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2, true
+	}
+	return 0, false
 }
 
 func encodeJSON(w io.Writer, v any) int {

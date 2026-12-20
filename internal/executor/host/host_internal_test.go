@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -187,5 +188,177 @@ func TestRun_IdleTripsWhenWakeNotificationIsDelayedPastExit(t *testing.T) {
 	}
 	if result.Status != core.StepIdleTimeout {
 		t.Fatalf("Status = %q, want %q (the idle deadline genuinely elapsed while the process was still alive, even though the wake-up notification telling Run about it was delayed past the process's own exit)", result.Status, core.StepIdleTimeout)
+	}
+}
+
+// TestValidateRunID_RejectsPathTraversal covers the review fix: a
+// RunID that could escape settingsRoot once joined into a path must be
+// rejected before any filesystem write, not just cleaned away.
+func TestValidateRunID_RejectsPathTraversal(t *testing.T) {
+	root := t.TempDir()
+
+	bad := []string{"../worktrees/wt", "..", ".", "", "/etc/passwd", "a/b", `a\b`}
+	for _, runID := range bad {
+		t.Run(runID, func(t *testing.T) {
+			if _, err := validateRunID(root, runID); err == nil {
+				t.Errorf("validateRunID(%q, %q) = nil error, want non-nil", root, runID)
+			}
+		})
+	}
+
+	good := "run-1"
+	gotDir, err := validateRunID(root, good)
+	if err != nil {
+		t.Fatalf("validateRunID(%q, %q): %v, want nil", root, good, err)
+	}
+	wantDir := filepath.Join(root, good)
+	if gotDir != wantDir {
+		t.Errorf("validateRunID(%q, %q) = %q, want %q", root, good, gotDir, wantDir)
+	}
+}
+
+// TestWriteSettingsFile_RejectsSymlinkedRunDirectory covers the review
+// fix: a run directory that is itself a symlink must never be written
+// through -- the write is refused outright, and nothing lands at
+// whatever the symlink points to.
+func TestWriteSettingsFile_RejectsSymlinkedRunDirectory(t *testing.T) {
+	settingsRoot := t.TempDir()
+	elsewhere := t.TempDir()
+	runDir := filepath.Join(settingsRoot, "run-1")
+	if err := os.Symlink(elsewhere, runDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	workDir := t.TempDir()
+	err := writeSettingsFile(filepath.Join(runDir, "settings.json"), workDir)
+	if err == nil {
+		t.Fatal("writeSettingsFile = nil error, want non-nil for a symlinked run directory")
+	}
+
+	entries, rerr := os.ReadDir(elsewhere)
+	if rerr != nil {
+		t.Fatalf("ReadDir: %v", rerr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("symlink target %s has %d entries, want 0 (nothing written through the symlink)", elsewhere, len(entries))
+	}
+}
+
+// TestWriteSettingsFile_SymlinkedSettingsJSONIsReplacedNotFollowed
+// covers the review fix: settings.json itself being a pre-existing
+// symlink into the worktree must not redirect the write there --
+// instead, the symlink is replaced outright by a regular file, and
+// whatever it pointed to in the worktree is left untouched.
+func TestWriteSettingsFile_SymlinkedSettingsJSONIsReplacedNotFollowed(t *testing.T) {
+	settingsRoot := t.TempDir()
+	runDir := filepath.Join(settingsRoot, "run-1")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	workDir := t.TempDir()
+	target := filepath.Join(workDir, "hijacked.json")
+	if err := os.WriteFile(target, []byte("original worktree content"), 0o600); err != nil {
+		t.Fatalf("WriteFile target: %v", err)
+	}
+
+	settingsPath := filepath.Join(runDir, "settings.json")
+	if err := os.Symlink(target, settingsPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	if err := writeSettingsFile(settingsPath, workDir); err != nil {
+		t.Fatalf("writeSettingsFile: %v", err)
+	}
+
+	info, err := os.Lstat(settingsPath)
+	if err != nil {
+		t.Fatalf("Lstat settingsPath: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Error("settings.json is still a symlink after writeSettingsFile, want it replaced by a regular file")
+	}
+
+	targetContent, err := os.ReadFile(target) //nolint:gosec // test-only: target is this test's own t.TempDir() path
+	if err != nil {
+		t.Fatalf("ReadFile target: %v", err)
+	}
+	if string(targetContent) != "original worktree content" {
+		t.Errorf("worktree target file content = %q, want it untouched", targetContent)
+	}
+
+	settingsContent, err := os.ReadFile(settingsPath) //nolint:gosec // test-only: settingsPath is this test's own t.TempDir() path
+	if err != nil {
+		t.Fatalf("ReadFile settingsPath: %v", err)
+	}
+	var parsed claudeSettings
+	if err := json.Unmarshal(settingsContent, &parsed); err != nil {
+		t.Fatalf("Unmarshal settings.json: %v\ncontent: %s", err, settingsContent)
+	}
+}
+
+// TestWriteSettingsFile_RejectsResolvedPathInsideWorktree covers the
+// review fix: even when the run directory is not itself a symlink, if
+// an ancestor directory (settingsRoot here) is a symlink that resolves
+// into the worktree, the resulting settings path is refused rather
+// than silently written inside the worktree.
+func TestWriteSettingsFile_RejectsResolvedPathInsideWorktree(t *testing.T) {
+	workDir := t.TempDir()
+	insideWorkDir := filepath.Join(workDir, "runs-root")
+	if err := os.MkdirAll(insideWorkDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	settingsRootParent := t.TempDir()
+	settingsRoot := filepath.Join(settingsRootParent, "settings-root")
+	if err := os.Symlink(insideWorkDir, settingsRoot); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	runDir := filepath.Join(settingsRoot, "run-1")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll through symlinked settingsRoot: %v", err)
+	}
+
+	err := writeSettingsFile(filepath.Join(runDir, "settings.json"), workDir)
+	if err == nil {
+		t.Fatal("writeSettingsFile = nil error, want non-nil: the resolved settings path lies inside the worktree")
+	}
+}
+
+// TestWriteSettingsFile_TightensPreExistingWideModes covers the review
+// fix: a pre-existing run directory or settings.json at a wider mode
+// must still end up at exactly 0700/0600, since MkdirAll/WriteFile
+// alone never change an existing path's mode.
+func TestWriteSettingsFile_TightensPreExistingWideModes(t *testing.T) {
+	settingsRoot := t.TempDir()
+	runDir := filepath.Join(settingsRoot, "run-1")
+	if err := os.MkdirAll(runDir, 0o755); err != nil { //nolint:gosec // test-only: deliberately wide, to prove writeSettingsFile tightens a pre-existing directory
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	settingsPath := filepath.Join(runDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{}"), 0o644); err != nil { //nolint:gosec // test-only: deliberately wide, to prove writeSettingsFile tightens a pre-existing file
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	workDir := t.TempDir()
+	if err := writeSettingsFile(settingsPath, workDir); err != nil {
+		t.Fatalf("writeSettingsFile: %v", err)
+	}
+
+	dirInfo, err := os.Stat(runDir)
+	if err != nil {
+		t.Fatalf("Stat runDir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("run directory mode = %s, want 0700", perm)
+	}
+
+	fileInfo, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatalf("Stat settingsPath: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("settings.json mode = %s, want 0600", perm)
 	}
 }

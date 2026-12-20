@@ -121,3 +121,55 @@ func TestBuild_ZeroCostInputYieldsZeroedCostObject(t *testing.T) {
 		}
 	}
 }
+
+func TestBuild_SandboxLevelSetsXOnrisePredicate(t *testing.T) {
+	in := baseValidInput()
+	level := 2
+	in.Run.SandboxLevel = &level
+
+	stmt, err := ledger.Build(in)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	data, err := json.Marshal(stmt)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(data, &tree); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	predicate, _ := tree["predicate"].(map[string]any)
+	xOnrise, ok := predicate["x-onrise"].(map[string]any)
+	if !ok {
+		t.Fatalf("predicate has no x-onrise object: %+v", predicate)
+	}
+	got, ok := xOnrise["sandboxLevel"].(float64)
+	if !ok || int(got) != level {
+		t.Errorf("predicate[\"x-onrise\"][\"sandboxLevel\"] = %v, want %d", xOnrise["sandboxLevel"], level)
+	}
+}
+
+func TestBuild_NilSandboxLevelOmitsXOnrise(t *testing.T) {
+	in := baseValidInput()
+	in.Run.SandboxLevel = nil
+
+	stmt, err := ledger.Build(in)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	data, err := json.Marshal(stmt)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(data, &tree); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	predicate, _ := tree["predicate"].(map[string]any)
+	if _, ok := predicate["x-onrise"]; ok {
+		t.Errorf("predicate has an x-onrise key with a nil Run.SandboxLevel, want it omitted entirely: %+v", predicate)
+	}
+}
