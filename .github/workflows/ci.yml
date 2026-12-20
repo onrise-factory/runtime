@@ -23,6 +23,21 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install real sandbox runtime
+        run: |
+          if [ "${{ runner.os }}" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap socat ripgrep
+          fi
+          npm install --global @anthropic-ai/sandbox-runtime@0.0.84
+          test "$(srt --version)" = 0.0.84
+      - name: Verify real sandbox behavior
+        env:
+          CI: 'true'
+        run: go test ./internal/executor/srt/... -run 'TestRealSRT_' -count=1 -v
       - run: go build ./...
       - run: go test ./...
       - run: go vet ./...

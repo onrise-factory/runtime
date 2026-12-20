@@ -1,0 +1,163 @@
+package srt
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/executor/host"
+)
+
+type observedProcess struct {
+	pid, ppid, pgid int
+	command         string
+}
+
+func processSnapshot(t *testing.T) map[int]observedProcess {
+	t.Helper()
+	out, err := exec.Command("ps", "-eo", "pid=,ppid=,pgid=,comm=").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	processes := make(map[int]observedProcess)
+	for _, line := range strings.Split(string(out), "\n") {
+		var p observedProcess
+		if _, err := fmt.Sscan(line, &p.pid, &p.ppid, &p.pgid, &p.command); err == nil {
+			processes[p.pid] = p
+		}
+	}
+	return processes
+}
+
+func processAlive(pid int) bool {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output() //nolint:gosec // PID is an integer observed from ps
+	return err == nil && strings.TrimSpace(string(out)) != "" && !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+}
+
+func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
+	requireRealSRT(t)
+	home, work := realHome(t)
+	probe, err := filepath.Abs("testdata/realprobe/cli.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(t.TempDir(), "probe-cli")
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec node "+probe+" \"$@\"\n"), 0700); err != nil { //nolint:gosec // disposable executable fixture
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(work, "cli.pid")
+	env := append(os.Environ(), "PROBE_HOLD_PID="+pidFile)
+	executor, err := New(&realBlobs{values: map[string]string{}}, home, nil, host.WithClaudePath(launcher), host.WithEnv(env), host.WithTimeout(25*time.Second), host.WithGrace(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		result, err := executor.Run(ctx, core.StepInput{RunID: "probe", StepID: "hold", AttemptID: "one", WorkDir: work, Prompt: "hold"})
+		if err == nil && result.Status != core.StepCancelled {
+			err = fmt.Errorf("cancel status: %v", result.Status)
+		}
+		done <- err
+	}()
+	var cliPID int
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(pidFile) //nolint:gosec // disposable fixture path
+		if err == nil {
+			cliPID, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("step ended before CLI started: %v", err)
+		default:
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if cliPID == 0 {
+		cancel()
+		if err := <-done; err != nil {
+			t.Logf("step after cancel: %v", err)
+		}
+		t.Fatal("CLI did not start")
+	}
+	snapshot := processSnapshot(t)
+	cli, ok := snapshot[cliPID]
+	if !ok {
+		cancel()
+		if err := <-done; err != nil {
+			t.Logf("step after cancel: %v", err)
+		}
+		t.Fatal("CLI PID not live")
+	}
+	observed := map[int]observedProcess{}
+	for _, p := range snapshot {
+		if p.pgid == cli.pgid {
+			observed[p.pid] = p
+		}
+	}
+	for pid := cliPID; pid > 1; {
+		p, ok := snapshot[pid]
+		if !ok {
+			break
+		}
+		observed[pid] = p
+		pid = p.ppid
+	}
+	roles := map[string]bool{"cli": true}
+	for _, p := range observed {
+		name := strings.ToLower(p.command)
+		if strings.Contains(name, "srt") {
+			roles["srt"] = true
+		}
+		if strings.Contains(name, "bwrap") {
+			roles["bwrap"] = true
+		}
+		if strings.Contains(name, "sandbox-exec") {
+			roles["sandbox-exec"] = true
+		}
+		if strings.Contains(name, "socat") {
+			roles["socat"] = true
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancel did not finish")
+	}
+	for pid, p := range observed {
+		deadline := time.Now().Add(3 * time.Second)
+		for processAlive(pid) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if processAlive(pid) {
+			t.Errorf("surviving process %d (%s)", pid, p.command)
+		}
+	}
+	if !roles["srt"] {
+		t.Error("srt/Node wrapper not observed")
+	}
+	if runtime.GOOS == "linux" && (!roles["bwrap"] || !roles["socat"]) {
+		t.Errorf("Linux sandbox roles not observed: %v", roles)
+	}
+	if runtime.GOOS == "darwin" && !roles["sandbox-exec"] {
+		t.Errorf("macOS sandbox-exec not observed: %v", roles)
+	}
+}
