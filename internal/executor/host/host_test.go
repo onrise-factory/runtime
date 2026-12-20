@@ -868,3 +868,36 @@ func TestRun_CancelDuringStartupReturnsStepCancelled(t *testing.T) {
 		t.Fatalf("Status = %q, want %q", result.Status, core.StepCancelled)
 	}
 }
+
+// TestRun_ErrorSubtypeWithoutIsErrorFlagged covers a result event whose
+// subtype starts with "error" (Claude Code's convention for an abnormal
+// stop, e.g. "error_max_turns") but whose is_error field is absent (so
+// it decodes as its zero value, false). Status must still be StepFailed:
+// is_error alone is not a reliable signal of failure.
+func TestRun_ErrorSubtypeWithoutIsErrorFlagged(t *testing.T) {
+	lines := []string{
+		resultLine(t, map[string]any{
+			"subtype":    "error_max_turns",
+			"result":     "ran out of turns",
+			"session_id": "sess-17",
+		}),
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir: t.TempDir(), Prompt: "go",
+		RunID: "run-18", StepID: "step-18", AttemptID: "attempt-18",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepFailed {
+		t.Errorf("Status = %q, want %q", result.Status, core.StepFailed)
+	}
+}

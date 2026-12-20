@@ -219,7 +219,10 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 	}
 
 	status := core.StepSucceeded
-	if ev.IsError {
+	if ev.IsError || strings.HasPrefix(ev.Subtype, "error") {
+		// is_error alone is not a reliable failure signal: an abnormal
+		// stop (e.g. subtype "error_max_turns") can arrive with is_error
+		// absent, which decodes as its zero value, false.
 		status = core.StepFailed
 	}
 	cost := 0.0
