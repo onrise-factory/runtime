@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -19,6 +20,21 @@ import (
 const MinGitVersion = "2.11.0"
 
 var gitVersionPattern = regexp.MustCompile(`\d+\.\d+\.\d+`)
+
+// runGit runs git -C dir args... and returns its combined output. dir
+// and args are always package-internal values, never raw user input.
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) //nolint:gosec // dir and args are package-internal, never raw user input
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=onrise", "GIT_AUTHOR_EMAIL=onrise@localhost",
+		"GIT_COMMITTER_NAME=onrise", "GIT_COMMITTER_EMAIL=onrise@localhost",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("worktree: git %v: %w: %s", args, err, out)
+	}
+	return string(out), nil
+}
 
 // parseGitVersion extracts the first \d+.\d+.\d+ match from output
 // (covers "git version 2.39.2", "2.34.1.windows.1", and
