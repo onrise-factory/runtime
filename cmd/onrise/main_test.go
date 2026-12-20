@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -187,5 +188,110 @@ func TestRun_Validate_JSONFlagPrintsArray(t *testing.T) {
 		if item.Name != want.Name || item.Supported != want.Supported || item.Field != want.Field {
 			t.Errorf("items[%d] = %+v, want %+v", i, item, want)
 		}
+	}
+}
+
+func TestRun_Validate_NoRootExitsTwoWithExactMessage(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir}, &stdout, &stderr)
+
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2", code)
+	}
+	want := "no software-factory.yaml at " + dir + "\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if stdout.String() != "" {
+		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+}
+
+func TestRun_Validate_InvalidTreeFixtures(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+	}{
+		{"SchemaViolation", "schema-violation"},
+		{"DuplicateKey", "duplicate-key"},
+		{"Symlink", "symlink"},
+		{"BadCSFSVersion", "bad-csfsversion"},
+	}
+	lineRe := regexp.MustCompile(`^[^\n]+: [^\n]*: .+$`)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "invalid", tt.fixture)
+			t.Setenv("ONRISE_HOME", t.TempDir())
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"validate", dir}, &stdout, &stderr)
+
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			if stderr.String() != "" {
+				t.Errorf("stderr = %q, want empty", stderr.String())
+			}
+			out := strings.TrimRight(stdout.String(), "\n")
+			if out == "" {
+				t.Fatalf("stdout = %q, want at least one error line", stdout.String())
+			}
+			for _, line := range strings.Split(out, "\n") {
+				if !lineRe.MatchString(line) {
+					t.Errorf("line %q does not match <file>: <instancePath>: <message> shape", line)
+				}
+				if strings.HasPrefix(line, "unsupported:") {
+					t.Errorf("line %q unexpectedly looks like a subset-rejection line", line)
+				}
+			}
+		})
+	}
+}
+
+func TestRun_Validate_UnsupportedFixtures(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+		want    string
+	}{
+		{"CompoundStage", "compound-stages", "unsupported: software-factory.yaml: stages/work/stages"},
+		{"Import", "import", "unsupported: software-factory.yaml: import"},
+		{"AgentFrom", "agent-from", "unsupported: software-factory.yaml: stages/work/agentFrom"},
+		{"ConditionalEdge", "conditional-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"FanOutEdge", "fan-out-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"JoinEdge", "join-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"ExternalEventEdge", "external-event-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"ClosesOn", "closes-on", "unsupported: software-factory.yaml: pipeline/closesOn"},
+		{"ApprovalWhen", "approval-when", "unsupported: software-factory.yaml: stages/work/approvals/sign/when"},
+		{"EnvironmentsDir", "environments-dir", "unsupported: environments: environments"},
+		{"WebhooksDir", "webhooks-dir", "unsupported: webhooks: webhooks"},
+		{"EvaluatorsDir", "evaluators-dir", "unsupported: evaluators: evaluators"},
+		{"TrialsDir", "trials-dir", "unsupported: trials: trials"},
+		{"PolicyHooks", "policy-hooks", "unsupported: software-factory.yaml: policyHooks"},
+		{"McpServers", "mcp-servers", "unsupported: software-factory.yaml: mcpServers"},
+		{"Secrets", "secrets", "unsupported: software-factory.yaml: secrets"},
+		{"NetworkPolicy", "network-policy", "unsupported: software-factory.yaml: networkPolicy"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "unsupported", tt.fixture)
+			t.Setenv("ONRISE_HOME", t.TempDir())
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"validate", dir}, &stdout, &stderr)
+
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			got := strings.TrimRight(stdout.String(), "\n")
+			if got != tt.want {
+				t.Errorf("stdout = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

@@ -1,0 +1,4 @@
+csfsVersion: "0.1"
+name: test-factory
+agentDefaults:
+  model: claude-sonnet-4-6
