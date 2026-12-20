@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -45,6 +46,11 @@ const (
 	// (input + cached input + output, summed across the step). Matches
 	// the future config key executor.max_tokens_per_step.
 	defaultMaxTokensPerStep int64 = 2_000_000
+
+	// defaultIdleTimeout is the idle watchdog's default: a step that
+	// produces no stdout line for this long is stopped. Matches the
+	// future config key executor.idle_timeout.
+	defaultIdleTimeout = 10 * time.Minute
 )
 
 // Executor runs claude -p with streaming JSON output and persists its
@@ -60,6 +66,7 @@ type Executor struct {
 	maxLineSize      int
 	stderrLineCap    int
 	maxTokensPerStep int64
+	idleTimeout      time.Duration
 }
 
 // Option configures an Executor.
@@ -121,6 +128,18 @@ func WithMaxTokensPerStep(n int64) Option {
 	}
 }
 
+// WithIdleTimeout overrides the default 10-minute idle watchdog: a step
+// that produces no stdout line for this long is stopped. d <= 0 leaves
+// the default in place. Names the future config key
+// executor.idle_timeout.
+func WithIdleTimeout(d time.Duration) Option {
+	return func(e *Executor) {
+		if d > 0 {
+			e.idleTimeout = d
+		}
+	}
+}
+
 // WithEnv overrides the base environment passed to the claude process.
 // Default is os.Environ(). GITHUB_TOKEN and GH_TOKEN are always removed
 // from it before starting claude, since the runtime pushes and opens
@@ -138,6 +157,7 @@ func New(blobs core.BlobStore, opts ...Option) *Executor {
 		drainGrace:       defaultDrainGrace,
 		stderrLineCap:    defaultStderrLineCap,
 		maxTokensPerStep: defaultMaxTokensPerStep,
+		idleTimeout:      defaultIdleTimeout,
 		env:              os.Environ(),
 	}
 	for _, opt := range opts {
@@ -216,6 +236,9 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	}
 
 	sink := newTranscriptSink(e.blobs, transcriptKey(input), e.maxLineSize, e.cli, e.maxTokensPerStep)
+	idle := newIdleWatchdog(e.idleTimeout)
+	defer idle.stop()
+	sink.onLine = func() { idle.reset(e.idleTimeout) }
 	stdoutDone := make(chan struct{})
 	go func() {
 		defer close(stdoutDone)
@@ -288,6 +311,15 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 			CachedTokens: counts.Cached,
 			OutputTokens: counts.Output,
 		}, nil
+	case <-idle.tripped():
+		// No stream output arrived for e.idleTimeout: the deadline is
+		// reset on every complete line (sink.onLine), so this means the
+		// process has gone silent, not merely slow between two already-
+		// seen lines.
+		_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
+		<-waitDone
+		e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
+		return core.StepResult{Status: core.StepIdleTimeout}, nil
 	case <-sink.fatalCh():
 		// The transcript capture hit something (currently: an oversized
 		// line) that makes it untrustworthy, and claude may still be
@@ -301,6 +333,28 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, sink.err()
 	}
 }
+
+// idleWatchdog trips if no complete stdout line arrives for its
+// configured duration, reset on every line (recognized or not) via
+// reset. tripped's channel closes exactly once, the first time the
+// timer fires with no intervening reset.
+type idleWatchdog struct {
+	timer *time.Timer
+	ch    chan struct{}
+	once  sync.Once
+}
+
+func newIdleWatchdog(d time.Duration) *idleWatchdog {
+	w := &idleWatchdog{ch: make(chan struct{})}
+	w.timer = time.AfterFunc(d, func() { w.once.Do(func() { close(w.ch) }) })
+	return w
+}
+
+func (w *idleWatchdog) reset(d time.Duration) { w.timer.Reset(d) }
+
+func (w *idleWatchdog) tripped() <-chan struct{} { return w.ch }
+
+func (w *idleWatchdog) stop() bool { return w.timer.Stop() }
 
 // drained returns a channel that closes once both stdoutDone and
 // stderrDone have closed.

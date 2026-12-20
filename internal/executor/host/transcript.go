@@ -35,6 +35,7 @@ type transcriptSink struct {
 	maxLineSize      int
 	cli              cliHooks
 	maxTokensPerStep int64
+	onLine           func() // called on every complete line; no-op default
 
 	mu                                   sync.Mutex
 	buf                                  []byte
@@ -56,6 +57,7 @@ func newTranscriptSink(blobs core.BlobStore, key string, maxLineSize int, cli cl
 		maxLineSize:      maxLineSize,
 		cli:              cli,
 		maxTokensPerStep: maxTokensPerStep,
+		onLine:           func() {},
 		fatal:            make(chan struct{}),
 		tokenLimit:       make(chan struct{}),
 	}
@@ -130,6 +132,8 @@ func (s *transcriptSink) appendLine(data []byte) {
 	s.usageOutput += ev.usage.Output
 	exceeded := s.usageInput+s.usageCached+s.usageOutput > s.maxTokensPerStep
 	s.mu.Unlock()
+
+	s.onLine()
 
 	if exceeded {
 		s.tokenLimitOnce.Do(func() { close(s.tokenLimit) })

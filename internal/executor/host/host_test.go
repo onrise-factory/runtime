@@ -1379,3 +1379,88 @@ func TestRun_TokenLimitStopsStep(t *testing.T) {
 		t.Errorf("Run() took %s, want under grace(%s)+2s (the 5s sleep must never be the reason Run returned)", elapsed, grace)
 	}
 }
+
+// TestRun_IdleTimeoutStopsStep covers AC5: no stream output for the
+// configured idle timeout stops the process tree and reports
+// core.StepIdleTimeout. The script emits one line, then goes silent for
+// much longer than the idle timeout but well under its own exit.
+func TestRun_IdleTimeoutStopsStep(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system","subtype":"init"}`}})
+	const grace = 50 * time.Millisecond
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithIdleTimeout(30*time.Millisecond),
+		host.WithGrace(grace),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	start := time.Now()
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-idle-timeout",
+		StepID:    "step-idle-timeout",
+		AttemptID: "attempt-idle-timeout",
+	})
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil (an idle-timeout stop returns a nil error)", err)
+	}
+	if result.Status != core.StepIdleTimeout {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepIdleTimeout)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Run() took %s, want well under the fake's 2s sleep (the idle watchdog should have stopped it early)", elapsed)
+	}
+}
+
+// TestRun_IdleTimeoutResetsOnOutput covers AC5: output that keeps
+// arriving within the idle window, for longer in total than the idle
+// timeout, never trips it. Four lines spaced 50ms apart (each gap under
+// the 80ms idle timeout) take ~200ms in total, well past the timeout
+// itself, followed by a normal successful exit.
+func TestRun_IdleTimeoutResetsOnOutput(t *testing.T) {
+	lines := []string{
+		`{"type":"system","n":1}`,
+		`{"type":"system","n":2}`,
+		`{"type":"system","n":3}`,
+		resultLine(t, map[string]any{"is_error": false, "result": "done", "session_id": "sess-idle-reset"}),
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithIdleTimeout(80*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_EMIT_DELAY=50ms",
+		)),
+	)
+
+	start := time.Now()
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-idle-reset",
+		StepID:    "step-idle-reset",
+		AttemptID: "attempt-idle-reset",
+	})
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepSucceeded {
+		t.Fatalf("Status = %q, want %q (the idle watchdog must never trip while output keeps arriving)", result.Status, core.StepSucceeded)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Errorf("Run() took %s, want roughly the full ~200ms emission time (an early return suggests the idle watchdog tripped)", elapsed)
+	}
+}
