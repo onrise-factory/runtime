@@ -227,6 +227,166 @@ func TestRun_Argv(t *testing.T) {
 	}
 }
 
+// TestRun_Argv_SettingsFlagWhenSettingsRootSet covers AC5: with
+// WithSettingsRoot given, Run writes a per-run settings file outside
+// the worktree and appends "--settings <path>" to the recorded argv.
+func TestRun_Argv_SettingsFlagWhenSettingsRootSet(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}})
+	argvOut := filepath.Join(t.TempDir(), "argv.txt")
+	settingsRoot := t.TempDir()
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithSettingsRoot(settingsRoot),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_ARGV_OUT="+argvOut,
+		)),
+	)
+
+	workDir := t.TempDir()
+	_, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   workDir,
+		Prompt:    "do the thing",
+		RunID:     "run-1",
+		StepID:    "step-1",
+		AttemptID: "attempt-1",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	got, err := os.ReadFile(argvOut) //nolint:gosec // test-only: argvOut is a path this test built itself under t.TempDir()
+	if err != nil {
+		t.Fatalf("reading argv-out: %v", err)
+	}
+	wantSettingsPath := filepath.Join(settingsRoot, "run-1", "settings.json")
+	wantArgv := []string{"-p", "--output-format", "stream-json", "--verbose", "--settings", wantSettingsPath}
+	if string(got) != strings.Join(wantArgv, "\n") {
+		t.Errorf("argv = %q, want %q", strings.Split(string(got), "\n"), wantArgv)
+	}
+
+	if _, err := os.Stat(wantSettingsPath); err != nil {
+		t.Errorf("settings file not written at %s: %v", wantSettingsPath, err)
+	}
+}
+
+// TestRun_SettingsFileOutsideWorktree asserts AC5's "outside the
+// worktree" requirement directly: the written settings path never
+// shares a path-prefix with input.WorkDir.
+func TestRun_SettingsFileOutsideWorktree(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}})
+	settingsRoot := t.TempDir()
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithSettingsRoot(settingsRoot),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	workDir := t.TempDir()
+	_, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   workDir,
+		Prompt:    "do the thing",
+		RunID:     "run-2",
+		StepID:    "step-1",
+		AttemptID: "attempt-1",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	settingsPath := filepath.Join(settingsRoot, "run-2", "settings.json")
+	resolvedWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatalf("resolving workDir: %v", err)
+	}
+	if strings.HasPrefix(settingsPath, resolvedWorkDir) {
+		t.Errorf("settings path %q shares a prefix with workDir %q, want it outside the worktree", settingsPath, resolvedWorkDir)
+	}
+}
+
+// TestRun_SettingsFileAllowsOnlyWorktree parses the written settings
+// JSON and asserts its permission rules allow Edit only under workDir
+// and deny it everywhere else, per the "Orchestrator correction" in
+// design.md: allow entries are Edit(//<worktree>/**), deny entries
+// never match the worktree, no entry uses Write(, and no deny entry is
+// the broad Edit(**).
+func TestRun_SettingsFileAllowsOnlyWorktree(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{`{"type":"system"}`}})
+	settingsRoot := t.TempDir()
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithSettingsRoot(settingsRoot),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	workDir := t.TempDir()
+	resolvedWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatalf("resolving workDir: %v", err)
+	}
+	_, err = executor.Run(context.Background(), core.StepInput{
+		WorkDir:   workDir,
+		Prompt:    "do the thing",
+		RunID:     "run-3",
+		StepID:    "step-1",
+		AttemptID: "attempt-1",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	settingsPath := filepath.Join(settingsRoot, "run-3", "settings.json")
+	data, err := os.ReadFile(settingsPath) //nolint:gosec // test-only: settingsPath is built from t.TempDir() values
+	if err != nil {
+		t.Fatalf("reading settings file: %v", err)
+	}
+
+	var settings struct {
+		Permissions struct {
+			Deny  []string `json:"deny"`
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		t.Fatalf("Unmarshal settings file: %v\ncontent: %s", err, data)
+	}
+
+	if len(settings.Permissions.Allow) == 0 {
+		t.Fatal("permissions.allow is empty, want at least one entry scoped to the worktree")
+	}
+	worktreeNoSlash := strings.TrimPrefix(resolvedWorkDir, "/")
+	wantAllow := "Edit(//" + worktreeNoSlash + "/**)"
+	for _, a := range settings.Permissions.Allow {
+		if a != wantAllow {
+			t.Errorf("allow entry = %q, want %q", a, wantAllow)
+		}
+		if strings.HasPrefix(a, "Write(") {
+			t.Errorf("allow entry %q uses Write(, want Edit( only (Write never matches anything)", a)
+		}
+	}
+
+	if len(settings.Permissions.Deny) == 0 {
+		t.Fatal("permissions.deny is empty, want at least one entry")
+	}
+	for _, d := range settings.Permissions.Deny {
+		if d == "Edit(**)" {
+			t.Errorf("deny entry is the broad %q, want no broad Edit(**) deny (it would also block the worktree)", d)
+		}
+		if strings.Contains(d, worktreeNoSlash) {
+			t.Errorf("deny entry %q matches the worktree, want every deny entry to avoid it", d)
+		}
+		if strings.HasPrefix(d, "Write(") {
+			t.Errorf("deny entry %q uses Write(, want Edit( only (Write never matches anything)", d)
+		}
+	}
+}
+
 func TestRun_TranscriptSurvivesKill(t *testing.T) {
 	lines := []string{
 		`{"type":"system","n":1}`,

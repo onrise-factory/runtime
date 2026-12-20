@@ -1,6 +1,9 @@
-// Package host runs Claude Code's CLI on the host, unsandboxed (sandbox
-// level 0; hardening is a later task), and persists its streamed
-// transcript through a core.BlobStore as it arrives.
+// Package host runs Claude Code's CLI on the host (sandbox level 0),
+// and persists its streamed transcript through a core.BlobStore as it
+// arrives. With WithSettingsRoot given, each run is restricted to
+// editing only its own worktree through a per-run Claude Code settings
+// file; without it, the CLI runs with no permission restrictions of
+// its own.
 package host
 
 import (
@@ -68,6 +71,7 @@ type Executor struct {
 	stderrLineCap    int
 	maxTokensPerStep int64
 	idleTimeout      time.Duration
+	settingsRoot     string
 }
 
 // Option configures an Executor.
@@ -141,6 +145,16 @@ func WithIdleTimeout(d time.Duration) Option {
 	}
 }
 
+// WithSettingsRoot turns on level-0 hardening: before each Run, the
+// executor writes a Claude Code settings JSON under
+// filepath.Join(dir, input.RunID, "settings.json") and passes it with
+// --settings. dir is never input.WorkDir (the worktree) -- callers pass
+// an ONRISE_HOME-rooted directory. The zero value (option not given)
+// keeps today's unrestricted argv, for every existing test.
+func WithSettingsRoot(dir string) Option {
+	return func(e *Executor) { e.settingsRoot = dir }
+}
+
 // WithEnv overrides the base environment passed to the claude process.
 // Default is os.Environ(). GITHUB_TOKEN and GH_TOKEN are always removed
 // from it before starting claude, since the runtime pushes and opens
@@ -196,7 +210,10 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
 	}
 
-	cmd := e.buildCmd(claudePath, input)
+	cmd, err := e.buildCmd(claudePath, input)
+	if err != nil {
+		return core.StepResult{}, err
+	}
 
 	// Plain os.Pipe() pairs, owned entirely by us, rather than
 	// cmd.StdoutPipe()/StderrPipe(): exec.Cmd.Wait's own documented
@@ -744,13 +761,23 @@ func stderrTailKey(input core.StepInput) string {
 // it. It is a plain exec.Command, not exec.CommandContext: ctx
 // cancellation is handled explicitly by Run through procs' group-aware,
 // graceful (*procs.Handle).Stop, not by exec.CommandContext's own
-// immediate, group-unaware Process.Kill().
-func (e *Executor) buildCmd(claudePath string, input core.StepInput) *exec.Cmd {
-	cmd := exec.Command(claudePath, e.cli.buildArgv(input)...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+// immediate, group-unaware Process.Kill(). When e.settingsRoot is set
+// (WithSettingsRoot), it first writes a per-run Claude Code settings
+// file and appends "--settings <path>" as the argv's last two entries.
+func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd, error) {
+	argv := e.cli.buildArgv(input)
+	if e.settingsRoot != "" {
+		settingsPath := filepath.Join(e.settingsRoot, input.RunID, "settings.json")
+		if err := writeSettingsFile(settingsPath, input.WorkDir); err != nil {
+			return nil, fmt.Errorf("host: writing settings file: %w", err)
+		}
+		argv = append(argv, "--settings", settingsPath)
+	}
+	cmd := exec.Command(claudePath, argv...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
 	cmd.Dir = input.WorkDir
 	cmd.Stdin = strings.NewReader(input.Prompt)
 	cmd.Env = filterEnv(e.env)
-	return cmd
+	return cmd, nil
 }
 
 // resolveClaudePath returns the path to the claude binary: e.claudePath
