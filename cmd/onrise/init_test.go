@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -844,18 +845,22 @@ func TestRun_Init_RefusesDirectoryTarget(t *testing.T) {
 
 func TestOpenInitTarget_NoForceRefusesExistingPath(t *testing.T) {
 	dir := t.TempDir()
-	target := filepath.Join(dir, "software-factory.yaml")
-	if err := os.WriteFile(target, []byte("already here\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "software-factory.yaml"), []byte("already here\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
+	rt, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
 
-	f, err := openInitTarget(target, false)
+	f, err := openInitTarget(rt, "software-factory.yaml", false)
 	if err == nil {
 		_ = f.Close()
 		t.Fatal("openInitTarget(force=false) on an existing path succeeded, want an error")
 	}
 
-	data, readErr := os.ReadFile(target) //nolint:gosec // target is this test's own t.TempDir() path
+	data, readErr := os.ReadFile(filepath.Join(dir, "software-factory.yaml")) //nolint:gosec // dir is this test's own t.TempDir() tree
 	if readErr != nil {
 		t.Fatalf("ReadFile: %v", readErr)
 	}
@@ -866,9 +871,13 @@ func TestOpenInitTarget_NoForceRefusesExistingPath(t *testing.T) {
 
 func TestOpenInitTarget_NoForceCreatesMissingPath(t *testing.T) {
 	dir := t.TempDir()
-	target := filepath.Join(dir, "software-factory.yaml")
+	rt, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
 
-	f, err := openInitTarget(target, false)
+	f, err := openInitTarget(rt, "software-factory.yaml", false)
 	if err != nil {
 		t.Fatalf("openInitTarget: %v", err)
 	}
@@ -879,7 +888,7 @@ func TestOpenInitTarget_NoForceCreatesMissingPath(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	data, err := os.ReadFile(target) //nolint:gosec // target is this test's own t.TempDir() path
+	data, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml")) //nolint:gosec // dir is this test's own t.TempDir() tree
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -898,8 +907,13 @@ func TestOpenInitTarget_ForceRefusesSymlink(t *testing.T) {
 	if err := os.Symlink(outside, target); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
+	rt, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
 
-	f, err := openInitTarget(target, true)
+	f, err := openInitTarget(rt, "software-factory.yaml", true)
 	if err == nil {
 		_ = f.Close()
 		t.Fatal("openInitTarget(force=true) through a symlink succeeded, want an error")
@@ -923,12 +937,16 @@ func TestOpenInitTarget_ForceRefusesSymlink(t *testing.T) {
 
 func TestOpenInitTarget_ForceOverwritesRegularFile(t *testing.T) {
 	dir := t.TempDir()
-	target := filepath.Join(dir, "software-factory.yaml")
-	if err := os.WriteFile(target, []byte("old content, longer than the new one\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "software-factory.yaml"), []byte("old content, longer than the new one\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
+	rt, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
 
-	f, err := openInitTarget(target, true)
+	f, err := openInitTarget(rt, "software-factory.yaml", true)
 	if err != nil {
 		t.Fatalf("openInitTarget: %v", err)
 	}
@@ -939,12 +957,136 @@ func TestOpenInitTarget_ForceOverwritesRegularFile(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	data, err := os.ReadFile(target) //nolint:gosec // target is this test's own t.TempDir() path
+	data, err := os.ReadFile(filepath.Join(dir, "software-factory.yaml")) //nolint:gosec // dir is this test's own t.TempDir() tree
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
 	if string(data) != "new\n" {
 		t.Errorf("content = %q, want %q (truncated, not appended)", string(data), "new\n")
+	}
+}
+
+// TestWriteItems_RefusesParentSymlinkedBetweenCheckAndWrite drives the
+// two write-phase steps directly, the way runInit does: checkWriteTargets
+// first (with nothing yet in dir, so it passes), then — simulating a
+// concurrent change in the window between check and write — stages is
+// replaced with a symlink to an external, empty directory, and only then
+// is writeItems called. A parent-directory check that ran once during
+// the check phase and was never re-verified at write time would follow
+// the swapped-in symlink (via MkdirAll/open on a plain path) and write
+// outside the repository; os.Root closes that window structurally, since
+// every write-phase path is resolved relative to a root opened once and
+// refuses to resolve outside it, however late the symlink appears.
+func TestWriteItems_RefusesParentSymlinkedBetweenCheckAndWrite(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+
+	items, err := buildWriteItems("your-org", "your-repo", false)
+	if err != nil {
+		t.Fatalf("buildWriteItems: %v", err)
+	}
+
+	if code := checkWriteTargets(dir, items, false, io.Discard); code != 0 {
+		t.Fatalf("checkWriteTargets = %d, want 0 (nothing exists yet)", code)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(dir, "stages")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	code := writeItems(dir, items, false, &stderr)
+
+	if code != 1 {
+		t.Fatalf("writeItems = %d, want 1 (stderr=%q)", code, stderr.String())
+	}
+
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatalf("ReadDir outside: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("outside dir = %v, want empty", entries)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "software-factory.yaml")); err == nil {
+		t.Error("software-factory.yaml was created despite the symlinked stages parent")
+	} else if !os.IsNotExist(err) {
+		t.Errorf("stat software-factory.yaml: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "agents")); err == nil {
+		t.Error("agents was created despite the symlinked stages parent")
+	} else if !os.IsNotExist(err) {
+		t.Errorf("stat agents: %v", err)
+	}
+
+	target, err := os.Readlink(filepath.Join(dir, "stages"))
+	if err != nil {
+		t.Fatalf("Readlink: %v", err)
+	}
+	if target != outside {
+		t.Errorf("stages symlink target = %q, want %q", target, outside)
+	}
+}
+
+// TestWriteItems_ExistingLastTargetBetweenCheckAndWriteRollsBack drives
+// the same two steps for the companion race: checkWriteTargets passes
+// because nothing exists yet, then — again simulating a concurrent
+// change — stages/review.md (the last target in write order) is created
+// before writeItems runs. Without --force, O_EXCL correctly refuses to
+// overwrite it, but by then writeItems has already created
+// software-factory.yaml, agents/lead/agent.md and stages/draft.md; this
+// asserts it rolls those back (and the directories it made for them) so
+// a refusal changes nothing, matching the "nothing written on refusal"
+// guarantee the check phase gives in the ordinary case.
+func TestWriteItems_ExistingLastTargetBetweenCheckAndWriteRollsBack(t *testing.T) {
+	dir := t.TempDir()
+
+	items, err := buildWriteItems("your-org", "your-repo", false)
+	if err != nil {
+		t.Fatalf("buildWriteItems: %v", err)
+	}
+
+	if code := checkWriteTargets(dir, items, false, io.Discard); code != 0 {
+		t.Fatalf("checkWriteTargets = %d, want 0 (nothing exists yet)", code)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, "stages"), 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "stages", "review.md"), []byte("raced in\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	before := hashTree(t, dir)
+
+	var stderr bytes.Buffer
+	code := writeItems(dir, items, false, &stderr)
+
+	if code != 1 {
+		t.Fatalf("writeItems = %d, want 1 (stderr=%q)", code, stderr.String())
+	}
+	want := "stages/review.md already exists (use --force to overwrite)\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+
+	after := hashTree(t, dir)
+	if len(before) != len(after) {
+		t.Fatalf("tree gained or lost files: before=%d after=%d", len(before), len(after))
+	}
+	for path, sum := range before {
+		if after[path] != sum {
+			t.Errorf("%s changed", path)
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "stages" {
+		t.Errorf("dir entries = %v, want only stages", entries)
 	}
 }
 
