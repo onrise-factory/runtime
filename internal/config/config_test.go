@@ -400,3 +400,68 @@ func TestLoad_InvalidExecutorSandbox_NamesFileKeyAndAllowedValues(t *testing.T) 
 		})
 	}
 }
+
+func TestLoad_CheckExecutorSandbox_InvalidValueNamesFileKeyAndAllowedValues(t *testing.T) {
+	badValues := map[string]string{
+		"quoted string": "executor:\n  sandbox: \"1\"\n",
+		"float":         "executor:\n  sandbox: 1.5\n",
+		"negative":      "executor:\n  sandbox: -1\n",
+		"out of range":  "executor:\n  sandbox: 3\n",
+	}
+
+	for name, seed := range badValues {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			err := CheckExecutorSandbox(WithHome(dir))
+			if err == nil {
+				t.Fatal("CheckExecutorSandbox: want error, got nil")
+			}
+			if !errors.Is(err, ErrInvalidSandbox) {
+				t.Errorf("CheckExecutorSandbox error = %v, want errors.Is(err, ErrInvalidSandbox)", err)
+			}
+			got := err.Error()
+			for _, want := range []string{path, "executor.sandbox", "0, 1, 2"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("CheckExecutorSandbox error = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckExecutorSandbox_AbsentConfigReturnsNilWithoutCreatingAnything(t *testing.T) {
+	dir := t.TempDir()
+
+	if err := CheckExecutorSandbox(WithHome(dir)); err != nil {
+		t.Fatalf("CheckExecutorSandbox: %v, want nil", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("dir has %d entries after CheckExecutorSandbox, want 0 (nothing created): %v", len(entries), entries)
+	}
+}
+
+func TestCheckExecutorSandbox_ValidValueReturnsNil(t *testing.T) {
+	for _, level := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {
+			dir := t.TempDir()
+			seed := []byte(fmt.Sprintf("executor:\n  sandbox: %d\n", level))
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), seed, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			if err := CheckExecutorSandbox(WithHome(dir)); err != nil {
+				t.Errorf("CheckExecutorSandbox: %v, want nil", err)
+			}
+		})
+	}
+}

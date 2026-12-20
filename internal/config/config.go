@@ -170,6 +170,39 @@ func Load(opts ...Option) (*Store, error) {
 	return store, nil
 }
 
+// CheckExecutorSandbox reports whether ONRISE_HOME's config.yaml (if
+// any) has a valid executor.sandbox value, without ever creating
+// ONRISE_HOME or config.yaml when either is missing -- unlike Load,
+// which does both. It returns nil when config.yaml does not exist, or
+// parses with a valid (or absent) executor.sandbox, and the same
+// ErrInvalidSandbox-wrapped error Load would return for an invalid
+// value otherwise.
+func CheckExecutorSandbox(opts ...Option) error {
+	o := &options{logger: slog.Default()}
+	for _, opt := range opts {
+		opt(o)
+	}
+	dir, err := resolveHome(o.home)
+	if err != nil {
+		return err
+	}
+
+	path := filepath.Join(dir, configFileName)
+	data, err := os.ReadFile(path) //nolint:gosec // path is dir (resolveHome) joined with the fixed configFileName constant, not external input
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("config: read %s: %w", path, err)
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	return nil
+}
+
 // readConfig reads and parses config.yaml from s.dir.
 func (s *Store) readConfig() (Config, error) {
 	path := filepath.Join(s.dir, configFileName)
