@@ -100,18 +100,28 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// WithTx implements core.Store.
-func (s *Store) WithTx(ctx context.Context, fn func(tx core.StoreTx) error) error {
+// WithTx implements core.Store. If fn panics, the transaction is rolled
+// back before the panic propagates, so the connection WithTx holds (this
+// Store has at most one, per SetMaxOpenConns(1)) is always released.
+func (s *Store) WithTx(ctx context.Context, fn func(tx core.StoreTx) error) (err error) {
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: begin transaction: %w", err)
 	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			_ = sqlTx.Rollback()
+		}
+	}()
+
 	if err := fn(&storeTx{tx: sqlTx}); err != nil {
-		_ = sqlTx.Rollback()
 		return err
 	}
 	if err := sqlTx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: commit transaction: %w", err)
 	}
+	committed = true
 	return nil
 }
