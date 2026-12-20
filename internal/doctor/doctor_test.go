@@ -93,20 +93,35 @@ func TestComputeExit(t *testing.T) {
 }
 
 func TestRun_TimesOutSlowCheckAroundThreeSeconds(t *testing.T) {
-	// exec sleep replaces the script's own process rather than forking
-	// a child, so killing it on timeout actually ends the wait instead
-	// of leaving an orphaned process holding the output pipe open.
-	installFakeBinary(t, "git", "exec sleep 10\n")
-
-	start := time.Now()
-	check := checkGit(context.Background())
-	elapsed := time.Since(start)
-
-	if elapsed < 2*time.Second || elapsed > 4*time.Second {
-		t.Errorf("elapsed = %v, want roughly 3s", elapsed)
+	tests := []struct {
+		name string
+		body string
+	}{
+		// sleep runs as a forked child of the script's own shell
+		// process: a real-world wrapper CLI (e.g. a node/npm shim)
+		// behaves the same way, so the timeout must reach the whole
+		// process tree, not just the script's own process.
+		{"forked child", "sleep 10\n"},
+		// exec replaces the script's own process outright, so this
+		// case would already pass even without process-group killing.
+		{"exec replaces process", "exec sleep 10\n"},
 	}
-	if check.Level == OK {
-		t.Errorf("Level = OK, want a timeout to produce a non-OK result")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			installFakeBinary(t, "git", tt.body)
+
+			start := time.Now()
+			check := checkGit(context.Background())
+			elapsed := time.Since(start)
+
+			if elapsed < 2*time.Second || elapsed > 4*time.Second {
+				t.Errorf("elapsed = %v, want roughly 3s", elapsed)
+			}
+			if check.Level == OK {
+				t.Errorf("Level = OK, want a timeout to produce a non-OK result")
+			}
+		})
 	}
 }
 

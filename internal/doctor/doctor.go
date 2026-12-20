@@ -42,6 +42,25 @@ type Report struct {
 // cannot block the whole report.
 const cmdTimeout = 3 * time.Second
 
+// cmdKillGrace bounds how long Wait may spend closing a timed-out
+// command's output pipes after killProcessGroup has run, in case some
+// process outside the killed group still holds a pipe end open.
+const cmdKillGrace = 2 * time.Second
+
+// prepareCmd puts cmd in its own process group and arms it so a
+// context timeout kills that whole group, not just cmd's own process:
+// a wrapper CLI (e.g. a node/npm shim) commonly forks a child that
+// would otherwise keep the output pipe open past the timeout, as
+// Process.Kill alone (exec.CommandContext's default Cancel) cannot
+// reach a forked child, only an exec'd replacement of cmd itself.
+// WaitDelay is a backstop: Wait returns at most this long after
+// Cancel runs even if closing the pipes takes longer.
+func prepareCmd(cmd *exec.Cmd) {
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	cmd.WaitDelay = cmdKillGrace
+}
+
 // runVersion runs name with args (typically "--version") under
 // cmdTimeout and returns its trimmed combined output, for display only.
 func runVersion(ctx context.Context, name string, args ...string) (string, error) {
@@ -49,6 +68,7 @@ func runVersion(ctx context.Context, name string, args ...string) (string, error
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // name/args are package-internal literals, never external input
+	prepareCmd(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", err
@@ -67,6 +87,7 @@ func runProbe(ctx context.Context, name string, args ...string) error {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // name/args are package-internal literals, never external input
+	prepareCmd(cmd)
 	cmd.Stdout = &bytes.Buffer{}
 	cmd.Stderr = &bytes.Buffer{}
 	return cmd.Run()
