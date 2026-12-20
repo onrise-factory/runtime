@@ -23,8 +23,14 @@ func unlockFile(f *os.File) error {
 }
 
 // hasDisallowedPermissionBits always reports false on Windows: the
-// unix rwx group/other permission model this check defends against
-// does not exist there.
+// unix exact-mode permission model this check defends against does
+// not exist there.
 func hasDisallowedPermissionBits(_ os.FileMode) bool {
 	return false
 }
+
+// tokenReadFlags is the flag readValidTokenInRoot's Root.OpenFile call
+// uses to open the token file for reading its content. Windows has no
+// O_NOFOLLOW; the preceding Lstat type check, plus Windows' own
+// reparse-point handling, is relied on instead.
+const tokenReadFlags = os.O_RDONLY

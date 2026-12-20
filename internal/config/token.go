@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -99,38 +100,66 @@ func readValidToken(dir string) (string, bool) {
 // root holds a value Token recognizes as valid: a regular file (never
 // a symlink, even one that resolves to a valid token elsewhere — a
 // symlinked token entry is always rejected, regardless of where it
-// points), with no group/other permission bits, holding exactly
+// points) at exactly tokenFileExactMode, holding exactly
 // tokenHexLength lowercase-hex characters.
 //
-// The Lstat happens first, and does not follow a symlink, so a
-// "token" that is actually a symlink to some other, perfectly valid
-// token file (inside ONRISE_HOME or outside it) is rejected before
-// any attempt is made to open or read through it — root.ReadFile
-// alone is not enough here, because *os.Root follows a symlink that
-// resolves to a location inside the root (by design, for ordinary
-// path traversal), which would otherwise let a same-directory symlink
-// slip through as "valid."
+// Detecting "token is itself a symlink" and verifying what gets read
+// are two different problems, solved by two different steps:
 //
-// Any check failure here (Lstat error, wrong type, disallowed
-// permission bits, read error, or content that is not exactly
-// tokenHexLength lowercase-hex characters) is treated as "no valid
-// token" and causes the caller to recreate it: a single atomic rename
-// in writeAndPublishToken replaces whatever entry (regular file or
-// symlink) was there, which is how a bad entry is actually cleared,
-// without ever writing through it.
+//  1. root.Lstat (which never follows a symlink) runs first, so a
+//     "token" that is actually a symlink — to some other, perfectly
+//     valid token file, whether inside ONRISE_HOME or outside it — is
+//     rejected before any open is attempted. This step alone is what
+//     rejects a symlink; see tokenReadFlags' doc comment for why the
+//     open below, even with O_NOFOLLOW, cannot do this on its own
+//     (*os.Root transparently follows a same-root symlink).
+//  2. Once Lstat has confirmed a regular file, this function opens it
+//     exactly once, calls Stat on that one resulting handle for the
+//     type/mode checks, and reads from that same handle. Checking and
+//     reading through one handle (rather than a path-based Stat/Lstat
+//     followed by a separate path-based read) closes the TOCTOU
+//     window a prior version of this function had: a concurrent
+//     replacement of tokenFileName between two separate path-based
+//     calls could make the check describe a different file than the
+//     one actually read. fstat on an open handle, and reads from that
+//     handle, always describe the same inode regardless of what
+//     happens to the directory entry afterward.
+//
+// Any check failure here (Lstat error, wrong type, open error,
+// disallowed permission bits, read error, or content that is not
+// exactly tokenHexLength lowercase-hex characters) is treated as "no
+// valid token" and causes the caller to recreate it: a single atomic
+// rename in writeAndPublishToken replaces whatever entry (regular
+// file or symlink) was there, which is how a bad entry is actually
+// cleared, without ever writing through it.
 func readValidTokenInRoot(root *os.Root) (string, bool) {
-	info, err := root.Lstat(tokenFileName)
+	lstatInfo, err := root.Lstat(tokenFileName)
 	if err != nil {
 		return "", false
 	}
-	if !info.Mode().IsRegular() {
-		return "", false
-	}
-	if hasDisallowedPermissionBits(info.Mode()) {
+	if !lstatInfo.Mode().IsRegular() {
 		return "", false
 	}
 
-	data, err := root.ReadFile(tokenFileName)
+	f, err := root.OpenFile(tokenFileName, tokenReadFlags, 0)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", false
+	}
+	if !info.Mode().IsRegular() || hasDisallowedPermissionBits(info.Mode()) {
+		return "", false
+	}
+
+	// Read at most one byte more than a valid token could ever be: a
+	// bounded read is enough to both get the full content of a
+	// genuinely valid token and to reject an oversized file without
+	// reading it into memory in full.
+	data, err := io.ReadAll(io.LimitReader(f, tokenHexLength+1))
 	if err != nil {
 		return "", false
 	}

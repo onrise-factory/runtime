@@ -831,3 +831,71 @@ func TestTokenStore_Token_RejectsSymlinkToOutsideFile(t *testing.T) {
 		t.Errorf("outside file %s was modified: got %q, want unchanged %q", outsidePath, outsideOnDisk, outsideValue)
 	}
 }
+
+// TestTokenStore_Token_RejectsSymlinkToInsideFile is the inside-root
+// counterpart of TestTokenStore_Token_RejectsSymlinkToOutsideFile: a
+// "token" that is a symlink to a different, otherwise perfectly valid
+// 0600 token file in the SAME ONRISE_HOME directory must still be
+// rejected. *os.Root's own OpenFile would otherwise silently follow
+// such a symlink (Root only refuses a symlink that escapes the root;
+// one that stays inside is ordinary path traversal to Root), so
+// detecting this case depends on readValidTokenInRoot's Lstat (which
+// never follows) running before any open is attempted — not on the
+// open call itself.
+func TestTokenStore_Token_RejectsSymlinkToInsideFile(t *testing.T) {
+	dir := t.TempDir()
+
+	insideValue := make([]byte, tokenHexLength)
+	for i := range insideValue {
+		insideValue[i] = 'c'
+	}
+	insidePath := filepath.Join(dir, "inside-token")
+	if err := os.WriteFile(insidePath, insideValue, 0o600); err != nil {
+		t.Fatalf("seed inside file: %v", err)
+	}
+
+	tokenPath := filepath.Join(dir, tokenFileName)
+	if err := os.Symlink(insidePath, tokenPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	store, err := LoadTokenStore(WithHome(dir))
+	if err != nil {
+		t.Fatalf("LoadTokenStore: %v", err)
+	}
+
+	tok, err := store.Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+	if tok == string(insideValue) {
+		t.Errorf("Token = %q, want a fresh value (a symlink to another, even valid, in-root file must never be accepted as valid)", tok)
+	}
+
+	info, err := os.Lstat(tokenPath)
+	if err != nil {
+		t.Fatalf("Lstat %s: %v", tokenPath, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		t.Errorf("%s is still a symlink; want it replaced by a regular file", tokenPath)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("%s perm = %o, want %o", tokenPath, perm, 0o600)
+	}
+
+	onDisk, err := os.ReadFile(tokenPath) //nolint:gosec // test-only: path built from t.TempDir()
+	if err != nil {
+		t.Fatalf("ReadFile %s: %v", tokenPath, err)
+	}
+	if string(onDisk) != tok {
+		t.Errorf("on-disk token %q != Token() return %q", onDisk, tok)
+	}
+
+	insideOnDisk, err := os.ReadFile(insidePath) //nolint:gosec // test-only: path built from t.TempDir()
+	if err != nil {
+		t.Fatalf("ReadFile %s: %v", insidePath, err)
+	}
+	if string(insideOnDisk) != string(insideValue) {
+		t.Errorf("inside target file %s was modified: got %q, want unchanged %q", insidePath, insideOnDisk, insideValue)
+	}
+}
