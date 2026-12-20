@@ -1,9 +1,11 @@
 package csfs
 
 import (
-	"github.com/onrise-factory/runtime/internal/events"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/onrise-factory/runtime/internal/events"
 
 	yaml "go.yaml.in/yaml/v3"
 )
@@ -23,7 +25,7 @@ type SubsetItem struct {
 // and the subset-rejection walk reads from.
 var SupportedSubset = []SubsetItem{
 	{Name: "linear bare-string `to` pipeline", Supported: true},
-	{Name: "Claude Code / Codex agents (model or harness)", Supported: true},
+	{Name: "agents with harness.type claude-code or codex, or bare model prefix claude-, gpt-, or codex-", Supported: true},
 	{Name: "stage prompt files", Supported: true},
 	{Name: "approval gates without `when`", Supported: true},
 	{Name: "check gates", Supported: true},
@@ -101,6 +103,7 @@ func unsupportedIn(root string, doc *yaml.Node) []UnsupportedError {
 	}
 
 	if defaults := mappingChild(doc, "agentDefaults"); defaults != nil {
+		out = append(out, unsupportedAgentValues(defaults, rootDocFile)...)
 		if isRejected("secrets") && mappingChild(defaults, "secrets") != nil {
 			out = append(out, UnsupportedError{File: rootDocFile, Field: fieldFor("secrets")})
 		}
@@ -200,6 +203,24 @@ func unsupportedInAgents(root string) []UnsupportedError {
 			if isRejected(field) && mappingChild(node, field) != nil {
 				out = append(out, UnsupportedError{File: rel, Field: fieldFor(field)})
 			}
+		}
+		out = append(out, unsupportedAgentValues(node, rel)...)
+	}
+	return out
+}
+
+func unsupportedAgentValues(node *yaml.Node, file string) []UnsupportedError {
+	var out []UnsupportedError
+	if kind := mappingChild(mappingChild(node, "harness"), "type"); kind != nil {
+		value := decodeString(kind)
+		if value != "claude-code" && value != "codex" {
+			out = append(out, UnsupportedError{File: file, Field: "harness.type: " + value})
+		}
+	}
+	if model := mappingChild(node, "model"); model != nil {
+		value := decodeString(model)
+		if !strings.HasPrefix(value, "claude-") && !strings.HasPrefix(value, "gpt-") && !strings.HasPrefix(value, "codex-") {
+			out = append(out, UnsupportedError{File: file, Field: "model: " + value})
 		}
 	}
 	return out

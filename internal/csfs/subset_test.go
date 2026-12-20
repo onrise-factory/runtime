@@ -1,9 +1,117 @@
 package csfs
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func loadHarnessModelCase(t *testing.T, defaults, agent string) (Factory, Errors, []UnsupportedError, error) {
+	t.Helper()
+	root := t.TempDir()
+	doc := "csfsVersion: \"0.1\"\nname: test-factory\nrepositories:\n  - owner: acme\n    name: repo\nagentDefaults:\n" + defaults + "\npipeline:\n  agent: lead\n  start:\n    to: work\n  stages:\n    work:\n      agent: lead\n      prompt: Do the work.\n      to: end\n"
+	if err := os.WriteFile(filepath.Join(root, "software-factory.yaml"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "agents", "lead")
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "agent.md"), []byte("---\nrole: lead\n"+agent+"---\nBody.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(root, t.TempDir())
+}
+
+func TestSupportedSubset_ListsRecognizedHarnessModelValues(t *testing.T) {
+	for _, item := range SupportedSubset {
+		if strings.Contains(item.Name, "harness") || strings.Contains(item.Name, "model") {
+			for _, value := range []string{"claude-code", "codex", "claude-", "gpt-", "codex-"} {
+				if !strings.Contains(item.Name, value) {
+					t.Errorf("supported entry %q does not name %q", item.Name, value)
+				}
+			}
+			if !strings.Contains(item.Name, "bare model") || !strings.Contains(item.Name, "harness.type") {
+				t.Errorf("supported entry %q must distinguish bare model and harness.type", item.Name)
+			}
+			return
+		}
+	}
+	t.Fatal("no supported harness/model entry")
+}
+
+func TestLoad_HarnessModelNearMisses(t *testing.T) {
+	for _, tt := range []struct{ name, defaults, field string }{
+		{"HarnessMixedCase", "  harness:\n    type: Claude-Code\n    model: nested-anything", "harness.type: Claude-Code"},
+		{"HarnessUpperCase", "  harness:\n    type: CODEX\n    model: nested-anything", "harness.type: CODEX"},
+		{"HarnessLeadingSpace", "  harness:\n    type: \" claude-code\"\n    model: nested-anything", "harness.type:  claude-code"},
+		{"ModelMixedCase", "  model: Claude-sonnet", "model: Claude-sonnet"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, errs, unsupported, err := loadHarnessModelCase(t, tt.defaults, "")
+			if err != nil || len(errs) != 0 || len(unsupported) != 1 {
+				t.Fatalf("err=%v schema=%v unsupported=%v", err, errs, unsupported)
+			}
+			if got := unsupported[0]; got.File != rootDocFile || got.Field != tt.field {
+				t.Errorf("unsupported=%+v, want file=%q field=%q", got, rootDocFile, tt.field)
+			}
+		})
+	}
+}
+
+func TestLoad_RecognizedHarnessAndBareModelValues(t *testing.T) {
+	for _, tt := range []struct{ name, defaults, agent string }{
+		{"ClaudePrefix", "  model: claude-", ""},
+		{"GPTPrefix", "  model: gpt-5", ""},
+		{"CodexPrefix", "  model: codex-next", ""},
+		{"DefaultCodexHarness", "  harness:\n    type: codex\n    model: arbitrary-nested", ""},
+		{"AgentClaudeHarness", "  model: gpt-5", "harness:\n  type: claude-code\n  model: arbitrary-nested\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, errs, unsupported, err := loadHarnessModelCase(t, tt.defaults, tt.agent)
+			if err != nil || len(errs) != 0 || len(unsupported) != 0 {
+				t.Errorf("err=%v schema=%v unsupported=%v", err, errs, unsupported)
+			}
+		})
+	}
+}
+
+func TestLoad_HarnessOverrideWithoutType(t *testing.T) {
+	factory, errs, unsupported, err := loadHarnessModelCase(t,
+		"  harness:\n    type: codex\n    model: default-nested",
+		"harness:\n  model: override-nested\n")
+	if err != nil || len(errs) != 0 || len(unsupported) != 0 {
+		t.Fatalf("err=%v schema=%v unsupported=%v", err, errs, unsupported)
+	}
+	if got := factory.Pipeline.LeadAgent.Harness; got.Type != "codex" || got.Model != "override-nested" {
+		t.Errorf("resolved harness=%+v, want inherited codex and override-nested", got)
+	}
+}
+
+func TestLoad_UnsupportedHarnessAndBareModelValues(t *testing.T) {
+	tests := []struct{ name, fixture, file, field string }{
+		{"DefaultsHarness", "defaults-harness", "software-factory.yaml", "harness.type: unknown"},
+		{"AgentHarness", "agent-harness", "agents/other/agent.md", "harness.type: unknown"},
+		{"DefaultsModel", "defaults-model", "software-factory.yaml", "model: unknown"},
+		{"AgentModel", "agent-model", "agents/other/agent.md", "model: unknown"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, errs, unsupported, err := Load(filepath.Join("testdata", "unsupported", tt.fixture), t.TempDir())
+			if err != nil || len(errs) != 0 {
+				t.Fatalf("Load: err=%v, schema errors=%v", err, errs)
+			}
+			if len(unsupported) != 1 {
+				t.Fatalf("unsupported=%v, want one", unsupported)
+			}
+			got := unsupported[0]
+			if got.File != tt.file || got.Field != tt.field || !strings.HasPrefix(got.String(), "unsupported:") {
+				t.Errorf("unsupported=%+v (%s), want file=%q field=%q and unsupported: prefix", got, got.String(), tt.file, tt.field)
+			}
+		})
+	}
+}
 
 func TestUnsupportedIn_ReportsField(t *testing.T) {
 	tests := []struct {

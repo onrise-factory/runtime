@@ -1,6 +1,13 @@
 // Package csfs loads a CSFS tree into the runtime's core model, validating
 // it with the pinned csfs validator and the runtime's own supported-subset
 // rejection on top.
+//
+// Recognized harness.type values are exactly "claude-code" (Claude Code)
+// and "codex" (Codex). A bare model beginning with "claude-" selects
+// Claude Code; one beginning with "gpt-" or "codex-" selects Codex.
+// Other values return an UnsupportedError. Matching is case-sensitive
+// and does not trim whitespace. A nested harness.model is passed through
+// without this value check.
 package csfs
 
 import (
