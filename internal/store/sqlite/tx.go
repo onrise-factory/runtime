@@ -65,19 +65,107 @@ func (s *storeTx) GetRun(ctx context.Context, id string) (core.Run, error) {
 	}, nil
 }
 
-// RecordAttemptIntent implements core.StoreTx. Implemented in Slice 4.
+// RecordAttemptIntent implements core.StoreTx.
 func (s *storeTx) RecordAttemptIntent(ctx context.Context, runID string, a core.Attempt) error {
-	return errNotImplemented
+	if err := s.requireRunExists(ctx, runID); err != nil {
+		return err
+	}
+
+	var exists int
+	err := s.tx.QueryRowContext(ctx, "SELECT 1 FROM attempts WHERE id = ?", string(a.ID)).Scan(&exists)
+	switch {
+	case err == nil:
+		return nil // repeat call: no-op per core.StoreTx's documented idempotence
+	case !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("sqlite: check existing attempt %s: %w", a.ID, err)
+	}
+
+	_, err = s.tx.ExecContext(ctx,
+		"INSERT INTO attempts (id, run_id, base_commit, started_at) VALUES (?, ?, ?, ?)",
+		string(a.ID), runID, a.BaseCommit, a.StartedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite: insert attempt %s: %w", a.ID, err)
+	}
+	return nil
 }
 
-// UpdateRunState implements core.StoreTx. Implemented in Slice 4.
+// UpdateRunState implements core.StoreTx. Per design.md's orchestrator
+// revision, the version is checked before the transition: once a winner
+// advances Version, every other concurrent caller holding the stale
+// version gets *core.ConflictError, never a same-state
+// *core.InvalidTransitionError.
 func (s *storeTx) UpdateRunState(ctx context.Context, id string, version int, to core.RunState) error {
-	return errNotImplemented
+	var (
+		currentState   string
+		currentVersion int
+	)
+	err := s.tx.QueryRowContext(ctx, "SELECT state, version FROM runs WHERE id = ?", id).Scan(&currentState, &currentVersion)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("sqlite: update run %s: %w", id, core.ErrNotFound)
+	case err != nil:
+		return fmt.Errorf("sqlite: read run %s: %w", id, err)
+	}
+
+	if currentVersion != version {
+		return &core.ConflictError{RunID: id}
+	}
+
+	from := core.RunState(currentState)
+	if !core.CanTransition(from, to) {
+		return &core.InvalidTransitionError{From: from, To: to}
+	}
+
+	result, err := s.tx.ExecContext(ctx,
+		"UPDATE runs SET state = ?, version = version + 1 WHERE id = ? AND version = ?",
+		string(to), id, version,
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite: update run %s: %w", id, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: update run %s: rows affected: %w", id, err)
+	}
+	if rows == 0 {
+		// Defensive: under the single-writer serialization WithTx relies
+		// on, this should not happen once the checks above passed.
+		return &core.ConflictError{RunID: id}
+	}
+	return nil
 }
 
-// RecordCheckAttempt implements core.StoreTx. Implemented in Slice 4.
+// RecordCheckAttempt implements core.StoreTx.
 func (s *storeTx) RecordCheckAttempt(ctx context.Context, runID string, c core.CheckAttempt) error {
-	return errNotImplemented
+	if err := s.requireRunExists(ctx, runID); err != nil {
+		return err
+	}
+
+	_, err := s.tx.ExecContext(ctx, `
+		INSERT INTO check_attempts (run_id, name, attempt, passed, started_at, ended_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name, attempt) DO UPDATE SET
+			passed = excluded.passed,
+			started_at = excluded.started_at,
+			ended_at = excluded.ended_at
+	`, runID, c.Name, string(c.Attempt), c.Passed, c.StartedAt.UTC().Format(time.RFC3339Nano), c.EndedAt.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("sqlite: record check attempt %s/%s: %w", c.Name, c.Attempt, err)
+	}
+	return nil
 }
 
-var errNotImplemented = fmt.Errorf("sqlite: not implemented")
+// requireRunExists returns an error satisfying errors.Is(err,
+// core.ErrNotFound) if runID does not name an existing run.
+func (s *storeTx) requireRunExists(ctx context.Context, runID string) error {
+	var exists int
+	err := s.tx.QueryRowContext(ctx, "SELECT 1 FROM runs WHERE id = ?", runID).Scan(&exists)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("sqlite: run %s: %w", runID, core.ErrNotFound)
+	case err != nil:
+		return fmt.Errorf("sqlite: check run %s: %w", runID, err)
+	}
+	return nil
+}
