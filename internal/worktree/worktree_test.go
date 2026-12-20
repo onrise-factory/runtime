@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -387,6 +388,52 @@ func TestRemove_SecondCallIsNotAnError(t *testing.T) {
 	}
 	if err := m.Remove(ctx, "run-1"); err != nil {
 		t.Fatalf("Remove (second): %v, want nil", err)
+	}
+}
+
+// TestCreate_IdempotentCallMakesNoSecondGitAdd is the stronger proof of
+// AC2 deferred from Slice 3's directory-existence check: a fake git
+// that proxies to the real binary but rejects a second "worktree add"
+// proves the idempotent path runs no git command for it at all, not
+// merely that the directory tree looks right afterward.
+func TestCreate_IdempotentCallMakesNoSecondGitAdd(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("no git on PATH to proxy: %v", err)
+	}
+
+	repoDir, _ := initTestRepo(t)
+	m, err := New(repoDir, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	logPath := filepath.Join(t.TempDir(), "git-calls.log")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatalf("create log file: %v", err)
+	}
+	fakeGitLoggingProxy(t, realGit, logPath)
+
+	commit1, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create (first): %v", err)
+	}
+	commit2, err := m.Create(ctx, "run-1", "main")
+	if err != nil {
+		t.Fatalf("Create (second): %v", err)
+	}
+	if commit1 != commit2 {
+		t.Errorf("commit1 = %s, commit2 = %s, want equal", commit1, commit2)
+	}
+
+	logData, err := os.ReadFile(logPath) //nolint:gosec // logPath is this test's own t.TempDir() path, not external input
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	addCount := strings.Count(string(logData), "worktree add")
+	if addCount != 1 {
+		t.Errorf("logged worktree add invocations = %d, want 1; log:\n%s", addCount, logData)
 	}
 }
 

@@ -33,3 +33,31 @@ fi
 exit 1
 `, version))
 }
+
+// fakeGitLoggingProxy installs a fake git that appends every
+// invocation's argv to logPath, then forwards the call to realGit — the
+// genuine git binary — except that it rejects (exits nonzero, without
+// forwarding) any "worktree add" invocation after the first logged one.
+// This proves a stronger claim than inspecting the resulting directory
+// tree: that Create's idempotent path truly runs no second
+// `worktree add`.
+func fakeGitLoggingProxy(t *testing.T, realGit, logPath string) {
+	t.Helper()
+	buildFakeGit(t, fmt.Sprintf(`echo "$@" >> %q
+is_add=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "worktree" ] && [ "$arg" = "add" ]; then
+    is_add=1
+  fi
+  prev="$arg"
+done
+if [ "$is_add" = "1" ]; then
+  count=$(grep -c "worktree add" %q)
+  if [ "$count" -gt 1 ]; then
+    exit 1
+  fi
+fi
+exec %q "$@"
+`, logPath, logPath, realGit))
+}
