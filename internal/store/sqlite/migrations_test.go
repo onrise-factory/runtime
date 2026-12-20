@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
@@ -153,13 +154,17 @@ func TestOpen_AppliesMigration0002(t *testing.T) {
 		t.Errorf("schema_migrations count = %d, want 2", count)
 	}
 
-	db := rawDB(t, root)
-	var sandboxLevel int
-	if err := db.QueryRow("SELECT sandbox_level FROM runs WHERE id = ?", "run-pre-migration").Scan(&sandboxLevel); err != nil {
-		t.Fatalf("select sandbox_level: %v", err)
+	var got core.Run
+	err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		var err error
+		got, err = tx.GetRun(context.Background(), "run-pre-migration")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
 	}
-	if sandboxLevel != 0 {
-		t.Errorf("sandbox_level for pre-migration run = %d, want 0", sandboxLevel)
+	if got.SandboxLevel != 0 {
+		t.Errorf("SandboxLevel for pre-migration run = %d, want 0", got.SandboxLevel)
 	}
 }
 
