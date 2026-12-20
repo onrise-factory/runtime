@@ -9,7 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
+
+	"github.com/onrise-factory/runtime/internal/csfs"
 )
 
 type failingWriter struct{}
@@ -55,7 +58,7 @@ func TestRun_NoArgs(t *testing.T) {
 	if stdout.String() != "" {
 		t.Errorf("stdout = %q, want empty", stdout.String())
 	}
-	if stderr.String() != "usage: onrise --version\n" {
+	if stderr.String() != usage {
 		t.Errorf("stderr = %q, want usage message", stderr.String())
 	}
 }
@@ -71,7 +74,7 @@ func TestRun_UnknownArgs(t *testing.T) {
 	if stdout.String() != "" {
 		t.Errorf("stdout = %q, want empty", stdout.String())
 	}
-	if stderr.String() != "usage: onrise --version\n" {
+	if stderr.String() != usage {
 		t.Errorf("stderr = %q, want usage message", stderr.String())
 	}
 }
@@ -209,5 +212,266 @@ func TestBuild_VersionLdflags(t *testing.T) {
 	}
 	if string(out) != "onrise v0.0.1\n" {
 		t.Errorf("output = %q, want %q", string(out), "onrise v0.0.1\n")
+	}
+}
+
+func writeValidTree(t *testing.T, dir string) {
+	t.Helper()
+	root := []byte("csfsVersion: \"0.1\"\n" +
+		"name: test-factory\n" +
+		"repositories:\n" +
+		"  - owner: acme\n" +
+		"    name: repo\n" +
+		"agentDefaults:\n" +
+		"  model: claude-sonnet-4-6\n" +
+		"pipeline:\n" +
+		"  agent: lead\n" +
+		"  start:\n" +
+		"    to: work\n" +
+		"  stages:\n" +
+		"    work:\n" +
+		"      agent: lead\n" +
+		"      prompt: Do the work.\n" +
+		"      to: end\n")
+	if err := os.WriteFile(filepath.Join(dir, "software-factory.yaml"), root, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "agents", "lead"), 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	agent := []byte("---\nrole: lead\n---\nLead agent.\n")
+	if err := os.WriteFile(filepath.Join(dir, "agents", "lead", "agent.md"), agent, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+func TestRun_Validate_ValidTreeExitsZero(t *testing.T) {
+	dir := t.TempDir()
+	writeValidTree(t, dir)
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestRun_Validate_SupportedListsBothSupportedAndRejected(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", "--supported"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "Supported:") || !strings.Contains(out, "Rejected:") {
+		t.Fatalf("stdout = %q, want both Supported: and Rejected: headers", out)
+	}
+	for _, item := range csfs.SupportedSubset {
+		if !strings.Contains(out, item.Name) {
+			t.Errorf("stdout missing item %q", item.Name)
+		}
+	}
+}
+
+func TestRun_Validate_JSONFlagPrintsArray(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", "--supported", "--json"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+
+	var items []struct {
+		Name      string `json:"name"`
+		Supported bool   `json:"supported"`
+		Field     string `json:"field"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &items); err != nil {
+		t.Fatalf("Unmarshal: %v, stdout = %s", err, stdout.String())
+	}
+	if len(items) != len(csfs.SupportedSubset) {
+		t.Fatalf("items = %d, want %d", len(items), len(csfs.SupportedSubset))
+	}
+	for i, item := range items {
+		want := csfs.SupportedSubset[i]
+		if item.Name != want.Name || item.Supported != want.Supported || item.Field != want.Field {
+			t.Errorf("items[%d] = %+v, want %+v", i, item, want)
+		}
+	}
+}
+
+func TestRun_Validate_JSONFlagPrintsErrorsArray(t *testing.T) {
+	dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "invalid", "schema-violation")
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir, "--json"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	var items []struct {
+		File         string `json:"file"`
+		InstancePath string `json:"instancePath"`
+		Message      string `json:"message"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &items); err != nil {
+		t.Fatalf("Unmarshal: %v, stdout = %s", err, stdout.String())
+	}
+	if len(items) == 0 {
+		t.Fatalf("items = %v, want at least one", items)
+	}
+	for _, item := range items {
+		if item.File == "" || item.Message == "" {
+			t.Errorf("item = %+v, want non-empty file and message", item)
+		}
+	}
+}
+
+func TestRun_Validate_JSONFlagPrintsUnsupportedArray(t *testing.T) {
+	dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "unsupported", "secrets")
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir, "--json"}, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	var items []struct {
+		File  string `json:"file"`
+		Field string `json:"field"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &items); err != nil {
+		t.Fatalf("Unmarshal: %v, stdout = %s", err, stdout.String())
+	}
+	want := []struct {
+		File  string `json:"file"`
+		Field string `json:"field"`
+	}{{File: "software-factory.yaml", Field: "secrets"}}
+	if len(items) != len(want) || items[0] != want[0] {
+		t.Errorf("items = %+v, want %+v", items, want)
+	}
+}
+
+func TestRun_Validate_NoRootExitsTwoWithExactMessage(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ONRISE_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"validate", dir}, &stdout, &stderr)
+
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2", code)
+	}
+	want := "no software-factory.yaml at " + dir + "\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if stdout.String() != "" {
+		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+}
+
+func TestRun_Validate_InvalidTreeFixtures(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+	}{
+		{"SchemaViolation", "schema-violation"},
+		{"DuplicateKey", "duplicate-key"},
+		{"Symlink", "symlink"},
+		{"BadCSFSVersion", "bad-csfsversion"},
+	}
+	lineRe := regexp.MustCompile(`^[^\n]+: [^\n]*: .+$`)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "invalid", tt.fixture)
+			t.Setenv("ONRISE_HOME", t.TempDir())
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"validate", dir}, &stdout, &stderr)
+
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			if stderr.String() != "" {
+				t.Errorf("stderr = %q, want empty", stderr.String())
+			}
+			out := strings.TrimRight(stdout.String(), "\n")
+			if out == "" {
+				t.Fatalf("stdout = %q, want at least one error line", stdout.String())
+			}
+			for _, line := range strings.Split(out, "\n") {
+				if !lineRe.MatchString(line) {
+					t.Errorf("line %q does not match <file>: <instancePath>: <message> shape", line)
+				}
+				if strings.HasPrefix(line, "unsupported:") {
+					t.Errorf("line %q unexpectedly looks like a subset-rejection line", line)
+				}
+			}
+		})
+	}
+}
+
+func TestRun_Validate_UnsupportedFixtures(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+		want    string
+	}{
+		{"CompoundStage", "compound-stages", "unsupported: software-factory.yaml: stages/work/stages"},
+		{"Import", "import", "unsupported: software-factory.yaml: import"},
+		{"AgentFrom", "agent-from", "unsupported: software-factory.yaml: stages/work/agentFrom"},
+		{"ConditionalEdge", "conditional-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"FanOutEdge", "fan-out-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"JoinEdge", "join-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"ExternalEventEdge", "external-event-edges", "unsupported: software-factory.yaml: stages/work/to"},
+		{"ClosesOn", "closes-on", "unsupported: software-factory.yaml: pipeline/closesOn"},
+		{"ApprovalWhen", "approval-when", "unsupported: software-factory.yaml: stages/work/approvals/sign/when"},
+		{"EnvironmentsDir", "environments-dir", "unsupported: environments: environments"},
+		{"WebhooksDir", "webhooks-dir", "unsupported: webhooks: webhooks"},
+		{"EvaluatorsDir", "evaluators-dir", "unsupported: evaluators: evaluators"},
+		{"TrialsDir", "trials-dir", "unsupported: trials: trials"},
+		{"PolicyHooks", "policy-hooks", "unsupported: software-factory.yaml: policyHooks"},
+		{"McpServers", "mcp-servers", "unsupported: software-factory.yaml: mcpServers"},
+		{"Secrets", "secrets", "unsupported: software-factory.yaml: secrets"},
+		{"NetworkPolicy", "network-policy", "unsupported: software-factory.yaml: networkPolicy"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join("..", "..", "internal", "csfs", "testdata", "unsupported", tt.fixture)
+			t.Setenv("ONRISE_HOME", t.TempDir())
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"validate", dir}, &stdout, &stderr)
+
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			got := strings.TrimRight(stdout.String(), "\n")
+			if got != tt.want {
+				t.Errorf("stdout = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

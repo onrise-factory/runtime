@@ -1,0 +1,5 @@
+description: Staging sandbox.
+platform:
+  os: linux
+  linux:
+    image: ghcr.io/acme/staging:latest

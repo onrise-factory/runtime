@@ -1,14 +1,17 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/onrise-factory/runtime/internal/csfs"
 )
 
 var version = "dev"
 
-const usage = "usage: onrise --version\n"
+const usage = "usage: onrise --version | onrise validate [path] [--json] [--supported] | onrise key public [--json]\n"
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == "--version" {
@@ -17,11 +20,148 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	if len(args) >= 1 && args[0] == "validate" {
+		return runValidate(args[1:], stdout, stderr)
+	}
 	if len(args) >= 2 && args[0] == "key" && args[1] == "public" {
 		return runKeyPublic(stdout, stderr, args[2:])
 	}
 	_, _ = fmt.Fprint(stderr, usage)
 	return 2
+}
+
+func runValidate(args []string, stdout, stderr io.Writer) int {
+	jsonOut := false
+	supported := false
+	path := ""
+
+	for _, a := range args {
+		switch {
+		case a == "--json":
+			jsonOut = true
+		case a == "--supported":
+			supported = true
+		case len(a) > 0 && a[0] == '-':
+			_, _ = fmt.Fprint(stderr, usage)
+			return 2
+		case path == "":
+			path = a
+		default:
+			_, _ = fmt.Fprint(stderr, usage)
+			return 2
+		}
+	}
+	if path == "" {
+		path = "."
+	}
+
+	if supported {
+		return printSupported(stdout, jsonOut)
+	}
+
+	home, err := csfs.ONRISEHome()
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+
+	_, errs, unsupported, err := csfs.Load(path, home)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+	if len(errs) > 0 {
+		return printErrs(stdout, errs, jsonOut)
+	}
+	if len(unsupported) > 0 {
+		return printUnsupported(stdout, unsupported, jsonOut)
+	}
+	return 0
+}
+
+func printSupported(stdout io.Writer, jsonOut bool) int {
+	if jsonOut {
+		type item struct {
+			Name      string `json:"name"`
+			Supported bool   `json:"supported"`
+			Field     string `json:"field"`
+		}
+		items := make([]item, len(csfs.SupportedSubset))
+		for i, s := range csfs.SupportedSubset {
+			items[i] = item{Name: s.Name, Supported: s.Supported, Field: s.Field}
+		}
+		return encodeJSON(stdout, items)
+	}
+
+	_, _ = fmt.Fprintln(stdout, "Supported:")
+	for _, s := range csfs.SupportedSubset {
+		if s.Supported {
+			_, _ = fmt.Fprintln(stdout, "  - "+s.Name)
+		}
+	}
+	_, _ = fmt.Fprintln(stdout, "Rejected:")
+	for _, s := range csfs.SupportedSubset {
+		if !s.Supported {
+			_, _ = fmt.Fprintln(stdout, "  - "+s.Name)
+		}
+	}
+	return 0
+}
+
+func printErrs(stdout io.Writer, errs csfs.Errors, jsonOut bool) int {
+	if jsonOut {
+		type item struct {
+			File         string `json:"file"`
+			InstancePath string `json:"instancePath"`
+			Message      string `json:"message"`
+		}
+		items := make([]item, len(errs))
+		for i, e := range errs {
+			items[i] = item{File: e.File, InstancePath: e.InstancePath, Message: e.Message}
+		}
+		if code := encodeJSON(stdout, items); code != 0 {
+			return code
+		}
+		return 1
+	}
+
+	for _, e := range errs {
+		_, _ = fmt.Fprintln(stdout, e.String())
+	}
+	return 1
+}
+
+func printUnsupported(stdout io.Writer, unsupported []csfs.UnsupportedError, jsonOut bool) int {
+	if jsonOut {
+		type item struct {
+			File  string `json:"file"`
+			Field string `json:"field"`
+		}
+		items := make([]item, len(unsupported))
+		for i, u := range unsupported {
+			items[i] = item{File: u.File, Field: u.Field}
+		}
+		if code := encodeJSON(stdout, items); code != 0 {
+			return code
+		}
+		return 1
+	}
+
+	for _, u := range unsupported {
+		_, _ = fmt.Fprintln(stdout, u.String())
+	}
+	return 1
+}
+
+func encodeJSON(w io.Writer, v any) int {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 1
+	}
+	if _, err := w.Write(append(b, '\n')); err != nil {
+		return 1
+	}
+	return 0
 }
 
 func main() {

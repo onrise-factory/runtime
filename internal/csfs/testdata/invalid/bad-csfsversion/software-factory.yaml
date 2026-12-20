@@ -1,0 +1,7 @@
+csfsVersion: "0.2"
+name: test-factory
+repositories:
+  - owner: acme
+    name: repo
+agentDefaults:
+  model: claude-sonnet-4-6
