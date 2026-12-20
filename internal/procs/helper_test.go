@@ -156,3 +156,32 @@ func joinGroupAndSleep() int {
 	time.Sleep(time.Hour)
 	return 0
 }
+
+// startZombieProcess starts a process, waits for it to exit and become an
+// unreaped zombie (still signalable -- kill(pid, 0) and kill(-pgid, 0)
+// both still succeed for it -- but not alive), and returns its group id
+// along with a reap func the caller must call to avoid leaking the
+// zombie into the rest of the run.
+func startZombieProcess(t *testing.T) (pgid int, reap func()) {
+	t.Helper()
+	cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	h, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pid := h.Identity().PID
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		zombie, zerr := isZombie(pid)
+		if zerr == nil && zombie {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d never became a zombie", pid)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	return h.Identity().GroupID, func() { _, _ = h.Wait() }
+}

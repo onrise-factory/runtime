@@ -18,6 +18,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // fakeClaudeBin is the path to the fakeclaude binary, built once by
@@ -685,12 +686,23 @@ func TestRun_CancelKillsWholeTree(t *testing.T) {
 		t.Errorf("Run() took %s after cancel, want under grace(%s)+2s", elapsed, grace)
 	}
 
-	if pidAlive(childPID) {
+	// Run already guarantees the spawned child is no longer alive by the
+	// time it returns (that is exactly what the elapsed-time assertion
+	// above checks, via Stop's own zombie-aware definition of an empty
+	// group): check that with procs.IsAlive, which draws the same
+	// distinction, rather than a bare kill(pid, 0) probe, which cannot
+	// tell an unreaped zombie from a still-running process and would
+	// depend on however long it takes whichever process ends up
+	// adopting the zombie to reap it.
+	if procs.IsAlive(childPID) {
 		t.Errorf("spawned child pid %d is still alive after cancel", childPID)
 	}
 }
 
-// pidAlive reports whether pid answers a liveness probe (signal 0).
+// pidAlive reports whether pid answers a liveness probe (signal 0). It
+// does not distinguish a zombie from a genuinely running process; most
+// callers that care about that distinction should use procs.IsAlive
+// instead.
 func pidAlive(pid int) bool {
 	if pid == 0 {
 		return false

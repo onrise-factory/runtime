@@ -82,6 +82,30 @@ func TestStart_ReadStartTimeFails_KillsAndReapsBeforeReturning(t *testing.T) {
 	}
 }
 
+func TestGroupIsEmpty_ZombieOnlyGroup_StaysNotEmptyDuringGrace(t *testing.T) {
+	pgid, reap := startZombieProcess(t)
+	defer reap()
+
+	// groupIsEmpty is the strict, pre-SIGKILL check used during grace: a
+	// zombie still answers kill(-pgid, 0) successfully, so it must NOT
+	// treat this zombie-only group as empty. Scanning for zombies before
+	// SIGKILL has been sent is not safe (a live member could still fork
+	// a new child the scan would miss), which is exactly why that check
+	// stays strict, on every platform.
+	//
+	// This holds on Darwin too: although Darwin's kern.proc.pid sysctl
+	// (isZombieDarwin, used elsewhere by IsAlive and defaultLookup) can
+	// return an unrecognizable I/O error for an already-reaped pid, a
+	// zombie that has NOT been reaped yet is a different case --
+	// kill(pid, 0) and kill(-pgid, 0) are long established to return
+	// success, not ESRCH, for a not-yet-reaped zombie on BSD-derived
+	// kernels (the behavior FreeBSD's own 2004 fix for this was taken
+	// from Darwin), the same as on Linux.
+	if groupIsEmpty(pgid) {
+		t.Errorf("groupIsEmpty(%d) = true, want false during grace for a zombie-only group", pgid)
+	}
+}
+
 func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing.T) {
 	h, _ := startReadyHelper(t, "sleep-ignore-term")
 	ensureHandleCleanup(t, h)
@@ -107,7 +131,12 @@ func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing
 func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t *testing.T) {
 	// AC4 names a GRANDCHILD that ignores SIGTERM, not the direct child:
 	// use spawn-grandchild so the timing bound is measured against the
-	// actual scenario the acceptance criterion describes.
+	// actual scenario the acceptance criterion describes. Once the
+	// grandchild is SIGKILLed, groupIsEmptyAfterKill counts it as gone as
+	// soon as it is a zombie -- it does not wait for whichever ancestor
+	// ends up adopting and reaping it once its own immediate parent has
+	// already exited, which is what used to make this test flaky under
+	// load.
 	h, line := startReadyHelper(t, "spawn-grandchild")
 	ensureHandleCleanup(t, h)
 	grandchildPID := parseDescendantPID(t, line)
@@ -252,7 +281,22 @@ func ensureHandleCleanup(t *testing.T, h *Handle) {
 	})
 }
 
+// processGone reports whether pid is no longer alive: either fully gone
+// (ESRCH) or an unreaped zombie. A zombie still answers kill(pid, 0)
+// successfully, but it is not alive -- the same distinction
+// groupIsEmptyAfterKill draws for Stop itself, once SIGKILL has already
+// been sent -- so a caller that only checked ESRCH here could
+// see a false "still alive" purely because whichever process has adopted
+// an orphaned zombie has not yet gotten around to reaping it, which is
+// not something this package's own Stop call waits on any more either.
 func processGone(pid int) bool {
 	err := syscall.Kill(pid, 0)
-	return errors.Is(err, syscall.ESRCH)
+	if errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	zombie, zerr := isZombie(pid)
+	return zerr == nil && zombie
 }
