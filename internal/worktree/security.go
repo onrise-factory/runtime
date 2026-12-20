@@ -111,18 +111,29 @@ func containsControlChar(s string) bool {
 }
 
 // validateRoot rejects root if, after resolving symlinks, it is inside
-// or contains any of the given protected directories, or its resolved
-// path contains a newline or other control character. Each protected
-// directory is resolved the same deepest-existing-ancestor way as root,
-// so a protected directory that does not exist yet cannot be raced past
-// validation performed before it was created.
+// or contains any of the given protected directories, or either its
+// unresolved or resolved path contains a newline or other control
+// character. The unresolved check matters on its own: root (or one of
+// its ancestors) can be a symlink whose own name contains a newline
+// but whose target does not, in which case resolving symlinks first —
+// as Create itself must, to compare against protected directories —
+// would clean the newline away before it could be caught, while the
+// unresolved string is exactly what Create still passes to `git
+// worktree add` as an argument. Each protected directory is resolved
+// the same deepest-existing-ancestor way as root, so a protected
+// directory that does not exist yet cannot be raced past validation
+// performed before it was created.
 func validateRoot(root string, protected ...string) error {
+	if containsControlChar(root) {
+		return fmt.Errorf("worktree: root %q contains a newline or other control character: %w", root, ErrUnsafeRoot)
+	}
+
 	resolvedRoot, err := resolveDeepExisting(root)
 	if err != nil {
 		return err
 	}
 	if containsControlChar(resolvedRoot) {
-		return fmt.Errorf("worktree: resolved root %s contains a newline or other control character: %w", resolvedRoot, ErrUnsafeRoot)
+		return fmt.Errorf("worktree: resolved root %q contains a newline or other control character: %w", resolvedRoot, ErrUnsafeRoot)
 	}
 
 	for _, p := range protected {

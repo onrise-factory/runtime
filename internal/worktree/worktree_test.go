@@ -1404,6 +1404,56 @@ func TestCreate_RejectsRootPathContainingNewline(t *testing.T) {
 	}
 }
 
+// Issue 2a (delta): the control-character check must also catch a
+// configured root whose own unresolved path contains a newline even
+// when that path is a symlink to a line-safe target — resolving
+// symlinks before checking, as the prior fix did exclusively, hides
+// exactly that case, since the resolved form is clean.
+
+func TestCreate_RejectsRootSymlinkNameContainingNewline(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("look up real git: %v", err)
+	}
+	repoDir, _ := initTestRepo(t)
+
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatalf("mkdir line-safe symlink target: %v", err)
+	}
+	linkName := filepath.Join(base, "weird\nlink")
+	if err := os.Symlink(target, linkName); err != nil {
+		t.Fatalf("symlink a newline-containing name to a line-safe target: %v", err)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "git.log")
+	fakeGitLoggingProxy(t, realGit, logPath)
+
+	m, err := New(repoDir, WithRoot(linkName))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := m.Create(ctx, "run-1", "main"); !errors.Is(err, ErrUnsafeRoot) {
+		t.Fatalf("Create error = %v, want errors.Is(err, ErrUnsafeRoot)", err)
+	}
+
+	logged, err := os.ReadFile(logPath) //nolint:gosec // logPath is this test's own t.TempDir() path, not external input
+	if err != nil {
+		t.Fatalf("read git invocation log: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(logged)), "\n") {
+		if line == "" {
+			continue
+		}
+		if line != "--version" {
+			t.Errorf("a git command other than the version probe ran before rejecting the unsafe root: %q", line)
+		}
+	}
+}
+
 // Issue 2b: parseWorktreeList must separate records correctly and
 // capture detached/bare/locked/prunable, not just path and branch.
 
