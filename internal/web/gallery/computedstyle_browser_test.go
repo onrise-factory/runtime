@@ -30,6 +30,19 @@ func clickFirst(ctx context.Context, selector string) error {
 	return err
 }
 
+// waitForSidebarWidth polls, rather than sleeping a fixed duration, until
+// .sidebar's computed width settles to want. .sidebar has `transition:
+// width 0.15s ease` (app.css:24-26); how long that takes to visually
+// settle depends on how loaded the machine running the test is — a fixed
+// sleep tuned for a local run was too short on a slower CI runner (the
+// same class of flake keyboard_browser_test.go's waitForCobaltFocusRing
+// already documents for a different transition).
+func waitForSidebarWidth(ctx context.Context, want string) error {
+	predicate := fmt.Sprintf(`getComputedStyle(document.querySelector(".sidebar")).width === %q`, want)
+	_, err := chromedp.Run(ctx, chromedp.Poll[bool](predicate, chromedp.WithPollingTimeout(5*time.Second)))
+	return err
+}
+
 // TestComputedStyle_Sidebar checks AC1: .sidebar is 216px wide by default
 // and 56px once collapsed, on /g/layout.
 func TestComputedStyle_Sidebar(t *testing.T) {
@@ -55,11 +68,8 @@ func TestComputedStyle_Sidebar(t *testing.T) {
 	if err := clickFirst(ctx, ".sidebar-collapse-toggle"); err != nil {
 		t.Fatalf("click sidebar collapse toggle: %v", err)
 	}
-	// .sidebar has `transition: width 0.15s ease` (app.css:24-26); wait it
-	// out before reading the settled value, the same way
-	// csp_browser_test.go:91 waits after a navigation.
-	if err := chromedp.Do(ctx, chromedp.Sleep(200*time.Millisecond)); err != nil {
-		t.Fatalf("wait for collapse transition: %v", err)
+	if err := waitForSidebarWidth(ctx, "56px"); err != nil {
+		t.Fatalf("wait for collapse transition to settle: %v", err)
 	}
 	width, err = chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".sidebar")).width`))
 	if err != nil {
@@ -92,8 +102,11 @@ func TestComputedStyle_SidebarPersists(t *testing.T) {
 	// already in localStorage makes app.js flip data-collapsed again on
 	// DOMContentLoaded — the same width transition as a live click, so
 	// the same settle wait applies.
-	if err := chromedp.Do(ctx, chromedp.Reload(), chromedp.Sleep(200*time.Millisecond)); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Reload()); err != nil {
 		t.Fatalf("reload after collapsing: %v", err)
+	}
+	if err := waitForSidebarWidth(ctx, "56px"); err != nil {
+		t.Fatalf("wait for collapse transition to settle after reload: %v", err)
 	}
 	width, err := chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".sidebar")).width`))
 	if err != nil {
@@ -106,8 +119,11 @@ func TestComputedStyle_SidebarPersists(t *testing.T) {
 	if err := clickFirst(ctx, ".sidebar-collapse-toggle"); err != nil {
 		t.Fatalf("click sidebar collapse toggle again: %v", err)
 	}
-	if err := chromedp.Do(ctx, chromedp.Reload(), chromedp.Sleep(200*time.Millisecond)); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Reload()); err != nil {
 		t.Fatalf("reload after expanding: %v", err)
+	}
+	if err := waitForSidebarWidth(ctx, "216px"); err != nil {
+		t.Fatalf("wait for expand transition to settle after reload: %v", err)
 	}
 	width, err = chromedp.Run(ctx, chromedp.Evaluate[string](`getComputedStyle(document.querySelector(".sidebar")).width`))
 	if err != nil {
