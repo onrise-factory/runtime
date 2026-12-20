@@ -53,6 +53,7 @@ func Build(in Input) (Statement, error) {
 			Cost:       buildCost(in.Cost),
 			ChangeRefs: buildChangeRefs(in.ChangeRefs),
 			Supersedes: in.Supersedes,
+			XOnrise:    buildXOnrise(in.Run.SandboxLevel),
 		},
 	}
 
@@ -159,6 +160,13 @@ func buildScenarios(in *ScenariosInput) *PredScenarios {
 
 func buildCost(in CostInput) PredCost {
 	return PredCost(in)
+}
+
+func buildXOnrise(sandboxLevel *int) *PredXOnrise {
+	if sandboxLevel == nil {
+		return nil
+	}
+	return &PredXOnrise{SandboxLevel: *sandboxLevel}
 }
 
 func buildChangeRefs(in ChangeRefsInput) PredChangeRefs {
