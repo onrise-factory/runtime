@@ -60,7 +60,7 @@ func TestExecutor_ProcessesStagesInOrder(t *testing.T) {
 
 func gitTest(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) //nolint:gosec // all arguments come from this test's temporary repository
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, out)
@@ -81,7 +81,7 @@ func repoFixture(t *testing.T) (string, string, *worktree.Manager) {
 	gitTest(t, source, "config", "user.email", "pipeline@example.test")
 	gitTest(t, source, "commit", "--allow-empty", "-m", "base")
 	bare := filepath.Join(root, "origin.git")
-	cmd := exec.Command("git", "init", "--bare", "-q", bare)
+	cmd := exec.Command("git", "init", "--bare", "-q", bare) //nolint:gosec // bare is a path in this test's temp directory
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init bare: %v: %s", err, out)
 	}
@@ -151,7 +151,7 @@ type recordingGitHub struct {
 
 func (g *recordingGitHub) Push(ctx context.Context, dir, branch, expected string) error {
 	g.pushes = append(g.pushes, expected)
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "push", "--force-with-lease=refs/heads/"+branch+":"+expected, "origin", branch+":"+branch)
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "push", "--force-with-lease=refs/heads/"+branch+":"+expected, "origin", branch+":"+branch) //nolint:gosec // test-owned repository and branch
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return errors.New(string(out))
 	}

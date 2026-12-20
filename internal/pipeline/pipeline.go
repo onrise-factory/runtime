@@ -85,7 +85,7 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	if err := eng.Start(ctx, runID, attempt, ""); err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: start engine: %w", err)
 	}

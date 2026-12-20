@@ -62,7 +62,7 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 	agent := &blockingAgent{entered: make(chan core.StepInput, 1), release: make(chan struct{})}
 	p, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
 	if err != nil {
@@ -92,7 +92,7 @@ func TestRun_RecordsIntentBeforeExecutor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	var base string
 	if err := db.QueryRow("SELECT base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&base); err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func TestRun_AgentWithoutChangesFails(t *testing.T) {
 func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	home, bare, manager := repoFixture(t)
 	binary := filepath.Join(t.TempDir(), "fakeagent")
-	cmd := exec.Command("go", "build", "-o", binary, "../testkit/fakeagent/cmd/fakeagent")
+	cmd := exec.Command("go", "build", "-o", binary, "../testkit/fakeagent/cmd/fakeagent") //nolint:gosec // binary is a path in this test's temp directory
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fakeagent: %v: %s", err, out)
 	}
@@ -202,7 +202,7 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	launcher := filepath.Join(t.TempDir(), "claude")
-	if err := os.WriteFile(launcher, []byte(fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\nexec %q \"$@\"\n", binary)), 0o700); err != nil {
+	if err := os.WriteFile(launcher, []byte(fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\nexec %q \"$@\"\n", binary)), 0o700); err != nil { //nolint:gosec // this temporary launcher must be executable and contains no credential
 		t.Fatal(err)
 	}
 	blobs, err := blobfs.New(blobfs.WithRoot(home))
