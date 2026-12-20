@@ -86,9 +86,10 @@ func TestRun_IdleDoesNotTripOnDelayedExitHandling(t *testing.T) {
 
 	const idleTimeout = 20 * time.Millisecond
 
-	prevHook := testHookOnProcessExited
-	testHookOnProcessExited = func() { time.Sleep(5 * idleTimeout) }
-	defer func() { testHookOnProcessExited = prevHook }()
+	prevHook := testHookOnProcessExited.Load()
+	hook := func() { time.Sleep(5 * idleTimeout) }
+	testHookOnProcessExited.Store(&hook)
+	defer testHookOnProcessExited.Store(prevHook)
 
 	executor := New(noopBlobStore{},
 		WithClaudePath(scriptPath),
@@ -108,5 +109,83 @@ func TestRun_IdleDoesNotTripOnDelayedExitHandling(t *testing.T) {
 	}
 	if result.Status != core.StepSucceeded {
 		t.Fatalf("Status = %q, want %q (idle must not trip just because Run's own goroutine was slow to notice an already-completed exit)", result.Status, core.StepSucceeded)
+	}
+}
+
+// TestIdleTripped_IsPureFunctionOfTimestamps is a pure unit test of the
+// idle verdict: idleTripped must depend only on the gap between
+// lastLine and the moment being judged, never on any timer or goroutine
+// -- it takes no lock and starts nothing, so this test constructs no
+// idleWatchdog and starts no real timer, and so cannot race any other
+// test's leftover AfterFunc callback.
+func TestIdleTripped_IsPureFunctionOfTimestamps(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	start := time.Now()
+
+	cases := []struct {
+		name        string
+		gap         time.Duration
+		wantTripped bool
+	}{
+		{"gap_below_timeout", 60 * time.Millisecond, false},
+		{"gap_at_timeout", timeout, true},
+		{"gap_above_timeout", 150 * time.Millisecond, true},
+		{"checked_just_before_deadline", timeout - time.Millisecond, false},
+		{"checked_just_after_deadline", timeout + time.Millisecond, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkAt := start.Add(tc.gap)
+			if got := idleTripped(start, checkAt, timeout); got != tc.wantTripped {
+				t.Errorf("idleTripped(lastLine+%s) = %v, want %v", tc.gap, got, tc.wantTripped)
+			}
+		})
+	}
+}
+
+// TestRun_IdleTripsWhenWakeNotificationIsDelayedPastExit covers the
+// mirror image of the delayed-exit-handling bug: idle's wake-up
+// notification is delayed (via testHookIdleWake) until well after the
+// fake claude process -- which produces no stdout line at all and so
+// never resets idle past process start -- has already exited on its
+// own. The genuine idle deadline elapsed strictly before the process
+// exited, so the exit path must still report idle_timeout, regardless
+// of how late the wake-up notification telling Run about it arrives (or
+// whether it arrives before Run has already moved on).
+func TestRun_IdleTripsWhenWakeNotificationIsDelayedPastExit(t *testing.T) {
+	scriptPath := filepath.Join(t.TempDir(), "claude")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo fake-1.0; exit 0; fi\n" +
+		"sleep 0.04\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil { //nolint:gosec // test-only fake CLI script, not an artifact served to users
+		t.Fatalf("write fake claude script: %v", err)
+	}
+
+	const idleTimeout = 15 * time.Millisecond
+
+	prevHook := testHookIdleWake.Load()
+	hook := func() { time.Sleep(80 * time.Millisecond) }
+	testHookIdleWake.Store(&hook)
+	defer testHookIdleWake.Store(prevHook)
+
+	executor := New(noopBlobStore{},
+		WithClaudePath(scriptPath),
+		WithIdleTimeout(idleTimeout),
+		WithEnv(os.Environ()),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-idle-wake-delayed",
+		StepID:    "step-idle-wake-delayed",
+		AttemptID: "attempt-idle-wake-delayed",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepIdleTimeout {
+		t.Fatalf("Status = %q, want %q (the idle deadline genuinely elapsed while the process was still alive, even though the wake-up notification telling Run about it was delayed past the process's own exit)", result.Status, core.StepIdleTimeout)
 	}
 }
