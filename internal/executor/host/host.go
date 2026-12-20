@@ -282,7 +282,20 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		// group) and closing the read ends ourselves.
 		select {
 		case <-drained(stdoutDone, stderrDone):
-			return e.finish(ctx, input, sink, tail, state, cliVersion)
+			// The process exited on its own, but a watchdog may have
+			// already tripped on usage or silence seen before it did:
+			// a quick, otherwise-successful exit must not let that
+			// signal go unreported (AC3/AC5 apply regardless of how the
+			// process eventually stopped). Token limit takes the same
+			// precedence over idle here as it does in the cascade below.
+			switch {
+			case isClosed(sink.tokenLimitCh()):
+				return e.watchdogResult(ctx, input, sink, tail, core.StepTokenLimit)
+			case isClosed(idle.tripped()):
+				return e.watchdogResult(ctx, input, sink, tail, core.StepIdleTimeout)
+			default:
+				return e.finish(ctx, input, sink, tail, state, cliVersion)
+			}
 		case <-ctx.Done():
 			e.forceStopAndClose(handle, stdoutR, stderrR, stdoutDone, stderrDone)
 			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
@@ -306,52 +319,107 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	// picks uniformly at random among every case that is ready at once,
 	// and by this point several of ctx.Done()/timedOut/tokenLimitCh/
 	// idle.tripped() can be ready simultaneously. This fixed-order,
-	// non-blocking recheck decides *why* to report, so an external
-	// cancellation is never shadowed by an internal watchdog that
-	// happened to also be ready at the same instant (design.md §6).
+	// non-blocking recheck decides *why* to report (design.md §6).
+	//
+	// The reason is frozen here, into reason, strictly before the stop
+	// and drain below run: handle.Stop can block for up to e.grace (a
+	// slow-to-terminate process ignoring SIGTERM), during which the
+	// wall-clock timer can elapse or ctx can be cancelled even though
+	// neither was the signal actually ready at wake time. Classifying
+	// only after that wait, as an earlier version of this code did,
+	// let a stop reason change out from under the caller mid-shutdown;
+	// reason fixes the answer to what was true at the moment Run
+	// decided to stop, which the reclassification below must honor
+	// even if other signals have since also become ready.
+	reason := classifyStopReason(ctx, timedOut, sink, idle)
+
 	_ = handle.Stop(context.Background(), procs.StopOptions{Grace: e.grace})
 	<-waitDone
 	e.waitDrainWithGrace(handle, stdoutR, stderrR, stdoutDone, stderrDone)
 
-	select {
-	case <-ctx.Done():
+	switch reason {
+	case stopCancelled:
 		return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", ctx.Err())
-	default:
-	}
-	select {
-	case <-timedOut:
+	case stopTimedOut:
 		return core.StepResult{Status: core.StepTimeout}, nil
-	default:
+	case stopTokenLimit:
+		return e.watchdogResult(ctx, input, sink, tail, core.StepTokenLimit)
+	case stopIdle:
+		return e.watchdogResult(ctx, input, sink, tail, core.StepIdleTimeout)
+	default: // stopFatal: the transcript capture hit something (currently:
+		// an oversized line) that makes it untrustworthy, and claude may
+		// still be writing with nothing draining it, which can block it
+		// on a full pipe and leave it unable to exit on its own; that is
+		// why this stop sequence ran immediately rather than waiting for
+		// the step timeout to do it instead.
+		return core.StepResult{}, sink.err()
 	}
+}
+
+// stopReason is the frozen answer to *why* Run is stopping the process,
+// decided once at the moment the select loop woke (classifyStopReason),
+// before the stop/drain sequence that follows can take long enough for
+// other signals to also become ready.
+type stopReason int
+
+const (
+	stopFatal stopReason = iota
+	stopCancelled
+	stopTimedOut
+	stopTokenLimit
+	stopIdle
+)
+
+// classifyStopReason reports, in fixed precedence order (cancel > wall-
+// clock timeout > token limit > idle > fatal), which of these signals is
+// ready right now. Every channel it checks closes at most once and stays
+// readable forever after, so a non-blocking recheck here is safe
+// regardless of which one woke the caller's own select.
+func classifyStopReason(ctx context.Context, timedOut <-chan struct{}, sink *transcriptSink, idle *idleWatchdog) stopReason {
+	switch {
+	case isClosed(ctx.Done()):
+		return stopCancelled
+	case isClosed(timedOut):
+		return stopTimedOut
+	case isClosed(sink.tokenLimitCh()):
+		return stopTokenLimit
+	case isClosed(idle.tripped()):
+		return stopIdle
+	default:
+		return stopFatal
+	}
+}
+
+// isClosed reports whether ch is ready without blocking.
+func isClosed(ch <-chan struct{}) bool {
 	select {
-	case <-sink.tokenLimitCh():
-		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
-			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
-		}
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// watchdogResult builds the StepResult for a stop attributed to the
+// token or idle watchdog. It checks sink.err() first: a transcript
+// write failure takes precedence over reporting a clean watchdog stop,
+// the same way finish() already favors sink.err() over a parsed result
+// event. It then persists the stderr tail (AC7) before reporting status.
+func (e *Executor) watchdogResult(ctx context.Context, input core.StepInput, sink *transcriptSink, tail *stderrTail, status core.StepStatus) (core.StepResult, error) {
+	if err := sink.err(); err != nil {
+		return core.StepResult{}, err
+	}
+	if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
+		return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
+	}
+	result := core.StepResult{Status: status}
+	if status == core.StepTokenLimit {
 		counts := sink.usage()
-		return core.StepResult{
-			Status:       core.StepTokenLimit,
-			InputTokens:  counts.Input,
-			CachedTokens: counts.Cached,
-			OutputTokens: counts.Output,
-		}, nil
-	default:
+		result.InputTokens = counts.Input
+		result.CachedTokens = counts.Cached
+		result.OutputTokens = counts.Output
 	}
-	select {
-	case <-idle.tripped():
-		if err := e.blobs.Put(ctx, stderrTailKey(input), strings.NewReader(tail.text())); err != nil {
-			return core.StepResult{}, fmt.Errorf("host: writing stderr-tail blob: %w", err)
-		}
-		return core.StepResult{Status: core.StepIdleTimeout}, nil
-	default:
-	}
-	// The transcript capture hit something (currently: an oversized
-	// line) that makes it untrustworthy, and claude may still be
-	// writing with nothing draining it, which can block it on a full
-	// pipe and leave it unable to exit on its own; that is why this
-	// stop sequence runs immediately rather than waiting for the step
-	// timeout to do it instead.
-	return core.StepResult{}, sink.err()
+	return result, nil
 }
 
 // idleWatchdog trips if no complete stdout line arrives for its

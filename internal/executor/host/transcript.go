@@ -133,14 +133,17 @@ func (s *transcriptSink) appendLine(data []byte) {
 	exceeded := s.usageInput+s.usageCached+s.usageOutput > s.maxTokensPerStep
 	s.mu.Unlock()
 
+	// Persist before signalling: a watchdog return path checks err()
+	// before trusting a tripped channel, so the failure must already be
+	// recorded by the time either channel could close.
+	if err := s.blobs.Put(context.Background(), s.key, bytes.NewReader(buf)); err != nil {
+		s.recordErr(fmt.Errorf("host: writing transcript blob: %w", err))
+	}
+
 	s.onLine()
 
 	if exceeded {
 		s.tokenLimitOnce.Do(func() { close(s.tokenLimit) })
-	}
-
-	if err := s.blobs.Put(context.Background(), s.key, bytes.NewReader(buf)); err != nil {
-		s.recordErr(fmt.Errorf("host: writing transcript blob: %w", err))
 	}
 }
 

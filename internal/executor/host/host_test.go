@@ -1683,3 +1683,219 @@ func TestRun_TranscriptSurvivesIdleTimeout(t *testing.T) {
 		t.Errorf("stderr-tail = %q, want it to contain %q", string(tailBlob), "watchdog-stderr")
 	}
 }
+
+// TestRun_TokenLimitReasonSurvivesSlowShutdown covers a bug where the
+// stop reason was (re)classified only after handle.Stop and the drain
+// wait had already run: if the token watchdog is the signal actually
+// ready when the select wakes, but the wall-clock timeout fires later
+// while the slow-to-terminate process is still being stopped, Run must
+// still report the reason that was true at wake time (token_limit), not
+// whatever else became true afterward during the stop. The fake CLI
+// ignores SIGTERM so handle.Stop blocks out the whole grace period,
+// comfortably longer than the configured step timeout.
+func TestRun_TokenLimitReasonSurvivesSlowShutdown(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+	}})
+	const grace = 200 * time.Millisecond
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithTimeout(20*time.Millisecond),
+		host.WithGrace(grace),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_IGNORE_TERM=1",
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-token-limit-slow-stop",
+		StepID:    "step-token-limit-slow-stop",
+		AttemptID: "attempt-token-limit-slow-stop",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepTokenLimit {
+		t.Fatalf("Status = %q, want %q (the reason must be frozen at the moment the select woke, not reclassified after the slow stop let the wall-clock timeout also fire)", result.Status, core.StepTokenLimit)
+	}
+}
+
+// TestRun_QuickExitAfterTokenLimitStillReportsTokenLimit covers a bug
+// where a process that happened to exit on its own (writing a normal
+// result line and exiting 0) right after an over-limit usage line
+// bypassed the token watchdog entirely: the waitDone/drained exit path
+// called finish() directly without ever checking whether the limit had
+// already been crossed. Run with -count=20 to confirm this is
+// deterministic, not a race that only sometimes trips.
+func TestRun_QuickExitAfterTokenLimitStillReportsTokenLimit(t *testing.T) {
+	lines := []string{
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+		resultLine(t, map[string]any{"is_error": false, "result": "done", "session_id": "sess-quick-exit"}),
+	}
+	scriptPath := writeScript(t, fakeScript{Lines: lines})
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+scriptPath)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-quick-exit-token-limit",
+		StepID:    "step-quick-exit-token-limit",
+		AttemptID: "attempt-quick-exit-token-limit",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.Status != core.StepTokenLimit {
+		t.Fatalf("Status = %q, want %q (a process that exits on its own right after crossing the limit must still report the watchdog, not success)", result.Status, core.StepTokenLimit)
+	}
+	if result.InputTokens != 100 {
+		t.Errorf("InputTokens = %d, want 100", result.InputTokens)
+	}
+}
+
+// failingPutBlobStore wraps a core.BlobStore and fails every Put whose
+// key matches substr, succeeding for every other key (so metadata can
+// still be written during Run's startup).
+type failingPutBlobStore struct {
+	core.BlobStore
+	substr string
+}
+
+func (s *failingPutBlobStore) Put(ctx context.Context, key string, data io.Reader) error {
+	if strings.Contains(key, s.substr) {
+		return fmt.Errorf("failingPutBlobStore: Put %q: injected failure", key)
+	}
+	return s.BlobStore.Put(ctx, key, data)
+}
+
+// TestRun_TranscriptWriteFailureDuringTokenLimitReturnsError covers a
+// bug where the token-limit signal fired before the transcript Put for
+// the limit-crossing line, so a BlobStore whose Put fails for that line
+// still produced a clean, nil-error token_limit result -- silently
+// swallowing the write failure. A failed persist must surface as the
+// run's error, like finish() already does on the no-result-event exit
+// path.
+func TestRun_TranscriptWriteFailureDuringTokenLimitReturnsError(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+	}})
+
+	inner := newFakeBlobStore()
+	blobs := &failingPutBlobStore{BlobStore: inner, substr: "transcript.jsonl"}
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithGrace(50*time.Millisecond),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=2s",
+		)),
+	)
+
+	result, err := executor.Run(context.Background(), core.StepInput{
+		WorkDir:   t.TempDir(),
+		Prompt:    "go",
+		RunID:     "run-token-limit-put-fails",
+		StepID:    "step-token-limit-put-fails",
+		AttemptID: "attempt-token-limit-put-fails",
+	})
+	if err == nil {
+		t.Fatalf("Run() error = nil, want the injected transcript Put failure, not a clean %q", core.StepTokenLimit)
+	}
+	if !strings.Contains(err.Error(), "injected failure") {
+		t.Errorf("Run() error = %v, want it to mention the injected transcript Put failure", err)
+	}
+	if result.Status == core.StepTokenLimit {
+		t.Errorf("Status = %q, want the zero value (a transcript write failure must not be reported as a clean token-limit stop)", result.Status)
+	}
+}
+
+// TestRun_WatchdogStopKillsWholeTree covers AC3's "process tree": a
+// token-limit stop must kill a spawned child, not only the directly
+// started process.
+func TestRun_WatchdogStopKillsWholeTree(t *testing.T) {
+	scriptPath := writeScript(t, fakeScript{Lines: []string{
+		assistantLine(t, map[string]any{"input_tokens": 100}),
+	}})
+	const grace = 100 * time.Millisecond
+
+	blobs := newFakeBlobStore()
+	executor := host.New(blobs,
+		host.WithClaudePath(fakeClaudeBin),
+		host.WithMaxTokensPerStep(1),
+		host.WithGrace(grace),
+		host.WithEnv(baseEnv(
+			"FAKECLAUDE_SCRIPT="+scriptPath,
+			"FAKECLAUDE_SLEEP=5s",
+			"FAKECLAUDE_SPAWN_CHILD=1",
+		)),
+	)
+
+	const key = "runs/run-watchdog-kills-tree/steps/step-watchdog-kills-tree/attempts/attempt-watchdog-kills-tree/transcript.jsonl"
+	ctx := context.Background()
+	done := make(chan struct{})
+	var result core.StepResult
+	var runErr error
+	go func() {
+		defer close(done)
+		result, runErr = executor.Run(ctx, core.StepInput{
+			WorkDir:   t.TempDir(),
+			Prompt:    "go",
+			RunID:     "run-watchdog-kills-tree",
+			StepID:    "step-watchdog-kills-tree",
+			AttemptID: "attempt-watchdog-kills-tree",
+		})
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for childPID == 0 {
+		if b, ok := blobs.get(key); ok {
+			for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+				var spawned struct {
+					Type string `json:"type"`
+					PID  int    `json:"pid"`
+				}
+				if json.Unmarshal([]byte(line), &spawned) == nil && spawned.Type == "spawned_child" {
+					childPID = spawned.PID
+				}
+			}
+		}
+		if childPID != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the spawned-child transcript line")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the token watchdog should have tripped")
+	}
+
+	if runErr != nil {
+		t.Fatalf("Run() error = %v, want nil", runErr)
+	}
+	if result.Status != core.StepTokenLimit {
+		t.Fatalf("Status = %q, want %q", result.Status, core.StepTokenLimit)
+	}
+	if pidAlive(childPID) {
+		t.Errorf("spawned child pid %d is still alive after the token-limit stop", childPID)
+	}
+}
