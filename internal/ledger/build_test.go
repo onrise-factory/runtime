@@ -2,16 +2,26 @@ package ledger_test
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/ledger"
 )
 
+// wantTimeLayout mirrors the fixed-precision UTC format every predicate
+// timestamp is rendered with. Duplicated here (rather than importing an
+// unexported constant) so this test's expectation is built independently
+// of the package's own formatting code.
+const wantTimeLayout = "2006-01-02T15:04:05.000Z"
+
 func TestBuild_RoundTripsEveryField(t *testing.T) {
 	specRef := "https://github.com/acme/widget/issues/42"
 	pullRequest := "https://github.com/acme/widget/pull/7"
 	usd := 1.23
+	supersedes := strings.Repeat("1", 64) // a sha256-hex-shaped placeholder digest
 
 	startedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	endedAt := time.Date(2026, 1, 2, 3, 10, 0, 0, time.UTC)
@@ -47,6 +57,7 @@ func TestBuild_RoundTripsEveryField(t *testing.T) {
 			Name:        "widget",
 			PullRequest: &pullRequest,
 		},
+		Supersedes: &supersedes,
 	}
 
 	stmt, err := ledger.Build(in)
@@ -54,159 +65,108 @@ func TestBuild_RoundTripsEveryField(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 
-	if stmt.Type != "https://in-toto.io/Statement/v1" {
-		t.Errorf("_type = %q", stmt.Type)
-	}
-	if stmt.PredicateType != "https://csfs.dev/evidence/v0.1" {
-		t.Errorf("predicateType = %q", stmt.PredicateType)
-	}
-	if len(stmt.Subject) != 1 {
-		t.Fatalf("subject length = %d", len(stmt.Subject))
-	}
 	const wantCommit = "a3f1c9e2b7d4e6f0a1c8b5d9e2f4a6c8b0d2e4f6"
-	if stmt.Subject[0].Digest.GitCommit != wantCommit {
-		t.Errorf("subject[0].digest.gitCommit = %q, want %q (lowercased)", stmt.Subject[0].Digest.GitCommit, wantCommit)
-	}
 
-	p := stmt.Predicate
-	if p.Factory.Name != in.Factory.Name || p.Factory.CSFSVersion != in.Factory.CSFSVersion {
-		t.Errorf("factory = %+v", p.Factory)
-	}
-	if p.Run.ID != in.Run.ID {
-		t.Errorf("run.id = %q", p.Run.ID)
-	}
-	if p.Run.StartedAt != "2026-01-02T03:04:05.000Z" {
-		t.Errorf("run.startedAt = %q", p.Run.StartedAt)
-	}
-	if p.Run.EndedAt != "2026-01-02T03:10:00.000Z" {
-		t.Errorf("run.endedAt = %q", p.Run.EndedAt)
-	}
-	if p.Agent.Name != in.Agent.Name || p.Agent.Role != in.Agent.Role || p.Agent.Model != in.Agent.Model || p.Agent.Harness != in.Agent.Harness {
-		t.Errorf("agent = %+v", p.Agent)
-	}
-	if p.SpecRef == nil || *p.SpecRef != specRef {
-		t.Errorf("specRef = %v", p.SpecRef)
-	}
-	if p.Stage != "implement" {
-		t.Errorf("stage = %q", p.Stage)
-	}
-	if len(p.Approvals) != 1 || p.Approvals[0].Name != "diff-review" || p.Approvals[0].Kind != "diff" {
-		t.Fatalf("approvals = %+v", p.Approvals)
-	}
-	appr := p.Approvals[0].Approvers
-	if len(appr) != 1 || appr[0].ID != "42" || appr[0].Name != "Jane Doe" || appr[0].Decision != "approved" || appr[0].DecidedAt != "2026-01-02T03:06:00.000Z" {
-		t.Errorf("approvers = %+v", appr)
-	}
-	if len(p.Checks) != 1 {
-		t.Fatalf("checks = %+v", p.Checks)
-	}
-	c := p.Checks[0]
-	if c.Name != "test" || c.Command != "go test ./..." || c.Outcome != "passed" || len(c.Attempts) != 2 {
-		t.Errorf("checks[0] = %+v", c)
-	}
-	if c.Attempts[0].Number != 1 || c.Attempts[0].ExitCode != 1 || c.Attempts[0].DurationSeconds != 10.5 {
-		t.Errorf("checks[0].attempts[0] = %+v", c.Attempts[0])
-	}
-	if p.Scenarios == nil || p.Scenarios.Suite != "acceptance-holdout" || p.Scenarios.Satisfaction != 0.9 || len(p.Scenarios.Failed) != 1 || p.Scenarios.Failed[0] != "case-3" {
-		t.Errorf("scenarios = %+v", p.Scenarios)
-	}
-	if p.Cost.InputTokens != 100 || p.Cost.OutputTokens != 50 || p.Cost.Retries != 1 || p.Cost.USDEstimate == nil || *p.Cost.USDEstimate != 1.23 {
-		t.Errorf("cost = %+v", p.Cost)
-	}
-	if p.ChangeRefs.Commit != in.ChangeRefs.Commit {
-		t.Errorf("changeRefs.commit = %q, want unchanged case %q", p.ChangeRefs.Commit, in.ChangeRefs.Commit)
-	}
-	if p.ChangeRefs.PullRequest == nil || *p.ChangeRefs.PullRequest != pullRequest {
-		t.Errorf("changeRefs.pullRequest = %v", p.ChangeRefs.PullRequest)
-	}
-	if p.ChangeRefs.Repository.CodeHost != "github" || p.ChangeRefs.Repository.Owner != "acme" || p.ChangeRefs.Repository.Name != "widget" {
-		t.Errorf("changeRefs.repository = %+v", p.ChangeRefs.Repository)
-	}
-
-	// AC2/AC3 require the round trip on the decoded *signed* payload,
-	// not only on the Go value Build returned before signing.
+	// AC2/AC3 require the round trip on the decoded *signed* payload —
+	// the bytes a verifier actually receives — not only on the Go value
+	// Build returned before signing.
 	env, err := ledger.Sign(context.Background(), deterministicSigner("roundtrip-key"), stmt)
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-	tree := decodeStatementTree(t, env)
+	got := decodeStatementTree(t, env)
 
-	if got := tree["_type"]; got != "https://in-toto.io/Statement/v1" {
-		t.Errorf("decoded _type = %v", got)
-	}
-	if got := tree["predicateType"]; got != "https://csfs.dev/evidence/v0.1" {
-		t.Errorf("decoded predicateType = %v", got)
-	}
-	subjects, _ := tree["subject"].([]any)
-	if len(subjects) != 1 {
-		t.Fatalf("decoded subject length = %d", len(subjects))
-	}
-	subject0, _ := subjects[0].(map[string]any)
-	digest, _ := subject0["digest"].(map[string]any)
-	if got, _ := digest["gitCommit"].(string); got != wantCommit {
-		t.Errorf("decoded subject[0].digest.gitCommit = %q, want %q", got, wantCommit)
+	// want is built from the Input literal above and known constants
+	// alone — never from stmt or Build's output — so a bug that corrupts
+	// a field identically on both the production and the expectation
+	// side cannot hide a regression.
+	want := map[string]any{
+		"_type": "https://in-toto.io/Statement/v1",
+		"subject": []any{
+			map[string]any{
+				"name":   "commit",
+				"digest": map[string]any{"gitCommit": wantCommit},
+			},
+		},
+		"predicateType": "https://csfs.dev/evidence/v0.1",
+		"predicate": map[string]any{
+			"factory": map[string]any{
+				"name":        in.Factory.Name,
+				"csfsVersion": in.Factory.CSFSVersion,
+			},
+			"run": map[string]any{
+				"id":        in.Run.ID,
+				"startedAt": in.Run.StartedAt.UTC().Format(wantTimeLayout),
+				"endedAt":   in.Run.EndedAt.UTC().Format(wantTimeLayout),
+			},
+			"agent": map[string]any{
+				"name":    in.Agent.Name,
+				"role":    in.Agent.Role,
+				"model":   in.Agent.Model,
+				"harness": in.Agent.Harness,
+			},
+			"specRef": specRef,
+			"stage":   in.Stage,
+			"approvals": []any{
+				map[string]any{
+					"name": in.Approvals[0].Name,
+					"kind": in.Approvals[0].Kind,
+					"approvers": []any{
+						map[string]any{
+							"id":        in.Approvals[0].Approvers[0].ID,
+							"name":      in.Approvals[0].Approvers[0].Name,
+							"decision":  in.Approvals[0].Approvers[0].Decision,
+							"decidedAt": in.Approvals[0].Approvers[0].DecidedAt.UTC().Format(wantTimeLayout),
+						},
+					},
+				},
+			},
+			"checks": []any{
+				map[string]any{
+					"name":    in.Checks[0].Name,
+					"command": in.Checks[0].Command,
+					"outcome": "passed",
+					"attempts": []any{
+						map[string]any{
+							"number":          float64(in.Checks[0].Attempts[0].Number),
+							"exitCode":        float64(in.Checks[0].Attempts[0].ExitCode),
+							"durationSeconds": in.Checks[0].Attempts[0].DurationSeconds,
+						},
+						map[string]any{
+							"number":          float64(in.Checks[0].Attempts[1].Number),
+							"exitCode":        float64(in.Checks[0].Attempts[1].ExitCode),
+							"durationSeconds": in.Checks[0].Attempts[1].DurationSeconds,
+						},
+					},
+				},
+			},
+			"scenarios": map[string]any{
+				"suite":        in.Scenarios.Suite,
+				"satisfaction": in.Scenarios.Satisfaction,
+				"failed":       []any{"case-3"},
+			},
+			"cost": map[string]any{
+				"inputTokens":  float64(in.Cost.InputTokens),
+				"outputTokens": float64(in.Cost.OutputTokens),
+				"retries":      float64(in.Cost.Retries),
+				"usdEstimate":  usd,
+			},
+			"changeRefs": map[string]any{
+				"commit":      in.ChangeRefs.Commit,
+				"pullRequest": pullRequest,
+				"repository": map[string]any{
+					"codeHost": in.ChangeRefs.CodeHost,
+					"owner":    in.ChangeRefs.Owner,
+					"name":     in.ChangeRefs.Name,
+				},
+			},
+			"supersedes": supersedes,
+		},
 	}
 
-	predicate, _ := tree["predicate"].(map[string]any)
-	if predicate == nil {
-		t.Fatalf("decoded predicate is missing or not an object")
-	}
-	agent, _ := predicate["agent"].(map[string]any)
-	if got, _ := agent["name"].(string); got != in.Agent.Name {
-		t.Errorf("decoded predicate.agent.name = %q, want %q", got, in.Agent.Name)
-	}
-	if got, _ := agent["role"].(string); got != in.Agent.Role {
-		t.Errorf("decoded predicate.agent.role = %q, want %q", got, in.Agent.Role)
-	}
-	if got, _ := agent["model"].(string); got != in.Agent.Model {
-		t.Errorf("decoded predicate.agent.model = %q, want %q", got, in.Agent.Model)
-	}
-	if got, _ := agent["harness"].(string); got != in.Agent.Harness {
-		t.Errorf("decoded predicate.agent.harness = %q, want %q", got, in.Agent.Harness)
-	}
-	if got, _ := predicate["specRef"].(string); got != specRef {
-		t.Errorf("decoded predicate.specRef = %v, want %q", predicate["specRef"], specRef)
-	}
-	if got, _ := predicate["stage"].(string); got != "implement" {
-		t.Errorf("decoded predicate.stage = %q", got)
-	}
-
-	decodedApprovals, _ := predicate["approvals"].([]any)
-	if len(decodedApprovals) != 1 {
-		t.Fatalf("decoded approvals length = %d", len(decodedApprovals))
-	}
-	decodedApproval0, _ := decodedApprovals[0].(map[string]any)
-	if got, _ := decodedApproval0["name"].(string); got != "diff-review" {
-		t.Errorf("decoded approvals[0].name = %q", got)
-	}
-	decodedApprovers, _ := decodedApproval0["approvers"].([]any)
-	if len(decodedApprovers) != 1 {
-		t.Fatalf("decoded approvers length = %d", len(decodedApprovers))
-	}
-	decodedApprover0, _ := decodedApprovers[0].(map[string]any)
-	if got, _ := decodedApprover0["decision"].(string); got != "approved" {
-		t.Errorf("decoded approvers[0].decision = %q", got)
-	}
-
-	decodedChecks, _ := predicate["checks"].([]any)
-	if len(decodedChecks) != 1 {
-		t.Fatalf("decoded checks length = %d", len(decodedChecks))
-	}
-	decodedCheck0, _ := decodedChecks[0].(map[string]any)
-	if got, _ := decodedCheck0["outcome"].(string); got != "passed" {
-		t.Errorf("decoded checks[0].outcome = %q", got)
-	}
-
-	decodedCost, _ := predicate["cost"].(map[string]any)
-	if got, _ := decodedCost["usdEstimate"].(float64); got != 1.23 {
-		t.Errorf("decoded cost.usdEstimate = %v, want 1.23", decodedCost["usdEstimate"])
-	}
-
-	decodedChangeRefs, _ := predicate["changeRefs"].(map[string]any)
-	if got, _ := decodedChangeRefs["commit"].(string); got != in.ChangeRefs.Commit {
-		t.Errorf("decoded changeRefs.commit = %q, want %q", got, in.ChangeRefs.Commit)
-	}
-	if got, _ := decodedChangeRefs["pullRequest"].(string); got != pullRequest {
-		t.Errorf("decoded changeRefs.pullRequest = %q, want %q", got, pullRequest)
+	if !reflect.DeepEqual(got, want) {
+		gotJSON, _ := json.MarshalIndent(got, "", "  ")
+		wantJSON, _ := json.MarshalIndent(want, "", "  ")
+		t.Errorf("decoded statement does not match the Input-derived expectation.\ngot:\n%s\nwant:\n%s", gotJSON, wantJSON)
 	}
 }
