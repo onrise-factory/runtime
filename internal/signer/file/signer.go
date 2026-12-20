@@ -17,6 +17,7 @@ type config struct {
 	home       string
 	logger     *log.Logger
 	ownerCheck OwnerCheckFunc
+	closeHook  func() error
 }
 
 // Option configures New.
@@ -45,6 +46,20 @@ type OwnerCheckFunc func(path string) (uid int, ok bool, err error)
 // chown to another user is not available unprivileged in a test sandbox.
 func WithOwnerCheck(check OwnerCheckFunc) Option {
 	return func(c *config) { c.ownerCheck = check }
+}
+
+// WithCloseHook installs hook, called with no arguments immediately
+// before New closes the file it just created on first use, after the
+// key has been fully written and synced. A non-nil return from hook
+// simulates a close failure: New returns that error (wrapped) and
+// removes the file this call just created, through the same
+// identity-guarded cleanup as a write or sync failure. The real Close
+// still runs, so the file descriptor is not leaked. Tests use this to
+// simulate a Close failure, which cannot otherwise be forced on a real
+// file descriptor from outside the package. Default: nil (no hook;
+// every claim closes normally).
+func WithCloseHook(hook func() error) Option {
+	return func(c *config) { c.closeHook = hook }
 }
 
 // Signer implements core.Signer (internal/core/interfaces.go) backed by
@@ -79,7 +94,7 @@ func New(opts ...Option) (*Signer, error) {
 		return nil, err
 	}
 
-	priv, err := loadOrCreateKey(keyDir, displayPath, cfg.logger, cfg.ownerCheck)
+	priv, err := loadOrCreateKey(keyDir, displayPath, cfg.logger, cfg.ownerCheck, cfg.closeHook)
 	if err != nil {
 		return nil, err
 	}

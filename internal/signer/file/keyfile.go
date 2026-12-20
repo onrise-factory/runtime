@@ -33,7 +33,7 @@ const (
 // opened on keyDir, so a key name cannot be swapped for a symlink
 // pointing elsewhere between a check and its use. It never overwrites a
 // file that already exists at keyPath.
-func loadOrCreateKey(keyDir, displayPath string, logger *log.Logger, ownerCheck OwnerCheckFunc) (ed25519.PrivateKey, error) {
+func loadOrCreateKey(keyDir, displayPath string, logger *log.Logger, ownerCheck OwnerCheckFunc, closeHook func() error) (ed25519.PrivateKey, error) {
 	displayDir := filepath.Dir(displayPath)
 
 	dirInfo, err := os.Stat(keyDir)
@@ -56,7 +56,7 @@ func loadOrCreateKey(keyDir, displayPath string, logger *log.Logger, ownerCheck 
 	}
 	defer func() { _ = root.Close() }()
 
-	f, created, err := claimOrOpen(root, keyFileName, displayPath)
+	f, created, err := claimOrOpen(root, keyFileName, displayPath, closeHook)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +99,7 @@ func loadOrCreateKey(keyDir, displayPath string, logger *log.Logger, ownerCheck 
 // candidate and returns created=true. The loser discards its candidate
 // (zeroing it first, since it is never written anywhere) and opens the
 // file the winner created instead, returning created=false.
-func claimOrOpen(root *os.Root, name, displayPath string) (*os.File, bool, error) {
+func claimOrOpen(root *os.Root, name, displayPath string, closeHook func() error) (*os.File, bool, error) {
 	_, candidate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, false, fmt.Errorf("signer: generate key: %w", err)
@@ -108,20 +108,7 @@ func claimOrOpen(root *os.Root, name, displayPath string) (*os.File, bool, error
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	switch {
 	case err == nil:
-		if werr := writeKeyFile(root, f, name, displayPath, candidate); werr != nil {
-			zeroBytes(candidate)
-			_ = f.Close()
-			return nil, false, werr
-		}
-		zeroBytes(candidate)
-		if cerr := f.Close(); cerr != nil {
-			return nil, false, fmt.Errorf("signer: close %s: %w", displayPath, cerr)
-		}
-		readFile, oerr := root.Open(name)
-		if oerr != nil {
-			return nil, false, fmt.Errorf("signer: open %s: %w", displayPath, oerr)
-		}
-		return readFile, true, nil
+		return finishClaim(root, f, name, displayPath, candidate, closeHook)
 	case errors.Is(err, fs.ErrExist):
 		zeroBytes(candidate)
 		readFile, oerr := root.Open(name)
@@ -135,37 +122,74 @@ func claimOrOpen(root *os.Root, name, displayPath string) (*os.File, bool, error
 	}
 }
 
-// writeKeyFile writes priv's raw bytes to f in a single Write, syncs and
-// checks every error. If anything fails, it removes the file this call
-// just created so a random-source or disk failure never leaves an empty
-// or partial key file behind.
-func writeKeyFile(root *os.Root, f *os.File, name, displayPath string, priv ed25519.PrivateKey) error {
+// finishClaim writes candidate to f (the file this call just created
+// exclusively as name within root), then closes it and reopens it for
+// reading. A failure writing, syncing or closing f all go through the
+// same cleanup: removeFailedCreate, called with the identity f had
+// right after it was created, before any of those operations that
+// could fail. closeHook, if set, runs immediately before the real
+// Close and can simulate a close failure for tests; the real Close
+// still runs either way, so the descriptor is never leaked.
+func finishClaim(root *os.Root, f *os.File, name, displayPath string, candidate ed25519.PrivateKey, closeHook func() error) (*os.File, bool, error) {
+	info, statErr := f.Stat()
+	if statErr != nil {
+		zeroBytes(candidate)
+		_ = f.Close()
+		return nil, false, fmt.Errorf("signer: stat %s: %w", displayPath, statErr)
+	}
+
+	if werr := writeKeyFile(f, displayPath, candidate); werr != nil {
+		zeroBytes(candidate)
+		_ = f.Close()
+		removeFailedCreate(root, info, name)
+		return nil, false, werr
+	}
+	zeroBytes(candidate)
+
+	if closeHook != nil {
+		if herr := closeHook(); herr != nil {
+			_ = f.Close()
+			removeFailedCreate(root, info, name)
+			return nil, false, fmt.Errorf("signer: close %s: %w", displayPath, herr)
+		}
+	}
+	if cerr := f.Close(); cerr != nil {
+		removeFailedCreate(root, info, name)
+		return nil, false, fmt.Errorf("signer: close %s: %w", displayPath, cerr)
+	}
+
+	readFile, oerr := root.Open(name)
+	if oerr != nil {
+		return nil, false, fmt.Errorf("signer: open %s: %w", displayPath, oerr)
+	}
+	return readFile, true, nil
+}
+
+// writeKeyFile writes priv's raw bytes to f in a single Write, then
+// syncs, checking every error. It does no cleanup itself; the caller
+// removes the file this call just created on any failure, including
+// one from this function.
+func writeKeyFile(f *os.File, displayPath string, priv ed25519.PrivateKey) error {
 	n, err := f.Write(priv)
 	if err != nil {
-		removeFailedCreate(root, f, name)
 		return fmt.Errorf("signer: write %s: %w", displayPath, err)
 	}
 	if n != len(priv) {
-		removeFailedCreate(root, f, name)
 		return fmt.Errorf("signer: write %s: wrote %d of %d bytes", displayPath, n, len(priv))
 	}
 	if err := f.Sync(); err != nil {
-		removeFailedCreate(root, f, name)
 		return fmt.Errorf("signer: sync %s: %w", displayPath, err)
 	}
 	return nil
 }
 
-// removeFailedCreate removes name (within root) after this call's own
-// write to it failed, but only when the file still there by that name
-// is, by os.SameFile, the very file descriptor f this call created: a
-// same-user process that replaced it in the meantime is outside the
-// threat model this check defends against, and is left alone.
-func removeFailedCreate(root *os.Root, f *os.File, name string) {
-	info, err := f.Stat()
-	if err != nil {
-		return
-	}
+// removeFailedCreate removes name (within root) after a write, sync or
+// close on it failed, but only when the file still there by that name
+// is, by os.SameFile, the one info describes (the file this call
+// created, stat'd right after creation): a same-user process that
+// replaced it in the meantime is outside the threat model this check
+// defends against, and is left alone.
+func removeFailedCreate(root *os.Root, info os.FileInfo, name string) {
 	current, err := root.Lstat(name)
 	if err != nil {
 		return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -156,5 +157,26 @@ func TestFileSigner_RefusesCorruptKeyFile(t *testing.T) {
 	}
 	if string(got) != string(malformed) {
 		t.Error("malformed key file was modified")
+	}
+}
+
+func TestFileSigner_CleansUpFailedCreate_OnCloseFailure(t *testing.T) {
+	home := t.TempDir()
+	boom := errors.New("boom")
+
+	_, err := file.New(file.WithHome(home), file.WithCloseHook(func() error { return boom }))
+	if err == nil {
+		t.Fatal("New: want error when Close fails, got nil")
+	}
+	if !errors.Is(err, boom) {
+		t.Errorf("error = %v, want it to wrap %v", err, boom)
+	}
+
+	entries, rerr := os.ReadDir(filepath.Join(home, "keys"))
+	if rerr != nil {
+		t.Fatalf("read keys dir: %v", rerr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("keys dir has %d entries after a failed close, want 0 (no key file left behind)", len(entries))
 	}
 }
