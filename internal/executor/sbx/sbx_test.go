@@ -176,6 +176,9 @@ func TestSbxDependencyAndDeniedNetwork(t *testing.T) {
 		if !errors.Is(err, ErrDependency) || !errors.As(err, &dependency) || dependency.ExitCode() != 2 {
 			t.Fatalf("dependency = %v", err)
 		}
+		if !strings.HasSuffix(err.Error(), "run `onrise doctor`") {
+			t.Fatalf("missing doctor hint: %v", err)
+		}
 		if !strings.Contains(err.Error(), "sbx login") || !strings.Contains(err.Error(), "sbx policy init") || !strings.Contains(err.Error(), "/login") {
 			t.Fatalf("hints = %v", err)
 		}
@@ -187,6 +190,9 @@ func TestSbxDependencyAndDeniedNetwork(t *testing.T) {
 		var dependency *DependencyError
 		if !errors.Is(err, ErrDependency) || !errors.As(err, &dependency) || dependency.ExitCode() != 2 {
 			t.Fatalf("dependency = %v", err)
+		}
+		if !strings.HasSuffix(err.Error(), "run `onrise doctor`") {
+			t.Fatalf("missing doctor hint: %v", err)
 		}
 	})
 	t.Run("denied", func(t *testing.T) {

@@ -26,7 +26,7 @@ type DependencyError struct {
 }
 
 func (e *DependencyError) Error() string {
-	return fmt.Sprintf("%s: %s; install Docker Sandboxes and enable virtualization; run sbx login, sbx policy init <preset>, then /login inside the sandbox", ErrDependency, e.Detail)
+	return fmt.Sprintf("%s: %s; install Docker Sandboxes and enable virtualization; run sbx login, sbx policy init <preset>, then /login inside the sandbox; run `onrise doctor`", ErrDependency, e.Detail)
 }
 func (e *DependencyError) Unwrap() error        { return errors.Join(ErrDependency, e.Cause) }
 func (e *DependencyError) Is(target error) bool { return target == ErrDependency }
