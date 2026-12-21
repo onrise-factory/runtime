@@ -25,7 +25,7 @@ export function DataTable<T extends { id: string }>({ columns, rows, pageSize = 
     <table><thead><tr>{columns.map((column) => <th key={String(column.key)} scope="col">{column.label}</th>)}</tr></thead>
       <tbody>{rows.slice(current * pageSize, (current + 1) * pageSize).map((row) => <tr key={row.id}>{columns.map((column) => {
         const value = String(row[column.key] ?? '')
-        return <td key={String(column.key)}><span className="cell-text" tabIndex={0} title={value} data-full-text={value}>{value}</span></td>
+        return <td key={String(column.key)}><span className="cell-text" tabIndex={0} title={value}><span className="cell-label">{value}</span><span className="cell-reveal" role="tooltip">{value}</span></span></td>
       })}</tr>)}</tbody></table>
     <div className="onrise-pagination"><button type="button" disabled={current === 0} onClick={() => setPage(current - 1)}>Previous page</button><span>Page {current + 1} of {pageCount}</span><button type="button" disabled={current >= pageCount - 1} onClick={() => setPage(current + 1)}>Next page</button></div>
   </div>

@@ -13,7 +13,7 @@ describe('DataTable', () => {
     expect(screen.getAllByRole('row')).toHaveLength(3)
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
     expect(screen.getAllByRole('row')).toHaveLength(2)
-    expect(screen.getByText('third')).toBeInTheDocument()
+    expect(screen.getAllByText('third').find((element) => element.classList.contains('cell-label'))).toBeInTheDocument()
   })
 
   it('uses a sticky 40px header and persisted 32/28px rows', () => {
@@ -29,7 +29,9 @@ describe('DataTable', () => {
 
   it('keeps long text one line and reveals it on hover and focus', () => {
     render(<DataTable rows={rows} columns={columns} />)
-    const cell = screen.getByText(title)
+    const cell = screen.getByTitle(title)
+    expect(cell.querySelector('.cell-label')).toHaveTextContent(title)
+    expect(cell.querySelector('[role="tooltip"]')).toHaveTextContent(title)
     expect(cell).toHaveAttribute('tabindex', '0')
     expect(cell).toHaveAttribute('title', title)
     expect(cell.className).toContain('cell-text')

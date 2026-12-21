@@ -8,7 +8,7 @@ describe('component gallery', () => {
     for (const label of ['AppShell', 'Sidebar', 'StatusBadge', 'DataTable', 'queued', 'running', 'waiting_approval', 'blocked', 'needs_reconcile', 'succeeded', 'failed', 'cancelled', 'future_state']) {
       expect(screen.getAllByText(label).length).toBeGreaterThan(0)
     }
-    expect(screen.getByText('A'.repeat(200))).toBeInTheDocument()
+    expect(screen.getAllByText('A'.repeat(200)).find((element) => element.classList.contains('cell-label'))).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Compact rows' })).toBeInTheDocument()
   })
 })
