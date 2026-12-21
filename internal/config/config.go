@@ -104,8 +104,9 @@ func (e *EventsConfig) UnmarshalYAML(node *yaml.Node) error {
 
 // ExecutorConfig is config.yaml's "executor" key.
 type ExecutorConfig struct {
-	Sandbox SandboxLevel `yaml:"sandbox"`
-	SRT     SRTConfig    `yaml:"srt,omitempty"`
+	Sandbox    SandboxLevel `yaml:"sandbox"`
+	SRT        SRTConfig    `yaml:"srt,omitempty"`
+	AllowHosts *[]string    `yaml:"allow_hosts,omitempty"`
 }
 
 type SRTConfig struct {
@@ -129,6 +130,13 @@ func ValidateSRTAllowedDomains(domains []string) error {
 		if raw == "*" || !domainPattern.MatchString(raw) || base == "localhost" || strings.HasSuffix(base, ".localhost") || (ip != nil && ip.IsLoopback()) {
 			return fmt.Errorf("config: executor.srt.allowedDomains: unsafe domain %q", raw)
 		}
+	}
+	return nil
+}
+
+func ValidateAllowHosts(hosts []string) error {
+	if err := ValidateSRTAllowedDomains(hosts); err != nil {
+		return fmt.Errorf("config: executor.allow_hosts: %w", err)
 	}
 	return nil
 }
@@ -168,7 +176,12 @@ func (e *ExecutorConfig) UnmarshalYAML(node *yaml.Node) error {
 	}
 	*e = ExecutorConfig(alias)
 	if e.SRT.AllowedDomains != nil {
-		return ValidateSRTAllowedDomains(*e.SRT.AllowedDomains)
+		if err := ValidateSRTAllowedDomains(*e.SRT.AllowedDomains); err != nil {
+			return err
+		}
+	}
+	if e.AllowHosts != nil {
+		return ValidateAllowHosts(*e.AllowHosts)
 	}
 	return nil
 }
@@ -400,6 +413,19 @@ func (s *Store) SRTAllowedDomains() ([]string, error) {
 		return []string{"api.anthropic.com", "platform.claude.com"}, nil
 	}
 	return append([]string{}, (*cfg.Executor.SRT.AllowedDomains)...), nil
+}
+
+func (s *Store) AllowHosts() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := s.readConfig()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Executor.AllowHosts == nil {
+		return []string{"api.anthropic.com", "console.anthropic.com", "claude.ai", "platform.claude.com", "api.openai.com", "openai.com", "chatgpt.com", "github.com"}, nil
+	}
+	return append([]string{}, (*cfg.Executor.AllowHosts)...), nil
 }
 
 // SetTheme validates t, then atomically persists it as the new theme.

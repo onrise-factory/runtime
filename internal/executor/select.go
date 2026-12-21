@@ -9,6 +9,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/config"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
+	"github.com/onrise-factory/runtime/internal/executor/sbx"
 	"github.com/onrise-factory/runtime/internal/executor/srt"
 )
 
@@ -32,6 +33,16 @@ func Select(level int, blobs core.BlobStore, home string) (core.Executor, error)
 			return nil, err
 		}
 		return selected, nil
+	case 2:
+		store, err := config.Load(config.WithHome(home))
+		if err != nil {
+			return nil, err
+		}
+		hosts, err := store.AllowHosts()
+		if err != nil {
+			return nil, err
+		}
+		return sbx.New(blobs, hosts)
 	default:
 		return nil, fmt.Errorf("sandbox level %d is not available in this build", level)
 	}

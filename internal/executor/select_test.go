@@ -10,9 +10,11 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/onrise-factory/runtime/internal/config"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor"
 	"github.com/onrise-factory/runtime/internal/executor/host"
+	"github.com/onrise-factory/runtime/internal/executor/sbx"
 	"github.com/onrise-factory/runtime/internal/executor/srt"
 )
 
@@ -39,8 +41,8 @@ func TestSelect_Level0ReturnsWorkingHostExecutor(t *testing.T) {
 	}
 }
 
-func TestSelect_Level2ReturnsExactNotAvailableMessage(t *testing.T) {
-	for _, level := range []int{2} {
+func TestSelect_UnsupportedLevelReturnsExactNotAvailableMessage(t *testing.T) {
+	for _, level := range []int{3} {
 		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {
 			exec, err := executor.Select(level, fakeBlobStore{}, t.TempDir())
 			if exec != nil {
@@ -54,6 +56,47 @@ func TestSelect_Level2ReturnsExactNotAvailableMessage(t *testing.T) {
 				t.Errorf("Select(%d) error = %q, want exactly %q", level, err.Error(), want)
 			}
 		})
+	}
+}
+
+func TestSelectLevel2AndAllowHosts(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sbx"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	home := t.TempDir()
+	store, err := config.Load(config.WithHome(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := store.AllowHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"api.anthropic.com", "platform.claude.com", "api.openai.com", "chatgpt.com", "github.com"} {
+		found := false
+		for _, got := range hosts {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("default lacks %s: %v", want, hosts)
+		}
+	}
+	got, err := executor.Select(2, fakeBlobStore{}, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.(*sbx.Executor); !ok {
+		t.Fatalf("executor type %T", got)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("executor:\n  allow_hosts: [localhost]\n  srt:\n    allowedDomains: [example.com]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(config.WithHome(home)); err == nil {
+		t.Fatal("accepted loopback")
 	}
 }
 
