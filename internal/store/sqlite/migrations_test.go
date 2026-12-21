@@ -29,9 +29,10 @@ func TestOpen_MigratesEmptyDatabaseUnderOneSecond(t *testing.T) {
 		t.Errorf("Open took %s, want < 1s", elapsed)
 	}
 
-	if count := schemaMigrationsCount(t, root); count != 2 {
-		t.Errorf("schema_migrations count = %d, want 2", count)
+	if count := schemaMigrationsCount(t, root); count != 3 {
+		t.Errorf("schema_migrations count = %d, want 3", count)
 	}
+	assertMigration0003(t, root)
 }
 
 // TestOpen_MigratesPreExistingEmptyFileUnderOneSecond covers AC5's other
@@ -59,9 +60,10 @@ func TestOpen_MigratesPreExistingEmptyFileUnderOneSecond(t *testing.T) {
 		t.Errorf("Open took %s, want < 1s", elapsed)
 	}
 	countAfterFirstOpen := schemaMigrationsCount(t, root)
-	if countAfterFirstOpen != 2 {
-		t.Errorf("schema_migrations count = %d, want 2", countAfterFirstOpen)
+	if countAfterFirstOpen != 3 {
+		t.Errorf("schema_migrations count = %d, want 3", countAfterFirstOpen)
 	}
+	assertMigration0003(t, root)
 	schemaAfterFirstOpen := sqliteMasterSchema(t, root)
 
 	store2, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
@@ -150,9 +152,10 @@ func TestOpen_AppliesMigration0002(t *testing.T) {
 	}
 	defer func() { _ = store.Close() }()
 
-	if count := schemaMigrationsCount(t, root); count != 2 {
-		t.Errorf("schema_migrations count = %d, want 2", count)
+	if count := schemaMigrationsCount(t, root); count != 3 {
+		t.Errorf("schema_migrations count = %d, want 3", count)
 	}
+	assertMigration0003(t, root)
 
 	var got core.Run
 	err = store.WithTx(context.Background(), func(tx core.StoreTx) error {
@@ -222,6 +225,21 @@ func schemaMigrationsCount(t *testing.T, root string) int {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
 	return count
+}
+
+func assertMigration0003(t *testing.T, root string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join("migrations", "0003_sandbox_started_at.sql")); err != nil {
+		t.Fatalf("migration 0003 file: %v", err)
+	}
+	db := rawDB(t, root)
+	var version int
+	if err := db.QueryRow("SELECT version FROM schema_migrations WHERE version = 3").Scan(&version); err != nil {
+		t.Fatalf("migration 0003 was not applied: %v", err)
+	}
+	if _, err := db.Exec("SELECT sandbox_started_at FROM attempts LIMIT 0"); err != nil {
+		t.Fatalf("migration 0003 column missing: %v", err)
+	}
 }
 
 func sqliteMasterSchema(t *testing.T, root string) string {
