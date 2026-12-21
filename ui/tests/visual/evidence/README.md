@@ -1,6 +1,6 @@
 # Gallery and approved mockup pairs
 
-Captured at 1440 × 900, device scale 1, in the digest-pinned Playwright image with SHA-pinned headful Chrome 159 under Xvfb and committed fonts. The reference column uses matching approved PNG crops for the sidebar, Cancelled badge, density, tabs, transcript, gate and settings; table, dialog and stress regions come from approved mockup HTML with the documented owner overrides or fixed missing-state fixtures. Actual gallery screenshots are review evidence; tests never use them as expectations.
+Captured at 1440 × 900, device scale 1, with bundled Chromium 161.0.8219.4 in the digest-pinned Playwright image, headful under Xvfb and using two isolated committed fonts. The reference column uses matching approved PNG crops for the sidebar, Cancelled badge, density, tabs, transcript, gate and settings; table, dialog and stress regions come from approved mockup HTML with the documented owner overrides or fixed missing-state fixtures. Actual gallery screenshots are review evidence; tests never use them as expectations.
 
 | Gallery page | Theme | Actual gallery region | Approved mockup region |
 |---|---|---|---|

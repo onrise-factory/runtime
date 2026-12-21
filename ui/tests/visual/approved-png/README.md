@@ -4,8 +4,9 @@ The eight PNGs here are byte-for-byte copies of
 `plans/261219-1304-runtime-ui-mockup/mockup/screenshots/`, approved on
 19 December 2026. Each is 1440 × 900 and none comes from the gallery.
 
-The visual harness uses a digest-pinned Playwright image, SHA-pinned headful
-Chrome 159.0.8154.112 under Xvfb, and committed Noto/Liberation fonts with a fontconfig snapshot.
+The visual harness uses bundled Chromium 161.0.8219.4 in the digest-pinned
+Playwright image, headful under Xvfb, and two committed fonts with an isolated
+fontconfig file.
 It renders at 1440 × 900, device scale 1. In this environment, the following
 full control crops match the gallery in both light and dark modes. These
 fourteen PNG crops are active visual references.

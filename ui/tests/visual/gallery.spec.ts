@@ -15,7 +15,7 @@ const regions = [
 
 for (const region of regions) for (const mode of ['light', 'dark'] as const) {
   test(`${region.name} ${mode} matches approved mockup region`, async ({ page }) => {
-    expect(page.context().browser()?.version()).toContain('159.0.8154.112')
+    expect(page.context().browser()?.version()).toContain('161.0.8219.4')
     await page.emulateMedia({ colorScheme: mode })
     await page.addInitScript((chosen) => localStorage.setItem('onrise-ui-mode', chosen), mode)
     await page.goto('/gallery.html')
@@ -25,6 +25,22 @@ for (const region of regions) for (const mode of ['light', 'dark'] as const) {
       await page.keyboard.press('Enter')
     }
     const target = page.locator(region.actual).first()
+    if (mode === 'light' && (region.name === 'index-sidebar' || region.name === 'index-table')) {
+      const selector = region.name === 'index-sidebar' ? '.sidebar-story .brand-name' : '.index-table-story .cell-id a'
+      const expectedFamily = region.name === 'index-sidebar' ? 'Noto Sans' : 'Liberation Mono'
+      const session = await page.context().newCDPSession(page)
+      try {
+        await session.send('DOM.enable')
+        await session.send('CSS.enable')
+        const { root } = await session.send('DOM.getDocument')
+        const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector })
+        expect(nodeId).toBeGreaterThan(0)
+        const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId })
+        expect(fonts.some((font) => font.familyName === expectedFamily && font.glyphCount > 0)).toBe(true)
+      } finally {
+        await session.detach()
+      }
+    }
     if (region.name === 'index-sidebar') {
       const bounds = await target.boundingBox()
       if (!bounds) throw new Error('sidebar bounds missing')

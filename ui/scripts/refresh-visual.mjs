@@ -18,7 +18,7 @@ let browser
 try {
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('reference server has no port')
-  browser = await chromium.launch({ headless: false, ...(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {}) })
+  browser = await chromium.launch({ headless: false })
   await mkdir(reference, { recursive: true })
   const regions = [
     { page: 'index', name: 'index-sidebar', selector: '.app-sidebar' },

@@ -74,12 +74,13 @@ transcript and stress transcript, approval gate and dialog, and settings
 controls in light and dark modes. They use a 1440 × 900 viewport, device scale
 1 and `maxDiffPixelRatio: 0.001`. The pinned base image is
 `mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199`.
-`scripts/visual-browser.sh` downloads Chrome 159.0.8154.112 as a versioned
-Debian package, verifies SHA-256
-`41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84`,
-and runs headful under Xvfb with the committed Noto/Liberation fonts and
-fontconfig snapshot to match the approved PNG capture environment. The package
-is cached under ignored `.visual-browser/` and is not a test expectation.
+`scripts/visual-browser.sh` uses the image's bundled Chromium
+161.0.8219.4 for tests, reference refresh and evidence capture. It checks the
+executable path and version before launching headful under Xvfb. No browser is
+downloaded or extracted at runtime. The [two pinned fonts](tests/visual/fonts/README.md)
+and `tests/visual/fonts.conf` isolate rendering from host and user font paths;
+the gate checks the actual Chromium platform fonts used for sidebar and table
+text.
 Failed checks leave actual, expected and diff PNGs under `test-results/`; CI
 uploads that directory. A deliberate tab-background change failed with a 0.69
 differing-pixel ratio before it was reverted, with its three images retained in
@@ -88,20 +89,22 @@ differing-pixel ratio before it was reverted, with its three images retained in
 Run the visual gate from the repository root in the pinned image:
 
 ```sh
-docker run --rm --init --ipc=host --network host --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work/ui mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 npm run test:visual
+docker run --rm --init --ipc=host --network none --user "$(id -u):$(id -g)" --tmpfs /work/ui/.visual-browser:rw,exec,mode=1777 -v "$PWD:/work" -w /work/ui mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 npm run test:visual
 ```
 
-To refresh references, run this single command from the repository root after
-reviewing any approved mockup changes:
+To refresh the six HTML-derived references only (index table, reject dialog
+and stress transcript in both themes), run this command from the repository
+root after reviewing approved mockup changes. The fourteen direct PNG crops
+are immutable under this command; retain them from the approved screenshots.
 
 ```sh
-docker run --rm --init --ipc=host --network host --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work/ui mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 npm run test:visual:update
+docker run --rm --init --ipc=host --network none --user "$(id -u):$(id -g)" --tmpfs /work/ui/.visual-browser:rw,exec,mode=1777 -v "$PWD:/work" -w /work/ui mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 npm run test:visual:update
 ```
 
 The [paired review screenshots](tests/visual/evidence/README.md) show each
 gallery region beside the independent reference in both themes, plus the
 200-character title stress capture. Run `npm run capture:visual` inside the
-same pinned image to refresh actual review images only.
+same pinned image with `--network none` to refresh actual review images only.
 
 Node 24.21.0 and npm 11.19.0 are build-time tools. P5-10 still needs to wire
 the same build into the GoReleaser release flow.

@@ -24,7 +24,7 @@ let browser
 try {
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('static server has no port')
-  browser = await chromium.launch({ headless: false, ...(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {}) })
+  browser = await chromium.launch({ headless: false })
   for (const region of regions) for (const mode of ['light', 'dark']) {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, colorScheme: mode })
     await page.addInitScript((chosen) => localStorage.setItem('onrise-ui-mode', chosen), mode)
