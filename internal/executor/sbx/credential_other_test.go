@@ -4,8 +4,6 @@ package sbx
 
 import "testing"
 
-func watchCredential(t *testing.T, _ string) func() {
-	t.Helper()
+func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	t.Skip("credential file-open observation requires Linux inotify")
-	return func() {}
 }
