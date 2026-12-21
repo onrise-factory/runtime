@@ -20,8 +20,8 @@ jobs:
           go-version-file: go.mod
       - name: Run against recorded source
         env:
-          SOURCE_SHA: 5db367a3d6328628550bad54003122517edd16f7
-          MODE: pre
+          SOURCE_SHA: d9a4d538cc82303c74fa6411c7dcef5695021b26
+          MODE: post
         shell: bash
         run: |
           set -euo pipefail
