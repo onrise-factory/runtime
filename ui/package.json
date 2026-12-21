@@ -16,8 +16,9 @@
     "typecheck": "tsc -b",
     "test": "vitest run",
     "test:browser": "playwright test",
-    "test:visual": "playwright test --config playwright.visual.config.ts",
-    "test:visual:update": "node scripts/refresh-visual.mjs",
+    "test:visual": "sh scripts/visual-browser.sh test",
+    "test:visual:update": "sh scripts/visual-browser.sh update",
+    "capture:visual": "sh scripts/visual-browser.sh capture",
     "test:security": "vitest run --config vite.security.config.ts",
     "check:drift": "node scripts/check-drift.mjs"
   },

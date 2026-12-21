@@ -9,6 +9,7 @@ export function ApprovalPage() {
     <h2>GateCard — pending</h2>
     <GateCard title="design" summary={summary} approved={1} required={2} artifactHref="https://github.com/onrise-factory/runtime/pull/331/files" artifactLabel="View design artifact on PR #331" approvers={[{ name: 'alice-dev', state: 'approved', age: '14m ago', initials: 'AL' }, { name: 'Waiting for a second approver', state: '—' }]} note={note} />
     <h2>GateCard — no approvals</h2><GateCard title="specification" summary="Review the specification." approved={0} required={2} approvers={[{ name: 'Waiting for an approver', state: '—' }]} />
+    <h2>GateCard — reordered</h2><GateCard title="reordered" summary="Review with an approved second row." approved={1} required={2} approvers={[{ name: 'Waiting for an approver', state: '—' }, { name: 'alice-dev', state: 'approved', age: '14m ago', initials: 'AL' }]} />
     <h2>RejectDialog — standalone</h2><RejectDialog />
   </div>
 }

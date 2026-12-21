@@ -77,3 +77,19 @@ test('tabs and open dialog inject no styles or CSP violations', async ({ page })
   expect(await page.locator('style').count()).toBe(0)
   expect(await page.evaluate(() => window.__cspViolations)).toEqual([])
 })
+
+test('every gallery sprite reference resolves to a local symbol', async ({ page }) => {
+  const response = await page.request.get('/icons/icons.svg')
+  expect(response.ok()).toBe(true)
+  const ids = [...(await response.text()).matchAll(/<symbol id="([^"]+)"/g)].map((match) => match[1])
+  await page.goto('/gallery.html')
+  for (const pageName of ['Tokens & theme', 'Components', 'Run detail', 'Approval']) {
+    await page.getByRole('button', { name: pageName }).click()
+    expect(await page.locator('[style], style').count(), `${pageName} injected style`).toBe(0)
+    const references = await page.locator('svg use').evaluateAll((uses) => uses.map((use) => use.getAttribute('href')))
+    for (const href of references) {
+      expect(href, `${pageName} sprite reference`).toMatch(/^\/icons\/icons\.svg#[a-z][a-z0-9-]*$/)
+      expect(ids, `${pageName} missing ${href}`).toContain(href!.split('#')[1])
+    }
+  }
+})

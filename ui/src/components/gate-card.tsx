@@ -20,7 +20,7 @@ export function GateCard({ title, summary, approved, required, artifactHref, art
     <div className="gate-card-head"><strong className="gate-kind"><svg className="icon" aria-hidden="true"><use href="/icons/icons.svg#shield-check" /></svg>Approval gate — {title}</strong><span className="gate-progress">{approved} of {required} required approvers</span></div>
     <p className="gate-summary">{summary}</p>
     {artifactHref && <a className="gate-artifact" href={artifactHref}><svg className="icon icon-xs" aria-hidden="true"><use href="/icons/icons.svg#external-link" /></svg> {artifactLabel}</a>}
-    <div className="approver-list">{approvers.map((approver) => <div className="approver-row" key={approver.name}>
+    <div className="approver-list">{approvers.map((approver) => <div className="approver-row" data-state={approver.state} key={approver.name}>
       <span className="who"><span className="avatar-dot">{approver.initials ?? '—'}</span>{approver.name}</span>
       <span className="approver-state">{approver.state === 'approved' && <svg className="icon" aria-hidden="true"><use href="/icons/icons.svg#circle-check" /></svg>}{approver.state}</span><span className="approver-age">{approver.age ?? '—'}</span>
     </div>)}</div>

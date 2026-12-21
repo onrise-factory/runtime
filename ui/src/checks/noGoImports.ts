@@ -3,7 +3,7 @@ import { join, resolve, sep } from 'node:path'
 
 const RUNTIME_MODULE_PATH = 'github.com/onrise-factory/runtime'
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'])
-const EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.git', 'coverage', 'test-results', 'playwright-report'])
+const EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.git', 'coverage', 'test-results', 'playwright-report', '.visual-browser'])
 
 export interface Violation {
   file: string

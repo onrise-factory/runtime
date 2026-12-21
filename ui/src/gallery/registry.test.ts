@@ -17,7 +17,7 @@ describe('gallery coverage', () => {
   it('registers and renders the documented run and approval variants', () => {
     const expected = {
       'run-detail': ['TranscriptTail: normal', 'TranscriptTail: 500 × 2,000 stress', 'RunTabs: transcript, checks, evidence, files'],
-      approval: ['GateCard: pending', 'GateCard: no approvals', 'RejectDialog: standalone'],
+      approval: ['GateCard: pending', 'GateCard: no approvals', 'GateCard: reordered', 'RejectDialog: standalone'],
     }
     for (const [id, variants] of Object.entries(expected)) {
       const page = registry.find((entry) => entry.id === id)

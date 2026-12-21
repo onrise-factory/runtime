@@ -1,6 +1,6 @@
 const icons: Record<string, string> = {
   queued: 'circle-dot', running: 'loader', waiting_approval: 'clock', blocked: 'triangle-alert',
-  needs_reconcile: 'circle-alert', succeeded: 'circle-check', failed: 'circle-x', cancelled: 'minus',
+  needs_reconcile: 'circle-alert', succeeded: 'circle-check', failed: 'circle-x', cancelled: 'ban',
 }
 
 export interface StatusBadgeProps { status: string; label?: string }

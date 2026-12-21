@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
+import { createContext, useContext, useId, useLayoutEffect, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
 
 interface DialogState {
   id: string
@@ -18,10 +18,12 @@ function useDialog() {
 export function Dialog({ children }: { children: ReactNode }) {
   const id = useId()
   const [open, setOpen] = useState(false)
+  useLayoutEffect(() => {
+    if (open) document.getElementById(id)?.querySelector<HTMLElement>('textarea, input, button')?.focus()
+  }, [id, open])
   function show() {
     const dialog = document.getElementById(id) as HTMLDialogElement | null
     dialog?.showModal?.()
-    dialog?.querySelector('textarea')?.focus()
     setOpen(true)
   }
   function close() {

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { GateCard } from './gate-card'
 import { RejectDialog } from './reject-dialog'
+import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from './ui/dialog'
 
 describe('approval controls', () => {
   it('shows gate progress and available actions', () => {
@@ -43,5 +44,11 @@ describe('approval controls', () => {
     expect(within(view.container).getByRole('textbox', { name: 'Reason' })).toBeInTheDocument()
     fireEvent.keyDown(dialogs[1], { key: 'Escape' })
     expect(triggers[1]).toHaveFocus()
+  })
+
+  it('moves focus into a dialog without a textarea', () => {
+    render(<Dialog><DialogTrigger>Open</DialogTrigger><DialogContent><DialogTitle>Details</DialogTitle><DialogDescription>Review details</DialogDescription></DialogContent></Dialog>)
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }))
+    expect(screen.getByRole('button', { name: 'Close dialog' })).toHaveFocus()
   })
 })

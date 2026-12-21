@@ -10,15 +10,44 @@ async function tabTo(page: Page, target: Locator) {
 }
 
 async function expectCobaltFocus(target: Locator) {
-  const color = await target.evaluate((element) => getComputedStyle(element).outlineColor)
-  expect(color).toContain('oklch(')
-  expect(await target.evaluate((element) => getComputedStyle(element).outlineStyle)).toBe('solid')
+  const focus = await target.evaluate((element) => {
+    const style = getComputedStyle(element)
+    const ring = getComputedStyle(document.documentElement).getPropertyValue('--onrise-color-ring').trim()
+    const context = document.createElement('canvas').getContext('2d')!
+    context.fillStyle = ring
+    const expected = context.fillStyle
+    context.fillStyle = style.outlineColor
+    return { actual: context.fillStyle, expected, width: style.outlineWidth, kind: style.outlineStyle, offset: style.outlineOffset, visible: element.matches(':focus-visible') }
+  })
+  expect(focus.actual, await target.evaluate((element) => element.outerHTML.slice(0, 240))).toBe(focus.expected)
+  expect(focus.width).toBe('2px')
+  expect(focus.kind).toBe('solid')
+  expect(focus.offset).toBe('2px')
+  expect(focus.visible).toBe(true)
 }
+
+for (const mode of ['light', 'dark'] as const) test(`every mounted gallery control exposes visible Cobalt keyboard focus in ${mode}`, async ({ page }) => {
+  await page.addInitScript((chosen) => localStorage.setItem('onrise-ui-mode', chosen), mode)
+  await page.goto('/gallery.html')
+  for (const name of ['Tokens & theme', 'Components', 'Run detail', 'Approval']) {
+    await page.getByRole('button', { name }).click()
+    const controls = page.locator('.component-gallery button:not([disabled]):not([tabindex="-1"]), .component-gallery a[href], .component-gallery input:not([disabled]), .component-gallery textarea:not([disabled]), .component-gallery [tabindex="0"]')
+    for (let index = 0, count = await controls.count(); index < count; index++) {
+      const target = controls.nth(index)
+      if (!await target.isVisible()) continue
+      await tabTo(page, target)
+      await expectCobaltFocus(target)
+    }
+  }
+})
 
 test('all gallery controls work from the keyboard with Cobalt focus', async ({ page }) => {
   await page.goto('/gallery.html')
   await tabTo(page, page.getByRole('button', { name: 'Tokens & theme' }))
   await expect(page.getByRole('button', { name: 'Tokens & theme' })).toBeFocused()
+  const costInput = page.getByRole('textbox', { name: 'Max cost per run' })
+  await tabTo(page, costInput)
+  await expectCobaltFocus(costInput)
   await tabTo(page, page.getByRole('button', { name: 'Components' }))
   await page.keyboard.press('Enter')
   const nav = page.getByRole('navigation', { name: 'Main navigation' }).first()

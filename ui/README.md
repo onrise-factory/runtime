@@ -47,23 +47,43 @@ gallery.html` to see the production version.
 
 ## Visual references
 
-`tests/visual/source/` contains the owner-approved
-`plans/261219-1304-runtime-ui-mockup/mockup/` HTML, CSS, JS, icons and vendor
-assets. The existing matching PNG regions are retained from that source.
-`stress-run.html` fixes the missing 500 × 2,000 transcript state in a copy of
-the approved run HTML. `css/owner-table-overrides.css` applies the approved
-README's 40px table header and neutral `succeeded` badge to the index fixture;
-the README wins where its rules differ from the original CSS. References are
-rendered from those HTML fixtures, never from gallery screenshots.
+`tests/visual/approved-png/` retains the eight unmodified, owner-approved
+1440 × 900 page screenshots from
+`plans/261219-1304-runtime-ui-mockup/mockup/screenshots/`.
+`tests/visual/source/` contains the separately approved mockup HTML, CSS, JS,
+icons and vendor assets. Ten active references under `tests/visual/reference/`
+are direct crops of the approved PNGs: the visible sidebar, density control,
+run tabs, approval gate and settings controls in both themes. The other ten
+come from the approved HTML: table, running badge, transcript, open reject
+dialog and stress transcript, also in both themes. No reference comes from a
+gallery screenshot. `stress-run.html` adds the fixed 500 × 2,000 transcript
+fixture to the approved run HTML. `css/owner-table-overrides.css` applies the
+approved README's 40px table header and neutral `succeeded` badge; those
+owner decisions supersede the original index screenshot.
+
+The [PNG provenance audit](tests/visual/approved-png/README.md) records crop
+geometry and pixel differences. The original matching PNG crops are active
+expectations at the unchanged 0.001 threshold. The original running icon has a
+different animation phase, and the transcript crop differs by 0.0036 even in
+the reproduced browser; their references come from the approved HTML. The
+table requires the owner override, while the dialog and stress state are
+absent from the original PNGs. These are the five documented limits to direct
+PNG mapping.
 
 The 20 region checks map index shell, table, badge and density, run tabs,
 transcript and stress transcript, approval gate and dialog, and settings
 controls in light and dark modes. They use a 1440 × 900 viewport, device scale
-1 and `maxDiffPixelRatio: 0.001`. The pinned browser image is
+1 and `maxDiffPixelRatio: 0.001`. The pinned base image is
 `mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199`.
+`scripts/visual-browser.sh` downloads Chrome 159.0.8154.112 as a versioned
+Debian package, verifies SHA-256
+`41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84`,
+and uses the committed Noto/Liberation fonts and fontconfig snapshot to match
+the approved PNG capture environment. The package is cached under ignored
+`.visual-browser/` and is not a test expectation.
 Failed checks leave actual, expected and diff PNGs under `test-results/`; CI
-uploads that directory. A deliberate tab-background change failed at 0.70
-differing pixels before it was reverted, with its three images retained in
+uploads that directory. A deliberate tab-background change failed with a 0.69
+differing-pixel ratio before it was reverted, with its three images retained in
 `tests/visual/evidence/drift/`.
 
 To refresh references, run this single command from the repository root after
@@ -75,8 +95,8 @@ docker run --rm --init --ipc=host --network host --user "$(id -u):$(id -g)" -v "
 
 The [paired review screenshots](tests/visual/evidence/README.md) show each
 gallery region beside the independent reference in both themes, plus the
-200-character title stress capture. Run `node scripts/capture-visual-evidence.mjs`
-inside the same pinned image to refresh actual review images only.
+200-character title stress capture. Run `npm run capture:visual` inside the
+same pinned image to refresh actual review images only.
 
 Node 24.21.0 and npm 11.19.0 are build-time tools. P5-10 still needs to wire
 the same build into the GoReleaser release flow.

@@ -20,5 +20,5 @@ export const registry: readonly GalleryPage[] = [
   { id: 'tokens', title: 'Tokens & theme', component: TokensPage, exports: [] },
   { id: 'components', title: 'Components', component: ComponentsPage, exports: ['AppShell', 'Sidebar', 'StatusBadge', 'DataTable'] },
   { id: 'run-detail', title: 'Run detail', component: RunDetailPage, exports: ['TranscriptTail', 'RunTabs'], variants: ['TranscriptTail: normal', 'TranscriptTail: 500 × 2,000 stress', 'RunTabs: transcript, checks, evidence, files'] },
-  { id: 'approval', title: 'Approval', component: ApprovalPage, exports: ['GateCard', 'RejectDialog'], variants: ['GateCard: pending', 'GateCard: no approvals', 'RejectDialog: standalone'] },
+  { id: 'approval', title: 'Approval', component: ApprovalPage, exports: ['GateCard', 'RejectDialog'], variants: ['GateCard: pending', 'GateCard: no approvals', 'GateCard: reordered', 'RejectDialog: standalone'] },
 ]

@@ -1,0 +1,2 @@
+fonts/** whitespace=-trailing-space,-blank-at-eof,-space-before-tab
+host-fontconfig-flat/** whitespace=-trailing-space,-blank-at-eof,-space-before-tab

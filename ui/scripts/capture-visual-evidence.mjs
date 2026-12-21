@@ -24,7 +24,7 @@ let browser
 try {
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('static server has no port')
-  browser = await chromium.launch()
+  browser = await chromium.launch(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {})
   for (const region of regions) for (const mode of ['light', 'dark']) {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
     await page.addInitScript((chosen) => localStorage.setItem('onrise-ui-mode', chosen), mode)
@@ -34,7 +34,15 @@ try {
       await page.getByRole('button', { name: 'Reject', exact: true }).first().focus()
       await page.keyboard.press('Enter')
     }
-    await page.locator(region.selector).first().screenshot({ path: `${output}/${region.name}-${mode}.png`, animations: 'disabled' })
+    const target = page.locator(region.selector).first()
+    if (region.name === 'index-sidebar') {
+      const bounds = await target.boundingBox()
+      if (!bounds) throw new Error('sidebar bounds missing')
+      const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }))
+      await page.screenshot({ path: `${output}/${region.name}-${mode}.png`, fullPage: true, clip: { x: bounds.x + scroll.x, y: bounds.y + scroll.y, width: bounds.width, height: 900 }, animations: 'disabled' })
+    } else {
+      await target.screenshot({ path: `${output}/${region.name}-${mode}.png`, animations: 'disabled' })
+    }
     await page.close()
   }
 } finally {

@@ -18,7 +18,7 @@ let browser
 try {
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('reference server has no port')
-  browser = await chromium.launch()
+  browser = await chromium.launch(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {})
   await mkdir(reference, { recursive: true })
   const regions = [
     { page: 'index', name: 'index-sidebar', selector: '.app-sidebar' },
@@ -33,6 +33,7 @@ try {
     { page: 'settings', name: 'settings-controls', selector: '.settings-section:nth-child(4)' },
   ]
   for (const region of regions) {
+    if (!process.env.ONRISE_VISUAL_INCLUDE_APPROVED_PNG && ['index-sidebar', 'index-density', 'run-tabs', 'approval-gate', 'settings-controls'].includes(region.name)) continue
     for (const mode of ['light', 'dark']) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
       await page.goto(`http://127.0.0.1:${address.port}/${region.page}.html?theme=${mode}`)
