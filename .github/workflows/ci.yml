@@ -63,6 +63,16 @@ jobs:
           grep -rl 'apply-seccomp' "$pkgdir" 2>/dev/null | head -5 || echo "no match for apply-seccomp"
           grep -rl 'setgroups' "$pkgdir" 2>/dev/null | head -5 || echo "no match for setgroups"
         if: runner.os == 'Linux'
+      - name: temp diagnostic - backports bubblewrap availability on noble
+        run: |
+          echo "deb http://azure.archive.ubuntu.com/ubuntu/ noble-backports main universe" | sudo tee /etc/apt/sources.list.d/backports.list
+          sudo apt-get update
+          apt-cache madison bubblewrap
+          sudo apt-get install -y -t noble-backports bubblewrap || echo "backports install failed/unavailable"
+          bwrap --version
+          dpkg -l bubblewrap
+          sudo aa-status 2>&1 | grep -i bwrap || echo "bwrap still unconfined after backports attempt"
+        if: matrix.os == 'ubuntu-24.04'
       - name: Verify real sandbox behavior (temp diagnostic)
         env:
           CI: 'true'
