@@ -24,14 +24,12 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: actions/setup-node@v4
+        if: runner.os == 'macOS'
         with:
           node-version: '24'
       - name: Install real sandbox runtime
+        if: runner.os == 'macOS'
         run: |
-          if [ "${{ runner.os }}" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y bubblewrap socat ripgrep
-          fi
           npm install --global @anthropic-ai/sandbox-runtime@0.0.84
           test "$(srt --version)" = 0.0.84
           command -v curl

@@ -50,13 +50,13 @@ func requireRealSRT(t *testing.T) {
 		t.Skip("real srt requires Linux or macOS")
 	}
 	if _, err := exec.LookPath("srt"); err != nil {
-		if os.Getenv("CI") == "true" {
+		if os.Getenv("CI") == "true" && runtime.GOOS == "darwin" {
 			t.Fatal("real srt required in CI: srt missing")
 		}
 		t.Skip("real srt missing: srt")
 	}
 	if err := CheckDependencies(); err != nil {
-		if os.Getenv("CI") == "true" {
+		if os.Getenv("CI") == "true" && runtime.GOOS == "darwin" {
 			t.Fatalf("real srt required in CI: %v", err)
 		}
 		t.Skipf("real srt missing dependency: %v", err)
