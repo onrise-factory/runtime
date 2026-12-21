@@ -77,11 +77,9 @@ func TestSupervisor_Launch_ProbeTimeout_NeverSignalsProbe_OnlyItsOwnSelfTerminat
 	if agent.Process != nil {
 		t.Fatalf("agent was started despite the probe timing out")
 	}
-	// If Launch had signalled the probe instead of only ever performing a
-	// no-signal bounded Wait, it would have returned shortly after the
-	// 50ms probe timeout. Taking roughly as long as the probe's own
-	// unsignalled sleep proves no signal was ever sent to it: the only
-	// way it could end was its own self-termination.
+	// A signalled probe would have returned shortly after the 50ms
+	// timeout; taking roughly as long as its own unsignalled sleep
+	// proves no signal was ever sent.
 	if elapsed < probeSleep/2 {
 		t.Fatalf("Launch returned after %s, want roughly >= %s (the probe's own unsignalled self-termination): looks like the probe was signalled", elapsed, probeSleep)
 	}
@@ -95,20 +93,16 @@ func TestSupervisor_Launch_SigchldIgnored_FailsClosedWithoutStartingAgent(t *tes
 	}
 }
 
-// runSupervisorSigchldIgnoredHelper runs inside a re-exec'd helper process
-// (see helper_test.go's runHelperMode) with SIGCHLD ignored for the whole
-// process -- the one way to put a REAL process into the auto-reap state
-// ErrProbeAutoReaped exists to catch, since signal disposition is
-// process-wide and cannot be scoped to a single call from the test binary
-// itself.
+// runSupervisorSigchldIgnoredHelper runs inside a re-exec'd helper
+// process (see helper_test.go's runHelperMode) with SIGCHLD ignored for
+// the whole process -- the one way to put a REAL process into the
+// auto-reap state ErrProbeAutoReaped exists to catch.
 func runSupervisorSigchldIgnoredHelper() int {
 	signal.Ignore(syscall.SIGCHLD)
 
-	// A brief delay before the probe exits, not an instant one: it leaves
-	// a window for ObserveChildExit to register its observation before
-	// the kernel auto-reaps the probe, the same race waitability_test.go's
-	// "waitability-ignore" case avoids by not using an instantly-exiting
-	// child.
+	// A brief delay, not an instant exit: leaves ObserveChildExit a
+	// window to register before the kernel auto-reaps the probe (the
+	// same race waitability_test.go's "waitability-ignore" case avoids).
 	probe := exec.Command("sleep", "0.2") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := exec.Command("true")         //nolint:gosec // test-only: fixed args, no attacker-controlled input
 
@@ -340,6 +334,28 @@ func TestSupervisor_Run_ControlReaderGoroutine_UnblocksOnNonControlOutcome(t *te
 	}
 }
 
+func TestSupervisor_Run_KillTimeoutExpiresAfterSIGKILL_SurfacesCleanupUncertainty(t *testing.T) {
+	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	agent := helperCommand("sleep-ignore-term")
+
+	// A KillTimeout this small loses the race against even a real
+	// SIGKILL's reap deterministically, proving the Wait after it is
+	// bounded rather than trusted to resolve "fast enough".
+	sv, err := (&Supervisor{KillTimeout: time.Nanosecond}).Launch(probe, agent)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	ensureHandleCleanup(t, sv.agent)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out := sv.Run(ctx, nil)
+
+	if !errors.Is(out.CleanupErr, ErrCleanupUncertain) {
+		t.Fatalf("CleanupErr = %v, want ErrCleanupUncertain", out.CleanupErr)
+	}
+}
+
 func TestSupervisor_Run_SimulatedStaleIdentityAtKillTime_NeverSignalsAnyone(t *testing.T) {
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("sleep-ignore-term")
@@ -360,12 +376,10 @@ func TestSupervisor_Run_SimulatedStaleIdentityAtKillTime_NeverSignalsAnyone(t *t
 	id := sv.Identity()
 	readStartTime = func(pid int) (int64, error) {
 		if pid == id.PID {
-			// Simulate the identity no longer matching -- e.g. the PID
-			// was reused -- without ever touching a real process. This
-			// also makes Run's own background exit-observer report the
-			// agent as no longer matching almost immediately, so "exited"
-			// is the Cause this produces -- not load-bearing, since
-			// killAndConfirm runs identically for every Cause.
+			// Simulates PID reuse without touching a real process; also
+			// makes the background exit-observer report "exited" almost
+			// immediately -- not load-bearing, since killAndConfirm runs
+			// identically for every Cause.
 			return id.StartTime + 1, nil
 		}
 		return orig(pid)
@@ -441,9 +455,8 @@ func TestSupervisor_WaitBounded_DoesNotReap_RunRemainsSoleWaiter(t *testing.T) {
 		t.Fatalf("WaitBounded = %v, %v; want false, context.DeadlineExceeded", exited, err)
 	}
 
-	// WaitBounded's own timeout must not have reaped, signalled, or
-	// otherwise disturbed the agent: Run, started only now, must still be
-	// the one and only process that ever reaps it.
+	// WaitBounded's timeout must not have reaped or signalled the agent:
+	// Run, started only now, must still be the sole process to reap it.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan RunOutcome, 1)
 	go func() { done <- sv.Run(ctx, nil) }()
@@ -472,8 +485,7 @@ func waitForOutcome(t *testing.T, done <-chan RunOutcome) RunOutcome {
 	}
 }
 
-// waitUntilGone polls until pid is gone (processGone), failing the test
-// if it is still alive after 5s.
+// waitUntilGone polls until pid is gone, failing after 5s.
 func waitUntilGone(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

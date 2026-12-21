@@ -141,11 +141,9 @@ func spawnDescendantAndSleep(attr *syscall.SysProcAttr) int {
 	return 0
 }
 
-// spawnDescendantThenExit starts a sleep-ignore-term descendant in this
-// process's own group, reports this process's readiness together with
-// the descendant's PID, and then returns immediately instead of
-// sleeping: the descendant goes on living after its parent (the group
-// leader) has already exited, the real leader-exits-before-a-surviving-
+// spawnDescendantThenExit starts a sleep-ignore-term descendant, reports
+// its PID, then returns immediately instead of sleeping: the descendant
+// outlives its exited parent, the leader-exits-before-a-surviving-
 // descendant scenario a Supervisor's cleanup must still catch.
 func spawnDescendantThenExit() int {
 	descendant := helperCommand("sleep-ignore-term")
