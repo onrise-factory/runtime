@@ -91,6 +91,8 @@ func startReadyHelperJoiningGroup(t *testing.T, targetPgid int) *Handle {
 
 func runHelperMode(mode string) int {
 	switch mode {
+	case "waitability-probe", "waitability-uncertain", "waitability-inherit", "waitability-ignore", "waitability-child-fast", "waitability-child-delay":
+		return runWaitabilityHelper(mode)
 	case "sleep-ignore-term":
 		signal.Ignore(syscall.SIGTERM)
 		_, _ = fmt.Fprintln(os.Stdout, "ready")
