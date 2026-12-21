@@ -87,9 +87,37 @@ describe('scanBuiltOutput against a seeded fixture', () => {
 
   it('reports a clean fixture as clean', () => {
     const fixtureDir = mkdtempSync(join(tmpdir(), 'onrise-scan-fixture-clean-'))
-    writeFileSync(join(fixtureDir, 'ok.html'), '<html><head><script src="/a.js"></script></head><body></body></html>')
+    const clean = '<html><head><script src="/a.js"></script></head><body></body></html>'
+    writeFileSync(join(fixtureDir, 'index.html'), clean)
+    writeFileSync(join(fixtureDir, 'gallery.html'), clean)
     try {
       expect(scanBuiltOutput(fixtureDir)).toEqual([])
+    } finally {
+      rmSync(fixtureDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('scanBuiltOutput refuses to pass vacuously', () => {
+  it('flags an empty output directory', () => {
+    const fixtureDir = mkdtempSync(join(tmpdir(), 'onrise-scan-fixture-empty-'))
+    try {
+      const violations = scanBuiltOutput(fixtureDir)
+      expect(violations.some((v) => v.includes('build output directory is empty'))).toBe(true)
+      expect(violations.some((v) => v.includes('missing required entry point index.html'))).toBe(true)
+      expect(violations.some((v) => v.includes('missing required entry point gallery.html'))).toBe(true)
+    } finally {
+      rmSync(fixtureDir, { recursive: true, force: true })
+    }
+  })
+
+  it('flags a non-empty output directory missing the gallery entry point', () => {
+    const fixtureDir = mkdtempSync(join(tmpdir(), 'onrise-scan-fixture-missing-entry-'))
+    writeFileSync(join(fixtureDir, 'index.html'), '<html><head></head><body></body></html>')
+    try {
+      const violations = scanBuiltOutput(fixtureDir)
+      expect(violations.some((v) => v.includes('missing required entry point gallery.html'))).toBe(true)
+      expect(violations.some((v) => v.includes('missing required entry point index.html'))).toBe(false)
     } finally {
       rmSync(fixtureDir, { recursive: true, force: true })
     }

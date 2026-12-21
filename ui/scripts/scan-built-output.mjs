@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs'
-import { extname } from 'node:path'
+import { basename, extname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { walkFiles } from './lib/walk.mjs'
 
 export const FORBIDDEN_TEXT_SUBSTRINGS = ['ed25519', 'ONRISE_HOME', 'keys/']
+export const REQUIRED_HTML_ENTRY_POINTS = ['index.html', 'gallery.html']
 const NON_RELATIVE_SCHEME_PATTERN = /^(https?:|\/\/|data:|blob:|javascript:)/i
 const CSS_URL_PATTERN = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g
 
@@ -63,7 +64,22 @@ export function scanCss(css, filePath) {
 
 export function scanBuiltOutput(outDir) {
   const violations = []
-  for (const file of walkFiles(outDir)) {
+  const files = walkFiles(outDir)
+
+  // An empty or incomplete output directory must not pass vacuously: there
+  // would be nothing left to scan, so every other check below would pass
+  // trivially.
+  if (files.length === 0) {
+    violations.push(`${outDir}: build output directory is empty`)
+  }
+  const presentNames = new Set(files.map((file) => basename(file)))
+  for (const entryPoint of REQUIRED_HTML_ENTRY_POINTS) {
+    if (!presentNames.has(entryPoint)) {
+      violations.push(`${outDir}: missing required entry point ${entryPoint}`)
+    }
+  }
+
+  for (const file of files) {
     const text = readFileSync(file, 'utf8')
     violations.push(...scanTextForForbiddenStrings(text, file))
     if (extname(file) === '.html') violations.push(...scanHtml(text, file))
