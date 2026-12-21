@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { STATE_NAMES } from './tokenCatalog'
+import { COBALT_PRIMARY, EXPECTED_STATE_COLORS } from './expectedTokens'
 
 const tokensCss = readFileSync(resolve(process.cwd(), 'src/theme/tokens.css'), 'utf8')
 
@@ -23,63 +24,62 @@ function compactBlock(css: string): string {
   return match[1]
 }
 
+function extractValue(block: string, name: string): string {
+  const match = block.match(new RegExp(`${name}:\\s*([^;]+);`))
+  if (!match) throw new Error(`${name} not found`)
+  return match[1]
+}
+
 describe('tokens.css', () => {
   const root = rootBlock(tokensCss)
   const dark = darkBlock(tokensCss)
   const compact = compactBlock(tokensCss)
 
-  it('carries the Cobalt primary for light and dark', () => {
-    expect(root).toMatch(/--onrise-color-primary:\s*oklch\(52% 0\.19 258\);/)
-    expect(dark).toMatch(/--onrise-color-primary:\s*oklch\(54% 0\.155 258\);/)
+  it('carries the Cobalt primary and focus ring for light and dark', () => {
+    expect(extractValue(root, '--onrise-color-primary')).toBe(COBALT_PRIMARY.light)
+    expect(extractValue(dark, '--onrise-color-primary')).toBe(COBALT_PRIMARY.dark)
+    expect(extractValue(root, '--onrise-color-ring')).toBe(COBALT_PRIMARY.light)
+    expect(extractValue(dark, '--onrise-color-ring')).toBe(COBALT_PRIMARY.dark)
   })
 
   it('carries a distinct page background for light and dark', () => {
-    const lightBg = root.match(/--onrise-bg:\s*([^;]+);/)?.[1]
-    const darkBg = dark.match(/--onrise-bg:\s*([^;]+);/)?.[1]
-    expect(lightBg).toBeTruthy()
-    expect(darkBg).toBeTruthy()
+    const lightBg = extractValue(root, '--onrise-bg')
+    const darkBg = extractValue(dark, '--onrise-bg')
     expect(lightBg).not.toBe(darkBg)
   })
 
   it('carries the radius, spacing steps and border width', () => {
-    expect(root).toMatch(/--onrise-radius:\s*6px;/)
-    expect(root).toMatch(/--onrise-space-1:\s*4px;/)
-    expect(root).toMatch(/--onrise-space-2:\s*8px;/)
-    expect(root).toMatch(/--onrise-space-3:\s*12px;/)
-    expect(root).toMatch(/--onrise-space-4:\s*16px;/)
-    expect(root).toMatch(/--onrise-border-width:\s*1px;/)
+    expect(extractValue(root, '--onrise-radius')).toBe('6px')
+    expect(extractValue(root, '--onrise-space-1')).toBe('4px')
+    expect(extractValue(root, '--onrise-space-2')).toBe('8px')
+    expect(extractValue(root, '--onrise-space-3')).toBe('12px')
+    expect(extractValue(root, '--onrise-space-4')).toBe('16px')
+    expect(extractValue(root, '--onrise-border-width')).toBe('1px')
   })
 
   it('carries the body/metadata type sizes', () => {
-    expect(root).toMatch(/--onrise-font-body:\s*13px;/)
-    expect(root).toMatch(/--onrise-font-meta:\s*12px;/)
+    expect(extractValue(root, '--onrise-font-body')).toBe('13px')
+    expect(extractValue(root, '--onrise-font-meta')).toBe('12px')
   })
 
   it('carries the sidebar and header dimensions', () => {
-    expect(root).toMatch(/--onrise-sidebar-width:\s*216px;/)
-    expect(root).toMatch(/--onrise-sidebar-rail:\s*56px;/)
-    expect(root).toMatch(/--onrise-header-height:\s*40px;/)
+    expect(extractValue(root, '--onrise-sidebar-width')).toBe('216px')
+    expect(extractValue(root, '--onrise-sidebar-rail')).toBe('56px')
+    expect(extractValue(root, '--onrise-header-height')).toBe('40px')
   })
 
   it('carries the default and compact row heights', () => {
-    expect(root).toMatch(/--onrise-row-height:\s*32px;/)
-    expect(compact).toMatch(/--onrise-row-height:\s*28px;/)
+    expect(extractValue(root, '--onrise-row-height')).toBe('32px')
+    expect(extractValue(compact, '--onrise-row-height')).toBe('28px')
   })
 
-  it.each(STATE_NAMES)('carries a light and dark bg/fg pair for state "%s"', (state) => {
-    const bgPattern = new RegExp(`--onrise-state-${state}-bg:\\s*oklch\\([^;]+\\);`)
-    const fgPattern = new RegExp(`--onrise-state-${state}-fg:\\s*oklch\\([^;]+\\);`)
-    expect(root).toMatch(bgPattern)
-    expect(root).toMatch(fgPattern)
-    expect(dark).toMatch(bgPattern)
-    expect(dark).toMatch(fgPattern)
+  it.each(STATE_NAMES)('carries the exact light and dark bg/fg pair for state "%s"', (state) => {
+    const expected = EXPECTED_STATE_COLORS[state]
+    expect(extractValue(root, `--onrise-state-${state}-bg`)).toBe(expected.light.bg)
+    expect(extractValue(root, `--onrise-state-${state}-fg`)).toBe(expected.light.fg)
+    expect(extractValue(dark, `--onrise-state-${state}-bg`)).toBe(expected.dark.bg)
+    expect(extractValue(dark, `--onrise-state-${state}-fg`)).toBe(expected.dark.fg)
   })
-
-  function extractValue(block: string, name: string): string {
-    const match = block.match(new RegExp(`${name}:\\s*([^;]+);`))
-    if (!match) throw new Error(`${name} not found`)
-    return match[1]
-  }
 
   it('keeps queued, succeeded and cancelled neutral grey and distinct from running', () => {
     const runningBg = extractValue(root, '--onrise-state-running-bg')

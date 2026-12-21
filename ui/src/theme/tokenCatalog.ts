@@ -13,6 +13,7 @@ export type StateName = (typeof STATE_NAMES)[number]
 
 export const BASE_TOKEN_NAMES = [
   '--onrise-color-primary',
+  '--onrise-color-ring',
   '--onrise-radius',
   '--onrise-space-1',
   '--onrise-space-2',

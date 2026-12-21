@@ -1,5 +1,6 @@
 :root {
   --onrise-color-primary: oklch(52% 0.19 258);
+  --onrise-color-ring: oklch(52% 0.19 258);
   --onrise-radius: 6px;
   --onrise-space-1: 4px;
   --onrise-space-2: 8px;
@@ -34,6 +35,7 @@
 
 [data-mode='dark'] {
   --onrise-color-primary: oklch(54% 0.155 258);
+  --onrise-color-ring: oklch(54% 0.155 258);
   --onrise-bg: oklch(16% 0.01 258);
 
   --onrise-state-queued-bg: oklch(28% 0.012 258);

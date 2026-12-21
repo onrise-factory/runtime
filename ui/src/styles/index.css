@@ -7,6 +7,7 @@
 
 @theme {
   --color-primary: var(--onrise-color-primary);
+  --color-ring: var(--onrise-color-ring);
   --radius-onrise: var(--onrise-radius);
   --spacing-1: var(--onrise-space-1);
   --spacing-2: var(--onrise-space-2);
