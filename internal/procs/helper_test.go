@@ -104,6 +104,8 @@ func runHelperMode(mode string) int {
 		return spawnDescendantAndSleep(&syscall.SysProcAttr{Setsid: true})
 	case "join-other-group":
 		return joinGroupAndSleep()
+	case "supervisor-sigchld-ignored":
+		return runSupervisorSigchldIgnoredHelper()
 	default:
 		fmt.Fprintf(os.Stderr, "procs test helper: unknown mode %q\n", mode)
 		return 1
