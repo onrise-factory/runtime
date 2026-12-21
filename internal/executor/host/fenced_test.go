@@ -70,14 +70,20 @@ func TestFencedRunProbeFailureDoesNotLaunchAgent(t *testing.T) {
 
 func TestFencedRunRejectedPermitNeverFallsBack(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "attempt")
-	if err := os.Mkdir(dir, 0o700); err != nil { t.Fatal(err) }
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	marker := filepath.Join(t.TempDir(), "agent-started")
-	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedLaunch(dir, ownership.Record{Attempt:"wrong-attempt", Generation:1, Nonce:"n"}, func() *exec.Cmd { return exec.Command("/bin/true") }))
+	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedLaunch(dir, ownership.Record{Attempt: "wrong-attempt", Generation: 1, Nonce: "n"}, func() *exec.Cmd { return exec.Command("/bin/true") }))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := e.Run(ctx, core.StepInput{WorkDir:t.TempDir(), RunID:"r", StepID:"s", AttemptID:"a"})
-	if !errors.Is(err, host.ErrFencedStartup) { t.Fatalf("rejected permit: %v", err) }
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) { t.Fatalf("agent ran: %v", err) }
+	_, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: "s", AttemptID: "a"})
+	if !errors.Is(err, host.ErrFencedStartup) {
+		t.Fatalf("rejected permit: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("agent ran: %v", err)
+	}
 }
 
 func TestFencedRunCancelCleansSurvivingDescendant(t *testing.T) {
