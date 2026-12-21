@@ -79,14 +79,18 @@ func runFixtureWithOptions(t *testing.T, extra []host.Option, envExtra ...string
 }
 
 func TestRun_FencedPreservesSRTCommand(t *testing.T) {
+	probeBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// The fixture's home is allocated inside runFixtureWithOptions, so the
 	// trusted attempt directory is independent of the SRT settings path.
 	dir := filepath.Join(t.TempDir(), "attempt")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	option := host.WithFencedLaunch(dir, ownership.Record{Attempt: "attempt", Generation: 1, Nonce: "n"}, func() *exec.Cmd { return exec.Command("/bin/true") })
-	home, claude, argvOut, envOut := runFixtureWithOptions(t, []host.Option{option})
+	option := host.WithFencedLaunch(dir, ownership.Record{Attempt: "attempt", Generation: 1, Nonce: "n"}, func() *exec.Cmd { return exec.Command(probeBinary, "-test.run=^TestFencedSRTProbeChild$") }) //nolint:gosec // re-executes this test binary
+	home, claude, argvOut, envOut := runFixtureWithOptions(t, []host.Option{option}, "GITHUB_TOKEN=secret", "GH_TOKEN=secret")
 	data, err := os.ReadFile(argvOut) //nolint:gosec // test-owned output path
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +110,12 @@ func TestRun_FencedPreservesSRTCommand(t *testing.T) {
 	if err != nil || !strings.Contains(string(env), "FAKECLAUDE_ENV_OUT=") {
 		t.Fatalf("env: %v %s", err, env)
 	}
+	if strings.Contains(string(env), "GITHUB_TOKEN=") || strings.Contains(string(env), "GH_TOKEN=") {
+		t.Fatalf("tokens reached fenced SRT agent")
+	}
 }
+
+func TestFencedSRTProbeChild(t *testing.T) {}
 
 func TestRun_WrapsClaudeAfterSettingsWrite(t *testing.T) {
 	home, claude, argvOut, _ := runFixture(t)

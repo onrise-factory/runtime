@@ -34,9 +34,19 @@ func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exe
 	defer stop()
 	outcomeDone := make(chan procs.LifecycleOutcome, 1)
 	go func() { outcomeDone <- h.Run(lifecycleCtx, nil) }()
+	if errors.Is(startErr, procs.ErrLaunchCommittedPending) {
+		if _, err := h.ResolveStartup(context.Background()); err == nil {
+			startErr = nil
+		} else {
+			startErr = errors.Join(startErr, err)
+		}
+	}
 	if startErr != nil {
 		stop()
 		out := <-outcomeDone
+		if _, err := h.ResolveStartup(context.Background()); errors.Is(err, context.Canceled) || errors.Is(err, procs.ErrProbeUnverified) {
+			return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, startErr)
+		}
 		return core.StepResult{}, errors.Join(fmt.Errorf("%w: %w", ErrFencedStartup, startErr), out.CleanupErr, out.ExitErr)
 	}
 
@@ -88,32 +98,37 @@ func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exe
 	}
 exited:
 	idle.stop()
+	idleTrippedBeforeExit := idle.trippedAt(exitTime)
 	// Even a direct leader exit is not completion until the parent has
 	// finished group cleanup. Never mask uncertain cleanup with a status.
 	if out.Cause == "observation-failed" && out.CleanupErr == nil {
 		out.CleanupErr = procs.ErrLaunchUncertain
 	}
-	if reason == stopNone && (out.Cause != "exited" || out.ExitCode < 0) && out.CleanupErr == nil {
+	if reason == stopNone && out.Cause != "exited" && out.CleanupErr == nil {
 		out.CleanupErr = procs.ErrLaunchUncertain
 	}
 	if err := errors.Join(out.CleanupErr, out.ExitErr); err != nil {
 		closeFencedReaders(h, allDrained)
 		return core.StepResult{}, fmt.Errorf("host: fenced lifecycle: %w", err)
 	}
-	select {
-	case <-allDrained:
-	case <-ctx.Done():
-		closeFencedReaders(h, allDrained)
-		if reason == stopNone {
+	if reason != stopNone {
+		select {
+		case <-allDrained:
+		case <-time.After(e.drainGrace):
+			closeFencedReaders(h, allDrained)
+		}
+	} else {
+		select {
+		case <-allDrained:
+		case <-ctx.Done():
+			closeFencedReaders(h, allDrained)
 			reason = stopCancelled
-		}
-	case <-timedOut:
-		closeFencedReaders(h, allDrained)
-		if reason == stopNone {
+		case <-timedOut:
+			closeFencedReaders(h, allDrained)
 			reason = stopTimedOut
+		case <-time.After(e.drainGrace):
+			closeFencedReaders(h, allDrained)
 		}
-	case <-time.After(e.drainGrace):
-		closeFencedReaders(h, allDrained)
 	}
 	if reason == stopNone {
 		if sink.err() != nil {
@@ -122,7 +137,7 @@ exited:
 		if isClosed(sink.tokenLimitCh()) {
 			reason = stopTokenLimit
 		}
-		if reason == stopNone && idle.trippedAt(exitTime) {
+		if reason == stopNone && idleTrippedBeforeExit {
 			reason = stopIdle
 		}
 	}
