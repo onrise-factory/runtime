@@ -1,0 +1,207 @@
+package ownership
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func attempt() Record {
+	return Record{Attempt: "a", Generation: 7, Nonce: "launch-token", HelperPID: os.Getpid(), HelperStart: 12345}
+}
+
+func attemptDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "a")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestRecoveryFencesDelayedInterprocessLaunch(t *testing.T) {
+	dir := attemptDir(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCoordinationActor$") //nolint:gosec // rerun this test binary
+	cmd.Env = append(os.Environ(), "OWNERSHIP_ACTOR=delayed", "OWNERSHIP_DIR="+dir)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil || line != "reserved\n" {
+		t.Fatalf("actor: %q %v", line, err)
+	}
+	decision, err := Recover(context.Background(), dir)
+	if err != nil || decision != FencedDecision {
+		t.Fatalf("recovery: %v %v", decision, err)
+	}
+	if _, err := in.Write([]byte("continue\n")); err != nil {
+		t.Fatal(err)
+	}
+	line, err = bufio.NewReader(out).ReadString('\n')
+	if err != nil || line != "fenced\n" {
+		t.Fatalf("late launch: %q %v", line, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "spawned")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale spawn marker: %v", err)
+	}
+	decision, err = Recover(context.Background(), dir)
+	if err != nil || decision != FencedDecision {
+		t.Fatalf("reopen recovery: %v %v", decision, err)
+	}
+	if err := Launch(context.Background(), dir, attempt(), func() (int, error) { t.Fatal("stale callback invoked"); return 0, nil }); !errors.Is(err, ErrTransition) {
+		t.Fatalf("resurrected: %v", err)
+	}
+}
+
+func TestLauncherWinsRecoveryCannotOverwrite(t *testing.T) {
+	dir := attemptDir(t)
+	if err := Reserve(context.Background(), dir, attempt()); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Launch(context.Background(), dir, attempt(), func() (int, error) { close(started); time.Sleep(90 * time.Millisecond); return 999, nil })
+	}()
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if decision, err := Recover(ctx, dir); decision != Reconcile || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("busy recovery: %v %v", decision, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	decision, err := Recover(context.Background(), dir)
+	if err != nil || decision != Reconcile {
+		t.Fatalf("live recovery: %v %v", decision, err)
+	}
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	r, err := lock.Read()
+	if err != nil || r.Phase != RunningPhase || r.AgentPID != 999 {
+		t.Fatalf("state overwritten: %+v %v", r, err)
+	}
+}
+
+func TestRecoveryRetainsUncertainEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(string) error
+	}{
+		{"missing", func(string) error { return nil }},
+		{"malformed", func(d string) error { return os.WriteFile(filepath.Join(d, recordName), []byte("{"), 0o600) }},
+		{"mismatched", func(d string) error {
+			return os.WriteFile(filepath.Join(d, recordName), []byte(`{"attempt":"other","generation":1,"nonce":"n","helper_pid":1,"helper_start":1,"phase":"reserved"}`), 0o600)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := attemptDir(t)
+			if err := tc.setup(dir); err != nil {
+				t.Fatal(err)
+			}
+			decision, err := Recover(context.Background(), dir)
+			if decision != Reconcile || err == nil {
+				t.Fatalf("unsafe proof: %v %v", decision, err)
+			}
+			if tc.name != "missing" {
+				b, e := os.ReadFile(filepath.Join(dir, recordName)) //nolint:gosec // fixed record path in TempDir
+				if e != nil || len(b) == 0 {
+					t.Fatalf("evidence lost: %v", e)
+				}
+			}
+		})
+	}
+}
+
+func TestRecoveryAcrossActorCrash(t *testing.T) {
+	for _, mode := range []string{"before", "reserved", "registered", "launching"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := attemptDir(t)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCoordinationActor$") //nolint:gosec // rerun this test binary
+			cmd.Env = append(os.Environ(), "OWNERSHIP_ACTOR="+mode, "OWNERSHIP_DIR="+dir)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("actor: %v %s", err, output)
+			}
+			decision, err := Recover(context.Background(), dir)
+			if mode == "reserved" {
+				if decision != FencedDecision || err != nil {
+					t.Fatalf("reserved: %v %v", decision, err)
+				}
+				if again, err := Recover(context.Background(), dir); again != FencedDecision || err != nil {
+					t.Fatalf("idempotence: %v %v", again, err)
+				}
+			} else if decision != Reconcile || (mode == "before" && err == nil) || (mode != "before" && err != nil) {
+				t.Fatalf("crash recovery: %v %v", decision, err)
+			}
+			if mode != "before" {
+				lock, err := Acquire(context.Background(), dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := lock.Read()
+				_ = lock.Close()
+				if err != nil {
+					t.Fatalf("evidence lost: %v", err)
+				}
+				if mode == "registered" && (r.Phase != RunningPhase || r.AgentPID != 999) {
+					t.Fatalf("registered lost: %+v", r)
+				}
+				if mode == "launching" && r.Phase != Launching {
+					t.Fatalf("uncertain launch lost: %+v", r)
+				}
+			}
+		})
+	}
+}
+
+func TestCoordinationActor(t *testing.T) {
+	mode := os.Getenv("OWNERSHIP_ACTOR")
+	if mode == "" {
+		return
+	}
+	dir := os.Getenv("OWNERSHIP_DIR")
+	if mode == "before" {
+		return
+	}
+	if err := Reserve(context.Background(), dir, attempt()); err != nil {
+		t.Fatal(err)
+	}
+	if mode == "reserved" {
+		return
+	}
+	if mode == "registered" {
+		if err := Launch(context.Background(), dir, attempt(), func() (int, error) { return 999, nil }); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if mode == "launching" {
+		_ = Launch(context.Background(), dir, attempt(), func() (int, error) { return 0, errors.New("spawn uncertain") })
+		return
+	}
+	_, _ = os.Stdout.WriteString("reserved\n")
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	err := Launch(context.Background(), dir, attempt(), func() (int, error) { return 999, os.WriteFile(filepath.Join(dir, "spawned"), []byte("yes"), 0o600) }) //nolint:gosec // fixed test marker in TempDir
+	if !errors.Is(err, ErrTransition) {
+		t.Fatal(err)
+	}
+	_, _ = os.Stdout.WriteString("fenced\n")
+}
