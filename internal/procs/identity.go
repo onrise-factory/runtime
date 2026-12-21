@@ -28,6 +28,9 @@ type ProcessLookup func(pid int) (Identity, error)
 var DefaultLookup ProcessLookup = defaultLookup
 
 func defaultLookup(pid int) (Identity, error) {
+	if processMissing(pid) {
+		return Identity{}, ErrProcessNotFound
+	}
 	startTime, err := readStartTime(pid)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
