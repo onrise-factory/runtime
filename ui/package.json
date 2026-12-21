@@ -22,7 +22,6 @@
     "check:drift": "node scripts/check-drift.mjs"
   },
   "dependencies": {
-    "@radix-ui/react-tabs": "^1.2.6",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

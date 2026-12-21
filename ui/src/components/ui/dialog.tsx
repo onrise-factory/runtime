@@ -35,7 +35,7 @@ export function Dialog({ children }: { children: ReactNode }) {
 
 export function DialogTrigger({ children, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
   const state = useDialog()
-  return <button {...props} id={`${state.id}-trigger`} type="button" aria-haspopup="dialog" aria-expanded={state.open} onClick={state.show}>{children}</button>
+  return <button {...props} id={`${state.id}-trigger`} type="button" aria-haspopup="dialog" aria-controls={state.id} aria-expanded={state.open} onClick={state.show}>{children}</button>
 }
 
 export function DialogContent({ children, className }: { children: ReactNode; className?: string }) {
