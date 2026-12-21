@@ -2,25 +2,46 @@ package procs
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// ObserveChildExit observes NOTE_EXIT without waiting on or reaping the child.
-// A failed or missed registration is uncertainty, never exit evidence.
-func ObserveChildExit(ctx context.Context, pid int) (bool, error) {
+// childExitState checks an actual, still-waitable child of this process.
+// A zombie cannot release its PID until reaped; a missing or changed process
+// is uncertainty, not evidence of exit.
+func childExitState(pid int, startTime int64) (bool, error) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return false, err
+	}
+	actual := int64(kp.Proc.P_starttime.Sec)*1_000_000 + int64(kp.Proc.P_starttime.Usec)
+	if int(kp.Proc.P_pid) != pid || int(kp.Eproc.Ppid) != os.Getpid() || actual != startTime {
+		return false, unix.ECHILD
+	}
+	return int(kp.Proc.P_stat) == darwinZombieState, nil
+}
+
+// ObserveChildExit observes a child with the start token captured at launch
+// without reaping it. kqueue may reject an already-exited child; in that
+// case a matching, unreaped zombie is the positive evidence instead.
+func ObserveChildExit(ctx context.Context, pid int, startTime int64) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if pid <= 0 {
+	if pid <= 0 || startTime == 0 {
 		return false, unix.EINVAL
+	}
+	exited, err := childExitState(pid, startTime)
+	if err != nil || exited {
+		return exited, err
 	}
 	kq, err := unix.Kqueue()
 	if err != nil {
 		return false, err
 	}
-	defer unix.Close(kq)
+	defer func() { _ = unix.Close(kq) }()
 	var change unix.Kevent_t
 	unix.SetKevent(&change, pid, unix.EVFILT_PROC, unix.EV_ADD|unix.EV_ENABLE)
 	change.Fflags = unix.NOTE_EXIT
@@ -30,10 +51,15 @@ func ObserveChildExit(ctx context.Context, pid int) (bool, error) {
 		return false, err
 	}
 	if n != 0 && events[0].Flags&unix.EV_ERROR != 0 {
+		// ESRCH is common when the child exits between inspection and
+		// registration. Only a matching waitable zombie settles that race.
+		if unix.Errno(events[0].Data) == unix.ESRCH {
+			return childExitState(pid, startTime)
+		}
 		return false, unix.Errno(events[0].Data)
 	}
-	if n != 0 && events[0].Ident == uint64(pid) && events[0].Filter == unix.EVFILT_PROC && events[0].Fflags&unix.NOTE_EXIT != 0 {
-		return true, nil
+	if n != 0 {
+		return observedChildEvent(events[0], pid, startTime)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -47,15 +73,22 @@ func ObserveChildExit(ctx context.Context, pid int) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if n == 0 {
-			continue
+		if n != 0 {
+			return observedChildEvent(events[0], pid, startTime)
 		}
-		if events[0].Flags&unix.EV_ERROR != 0 {
-			return false, unix.Errno(events[0].Data)
+		exited, err = childExitState(pid, startTime)
+		if err != nil || exited {
+			return exited, err
 		}
-		if events[0].Ident == uint64(pid) && events[0].Filter == unix.EVFILT_PROC && events[0].Fflags&unix.NOTE_EXIT != 0 {
-			return true, nil
-		}
+	}
+}
+
+func observedChildEvent(event unix.Kevent_t, pid int, startTime int64) (bool, error) {
+	if event.Flags&unix.EV_ERROR != 0 {
+		return false, unix.Errno(event.Data)
+	}
+	if event.Ident != uint64(pid) || event.Filter != unix.EVFILT_PROC || event.Fflags&unix.NOTE_EXIT == 0 {
 		return false, unix.EINVAL
 	}
+	return childExitState(pid, startTime)
 }
