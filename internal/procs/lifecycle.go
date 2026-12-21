@@ -34,7 +34,8 @@ type LifecycleOutcome struct {
 	// "control-eof" for the specific caller whose own ctx/control
 	// caused that, or "stopped" for any other caller observing the same
 	// stop (e.g. a concurrent call whose own ctx never fired).
-	Cause string
+	Cause  string
+	ExitAt time.Time
 
 	ExitCode   int
 	ExitErr    error
@@ -98,7 +99,7 @@ func (h *LaunchHandle) Run(ctx context.Context, control <-chan struct{}) Lifecyc
 	if !ok {
 		return LifecycleOutcome{Cause: h.localCause(ctx, control, "observation-failed"), CleanupErr: ErrLaunchUncertain}
 	}
-	out := LifecycleOutcome{Cause: h.localCause(ctx, control, reply.Outcome), ExitCode: reply.ExitCode}
+	out := LifecycleOutcome{Cause: h.localCause(ctx, control, reply.Outcome), ExitCode: reply.ExitCode, ExitAt: reply.ExitAt}
 	if reply.Error != "" {
 		out.ExitErr = errors.New(reply.Error)
 	}
@@ -142,12 +143,13 @@ func (h *LaunchHandle) localCause(ctx context.Context, control <-chan struct{}, 
 // "exit" reply carrying that authoritative outcome.
 func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os.File) {
 	outcome := awaitExitOrStop(id, stop)
+	exitAt := time.Now()
 	waitErr, cleanupErr := killAndConfirmAgent(agent, id, waitLimit)
 	code := -1
 	if agent.ProcessState != nil {
 		code = agent.ProcessState.ExitCode()
 	}
-	_ = enc.Encode(launchReply{Kind: "exit", PID: id.PID, ExitCode: code, Error: waitErrorExceptExit(waitErr), CleanupError: cleanupErrString(cleanupErr), Outcome: outcome})
+	_ = enc.Encode(launchReply{Kind: "exit", PID: id.PID, ExitCode: code, Error: waitErrorExceptExit(waitErr), CleanupError: cleanupErrString(cleanupErr), Outcome: outcome, ExitAt: exitAt})
 }
 
 // awaitExitOrStop blocks until id's own process exits (observed, never

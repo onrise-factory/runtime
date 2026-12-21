@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
@@ -77,6 +78,22 @@ type Executor struct {
 	idleTimeout      time.Duration
 	settingsRoot     string
 	commandWrapper   func(string, []string) (string, []string)
+	fenced           *fencedLaunch
+}
+
+type fencedLaunch struct {
+	dir    string
+	permit ownership.Record
+	probe  func() *exec.Cmd
+}
+
+// ErrFencedStartup identifies a failed or unverified opt-in launch.
+var ErrFencedStartup = errors.New("host: fenced startup failed")
+
+// WithFencedLaunch is an internal, trusted-caller option. The permit,
+// directory and probe must come from the runtime, never from agent input.
+func WithFencedLaunch(dir string, permit ownership.Record, probe func() *exec.Cmd) Option {
+	return func(e *Executor) { e.fenced = &fencedLaunch{dir, permit, probe} }
 }
 
 // Option configures an Executor.
@@ -228,6 +245,9 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	cmd, err := e.buildCmd(claudePath, input)
 	if err != nil {
 		return core.StepResult{}, err
+	}
+	if e.fenced != nil {
+		return e.runFenced(ctx, input, cmd, cliVersion)
 	}
 
 	// Plain os.Pipe() pairs, owned entirely by us, rather than
@@ -709,7 +729,10 @@ func (e *Executor) finish(ctx context.Context, input core.StepInput, sink *trans
 	if state != nil {
 		exitCode = state.ExitCode()
 	}
+	return e.finishWithExitCode(ctx, input, sink, tail, exitCode, cliVersion)
+}
 
+func (e *Executor) finishWithExitCode(ctx context.Context, input core.StepInput, sink *transcriptSink, tail *stderrTail, exitCode int, cliVersion string) (core.StepResult, error) {
 	if err := sink.err(); err != nil {
 		return core.StepResult{}, err
 	}
