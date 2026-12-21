@@ -2,6 +2,7 @@ package procs
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -91,6 +92,23 @@ func startReadyHelperJoiningGroup(t *testing.T, targetPgid int) *Handle {
 
 func runHelperMode(mode string) int {
 	switch mode {
+	case "launch-ignored-parent":
+		signal.Ignore(syscall.SIGCHLD)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		h, err := Launch(ctx, helperCommand("waitability-child-fast"), helperCommand("waitability-child-delay"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer h.Close()
+		code, err := h.Wait(ctx)
+		if err != nil || code != 0 {
+			fmt.Fprintf(os.Stderr, "wait=%d error=%v\n", code, err)
+			return 1
+		}
+		_, _ = fmt.Fprintln(os.Stdout, "waited")
+		return 0
 	case "waitability-probe", "waitability-uncertain", "waitability-inherit", "waitability-ignore", "waitability-child-fast", "waitability-child-delay":
 		return runWaitabilityHelper(mode)
 	case "sleep-ignore-term":
