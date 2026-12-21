@@ -60,7 +60,13 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	pidFile := filepath.Join(work, "cli.pid")
-	env := append(os.Environ(), "PROBE_HOLD_PID="+pidFile)
+	launchFile := filepath.Join(work, "sandbox-launch.pid")
+	shimDir := t.TempDir()
+	shim := "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = /usr/bin/sandbox-exec ]; then\n    printf '%s' \"$$\" > \"$PROBE_LAUNCH_FILE\"\n  fi\ndone\nexec /usr/bin/env \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "env"), []byte(shim), 0700); err != nil { //nolint:gosec // disposable executable fixture
+		t.Fatal(err)
+	}
+	env := append(os.Environ(), "PROBE_HOLD_PID="+pidFile, "PROBE_LAUNCH_FILE="+launchFile, "PATH="+shimDir+":"+os.Getenv("PATH"))
 	executor, err := New(&realBlobs{values: map[string]string{}}, home, nil, host.WithClaudePath(launcher), host.WithEnv(env), host.WithTimeout(25*time.Second), host.WithGrace(100*time.Millisecond))
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +109,14 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		}
 		t.Fatal("CLI did not start")
 	}
+	launchData, launchErr := os.ReadFile(launchFile) //nolint:gosec // disposable fixture path
+	launchPID, parseErr := strconv.Atoi(strings.TrimSpace(string(launchData)))
+	if launchErr != nil || parseErr != nil || launchPID <= 1 {
+		cancel()
+		<-done
+		t.Fatalf("sandbox-exec launch not recorded: read=%v parse=%v", launchErr, parseErr)
+	}
+	t.Logf("sandbox-exec launch pid=%d (image may be replaced by exec)", launchPID)
 	snapshot := processSnapshot(t)
 	var cli observedProcess
 	for _, p := range snapshot {
@@ -126,6 +140,12 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		}
 		t.Logf("process lineage pid=%d ppid=%d pgid=%d image=%s", p.pid, p.ppid, p.pgid, filepath.Base(strings.Fields(p.command)[0]))
 		pid = p.ppid
+	}
+	launchIdentity := snapshot[launchPID]
+	if launchIdentity.pid == 0 || launchIdentity.pgid != cli.pgid {
+		cancel()
+		<-done
+		t.Fatalf("sandbox-exec launch pid %d not in live CLI process group", launchPID)
 	}
 	observed := map[int]observedProcess{}
 	for _, p := range snapshot {
@@ -179,8 +199,8 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 	if runtime.GOOS == "linux" && (!roles["bwrap"] || !roles["socat"]) {
 		t.Errorf("Linux sandbox roles not observed: %v", roles)
 	}
-	if runtime.GOOS == "darwin" && !roles["sandbox-exec"] {
-		t.Errorf("macOS sandbox-exec not observed: %v", roles)
+	if runtime.GOOS == "darwin" && launchPID == 0 {
+		t.Error("macOS sandbox-exec launch not observed")
 	}
 	if runErr != nil {
 		t.Error(runErr)

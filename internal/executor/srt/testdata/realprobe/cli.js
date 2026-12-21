@@ -12,9 +12,9 @@ if (process.env.PROBE_HOLD_PID) {
   return;
 }
 
-function request(url) {
+function request(url, direct = false) {
   return new Promise(resolve => {
-    const child = spawn('curl', ['--fail', '--silent', '--output', '/dev/null', '--max-time', '5', '--write-out', '%{http_code}', url]);
+    const child = spawn('curl', ['--fail', '--silent', '--output', '/dev/null', '--max-time', '5', '--write-out', '%{http_code}', ...(direct ? ['--noproxy', '*'] : []), url]);
     let status = '';
     child.stdout.on('data', data => { status += data.toString(); });
     child.on('error', error => resolve({ ok: false, category: error.code || 'spawn', status: '000' }));
@@ -41,6 +41,7 @@ async function main() {
     proxyConfigured: Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
     allowed: await request(process.env.PROBE_ALLOWED_URL),
     denied: await request(process.env.PROBE_DENIED_URL),
+    direct: await request(process.env.PROBE_ALLOWED_URL, true),
     loopback: await request(process.env.PROBE_UI_URL),
   };
   result.allowedHTTP = result.allowed.ok;
