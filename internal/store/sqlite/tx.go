@@ -98,6 +98,21 @@ func (s *storeTx) RecordAttemptIntent(ctx context.Context, runID string, a core.
 	return nil
 }
 
+func (s *storeTx) SetSandboxStartedAt(ctx context.Context, attemptID string, startedAt time.Time) error {
+	result, err := s.tx.ExecContext(ctx, "UPDATE attempts SET sandbox_started_at = ? WHERE id = ?", startedAt.UTC().Format(time.RFC3339Nano), attemptID)
+	if err != nil {
+		return fmt.Errorf("sqlite: record sandbox start for %s: %w", attemptID, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("sqlite: record sandbox start for %s: %w", attemptID, core.ErrNotFound)
+	}
+	return nil
+}
+
 // UpdateRunState implements core.StoreTx. Per design.md's orchestrator
 // revision, the version is checked before the transition: once a winner
 // advances Version, every other concurrent caller holding the stale

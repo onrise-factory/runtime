@@ -253,6 +253,9 @@ func (e *Engine) runStep(ctx context.Context, row attemptRow) (core.StepResult, 
 		Kind:       core.StepRunAgent,
 		WorkDir:    row.WorkDir,
 		Transcript: nil,
+		RunID:      row.RunID,
+		StepID:     runAgentCheckName,
+		AttemptID:  row.AttemptID,
 	})
 	if err != nil {
 		return core.StepResult{}, err

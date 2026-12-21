@@ -2,8 +2,48 @@ package sqlite
 
 import (
 	"context"
+	"github.com/onrise-factory/runtime/internal/core"
 	"testing"
+	"time"
 )
+
+func TestSandboxStartRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	err = store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run-sbx", Factory: "test", CreatedAt: stamp}); err != nil {
+			return err
+		}
+		if err := tx.RecordAttemptIntent(ctx, "run-sbx", core.Attempt{ID: "attempt-sbx", StartedAt: stamp}); err != nil {
+			return err
+		}
+		if err := tx.RecordAttemptIntent(ctx, "run-sbx", core.Attempt{ID: "attempt-host", StartedAt: stamp}); err != nil {
+			return err
+		}
+		return tx.SetSandboxStartedAt(ctx, "attempt-sbx", stamp)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, host *string
+	if err := store.db.QueryRowContext(ctx, "SELECT sandbox_started_at FROM attempts WHERE id = ?", "attempt-sbx").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || *got != stamp.Format(time.RFC3339Nano) {
+		t.Fatalf("stored %v, want %s", got, stamp)
+	}
+	if err := store.db.QueryRowContext(ctx, "SELECT sandbox_started_at FROM attempts WHERE id = ?", "attempt-host").Scan(&host); err != nil {
+		t.Fatal(err)
+	}
+	if host != nil {
+		t.Fatalf("host start = %v, want null", *host)
+	}
+}
 
 // TestOpen_PragmasSetCorrectly is an internal test (package sqlite, not
 // sqlite_test) so it can read pragmas through the Store's own unexported

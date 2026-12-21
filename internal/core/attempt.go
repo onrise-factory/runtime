@@ -110,8 +110,9 @@ func NewAttemptID() AttemptID {
 
 // Attempt is one attempt to execute a run's remaining pipeline.
 type Attempt struct {
-	ID             AttemptID
-	BaseCommit     string // 40-character git SHA
-	StartedAt      time.Time
-	IntentRecorded bool
+	ID               AttemptID
+	BaseCommit       string // 40-character git SHA
+	StartedAt        time.Time
+	SandboxStartedAt *time.Time
+	IntentRecorded   bool
 }
