@@ -46,52 +46,73 @@ func ObserveChildExit(ctx context.Context, pid int, startTime int64) (bool, erro
 	unix.SetKevent(&change, pid, unix.EVFILT_PROC, unix.EV_ADD|unix.EV_ENABLE)
 	change.Fflags = unix.NOTE_EXIT
 	var events [1]unix.Kevent_t
-	n, err := unix.Kevent(kq, []unix.Kevent_t{change}, events[:], &unix.Timespec{})
+	register := func() (unix.Kevent_t, bool, error) {
+		n, err := unix.Kevent(kq, []unix.Kevent_t{change}, events[:], &unix.Timespec{})
+		return events[0], n != 0, err
+	}
+	wait := func() (unix.Kevent_t, bool, error) {
+		timeout := unix.NsecToTimespec((10 * time.Millisecond).Nanoseconds())
+		n, err := unix.Kevent(kq, nil, events[:], &timeout)
+		return events[0], n != 0, err
+	}
+	return observeChildExitEvents(ctx, func() (bool, error) { return childExitState(pid, startTime) }, register, wait)
+}
+
+// An exit notification only prompts a fresh identity and zombie check. The
+// child may still be live when the notification is delivered.
+func observeChildExitEvents(
+	ctx context.Context,
+	state func() (bool, error),
+	register func() (unix.Kevent_t, bool, error),
+	wait func() (unix.Kevent_t, bool, error),
+) (bool, error) {
+	checkEvent := func(event unix.Kevent_t) (bool, error) {
+		if event.Flags&unix.EV_ERROR != 0 {
+			if event.Data != int64(unix.ESRCH) {
+				return false, unix.EIO
+			}
+		} else if event.Filter != unix.EVFILT_PROC || event.Fflags&unix.NOTE_EXIT == 0 {
+			return false, unix.EINVAL
+		}
+		return state()
+	}
+	event, hasEvent, err := register()
 	if err != nil {
 		return false, err
 	}
-	if n != 0 && events[0].Flags&unix.EV_ERROR != 0 {
-		// ESRCH is common when the child exits between inspection and
-		// registration. Only a matching waitable zombie settles that race.
-		if events[0].Data == int64(unix.ESRCH) {
-			return childExitState(pid, startTime)
+	if hasEvent {
+		exited, err := checkEvent(event)
+		if err != nil || exited {
+			return exited, err
 		}
-		return false, unix.EIO
-	}
-	if n != 0 {
-		return observedChildEvent(events[0], pid, startTime)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		timeout := unix.NsecToTimespec((10 * time.Millisecond).Nanoseconds())
-		n, err = unix.Kevent(kq, nil, events[:], &timeout)
+		event, hasEvent, err = wait()
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
 			return false, err
 		}
-		if n != 0 {
-			return observedChildEvent(events[0], pid, startTime)
+		if hasEvent {
+			exited, err := checkEvent(event)
+			if err != nil || exited {
+				return exited, err
+			}
+			// A persistent NOTE_EXIT or ESRCH event must not cause a spin.
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
 		}
-		exited, err = childExitState(pid, startTime)
+		exited, err := state()
 		if err != nil || exited {
 			return exited, err
 		}
 	}
-}
-
-func observedChildEvent(event unix.Kevent_t, pid int, startTime int64) (bool, error) {
-	if event.Flags&unix.EV_ERROR != 0 {
-		if event.Data == int64(unix.ESRCH) {
-			return childExitState(pid, startTime)
-		}
-		return false, unix.EIO
-	}
-	if event.Filter != unix.EVFILT_PROC || event.Fflags&unix.NOTE_EXIT == 0 {
-		return false, unix.EINVAL
-	}
-	return childExitState(pid, startTime)
 }
