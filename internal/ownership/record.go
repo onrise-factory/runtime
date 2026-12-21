@@ -18,9 +18,11 @@ import (
 )
 
 const (
+	Reserved     = "reserved"
 	Launching    = "launching"
 	RunningPhase = "running"
 	Complete     = "complete"
+	Fenced       = "fenced"
 	lockName     = "ownership.lock"
 	recordName   = "ownership.json"
 )
@@ -53,7 +55,7 @@ func Acquire(ctx context.Context, dir string) (*Lock, error) {
 		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 	}
-	info, err := os.Lstat(dir)
+	info, err := os.Lstat(dir) //nolint:gosec // caller-selected attempt directory; verified below
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +88,7 @@ func Acquire(ctx context.Context, dir string) (*Lock, error) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	current, err := os.Lstat(path)
+	current, err := os.Lstat(path) //nolint:gosec // lock inode is verified against the open descriptor
 	opened, statErr := f.Stat()
 	if err != nil || statErr != nil || !os.SameFile(opened, current) {
 		_ = f.Close()
@@ -133,7 +135,7 @@ func (l *Lock) Read() (Record, error) {
 func valid(r Record) bool {
 	return r.Attempt != "" && r.Generation != 0 && r.Nonce != "" &&
 		r.HelperPID > 0 && r.HelperStart != 0 &&
-		(r.Phase == Launching && r.AgentPID == 0 ||
+		((r.Phase == Reserved || r.Phase == Launching || r.Phase == Fenced) && r.AgentPID == 0 ||
 			(r.Phase == RunningPhase || r.Phase == Complete) && r.AgentPID > 0)
 }
 
@@ -144,6 +146,10 @@ func sameLaunch(a, b Record) bool {
 
 func (l *Lock) Begin(r Record) error {
 	r.Phase = Launching
+	return l.begin(r)
+}
+
+func (l *Lock) begin(r Record) error {
 	if !valid(r) || r.Attempt != filepath.Base(l.dir) {
 		return ErrTransition
 	}
@@ -187,7 +193,7 @@ func (l *Lock) write(r Record) (err error) {
 	}
 	defer func() {
 		if err != nil {
-			_ = os.Remove(f.Name())
+			_ = os.Remove(f.Name()) //nolint:gosec // path returned by CreateTemp in the attempt directory
 		}
 	}()
 	if err = f.Chmod(0o600); err != nil {
@@ -205,7 +211,7 @@ func (l *Lock) write(r Record) (err error) {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), filepath.Join(l.dir, recordName)); err != nil {
+	if err = os.Rename(f.Name(), filepath.Join(l.dir, recordName)); err != nil { //nolint:gosec // fixed record name under the locked attempt directory
 		return err
 	}
 	return syncDirectory(l.dir)
