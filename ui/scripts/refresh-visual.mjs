@@ -18,12 +18,12 @@ let browser
 try {
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('reference server has no port')
-  browser = await chromium.launch(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {})
+  browser = await chromium.launch({ headless: false, ...(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {}) })
   await mkdir(reference, { recursive: true })
   const regions = [
     { page: 'index', name: 'index-sidebar', selector: '.app-sidebar' },
     { page: 'index', name: 'index-table', selector: '.data-table-wrap' },
-    { page: 'index', name: 'index-badge', selector: '.status-badge[data-state="running"]' },
+    { page: 'index', name: 'index-badge', selector: '.status-badge[data-state="cancelled"]' },
     { page: 'index', name: 'index-density', selector: '.density-toggle' },
     { page: 'run', name: 'run-tabs', selector: '.tabs [role="tablist"]' },
     { page: 'run', name: 'run-transcript', selector: '.transcript-box' },
@@ -33,9 +33,9 @@ try {
     { page: 'settings', name: 'settings-controls', selector: '.settings-section:nth-child(4)' },
   ]
   for (const region of regions) {
-    if (!process.env.ONRISE_VISUAL_INCLUDE_APPROVED_PNG && ['index-sidebar', 'index-density', 'run-tabs', 'approval-gate', 'settings-controls'].includes(region.name)) continue
+    if (!process.env.ONRISE_VISUAL_INCLUDE_APPROVED_PNG && ['index-sidebar', 'index-badge', 'index-density', 'run-tabs', 'run-transcript', 'approval-gate', 'settings-controls'].includes(region.name)) continue
     for (const mode of ['light', 'dark']) {
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, colorScheme: mode })
       await page.goto(`http://127.0.0.1:${address.port}/${region.page}.html?theme=${mode}`)
       if (region.name === 'index-table') await page.addStyleTag({ url: `http://127.0.0.1:${address.port}/css/owner-table-overrides.css` })
       if (region.open) {

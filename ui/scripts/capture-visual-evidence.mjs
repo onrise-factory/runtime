@@ -7,7 +7,7 @@ const output = fileURLToPath(new URL('../tests/visual/evidence/actual/', import.
 const regions = [
   { page: 'Components', name: 'index-sidebar', selector: '.sidebar-story .onrise-sidebar' },
   { page: 'Components', name: 'index-table', selector: '.index-table-story .table-viewport' },
-  { page: 'Components', name: 'index-badge', selector: '.status-badge[data-token="running"]' },
+  { page: 'Components', name: 'index-badge', selector: '.status-badge[data-token="cancelled"]' },
   { page: 'Components', name: 'index-density', selector: '.stress-table-story .density-toggle' },
   { page: 'Components', name: 'long-title', selector: '.stress-table-story .table-viewport' },
   { page: 'Run detail', name: 'run-tabs', selector: '.run-tabs [role="tablist"]' },
@@ -24,9 +24,9 @@ let browser
 try {
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('static server has no port')
-  browser = await chromium.launch(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {})
+  browser = await chromium.launch({ headless: false, ...(process.env.ONRISE_CHROME_EXECUTABLE ? { executablePath: process.env.ONRISE_CHROME_EXECUTABLE } : {}) })
   for (const region of regions) for (const mode of ['light', 'dark']) {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, colorScheme: mode })
     await page.addInitScript((chosen) => localStorage.setItem('onrise-ui-mode', chosen), mode)
     await page.goto(`http://127.0.0.1:${address.port}/gallery.html`)
     await page.getByRole('button', { name: region.page }).click()

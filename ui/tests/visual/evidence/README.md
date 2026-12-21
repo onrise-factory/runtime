@@ -1,6 +1,6 @@
 # Gallery and approved mockup pairs
 
-Captured at 1440 × 900, device scale 1, in the digest-pinned Playwright image with SHA-pinned Chrome 159 and committed fonts. The reference column uses matching approved PNG crops for the sidebar, density, tabs, gate and settings; other regions come from approved mockup HTML and the documented owner overrides or fixed missing-state fixtures. Actual gallery screenshots are review evidence; tests never use them as expectations.
+Captured at 1440 × 900, device scale 1, in the digest-pinned Playwright image with SHA-pinned headful Chrome 159 under Xvfb and committed fonts. The reference column uses matching approved PNG crops for the sidebar, Cancelled badge, density, tabs, transcript, gate and settings; table, dialog and stress regions come from approved mockup HTML with the documented owner overrides or fixed missing-state fixtures. Actual gallery screenshots are review evidence; tests never use them as expectations.
 
 | Gallery page | Theme | Actual gallery region | Approved mockup region |
 |---|---|---|---|
@@ -30,3 +30,5 @@ The long-title row has separate [light](actual/long-title-light.png) and [dark](
 ## Deliberate drift check
 
 Changing the run tab background from `oklch(97% 0 0)` to `oklch(70% 0 0)` changed 7,962 pixels (0.69 of the region), above the unchanged 0.001 threshold. The failed test produced [actual](drift/run-tabs-light-actual.png), [expected](drift/run-tabs-light-expected.png) and [diff](drift/run-tabs-light-diff.png). The change was then reverted and the visual suite rerun.
+
+Before switching the pinned browser to headful Xvfb, the direct approved transcript PNG failed in headless mode because its native scrollbar was absent: [headless actual](red-transcript/run-transcript-light-actual.png), [approved expected](../reference/run-transcript-light.png), [diff](red-transcript/run-transcript-light-diff.png). Headful Chrome reproduced the full light and dark PNG crops at the unchanged threshold.

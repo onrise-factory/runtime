@@ -31,7 +31,7 @@ export function ComponentsPage() {
   return <div className="component-gallery">
     <h2>AppShell</h2><AppShell title="Runs" navigation={[{ label: 'Runs', href: '#runs', icon: 'layers' }]}><p>Shell content</p></AppShell>
     <h2>Sidebar</h2><div className="sidebar-story"><Sidebar items={navigation} /></div>
-    <h2>StatusBadge</h2><div className="badge-catalog">{statuses.map((status) => <StatusBadge key={status} status={status} label={status === 'running' ? 'Running' : undefined} />)}</div>
+    <h2>StatusBadge</h2><div className="badge-catalog">{statuses.map((status) => <StatusBadge key={status} status={status} label={status === 'running' ? 'Running' : status === 'cancelled' ? 'Cancelled' : undefined} />)}</div>
     <h2>DataTable</h2><h3>Approved runs</h3><div className="index-table-story"><DataTable rows={indexRows} columns={indexColumns} pageSize={25} /></div>
     <h2>DataTable — long title</h2><div className="stress-table-story"><DataTable rows={rows} columns={columns} pageSize={1} /></div>
   </div>

@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 const regions = [
   { page: 'Components', name: 'index-sidebar', actual: '.sidebar-story .onrise-sidebar' },
   { page: 'Components', name: 'index-table', actual: '.index-table-story .table-viewport' },
-  { page: 'Components', name: 'index-badge', actual: '.status-badge[data-token="running"]' },
+  { page: 'Components', name: 'index-badge', actual: '.status-badge[data-token="cancelled"]' },
   { page: 'Components', name: 'index-density', actual: '.stress-table-story .density-toggle' },
   { page: 'Run detail', name: 'run-tabs', actual: '.run-tabs [role="tablist"]' },
   { page: 'Run detail', name: 'run-transcript', actual: '.run-tabs .transcript-tail' },
@@ -16,6 +16,7 @@ const regions = [
 for (const region of regions) for (const mode of ['light', 'dark'] as const) {
   test(`${region.name} ${mode} matches approved mockup region`, async ({ page }) => {
     expect(page.context().browser()?.version()).toContain('159.0.8154.112')
+    await page.emulateMedia({ colorScheme: mode })
     await page.addInitScript((chosen) => localStorage.setItem('onrise-ui-mode', chosen), mode)
     await page.goto('/gallery.html')
     await page.getByRole('button', { name: region.page }).click()

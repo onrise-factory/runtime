@@ -25,8 +25,8 @@ export ONRISE_CHROME_EXECUTABLE="$browser"
 export FONTCONFIG_FILE="$ui_dir/tests/visual/host-fontconfig-flat/fonts.conf"
 export FONTCONFIG_PATH="$ui_dir/tests/visual/host-fontconfig-flat"
 case "${1:-}" in
-  test) shift; exec node node_modules/@playwright/test/cli.js test --config playwright.visual.config.ts "$@" ;;
-  update) exec node scripts/refresh-visual.mjs ;;
-  capture) exec node scripts/capture-visual-evidence.mjs ;;
+  test) shift; exec xvfb-run -a node node_modules/@playwright/test/cli.js test --config playwright.visual.config.ts "$@" ;;
+  update) exec xvfb-run -a node scripts/refresh-visual.mjs ;;
+  capture) exec xvfb-run -a node scripts/capture-visual-evidence.mjs ;;
   *) echo 'usage: visual-browser.sh test|update|capture' >&2; exit 2 ;;
 esac
