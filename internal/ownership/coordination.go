@@ -6,12 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 )
 
 // Decision is a replay gate, not a cleanup certificate. Reconcile means
 // preserve the record and seek independent proof before any replay or signal.
 type Decision uint8
+
+// ErrReconciliationRequired means cleanup has not been independently proved.
+// The caller must retain the attempt and obtain trustworthy cleanup evidence.
+var ErrReconciliationRequired = errors.New("ownership: reconciliation required before replay")
 
 const (
 	Reconcile Decision = iota
@@ -77,16 +80,13 @@ func Recover(ctx context.Context, dir string) (Decision, error) {
 	defer func() { _ = l.Close() }()
 	r, err := l.Read()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Reconcile, fmt.Errorf("ownership: missing evidence: %w", err)
-		}
-		return Reconcile, err
+		return Reconcile, fmt.Errorf("%w: inspect retained evidence for %q: %w", ErrReconciliationRequired, dir, err)
 	}
 	if r.Phase == Fenced {
 		return FencedDecision, nil
 	}
 	if r.Phase != Reserved {
-		return Reconcile, nil
+		return Reconcile, fmt.Errorf("%w: attempt %q is %s; verify helper cleanup and descendants before replay", ErrReconciliationRequired, r.Attempt, r.Phase)
 	}
 	r.Phase = Fenced
 	if err := l.write(r); err != nil {

@@ -5,6 +5,7 @@
 package ownership
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -122,6 +123,9 @@ func (l *Lock) Read() (Record, error) {
 	if len(data) > 4096 {
 		return Record{}, errors.New("ownership: oversized record")
 	}
+	if err := validateRecordFields(data); err != nil {
+		return Record{}, err
+	}
 	var r Record
 	if err := json.Unmarshal(data, &r); err != nil {
 		return Record{}, err
@@ -130,6 +134,44 @@ func (l *Lock) Read() (Record, error) {
 		return Record{}, errors.New("ownership: invalid record")
 	}
 	return r, nil
+}
+
+// A second or unknown key can turn a claimed fence into replay permission.
+// Reject both before decoding the record's values.
+func validateRecordFields(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('{') {
+		return errors.New("ownership: invalid record object")
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := token.(string)
+		if !ok || seen[key] {
+			return errors.New("ownership: duplicate record field")
+		}
+		seen[key] = true
+		switch key {
+		case "attempt", "generation", "nonce", "helper_pid", "helper_start", "agent_pid", "phase":
+		default:
+			return fmt.Errorf("ownership: unknown record field %q", key)
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("ownership: trailing record data")
+	}
+	return nil
 }
 
 func valid(r Record) bool {
