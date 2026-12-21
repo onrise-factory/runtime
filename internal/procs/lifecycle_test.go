@@ -310,11 +310,24 @@ func TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain(t *testi
 
 	// The descendant moves itself into leader's group, so its own
 	// Handle-recorded GroupID (its pre-join, now-stale own PID) is no
-	// longer where it actually lives: cleanup must target leader's
-	// group directly, a real SIGKILL this test deliberately keeps
-	// separate from the fake-ESRCH signalGroupFn below.
+	// longer where it actually lives: cleanup, and this test's own
+	// teardown, must target the descendant directly by PID -- never by
+	// a group that may not actually hold it.
 	descendant := startReadyHelperJoiningGroup(t, leader.Process.Pid)
-	defer func() { _ = signalGroup(leader.Process.Pid, syscall.SIGKILL); _, _ = descendant.Wait() }()
+	defer func() { _ = syscall.Kill(descendant.Identity().PID, syscall.SIGKILL); _, _ = descendant.Wait() }()
+
+	// Start's own Setpgid already made the descendant a group leader of
+	// its own, pre-join group; whether its later self-Setpgid into a
+	// different, already-existing group is then honored is exactly
+	// what's in question, so this proves the real, current membership
+	// instead of assuming the join worked.
+	actualGroup, err := processGroupID(descendant.Identity().PID)
+	if err != nil {
+		t.Fatalf("processGroupID(descendant): %v", err)
+	}
+	if actualGroup != leader.Process.Pid {
+		t.Fatalf("descendant group = %d, want %d (leader's): join did not take effect", actualGroup, leader.Process.Pid)
+	}
 
 	orig := signalGroupFn
 	signalGroupFn = func(int, syscall.Signal) error { return syscall.ESRCH }
@@ -340,7 +353,11 @@ func TestKillAndConfirmAgent_BoundedWaitTimesOut_SurfacesCleanupUncertain(t *tes
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = cmd.Process.Kill() }()
+	// The real signalGroupFn below genuinely SIGKILLs cmd for real: the
+	// injected cmdWaitFn never calls the real Wait, so nothing reaps it
+	// unless this does, once cmdWaitFn no longer intercepts -- a plain
+	// deferred Process.Kill alone would leave a zombie forever.
+	defer func() { _, _ = cmd.Process.Wait() }()
 	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
 		t.Fatalf("waiting for helper ready signal: %v", err)
 	}
@@ -348,13 +365,43 @@ func TestKillAndConfirmAgent_BoundedWaitTimesOut_SurfacesCleanupUncertain(t *tes
 
 	orig := cmdWaitFn
 	block := make(chan struct{})
-	defer close(block)
 	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
-	defer func() { cmdWaitFn = orig }()
+	defer func() { cmdWaitFn = orig; close(block) }()
 
 	_, cleanupErr := killAndConfirmAgent(cmd, id, 200*time.Millisecond)
 	if !errors.Is(cleanupErr, ErrCleanupUncertain) {
 		t.Fatalf("cleanupErr = %v, want ErrCleanupUncertain", cleanupErr)
+	}
+}
+
+// TestWaitAndRun_CombinedErrorAndCleanupError_BothSurface drives the
+// public Wait and Run entry points directly against a fabricated reply
+// carrying both an Error and a CleanupError, proving neither fact is
+// lost behind the other: Wait's returned error matches errors.Is for
+// both sentinels, and Run keeps them as separate, independently
+// checkable fields.
+func TestWaitAndRun_CombinedErrorAndCleanupError_BothSurface(t *testing.T) {
+	newHandle := func() *LaunchHandle {
+		h := &LaunchHandle{exitReady: make(chan struct{}), exitOK: true,
+			exitReply: launchReply{ExitCode: 7, Error: "agent wait failed", CleanupError: "group not confirmed empty", Outcome: "exited"}}
+		close(h.exitReady)
+		return h
+	}
+
+	code, err := newHandle().Wait(context.Background())
+	if code != -1 {
+		t.Fatalf("code = %d, want -1 (Error present makes ExitCode unreliable)", code)
+	}
+	if !errors.Is(err, ErrLaunchUncertain) || !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("err = %v, want errors.Is true for both ErrLaunchUncertain and ErrCleanupUncertain", err)
+	}
+
+	out := newHandle().Run(context.Background(), nil)
+	if out.Cause != "exited" || out.ExitCode != 7 || out.ExitErr == nil || out.CleanupErr == nil {
+		t.Fatalf("outcome = %+v, want both ExitErr and CleanupErr set", out)
+	}
+	if !errors.Is(out.CleanupErr, ErrCleanupUncertain) {
+		t.Fatalf("CleanupErr = %v, want ErrCleanupUncertain", out.CleanupErr)
 	}
 }
 

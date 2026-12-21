@@ -59,8 +59,9 @@ func (h *LaunchHandle) requestStop() {
 // an early or parallel Wait itself -- the dedicated launch parent is
 // the sole waiter and reaper for the whole lifetime of the agent; Run
 // only asks it, via the stop pipe, to end that lifetime early, then
-// waits (bounded) for its one authoritative exit report, and always
-// releases its own end of the stop pipe before returning.
+// waits (bounded) for its one authoritative exit report. Releasing the
+// stop pipe itself is Launch's own background goroutine's job, not
+// Run's: it always runs, with or without Run ever being called.
 //
 // h.exitReady is checked first, without blocking, ahead of any race
 // against ctx/control: once the parent's own report has arrived, it is
@@ -82,11 +83,6 @@ func (h *LaunchHandle) Run(ctx context.Context, control <-chan struct{}) Lifecyc
 			h.requestStop()
 		}
 	}
-	// Idempotent: a no-op here if the branch above already requested
-	// it, and otherwise releases the pipe once the agent is already
-	// confirmed done -- fd hygiene even when neither ctx nor control
-	// ever fired.
-	defer h.requestStop()
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), waitLimit)
 	defer cancel()

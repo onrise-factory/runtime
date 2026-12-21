@@ -97,7 +97,10 @@ func (h *LaunchHandle) Close() {
 }
 
 // Wait bounds the caller's wait while the dedicated parent remains the sole
-// waiter. A timeout leaves the handle usable for another Wait call.
+// waiter. A timeout leaves the handle usable for another Wait call. Error
+// and CleanupError are independent facts and both surface when both occur:
+// the returned error matches errors.Is against ErrLaunchUncertain,
+// ErrCleanupUncertain, or both, never losing one for the other.
 func (h *LaunchHandle) Wait(ctx context.Context) (int, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, waitLimit)
 	defer cancel()
@@ -105,17 +108,23 @@ func (h *LaunchHandle) Wait(ctx context.Context) (int, error) {
 	case <-waitCtx.Done():
 		return -1, waitCtx.Err()
 	case <-h.exitReady:
-		if !h.exitOK {
-			return -1, ErrLaunchUncertain
-		}
-		if h.exitReply.Error != "" {
-			return -1, fmt.Errorf("%w: %s", ErrLaunchUncertain, h.exitReply.Error)
-		}
-		if h.exitReply.CleanupError != "" {
-			return h.exitReply.ExitCode, fmt.Errorf("%w: %s", ErrCleanupUncertain, h.exitReply.CleanupError)
-		}
-		return h.exitReply.ExitCode, nil
 	}
+	if !h.exitOK {
+		return -1, ErrLaunchUncertain
+	}
+	code := h.exitReply.ExitCode
+	var errs []error
+	if h.exitReply.Error != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrLaunchUncertain, h.exitReply.Error))
+		code = -1
+	}
+	if h.exitReply.CleanupError != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrCleanupUncertain, h.exitReply.CleanupError))
+	}
+	if len(errs) > 0 {
+		return code, errors.Join(errs...)
+	}
+	return code, nil
 }
 
 type launchSpec struct {
@@ -255,6 +264,15 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, stop: stopW, startupReady: make(chan struct{}), exitReady: make(chan struct{})}
 	go func() { _ = parent.Wait() }()
 	go func() {
+		// By the time this goroutine's single decode loop ends, on any
+		// path, releasing stop is always safe: either the agent was
+		// never started (decode failed before or at "prepared"), or the
+		// launch parent already finished using it (it sent its own
+		// final reply, or died, in which case nothing is left reading
+		// the other end anyway). This is the only release a Wait-only
+		// caller -- Run and Close never called -- or any early-failure
+		// Launch return, ever gets.
+		defer h.requestStop()
 		defer close(first)
 		defer close(h.exitReady)
 		defer closeLaunchFiles(statusR)
