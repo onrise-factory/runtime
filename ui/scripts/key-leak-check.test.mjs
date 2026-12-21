@@ -1,13 +1,18 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { build } from 'vite'
 import { buildFixtureWithLeak, findKeyLeaks, generateTestKey } from './key-leak-check.mjs'
+import { compareTrees } from './check-drift.mjs'
+
+const committedStaticDir = fileURLToPath(new URL('../../internal/web/static', import.meta.url))
 
 describe('generateTestKey', () => {
-  it('produces a PEM, a 32-byte raw hex seed and a base64 form', () => {
+  it('produces a raw 32-byte seed, its hex and base64 forms, and a PEM', () => {
     const key = generateTestKey()
+    expect(key.raw).toHaveLength(32)
     expect(key.pem).toContain('PRIVATE KEY')
     expect(key.rawHex).toHaveLength(64)
     expect(key.base64.length).toBeGreaterThan(0)
@@ -21,12 +26,36 @@ describe('findKeyLeaks', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
+  it('flags a fixture file containing the raw seed bytes', () => {
+    const key = generateTestKey()
+    dir = mkdtempSync(join(tmpdir(), 'onrise-key-leak-raw-'))
+    const file = join(dir, 'leaked.bin')
+    writeFileSync(file, key.raw)
+    expect(findKeyLeaks(dir, key)).toEqual([{ file, encoding: 'raw' }])
+  })
+
+  it('flags a fixture file containing the PEM form', () => {
+    const key = generateTestKey()
+    dir = mkdtempSync(join(tmpdir(), 'onrise-key-leak-pem-'))
+    const file = join(dir, 'leaked.pem')
+    writeFileSync(file, key.pem)
+    expect(findKeyLeaks(dir, key)).toEqual([{ file, encoding: 'pem' }])
+  })
+
   it('flags a fixture file containing the base64 form', () => {
     const key = generateTestKey()
     dir = mkdtempSync(join(tmpdir(), 'onrise-key-leak-positive-'))
-    writeFileSync(join(dir, 'leaked.js'), `const k = "${key.base64}"`)
-    const hits = findKeyLeaks(dir, key)
-    expect(hits).toEqual([{ file: join(dir, 'leaked.js'), encoding: 'base64' }])
+    const file = join(dir, 'leaked.js')
+    writeFileSync(file, `const k = "${key.base64}"`)
+    expect(findKeyLeaks(dir, key)).toEqual([{ file, encoding: 'base64' }])
+  })
+
+  it('flags a fixture file containing the hex form', () => {
+    const key = generateTestKey()
+    dir = mkdtempSync(join(tmpdir(), 'onrise-key-leak-hex-'))
+    const file = join(dir, 'leaked.js')
+    writeFileSync(file, `const k = "${key.rawHex}"`)
+    expect(findKeyLeaks(dir, key)).toEqual([{ file, encoding: 'hex' }])
   })
 
   it('finds nothing in a clean fixture', () => {
@@ -37,16 +66,29 @@ describe('findKeyLeaks', () => {
   })
 })
 
-describe('positive control: a build that intentionally exposes the key', () => {
-  it('is caught by findKeyLeaks', async () => {
+describe('positive control: a build of this UI that intentionally exposes the key', () => {
+  it('is caught by findKeyLeaks in every encoding it leaked, without touching the committed output', async () => {
+    const committedSnapshot = mkdtempSync(join(tmpdir(), 'onrise-key-leak-committed-snapshot-'))
+    cpSync(committedStaticDir, committedSnapshot, { recursive: true })
+
     const key = generateTestKey()
     const { fixtureRoot, outDir } = await buildFixtureWithLeak(key)
     try {
       const hits = findKeyLeaks(outDir, key)
-      expect(hits.length).toBeGreaterThan(0)
-      expect(hits.some((hit) => hit.encoding === 'base64')).toBe(true)
+      const encodings = new Set(hits.map((hit) => hit.encoding))
+      expect(encodings.has('raw')).toBe(true)
+      expect(encodings.has('pem')).toBe(true)
+      expect(encodings.has('base64')).toBe(true)
+
+      const realTreeUntouched = compareTrees(committedStaticDir, committedSnapshot)
+      expect(
+        realTreeUntouched.ok,
+        `real internal/web/static/ changed: ${realTreeUntouched.differences.join(', ')}`,
+      ).toBe(true)
     } finally {
       rmSync(fixtureRoot, { recursive: true, force: true })
+      rmSync(outDir, { recursive: true, force: true })
+      rmSync(committedSnapshot, { recursive: true, force: true })
     }
   }, 30_000)
 })

@@ -2,31 +2,37 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { walkFiles } from './lib/walk.mjs'
+import { copyUiSourceTree } from './lib/copyUiTree.mjs'
+
+const uiRoot = fileURLToPath(new URL('..', import.meta.url))
 
 export function generateTestKey() {
   const { privateKey } = generateKeyPairSync('ed25519')
   const der = privateKey.export({ type: 'pkcs8', format: 'der' })
   const raw = der.subarray(der.length - 32)
   const pem = privateKey.export({ type: 'pkcs8', format: 'pem' })
-  return { rawHex: raw.toString('hex'), pem, base64: raw.toString('base64') }
+  return { raw, rawHex: raw.toString('hex'), pem, base64: raw.toString('base64') }
 }
 
-function encodingNameFor(key, needle) {
-  if (needle === key.rawHex) return 'raw'
-  if (needle === key.pem) return 'pem'
-  return 'base64'
+function needlesFor(key) {
+  return [
+    { encoding: 'raw', needle: key.raw },
+    { encoding: 'pem', needle: Buffer.from(key.pem, 'utf8') },
+    { encoding: 'base64', needle: Buffer.from(key.base64, 'utf8') },
+    { encoding: 'hex', needle: Buffer.from(key.rawHex, 'utf8') },
+  ]
 }
 
 export function findKeyLeaks(dir, key) {
-  const needles = [key.rawHex, key.pem, key.base64]
+  const needles = needlesFor(key)
   const hits = []
   for (const file of walkFiles(dir)) {
-    const text = readFileSync(file, 'utf8')
-    for (const needle of needles) {
-      if (text.includes(needle)) {
-        hits.push({ file, encoding: encodingNameFor(key, needle) })
+    const content = readFileSync(file)
+    for (const { encoding, needle } of needles) {
+      if (content.indexOf(needle) !== -1) {
+        hits.push({ file, encoding })
       }
     }
   }
@@ -34,22 +40,31 @@ export function findKeyLeaks(dir, key) {
 }
 
 export async function buildFixtureWithLeak(key) {
-  const fixtureRoot = mkdtempSync(join(tmpdir(), 'onrise-key-leak-fixture-'))
-  mkdirSync(join(fixtureRoot, 'src'), { recursive: true })
+  const fixtureRoot = mkdtempSync(join(tmpdir(), 'onrise-ui-key-leak-fixture-'))
+  copyUiSourceTree(uiRoot, fixtureRoot)
+
+  // A public asset is copied into the build byte-for-byte, unprocessed -
+  // the realistic way raw key bytes (as opposed to a string encoding of
+  // them) would end up in built output.
+  mkdirSync(join(fixtureRoot, 'public'), { recursive: true })
+  writeFileSync(join(fixtureRoot, 'public', 'leaked-key.bin'), key.raw)
+
+  const mainPath = join(fixtureRoot, 'src', 'main.tsx')
+  const original = readFileSync(mainPath, 'utf8')
   writeFileSync(
-    join(fixtureRoot, 'index.html'),
-    '<!doctype html><html><head></head><body><script type="module" src="/src/main.ts"></script></body></html>',
+    mainPath,
+    `${original}\nconsole.log(import.meta.env.VITE_TEST_KEY_PEM, import.meta.env.VITE_TEST_KEY_B64)\n`,
   )
-  writeFileSync(join(fixtureRoot, 'src', 'main.ts'), 'console.log(import.meta.env.VITE_TEST_KEY)\n')
-  const outDir = join(fixtureRoot, 'dist')
+
+  const outDir = mkdtempSync(join(tmpdir(), 'onrise-ui-key-leak-fixture-out-'))
   const { build } = await import('vite')
   await build({
     root: fixtureRoot,
-    configFile: false,
+    build: { outDir, emptyOutDir: true },
     logLevel: 'silent',
-    build: { outDir, minify: false },
     define: {
-      'import.meta.env.VITE_TEST_KEY': JSON.stringify(key.base64),
+      'import.meta.env.VITE_TEST_KEY_PEM': JSON.stringify(key.pem),
+      'import.meta.env.VITE_TEST_KEY_B64': JSON.stringify(key.base64),
     },
   })
   return { fixtureRoot, outDir }
