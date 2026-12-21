@@ -23,6 +23,31 @@ type settings struct {
 	} `json:"network"`
 }
 
+// resolveStateDir returns the directory srt's own sandbox policy treats as
+// Claude Code's writable state root (CLAUDE_CONFIG_DIR, or ~/.claude if
+// unset), resolved to an absolute, symlink-free path. Both WriteSettings
+// (which lists it in allowWrite) and Run (which derives a per-run
+// CLAUDE_CODE_TMPDIR under it) call this so the two always agree on the
+// same directory.
+func resolveStateDir() (string, error) {
+	state := os.Getenv("CLAUDE_CONFIG_DIR")
+	if state == "" {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		state = filepath.Join(user, ".claude")
+	}
+	state, err := filepath.Abs(state)
+	if err != nil {
+		return "", err
+	}
+	if resolved, e := filepath.EvalSymlinks(state); e == nil {
+		state = resolved
+	}
+	return state, nil
+}
+
 func WriteSettings(home, runID, workDir string, domains []string) (string, error) {
 	if err := config.ValidateSRTAllowedDomains(domains); err != nil {
 		return "", err
@@ -61,20 +86,9 @@ func WriteSettings(home, runID, workDir string, domains []string) (string, error
 		return "", fmt.Errorf("srt: run directory is redirected")
 	}
 	path := filepath.Join(runDir, "srt-settings.json")
-	state := os.Getenv("CLAUDE_CONFIG_DIR")
-	if state == "" {
-		user, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		state = filepath.Join(user, ".claude")
-	}
-	state, err = filepath.Abs(state)
+	state, err := resolveStateDir()
 	if err != nil {
 		return "", err
-	}
-	if resolved, e := filepath.EvalSymlinks(state); e == nil {
-		state = resolved
 	}
 	var cfg settings
 	cfg.Filesystem.AllowWrite = []string{work, state}

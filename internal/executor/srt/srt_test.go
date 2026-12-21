@@ -97,3 +97,147 @@ func TestRun_StripsGitHubTokens(t *testing.T) {
 		t.Fatalf("tokens reached wrapped process")
 	}
 }
+
+// TestRun_SetsClaudeCodeTmpdirByDefault is the factory#99 regression test:
+// when a caller does not supply its own host.WithEnv (the production
+// path -- see internal/pipeline/executor.go), Run must set
+// CLAUDE_CODE_TMPDIR to a directory under the same state directory
+// WriteSettings lists in allowWrite. Claude Code's -p mode
+// unconditionally tries to mkdir a fixed /tmp/claude on startup;
+// without this override that fails with EROFS under srt's generated
+// policy, before producing any output. Running the same RunID twice
+// also proves Run never reuses a stale directory from a prior
+// invocation, and that it cleans each one up once the process exits.
+func TestRun_SetsClaudeCodeTmpdirByDefault(t *testing.T) {
+	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	srtBin := filepath.Join(bin, "srt")
+	build := exec.Command("go", "build", "-o", srtBin, "./testdata/fakesrt") //nolint:gosec // fixed test binary build
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build fake: %v %s", err, out)
+	}
+	for _, name := range []string{"node", "bwrap", "socat", "rg"} {
+		body := "#!/bin/sh\nexit 0\n"
+		if name == "node" {
+			body = "#!/bin/sh\necho v22.12.0\n"
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0700); err != nil { //nolint:gosec // test executable
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	claude := filepath.Join(bin, "claude")
+	// Dumps only CLAUDE_CODE_TMPDIR via shell variable expansion (a sh
+	// builtin), not the external "env" command: PATH above is scoped to
+	// bin, which has no coreutils, so "env" would fail silently and
+	// leave the dump empty regardless of what Run actually set.
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v1; exit 0; fi\necho \"CLAUDE_CODE_TMPDIR=$CLAUDE_CODE_TMPDIR\" > \"$FAKECLAUDE_ENV_OUT\"\necho '{\"type\":\"result\",\"result\":\"done\"}'\n"
+	if err := os.WriteFile(claude, []byte(script), 0700); err != nil { //nolint:gosec // test executable
+		t.Fatal(err)
+	}
+
+	runOnce := func(runID string) string {
+		t.Helper()
+		work := filepath.Join(home, "worktrees", runID)
+		if err := os.MkdirAll(work, 0700); err != nil {
+			t.Fatal(err)
+		}
+		envOut := filepath.Join(home, runID+"-env.txt")
+		// No host.WithEnv here: exercises the default (production) path.
+		e, err := New(blobs{}, home, []string{"api.anthropic.com"}, host.WithClaudePath(claude))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FAKECLAUDE_ENV_OUT", envOut)
+		if _, err := e.Run(context.Background(), core.StepInput{RunID: runID, StepID: "step", AttemptID: "attempt", WorkDir: work, Prompt: "hello"}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(envOut) //nolint:gosec // test-owned output
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if val, ok := strings.CutPrefix(line, "CLAUDE_CODE_TMPDIR="); ok {
+				return val
+			}
+		}
+		t.Fatal("CLAUDE_CODE_TMPDIR not set in child env")
+		return ""
+	}
+
+	dirFirst := runOnce("one")
+	dirSecond := runOnce("one") // same RunID again: must not reuse a stale directory
+
+	if dirFirst == "" || dirSecond == "" {
+		t.Fatalf("empty CLAUDE_CODE_TMPDIR: first=%q second=%q", dirFirst, dirSecond)
+	}
+	if dirFirst == dirSecond {
+		t.Fatalf("CLAUDE_CODE_TMPDIR reused across invocations instead of being fresh each time: both got %q", dirFirst)
+	}
+	resolvedCfg, err := filepath.EvalSymlinks(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{dirFirst, dirSecond} {
+		if !strings.HasPrefix(dir, resolvedCfg+string(filepath.Separator)) {
+			t.Fatalf("CLAUDE_CODE_TMPDIR %q not under state dir %q", dir, resolvedCfg)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("CLAUDE_CODE_TMPDIR %q not cleaned up after Run returned: err=%v", dir, err)
+		}
+	}
+}
+
+// TestClaudeCodeTmpdirDefault_FreshPrivateAndCleanedUp unit-tests the
+// helper directly: each call must return a fresh (never reused), 0700
+// directory under the resolved state dir, and the returned cleanup
+// func must remove it.
+func TestClaudeCodeTmpdirDefault_FreshPrivateAndCleanedUp(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	resolvedCfg, err := filepath.EvalSymlinks(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dirOne, cleanupOne, err := claudeCodeTmpdirDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirTwo, cleanupTwo, err := claudeCodeTmpdirDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirOne == dirTwo {
+		t.Fatalf("two calls returned the same directory: %q", dirOne)
+	}
+	for _, dir := range []string{dirOne, dirTwo} {
+		if !strings.HasPrefix(dir, resolvedCfg+string(filepath.Separator)) {
+			t.Fatalf("CLAUDE_CODE_TMPDIR %q not under state dir %q", dir, resolvedCfg)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("directory missing before cleanup: %v", err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("%q is not a directory", dir)
+		}
+		if info.Mode().Perm() != 0700 {
+			t.Fatalf("%q mode %v, want 0700", dir, info.Mode().Perm())
+		}
+	}
+
+	cleanupOne()
+	cleanupTwo()
+	for _, dir := range []string{dirOne, dirTwo} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("%q still exists after cleanup: err=%v", dir, err)
+		}
+	}
+}

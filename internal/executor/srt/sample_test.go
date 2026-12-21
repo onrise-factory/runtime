@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"text/template"
 	"time"
@@ -89,9 +90,27 @@ func TestSampleFactory_LoadsDraftAndReview(t *testing.T) {
 	}
 }
 
+// sampleGitHub is the fake GitHub client TestSampleFactoryClaudeSmoke and
+// the offline OpenDraftPR tests below drive. The real pipeline's
+// StepEnsureDraftPR step runs once per factory stage (see
+// internal/pipeline/executor.go's per-stage stageSteps loop), so a
+// two-stage factory calls OpenDraftPR twice by design. The real
+// github.Client.OpenDraftPR's documented contract (internal/github/
+// pullrequest.go) looks up any existing open PR by owner/repo/head
+// first: idempotent for the same identity, but a different head is a
+// different PR. OpenDraftPR here mirrors both halves of that: prCalls
+// counts every invocation (lifecycle); prsByIdentity keys each PR by
+// owner/repo/head so repeats of the same identity return the same PR
+// and a different identity never does.
 type sampleGitHub struct {
-	comments int
-	prs      int
+	mu            sync.Mutex
+	comments      int
+	prCalls       int
+	prsByIdentity map[string]*github.PullRequest
+}
+
+func prIdentity(owner, repo, head string) string {
+	return owner + "/" + repo + "#" + head
 }
 
 type sampleAgent struct{ core.Executor }
@@ -108,13 +127,83 @@ func (*sampleGitHub) Push(ctx context.Context, dir, branch, _ string) error {
 	}
 	return nil
 }
-func (g *sampleGitHub) OpenDraftPR(context.Context, string, string, string, string, string, string) (github.PullRequest, error) {
-	g.prs++
-	return github.PullRequest{Number: 1, Draft: true, State: "open"}, nil
+func (g *sampleGitHub) OpenDraftPR(_ context.Context, owner, repo, head, _, _, _ string) (github.PullRequest, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.prCalls++
+	if g.prsByIdentity == nil {
+		g.prsByIdentity = map[string]*github.PullRequest{}
+	}
+	key := prIdentity(owner, repo, head)
+	if pr, ok := g.prsByIdentity[key]; ok {
+		return *pr, nil
+	}
+	pr := &github.PullRequest{Number: len(g.prsByIdentity) + 1, Draft: true, State: "open", Head: head}
+	g.prsByIdentity[key] = pr
+	return *pr, nil
 }
 func (g *sampleGitHub) PostComment(context.Context, string, string, int, string, string, string, string) (github.Comment, bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.comments++
 	return github.Comment{}, true, nil
+}
+
+// TestSampleGitHub_OpenDraftPRIsIdempotent is an offline (no Claude, no
+// SRT) regression test for the fixture bug this round of factory#99
+// found: calling OpenDraftPR twice for the same owner/repo/head, as the
+// pipeline's per-stage StepEnsureDraftPR does for a two-stage factory,
+// must report the same logical PR identity (Number) both times,
+// mirroring the real github.Client.OpenDraftPR's documented idempotent
+// contract, while still counting both calls so a caller can assert the
+// step actually ran once per stage.
+func TestSampleGitHub_OpenDraftPRIsIdempotent(t *testing.T) {
+	gh := &sampleGitHub{}
+	first, err := gh.OpenDraftPR(context.Background(), "fixture", "sample", "onrise/sample", "main", "sample", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := gh.OpenDraftPR(context.Background(), "fixture", "sample", "onrise/sample", "main", "sample", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gh.prCalls != 2 {
+		t.Fatalf("prCalls: got %d, want 2 (one per stage)", gh.prCalls)
+	}
+	if first.Number != second.Number || first.Number != 1 {
+		t.Fatalf("PR identity changed across calls: first=%+v second=%+v", first, second)
+	}
+}
+
+// TestSampleGitHub_OpenDraftPRRequiresHeadMatch is the negative
+// counterpart: two different owner/repo/head identities must never
+// collapse into the same PR, and interleaving them must not make a
+// repeated identity drift onto the other's PR. Without this, the fake
+// could mask a real bug where the pipeline opened a draft PR against
+// the wrong branch or repo.
+func TestSampleGitHub_OpenDraftPRRequiresHeadMatch(t *testing.T) {
+	gh := &sampleGitHub{}
+	a1, err := gh.OpenDraftPR(context.Background(), "fixture", "sample", "onrise/run-a", "main", "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := gh.OpenDraftPR(context.Background(), "fixture", "sample", "onrise/run-b", "main", "b", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a1.Number == b1.Number {
+		t.Fatalf("distinct heads shared one PR identity: run-a=%+v run-b=%+v", a1, b1)
+	}
+	a2, err := gh.OpenDraftPR(context.Background(), "fixture", "sample", "onrise/run-a", "main", "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.Number != a1.Number {
+		t.Fatalf("run-a identity drifted after an interleaved run-b call: first=%+v second=%+v", a1, a2)
+	}
+	if gh.prCalls != 3 {
+		t.Fatalf("prCalls: got %d, want 3", gh.prCalls)
+	}
 }
 
 func TestSampleFactoryClaudeSmoke(t *testing.T) {
@@ -154,7 +243,13 @@ func TestSampleFactoryClaudeSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("invocation: go test ./internal/executor/srt -run TestSampleFactoryClaudeSmoke -count=1 -v; srt=%s claude=%s", strings.TrimSpace(string(srtVersion)), strings.TrimSpace(string(version)))
-	executor, err := New(&realBlobs{values: map[string]string{}}, home, []string{"api.anthropic.com"}, host.WithClaudePath(claude), host.WithTimeout(5*time.Minute))
+
+	// factory#99's CLAUDE_CODE_TMPDIR fix now lives in
+	// internal/executor/srt/srt.go (claudeCodeTmpdirDefault), applied by
+	// Run itself since this call below passes no host.WithEnv of its
+	// own. No test-side workaround needed.
+	stored := &realBlobs{values: map[string]string{}}
+	executor, err := New(stored, home, []string{"api.anthropic.com"}, host.WithClaudePath(claude), host.WithTimeout(5*time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,8 +269,9 @@ func TestSampleFactoryClaudeSmoke(t *testing.T) {
 	if result.Run.State != core.RunSucceeded {
 		t.Fatalf("sample run state: %s reason %s", result.Run.State, result.Reason)
 	}
-	if gh.prs != 1 || gh.comments != 2 {
-		t.Fatalf("sample effects: PRs %d comments %d", gh.prs, gh.comments)
+	wantPRCalls := len(factory.Pipeline.Stages) // StepEnsureDraftPR runs once per stage, by design
+	if gh.prCalls != wantPRCalls || len(gh.prsByIdentity) != 1 || gh.comments != 2 {
+		t.Fatalf("sample effects: PR calls %d (want %d) distinct PR identities %d comments %d", gh.prCalls, wantPRCalls, len(gh.prsByIdentity), gh.comments)
 	}
 	work := filepath.Join(home, "worktrees", "sample")
 	if _, err := os.Stat(filepath.Join(work, "README.md")); err != nil {
