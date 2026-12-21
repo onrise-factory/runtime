@@ -23,6 +23,40 @@ type settings struct {
 	} `json:"network"`
 }
 
+// resolveStateDir returns the directory srt's own sandbox policy treats as
+// Claude Code's writable state root (CLAUDE_CONFIG_DIR, or ~/.claude if
+// unset), created if missing and resolved to its canonical, symlink-free
+// path. Both WriteSettings (which lists it in allowWrite) and Run (which
+// derives a per-run CLAUDE_CODE_TMPDIR under it) call this so the policy
+// and the temp directory are always anchored to the same real directory,
+// never an unresolved path a symlinked ancestor could redirect.
+// filepath.EvalSymlinks requires every path component to exist, so the
+// directory is created first; if resolution still fails afterward, that
+// is treated as an error rather than silently falling back to the
+// unresolved path.
+func resolveStateDir() (string, error) {
+	state := os.Getenv("CLAUDE_CONFIG_DIR")
+	if state == "" {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		state = filepath.Join(user, ".claude")
+	}
+	state, err := filepath.Abs(state)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(state, 0700); err != nil { //nolint:gosec // CLAUDE_CONFIG_DIR is an operator-set env var, same trust level as ONRISE_HOME elsewhere in this package
+		return "", fmt.Errorf("srt: creating state dir %s: %w", state, err)
+	}
+	resolved, err := filepath.EvalSymlinks(state)
+	if err != nil {
+		return "", fmt.Errorf("srt: resolving state dir %s: %w", state, err)
+	}
+	return resolved, nil
+}
+
 func WriteSettings(home, runID, workDir string, domains []string) (string, error) {
 	if err := config.ValidateSRTAllowedDomains(domains); err != nil {
 		return "", err
@@ -61,20 +95,9 @@ func WriteSettings(home, runID, workDir string, domains []string) (string, error
 		return "", fmt.Errorf("srt: run directory is redirected")
 	}
 	path := filepath.Join(runDir, "srt-settings.json")
-	state := os.Getenv("CLAUDE_CONFIG_DIR")
-	if state == "" {
-		user, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		state = filepath.Join(user, ".claude")
-	}
-	state, err = filepath.Abs(state)
+	state, err := resolveStateDir()
 	if err != nil {
 		return "", err
-	}
-	if resolved, e := filepath.EvalSymlinks(state); e == nil {
-		state = resolved
 	}
 	var cfg settings
 	cfg.Filesystem.AllowWrite = []string{work, state}
