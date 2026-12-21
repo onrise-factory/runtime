@@ -24,9 +24,14 @@ func main() {
 			_ = os.WriteFile(filepath.Join(os.Args[3], "written-by-guest"), []byte("ok"), 0o600)
 		}
 	case "exec":
+		if os.Getenv("FAKE_SBX_HANG") == "1" {
+			time.Sleep(30 * time.Second)
+		}
 		if os.Getenv("FAKE_SBX_STREAM") == "1" {
 			_, _ = os.Stdout.Write([]byte("{\"type\":\"message\"}\n"))
 			time.Sleep(2 * time.Second)
 		}
+	case "ls":
+		_, _ = os.Stdout.Write([]byte(os.Getenv("FAKE_SBX_NAMES")))
 	}
 }

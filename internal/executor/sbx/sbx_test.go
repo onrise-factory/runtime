@@ -3,6 +3,7 @@ package sbx
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -87,11 +88,73 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := calls(t, log)
-	if !strings.Contains(strings.Join(all[1], " "), "-e CODEX_HOME=/guest/codex") {
+	if !strings.Contains(strings.Join(all[2], " "), "-e CODEX_HOME=/guest/codex") {
 		t.Fatalf("codex env missing: %v", all)
 	}
-	if strings.Contains(strings.Join(all[0], " "), credential) {
+	if strings.Contains(strings.Join(all[1], " "), credential) {
 		t.Fatal("credential path passed to sbx")
+	}
+}
+
+func TestCancelTimeoutAndSweep(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+	}{{"cancel", false}, {"timeout", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := fake(t)
+			t.Setenv("FAKE_SBX_NAMES", "onrise-old\nforeign\n")
+			t.Setenv("FAKE_SBX_HANG", "1")
+			store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			ctx := context.Background()
+			if err := store.WithTx(ctx, func(tx core.StoreTx) error {
+				if err := tx.CreateRun(ctx, core.Run{ID: "run-stop", Factory: "test", CreatedAt: time.Now()}); err != nil {
+					return err
+				}
+				return tx.RecordAttemptIntent(ctx, "run-stop", core.Attempt{ID: "attempt-stop", StartedAt: time.Now()})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e, err := New(nil, store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			callList := calls(t, log)
+			if len(callList) != 2 || strings.Join(callList[1], " ") != "rm --force onrise-old" {
+				t.Fatalf("sweep: %v", callList)
+			}
+			if tc.timeout {
+				e.SetStepTimeout(100 * time.Millisecond)
+			}
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			time.AfterFunc(150*time.Millisecond, cancel)
+			start := time.Now()
+			result, err := e.Run(runCtx, core.StepInput{RunID: "run-stop", StepID: "run_agent", AttemptID: "attempt-stop", WorkDir: t.TempDir()})
+			if time.Since(start) > 30*time.Second {
+				t.Fatal("cleanup exceeded 30s")
+			}
+			if tc.timeout {
+				if err != nil || result.Status != core.StepTimeout {
+					t.Fatalf("timeout = %v, %v", result, err)
+				}
+			} else if !errors.Is(err, context.Canceled) || result.Status != core.StepCancelled {
+				t.Fatalf("cancel = %v, %v", result, err)
+			}
+			last := calls(t, log)
+			if strings.Join(last[len(last)-1], " ") != "rm --force onrise-run-stop-attempt-stop" {
+				t.Fatalf("no cleanup: %v", last)
+			}
+			for _, args := range last {
+				if strings.Join(args, " ") == "rm --force foreign" {
+					t.Fatal("removed foreign sandbox")
+				}
+			}
+		})
 	}
 }
 
@@ -146,10 +209,10 @@ func TestRunSandboxLifecycle(t *testing.T) {
 		t.Fatalf("status %s", got.Status)
 	}
 	argv := calls(t, log)
-	if len(argv) != 4 {
+	if len(argv) != 5 {
 		t.Fatalf("calls: %v", argv)
 	}
-	want := [][]string{{"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"}, {"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"}, {"exec", "onrise-run-1-attempt-1", "claude", "-p", "--output-format", "stream-json", "--verbose"}, {"rm", "--force", "onrise-run-1-attempt-1"}}
+	want := [][]string{{"ls", "-q"}, {"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"}, {"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"}, {"exec", "onrise-run-1-attempt-1", "claude", "-p", "--output-format", "stream-json", "--verbose"}, {"rm", "--force", "onrise-run-1-attempt-1"}}
 	for i := range want {
 		if strings.Join(argv[i], "|") != strings.Join(want[i], "|") {
 			t.Errorf("call %d = %v, want %v", i, argv[i], want[i])

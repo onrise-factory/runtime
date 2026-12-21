@@ -19,10 +19,11 @@ import (
 var validID = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 type Executor struct {
-	path  string
-	blobs core.BlobStore
-	store core.Store
-	hosts []string
+	path    string
+	blobs   core.BlobStore
+	store   core.Store
+	hosts   []string
+	timeout time.Duration
 }
 
 var _ core.Executor = (*Executor)(nil)
@@ -32,8 +33,25 @@ func New(blobs core.BlobStore, store core.Store, hosts []string) (*Executor, err
 	if err != nil {
 		return nil, err
 	}
-	return &Executor{path: path, blobs: blobs, store: store, hosts: append([]string(nil), hosts...)}, nil
+	e := &Executor{path: path, blobs: blobs, store: store, hosts: append([]string(nil), hosts...), timeout: 60 * time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "ls", "-q") //nolint:gosec // resolved sbx binary
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("sbx startup sweep: %w", err)
+	}
+	for _, name := range strings.Fields(string(output)) {
+		if strings.HasPrefix(name, "onrise-") {
+			if err := e.command(ctx, "rm", "--force", name); err != nil {
+				return nil, fmt.Errorf("sbx startup sweep: %w", err)
+			}
+		}
+	}
+	return e, nil
 }
+
+func (e *Executor) SetStepTimeout(timeout time.Duration) { e.timeout = timeout }
 
 func sandboxName(input core.StepInput) (string, error) {
 	run, attempt := strings.ToLower(input.RunID), strings.ToLower(input.AttemptID)
@@ -98,9 +116,14 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 	if input.Prompt != "" {
 		argv = append(argv, input.Prompt)
 	}
-	if err := e.stream(ctx, input, argv); err != nil {
+	stepCtx, stop := context.WithTimeout(ctx, e.timeout)
+	defer stop()
+	if err := e.stream(stepCtx, input, argv); err != nil {
 		if ctx.Err() != nil {
 			return core.StepResult{Status: core.StepCancelled}, ctx.Err()
+		}
+		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) {
+			return core.StepResult{Status: core.StepTimeout}, nil
 		}
 		return core.StepResult{Status: core.StepFailed}, nil
 	}
