@@ -15,7 +15,7 @@ import (
 
 // Select returns the core.Executor for level, backed by home (an
 // ONRISE_HOME-shaped directory) for any per-run files it needs.
-func Select(level int, blobs core.BlobStore, home string) (core.Executor, error) {
+func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
 		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
@@ -42,7 +42,9 @@ func Select(level int, blobs core.BlobStore, home string) (core.Executor, error)
 		if err != nil {
 			return nil, err
 		}
-		return sbx.New(blobs, hosts)
+		var attemptStore core.Store
+		if len(stores) != 0 { attemptStore = stores[0] }
+		return sbx.New(blobs, attemptStore, hosts)
 	default:
 		return nil, fmt.Errorf("sandbox level %d is not available in this build", level)
 	}
