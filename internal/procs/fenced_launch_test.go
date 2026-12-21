@@ -83,7 +83,7 @@ func TestFencedLaunchPersistsBeforeSpawnAndReleasesLock(t *testing.T) {
 	if err != nil || record.Phase != ownership.RunningPhase || record.AgentPID != h.Identity().PID || record.HelperPID <= 0 || record.HelperStart == 0 {
 		t.Fatalf("running evidence: %+v %v", record, err)
 	}
-	if decision, err := ownership.Recover(ctx, dir); decision != ownership.Reconcile || err != nil {
+	if decision, err := ownership.Recover(ctx, dir); decision != ownership.Reconcile || !errors.Is(err, ownership.ErrReconciliationRequired) {
 		t.Fatalf("recovery: %v %v", decision, err)
 	}
 	if code, err := h.Wait(ctx); code != 0 || err != nil {
