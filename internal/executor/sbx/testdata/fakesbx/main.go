@@ -1,0 +1,46 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+func main() {
+	f, err := os.OpenFile(os.Getenv("FAKE_SBX_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		os.Exit(3)
+	}
+	b, _ := json.Marshal(os.Args[1:])
+	_, _ = f.Write(append(b, '\n'))
+	_ = f.Close()
+	if len(os.Args) == 1 {
+		return
+	}
+	if os.Getenv("FAKE_SBX_HYPERVISOR") == "1" {
+		_, _ = os.Stderr.Write([]byte("hypervisor unavailable\n"))
+		os.Exit(1)
+	}
+	switch os.Args[1] {
+	case "run":
+		if len(os.Args) > 3 {
+			_ = os.WriteFile(filepath.Join(os.Args[3], "written-by-guest"), []byte("ok"), 0o600)
+		}
+	case "exec":
+		if os.Getenv("FAKE_SBX_HANG") == "1" {
+			time.Sleep(30 * time.Second)
+		}
+		if os.Getenv("FAKE_SBX_STREAM") == "1" {
+			_, _ = os.Stdout.Write([]byte("{\"type\":\"message\"}\n"))
+			time.Sleep(2 * time.Second)
+		}
+	case "ls":
+		_, _ = os.Stdout.Write([]byte(os.Getenv("FAKE_SBX_NAMES")))
+	case "policy":
+		if os.Getenv("FAKE_SBX_DENY") == "1" {
+			_, _ = os.Stderr.Write([]byte("HTTP 403 Approval required: api.anthropic.com\n"))
+			os.Exit(1)
+		}
+	}
+}

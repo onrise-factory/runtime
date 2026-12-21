@@ -9,12 +9,13 @@ import (
 	"github.com/onrise-factory/runtime/internal/config"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
+	"github.com/onrise-factory/runtime/internal/executor/sbx"
 	"github.com/onrise-factory/runtime/internal/executor/srt"
 )
 
 // Select returns the core.Executor for level, backed by home (an
 // ONRISE_HOME-shaped directory) for any per-run files it needs.
-func Select(level int, blobs core.BlobStore, home string) (core.Executor, error) {
+func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
 		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
@@ -28,6 +29,24 @@ func Select(level int, blobs core.BlobStore, home string) (core.Executor, error)
 			return nil, err
 		}
 		selected, err := srt.New(blobs, home, domains)
+		if err != nil {
+			return nil, err
+		}
+		return selected, nil
+	case 2:
+		store, err := config.Load(config.WithHome(home))
+		if err != nil {
+			return nil, err
+		}
+		hosts, err := store.AllowHosts()
+		if err != nil {
+			return nil, err
+		}
+		var attemptStore core.Store
+		if len(stores) != 0 {
+			attemptStore = stores[0]
+		}
+		selected, err := sbx.New(blobs, attemptStore, hosts)
 		if err != nil {
 			return nil, err
 		}

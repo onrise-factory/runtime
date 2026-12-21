@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 )
 
 // ErrNotFound is returned by a Store, StoreTx, BlobStore or EventSource
@@ -53,6 +54,10 @@ type StoreTx interface {
 	// the write and the caller observing it succeeded. It returns an error
 	// satisfying errors.Is(err, ErrNotFound) if runID does not exist.
 	RecordAttemptIntent(ctx context.Context, runID string, a Attempt) error
+
+	// SetSandboxStartedAt records the successful sandbox creation time for an
+	// existing attempt. It returns ErrNotFound if the attempt is missing.
+	SetSandboxStartedAt(ctx context.Context, attemptID string, startedAt time.Time) error
 
 	// UpdateRunState moves run id from its current state to 'to', keyed to
 	// the Run.Version the caller last read with GetRun. It returns

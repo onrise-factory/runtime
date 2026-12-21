@@ -17,13 +17,31 @@ import (
 type fakeExecutor struct {
 	result core.StepResult
 	err    error
+	input  *core.StepInput
 }
 
-func (f *fakeExecutor) Run(context.Context, core.StepInput) (core.StepResult, error) {
+func (f *fakeExecutor) Run(_ context.Context, input core.StepInput) (core.StepResult, error) {
+	if f.input != nil {
+		*f.input = input
+	}
 	if f.err != nil {
 		return core.StepResult{}, f.err
 	}
 	return f.result, nil
+}
+
+func TestEnginePassesAttemptIdentity(t *testing.T) {
+	var input core.StepInput
+	exec := &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}, input: &input}
+	eng, store := newTestEngine(t, exec)
+	run := createRun(t, store, "run-identity")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
+		t.Fatal(err)
+	}
+	if input.RunID != run.ID || input.StepID != "run_agent" || input.AttemptID != string(attempt.ID) {
+		t.Fatalf("identity = %q %q %q", input.RunID, input.StepID, input.AttemptID)
+	}
 }
 
 func newTestEngine(t *testing.T, exec core.Executor) (*engine.Engine, core.Store) {
