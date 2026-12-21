@@ -1,0 +1,87 @@
+name: Diagnostic 101 watchdog (do not merge)
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/diagnostic-101-watchdog.yml
+
+permissions:
+  contents: read
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Run against recorded source
+        env:
+          SOURCE_SHA: 5db367a3d6328628550bad54003122517edd16f7
+          MODE: pre
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone -q . source
+          git -C source checkout -q --detach "$SOURCE_SHA"
+          mkdir -p diagnostic
+          {
+            echo "diagnostic_head=$(git rev-parse HEAD)"
+            echo "source_head=$(git -C source rev-parse HEAD)"
+            echo "kernel=$(uname -r)"
+            go version
+          } | tee diagnostic/metadata.txt
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          mode = os.environ['MODE']
+          name = 'TestRun_WatchdogStopKillsWholeTree'
+          command = ['go', 'test', '-count=20', '-json', '-run', f'^{name}$', './internal/executor/host'] if mode == 'pre' else ['go', 'test', '-count=100', '-v', '-run', f'^{name}$', './internal/executor/host']
+          counts = {'pass': 0, 'fail': 0, 'skip': 0}
+          missing = 0
+          with open('diagnostic/test.log', 'w', buffering=1) as log:
+              log.write('command=' + ' '.join(command) + '\n')
+              process = subprocess.Popen(command, cwd='source', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+              for line in process.stdout:
+                  log.write(line)
+                  if mode == 'pre':
+                      event = json.loads(line)
+                      if event.get('Test') == name and event.get('Action') in counts:
+                          counts[event['Action']] += 1
+                      output = event.get('Output', '')
+                      match = re.search(r'spawned child pid (\d+) is still alive', output)
+                      if match:
+                          pid = int(match.group(1))
+                          try:
+                              with open(f'/proc/{pid}/status') as status:
+                                  fields = {key: value.strip() for key, value in (row.split(':', 1) for row in status if ':' in row)}
+                              with open(f'/proc/{pid}/stat') as stat:
+                                  stat_fields = stat.read().rsplit(')', 1)[1].split()
+                              log.write(f"sample pid={pid} state={fields['State']} ppid={fields['PPid']} pgid={stat_fields[2]}\n")
+                          except OSError as error:
+                              missing += 1
+                              log.write(f'sample pid={pid} unavailable={error.__class__.__name__}\n')
+                  else:
+                      match = re.match(r'--- (PASS|FAIL|SKIP): ' + name + r'\b', line)
+                      if match:
+                          counts[match.group(1).lower()] += 1
+              rc = process.wait()
+              log.write(f'exit={rc} counts={counts} unavailable_samples={missing}\n')
+          print(f'exit={rc} counts={counts} unavailable_samples={missing}')
+          expected = 20 if mode == 'pre' else 100
+          if sum(counts.values()) != expected or (mode == 'post' and (rc != 0 or counts != {'pass': 100, 'fail': 0, 'skip': 0})):
+              raise SystemExit(1)
+          if mode == 'pre' and missing:
+              raise SystemExit('failure state sample unavailable; synchronous diagnostic required')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: watchdog-diagnostic
+          path: diagnostic/
