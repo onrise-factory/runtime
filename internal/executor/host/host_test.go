@@ -2062,6 +2062,32 @@ func TestRun_TranscriptWriteFailureDuringTokenLimitReturnsError(t *testing.T) {
 // token-limit stop must kill a spawned child, not only the directly
 // started process.
 func TestRun_WatchdogStopKillsWholeTree(t *testing.T) {
+	control := exec.Command(fakeClaudeBin) //nolint:gosec // fixed test fixture binary
+	control.Env = append(os.Environ(), "FAKECLAUDE_SCRIPT=", "FAKECLAUDE_SLEEP=30s")
+	control.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := control.Start(); err != nil {
+		t.Fatalf("start unrelated control: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = control.Process.Kill()
+		_ = control.Wait()
+	})
+	controlPID := control.Process.Pid
+	controlPGID, err := syscall.Getpgid(controlPID)
+	if err != nil {
+		t.Fatalf("control PGID: %v", err)
+	}
+	testPGID, err := syscall.Getpgid(os.Getpid())
+	if err != nil {
+		t.Fatalf("test PGID: %v", err)
+	}
+	if controlPGID != controlPID || controlPGID == testPGID {
+		t.Fatalf("control PGID = %d, control PID = %d, test PGID = %d", controlPGID, controlPID, testPGID)
+	}
+	if !procs.IsAlive(controlPID) {
+		t.Fatal("unrelated control died before watchdog stop")
+	}
+
 	scriptPath := writeScript(t, fakeScript{Lines: []string{
 		assistantLine(t, map[string]any{"input_tokens": 100}),
 	}})
@@ -2130,8 +2156,11 @@ func TestRun_WatchdogStopKillsWholeTree(t *testing.T) {
 	if result.Status != core.StepTokenLimit {
 		t.Fatalf("Status = %q, want %q", result.Status, core.StepTokenLimit)
 	}
-	if pidAlive(childPID) {
+	if procs.IsAlive(childPID) {
 		t.Errorf("spawned child pid %d is still alive after the token-limit stop", childPID)
+	}
+	if !procs.IsAlive(controlPID) {
+		t.Error("unrelated control died during watchdog stop")
 	}
 }
 
@@ -2309,10 +2338,10 @@ func TestRun_ExitPathStopsSpawnedChildOnTokenLimit(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(grace + 2*time.Second)
-	for pidAlive(childPID) && time.Now().Before(deadline) {
+	for procs.IsAlive(childPID) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if pidAlive(childPID) {
+	if procs.IsAlive(childPID) {
 		t.Errorf("spawned child pid %d is still alive after the exit-path token-limit stop", childPID)
 	}
 }
