@@ -61,7 +61,7 @@ func TestSelect_UnsupportedLevelReturnsExactNotAvailableMessage(t *testing.T) {
 
 func TestSelectLevel2AndAllowHosts(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "sbx"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "sbx"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // test executable, as in srt_test.go
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)

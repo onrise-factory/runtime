@@ -13,7 +13,11 @@ func TestSandboxStartRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
 	err = store.WithTx(ctx, func(tx core.StoreTx) error {
 		if err := tx.CreateRun(ctx, core.Run{ID: "run-sbx", Factory: "test", CreatedAt: stamp}); err != nil {

@@ -21,7 +21,7 @@ func fake(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "sbx")
-	out, err := exec.Command("go", "build", "-o", bin, "./testdata/fakesbx").CombinedOutput()
+	out, err := exec.Command("go", "build", "-o", bin, "./testdata/fakesbx").CombinedOutput() //nolint:gosec // fixed test fixture build, as in srt_test.go
 	if err != nil {
 		t.Fatalf("build fake: %v: %s", err, out)
 	}
@@ -37,7 +37,11 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	ctx := context.Background()
 	if err := store.WithTx(ctx, func(tx core.StoreTx) error {
 		if err := tx.CreateRun(ctx, core.Run{ID: "run-stream", Factory: "test", CreatedAt: time.Now()}); err != nil {
@@ -54,7 +58,7 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	t.Setenv("FAKE_SBX_STREAM", "1")
 	t.Setenv("CODEX_HOME", "/guest/codex")
 	credential := filepath.Join(t.TempDir(), "forwarded-credential")
-	if err := os.WriteFile(credential, []byte("secret-sentinel"), 0o000); err != nil {
+	if err := os.WriteFile(credential, []byte("secret-sentinel"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("FAKE_SBX_CREDENTIAL", credential)
@@ -62,6 +66,7 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkCredential := watchCredential(t, credential)
 	input := core.StepInput{RunID: "run-stream", StepID: "run_agent", AttemptID: "attempt-stream", WorkDir: t.TempDir(), Args: []string{"codex"}}
 	done := make(chan error, 1)
 	start := time.Now()
@@ -87,6 +92,7 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	checkCredential()
 	all := calls(t, log)
 	if !strings.Contains(strings.Join(all[2], " "), "-e CODEX_HOME=/guest/codex") {
 		t.Fatalf("codex env missing: %v", all)
@@ -109,7 +115,11 @@ func TestCancelTimeoutAndSweep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer store.Close()
+			defer func() {
+				if err := store.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			ctx := context.Background()
 			if err := store.WithTx(ctx, func(tx core.StoreTx) error {
 				if err := tx.CreateRun(ctx, core.Run{ID: "run-stop", Factory: "test", CreatedAt: time.Now()}); err != nil {
@@ -186,7 +196,11 @@ func TestSbxDependencyAndDeniedNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer store.Close()
+		defer func() {
+			if err := store.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		ctx := context.Background()
 		if err := store.WithTx(ctx, func(tx core.StoreTx) error {
 			if err := tx.CreateRun(ctx, core.Run{ID: "run-deny", Factory: "test", CreatedAt: time.Now()}); err != nil {
@@ -214,7 +228,7 @@ func TestSbxDependencyAndDeniedNetwork(t *testing.T) {
 
 func calls(t *testing.T, path string) [][]string {
 	t.Helper()
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // test-owned call log under t.TempDir(), as in host_test.go
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -241,7 +255,11 @@ func TestRunSandboxLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
 		if err := tx.CreateRun(context.Background(), core.Run{ID: "Run-1", Factory: "test", CreatedAt: time.Now()}); err != nil {
 			return err
