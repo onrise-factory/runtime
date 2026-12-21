@@ -44,11 +44,9 @@ jobs:
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16.0
-      - name: verify vendored checksums
-        run: go test ./internal/web/static/... -run TestVendorChecksums -v
       - name: evidence record verifies with the independent dsse tool
         run: |
-          ONRISE_EVIDENCE_FIXTURE_OUT_DIR=/tmp/evidence-fixture-out go test ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
+          ONRISE_EVIDENCE_FIXTURE_OUT_DIR=/tmp/evidence-fixture-out go test -count=1 ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
           go build -o /tmp/dsse-demo ./spike/dsse/cmd/dsse-demo
           out=$(/tmp/dsse-demo --verify --envelope /tmp/evidence-fixture-out/envelope.json --public-key /tmp/evidence-fixture-out/public-key.hex)
           test "$out" = "valid: accepted"

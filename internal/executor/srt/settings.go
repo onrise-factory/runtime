@@ -13,11 +13,13 @@ import (
 type settings struct {
 	Filesystem struct {
 		AllowWrite []string `json:"allowWrite"`
+		DenyWrite  []string `json:"denyWrite"`
 		DenyRead   []string `json:"denyRead"`
 		AllowRead  []string `json:"allowRead"`
 	} `json:"filesystem"`
 	Network struct {
 		AllowedDomains []string `json:"allowedDomains"`
+		DeniedDomains  []string `json:"deniedDomains"`
 	} `json:"network"`
 }
 
@@ -76,6 +78,7 @@ func WriteSettings(home, runID, workDir string, domains []string) (string, error
 	}
 	var cfg settings
 	cfg.Filesystem.AllowWrite = []string{work, state}
+	cfg.Filesystem.DenyWrite = []string{}
 	cfg.Filesystem.AllowRead = []string{work}
 	realHome := os.Getenv("ONRISE_HOME")
 	if realHome == "" {
@@ -90,6 +93,7 @@ func WriteSettings(home, runID, workDir string, domains []string) (string, error
 	}
 	cfg.Filesystem.DenyRead = []string{filepath.Join(root, "scenarios"), filepath.Join(root, "keys"), filepath.Join(realHome, "scenarios"), filepath.Join(realHome, "keys"), filepath.Join(root, "worktrees")}
 	cfg.Network.AllowedDomains = append([]string{}, domains...)
+	cfg.Network.DeniedDomains = []string{}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return "", err
