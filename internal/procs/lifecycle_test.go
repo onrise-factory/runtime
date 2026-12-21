@@ -20,10 +20,9 @@ import (
 	"time"
 )
 
-// readEOFBounded asserts f hits EOF without a regression (a reappeared
-// leak, a descendant never actually cleaned up) hanging the test
-// itself: a plain, unbounded Read here would block forever instead of
-// failing.
+// readEOFBounded asserts f hits EOF without a regression (a leaked
+// descendant) hanging the test itself: a plain, unbounded Read would
+// block forever instead of failing.
 func readEOFBounded(t *testing.T, f *os.File) {
 	t.Helper()
 	if err := f.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -51,16 +50,12 @@ func TestLifecycle_NaturalExit_ReportsExitedCleanly(t *testing.T) {
 
 // TestLifecycle_NaturalLeaderExit_KillsSurvivingDescendant_ClosesOutput
 // proves the exact survivor scenario this layer exists to close: a
-// leader that already exited on its own can still leave a live
-// descendant behind in the same group, holding the agent's own output
-// open. Run must clean that descendant up too, identically to a
-// cancellation, before the caller ever sees EOF -- and this checks
-// that directly, by PID, not only via the indirect EOF signal.
-//
-// The helper leader only reports "ready <pid>" (letting this test
-// learn which process to check) once its own descendant has itself
-// deterministically proved it is running and holding the output open;
-// see spawnDescendantInheritingStdoutThenExit.
+// leader that already exited can still leave a live descendant
+// behind in the same group, holding the agent's output open. Run
+// must clean that up too before the caller sees EOF -- checked
+// directly, by PID. The helper leader reports "ready <pid>" only
+// once its descendant has proved it is running and holding output
+// open; see spawnDescendantInheritingStdoutThenExit.
 func TestLifecycle_NaturalLeaderExit_KillsSurvivingDescendant_ClosesOutput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -142,14 +137,12 @@ func TestLifecycle_ControlEOF_KillsAgent_ReportsControlEOF(t *testing.T) {
 }
 
 // TestLifecycle_ConcurrentCallers_ConsistentAcrossMixedTriggers proves
-// Run is safe to call repeatedly and concurrently, and that its cause
-// stays consistent even when callers don't share one ctx: one caller's
-// own ctx actually fires ("canceled"); the rest pass a ctx that never
-// does, relying only on the stop that caller caused. Those must never
-// be misattributed as "exited" (the agent never ends on its own here)
-// -- only "canceled" or the generic, still-true "stopped" are correct,
-// so this avoids the brittle, single-shared-ctx assertion that only
-// "canceled" is ever the first caller.
+// Run is safe to call repeatedly and concurrently, and its cause stays
+// consistent even when callers don't share one ctx: one caller's own
+// ctx actually fires ("canceled"); the rest pass a ctx that never
+// does, relying only on the stop that caller caused. Neither may ever
+// be misattributed as "exited" (the agent never ends on its own
+// here) -- only "canceled" or the generic "stopped" are correct.
 func TestLifecycle_ConcurrentCallers_ConsistentAcrossMixedTriggers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -215,10 +208,9 @@ func TestConfirmOwnedGroup_RefusesStaleIdentity(t *testing.T) {
 	}
 }
 
-// TestKillAndConfirmAgent_StaleIdentity_NeverSignals proves the cleanup
-// path's own safety invariant directly: a stale identity must reach
-// neither signalGroupFn nor any real kill, only the bounded, signal-
-// free sole Wait that retains sole-reaper duty regardless.
+// TestKillAndConfirmAgent_StaleIdentity_NeverSignals proves a stale
+// identity reaches neither signalGroupFn nor any real kill, only the
+// bounded, signal-free sole Wait that retains sole-reaper duty.
 func TestKillAndConfirmAgent_StaleIdentity_NeverSignals(t *testing.T) {
 	cmd := helperCommand("sleep-ignore-term")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -262,11 +254,9 @@ func TestKillAndConfirmAgent_StaleIdentity_NeverSignals(t *testing.T) {
 }
 
 // TestKillAndConfirmAgent_InconclusiveSignal_FallsBackToGroupIsEmpty
-// proves an ESRCH/EPERM reported by the SIGKILL send is never treated
-// as either outcome on its own: the real SIGKILL underneath this
-// mislabeled send still reaches and empties the group, so cleanup must
-// still report success through groupIsEmpty, the same
-// ErrCleanupUncertain-free result a caller of Run would see.
+// proves an ESRCH/EPERM from the SIGKILL send is never treated as
+// either outcome alone: the real SIGKILL underneath still empties
+// the group, so cleanup still reports the same success Run would see.
 func TestKillAndConfirmAgent_InconclusiveSignal_FallsBackToGroupIsEmpty(t *testing.T) {
 	cmd := helperCommand("sleep-ignore-term")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -296,20 +286,14 @@ func TestKillAndConfirmAgent_InconclusiveSignal_FallsBackToGroupIsEmpty(t *testi
 	}
 }
 
-// killPIDAndReap independently reaps a process, bounded by timeout,
-// regardless of whether production code's own signal or an earlier
-// setup/assertion step ever ran -- teardown must never depend on
-// either, or it can block for an hour-long SIGTERM-ignoring sleep. It
-// signals and waits through proc, Go's own pidfd-backed os.Process,
-// never a raw PID that could since be reused by an unrelated process.
-// alreadyReaped (nil if that could never apply) skips the signal and
-// wait once production code's own real Wait already completed, so
-// this is never a second signal after a reap, nor a competing wait.
-func killPIDAndReap(t *testing.T, proc *os.Process, alreadyReaped func() bool, wait func() error, timeout time.Duration) {
+// killPIDAndReap independently reaps proc, bounded by timeout. The
+// caller must own proc exclusively, with no concurrent goroutine
+// (e.g. an abandoned production boundedCmdWait) still signalling or
+// waiting on it, or this races that goroutine; see the leader
+// teardown below for a caller that hands off to one instead. Signals
+// and waits via proc, Go's os.Process, never a raw, reusable PID.
+func killPIDAndReap(t *testing.T, proc *os.Process, wait func() error, timeout time.Duration) {
 	t.Helper()
-	if alreadyReaped != nil && alreadyReaped() {
-		return
-	}
 	_ = proc.Signal(syscall.SIGKILL)
 	done := make(chan struct{})
 	go func() { _ = wait(); close(done) }()
@@ -333,17 +317,38 @@ func TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain(t *testi
 	if err := leader.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	// Registered before any later, fallible step; must still reap
-	// leader even if killAndConfirmAgent is never reached.
-	// ProcessState is only ever set by a real Wait that completed.
-	defer killPIDAndReap(t, leader.Process, func() bool { return leader.ProcessState != nil },
-		func() error { _, err := leader.Process.Wait(); return err }, 2*time.Second)
+
+	// boundedCmdWait's own goroutine is leader's sole real reaper once
+	// killAndConfirmAgent runs, even if abandoned by its own timeout:
+	// this override still performs that one real Wait, only also
+	// closing reaped when it completes, so teardown can hand off to
+	// it below instead of racing a second signal or Wait against it.
+	reaped := make(chan struct{})
+	origWait := cmdWaitFn
+	cmdWaitFn = func(c *exec.Cmd) error { err := c.Wait(); close(reaped); return err }
+
+	// Independently reaped only if the handoff above never ran;
+	// otherwise hands off to it, with nothing of its own competing.
+	reached := false
+	defer func() {
+		cmdWaitFn = origWait
+		if !reached {
+			killPIDAndReap(t, leader.Process, func() error { _, err := leader.Process.Wait(); return err }, 2*time.Second)
+			return
+		}
+		select {
+		case <-reaped:
+		case <-time.After(2 * time.Second):
+			t.Errorf("leader did not reap within 2s")
+		}
+	}()
 	id := Identity{PID: leader.Process.Pid, StartTime: mustStartTime(t, leader.Process.Pid), GroupID: leader.Process.Pid}
 
 	// The descendant moves into leader's group, so its own stale,
 	// pre-join GroupID is never where it lives: target it by PID.
+	// Nothing production-side ever reaps it, so teardown owns it.
 	descendant := startReadyHelperJoiningGroup(t, leader.Process.Pid)
-	defer killPIDAndReap(t, descendant.cmd.Process, nil, func() error { _, err := descendant.Wait(); return err }, 2*time.Second)
+	defer killPIDAndReap(t, descendant.cmd.Process, func() error { _, err := descendant.Wait(); return err }, 2*time.Second)
 
 	// Proves the real, current membership instead of assuming the
 	// later self-Setpgid into leader's existing group was honored.
@@ -359,6 +364,7 @@ func TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain(t *testi
 	signalGroupFn = func(int, syscall.Signal) error { return syscall.ESRCH }
 	defer func() { signalGroupFn = orig }()
 
+	reached = true
 	_, cleanupErr := killAndConfirmAgent(leader, id, 2*time.Second)
 	if !errors.Is(cleanupErr, ErrCleanupUncertain) {
 		t.Fatalf("cleanupErr = %v, want ErrCleanupUncertain", cleanupErr)
@@ -366,15 +372,12 @@ func TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain(t *testi
 }
 
 // TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI
-// calls the real runAgentLifecycle directly, in process -- it is just
-// a function, so no re-exec is needed -- with a real child, a stop
-// pipe reporting EOF immediately, and an injected cmdWaitFn forcing
-// killAndConfirmAgent's own bounded-wait timeout. That naturally
-// yields both a non-empty Error and CleanupError, via this exact
-// function's own enc.Encode over the real JSON codec, checked through
-// the public Wait and Run: fails if either field is ever dropped, or
-// either method mis-parses what was actually produced -- not a
-// hand-built reply.
+// calls the real runAgentLifecycle directly, in process (no re-exec
+// needed), with a real child, a stop pipe reporting EOF immediately,
+// and an injected cmdWaitFn forcing killAndConfirmAgent's own
+// bounded-wait timeout. That yields a non-empty Error and
+// CleanupError via this function's own enc.Encode, checked through
+// the public Wait and Run: fails if either is dropped or mis-parsed.
 func TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI(t *testing.T) {
 	cmd := helperCommand("sleep-ignore-term")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -385,8 +388,9 @@ func TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI(t *test
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer killPIDAndReap(t, cmd.Process, func() bool { return cmd.ProcessState != nil },
-		func() error { _, err := cmd.Process.Wait(); return err }, 2*time.Second)
+	// cmdWaitFn is mocked below and never performs a real Wait, so
+	// nothing else ever reaps cmd: teardown owns it exclusively.
+	defer killPIDAndReap(t, cmd.Process, func() error { _, err := cmd.Process.Wait(); return err }, 2*time.Second)
 	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
 		t.Fatalf("waiting for helper ready signal: %v", err)
 	}
@@ -443,10 +447,9 @@ func mustStartTime(t *testing.T, pid int) int64 {
 }
 
 // TestAwaitExitOrStop_NaturalExitWins and
-// TestAwaitExitOrStop_StopWins_WhenAgentNeverExits give deterministic,
-// non-flaky proof of the race's two outcomes: a fast-exiting process
-// wins on its own, and a still-running one only ends once stop reports
-// EOF.
+// TestAwaitExitOrStop_StopWins_WhenAgentNeverExits give deterministic
+// proof of the race's two outcomes: a fast-exiting process wins on
+// its own; a still-running one only ends once stop reports EOF.
 func TestAwaitExitOrStop_NaturalExitWins(t *testing.T) {
 	h, err := Start(helperCommand("waitability-child-fast"))
 	if err != nil {
@@ -493,14 +496,11 @@ func TestAwaitExitOrStop_StopWins_WhenAgentNeverExits(t *testing.T) {
 }
 
 // TestLifecycle_DescriptorOwnership_NoLeakAcrossManyRuns lowers this
-// process's own file-descriptor limit so that any descriptor Launch or
-// Run fails to release shows up as a real, immediate error within a
-// bounded number of iterations, rather than requiring OS-specific
-// descriptor enumeration. 300 leaves headroom for the race detector's
-// own, much higher baseline fd/thread usage under "go test -race":
-// a tighter limit (128 measured) starves the runtime itself instead of
-// cleanly surfacing a leak, hanging the whole process rather than
-// failing this test.
+// process's own fd limit so any descriptor Launch or Run fails to
+// release surfaces as a real error within a bounded number of
+// iterations. 300 leaves headroom for -race's own higher baseline
+// fd/thread usage; a tighter limit (128 measured) starves the
+// runtime itself instead of failing this test.
 func TestLifecycle_DescriptorOwnership_NoLeakAcrossManyRuns(t *testing.T) {
 	var original syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &original); err != nil {
