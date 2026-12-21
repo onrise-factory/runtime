@@ -1,4 +1,8 @@
-@import 'tailwindcss';
+@import 'tailwindcss' source(none);
+@source '../../index.html';
+@source '../../gallery.html';
+@source '../gallery/**/*.tsx';
+@source not '../gallery/**/*.test.tsx';
 @import '../theme/tokens.css';
 
 @theme {

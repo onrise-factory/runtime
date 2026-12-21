@@ -1,24 +1,13 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { walkFiles } from './lib/walk.mjs'
 
 export function listFilesRecursively(dir) {
-  const result = []
-
-  function walk(current) {
-    for (const entry of readdirSync(current)) {
-      const full = join(current, entry)
-      if (statSync(full).isDirectory()) {
-        walk(full)
-      } else {
-        result.push(relative(dir, full))
-      }
-    }
-  }
-
-  walk(dir)
-  return result.sort()
+  return walkFiles(dir)
+    .map((full) => relative(dir, full))
+    .sort()
 }
 
 export function compareTrees(freshDir, committedDir) {
