@@ -53,10 +53,10 @@ func ObserveChildExit(ctx context.Context, pid int, startTime int64) (bool, erro
 	if n != 0 && events[0].Flags&unix.EV_ERROR != 0 {
 		// ESRCH is common when the child exits between inspection and
 		// registration. Only a matching waitable zombie settles that race.
-		if unix.Errno(events[0].Data) == unix.ESRCH {
+		if events[0].Data == int64(unix.ESRCH) {
 			return childExitState(pid, startTime)
 		}
-		return false, unix.Errno(events[0].Data)
+		return false, unix.EIO
 	}
 	if n != 0 {
 		return observedChildEvent(events[0], pid, startTime)
@@ -85,9 +85,12 @@ func ObserveChildExit(ctx context.Context, pid int, startTime int64) (bool, erro
 
 func observedChildEvent(event unix.Kevent_t, pid int, startTime int64) (bool, error) {
 	if event.Flags&unix.EV_ERROR != 0 {
-		return false, unix.Errno(event.Data)
+		if event.Data == int64(unix.ESRCH) {
+			return childExitState(pid, startTime)
+		}
+		return false, unix.EIO
 	}
-	if event.Ident != uint64(pid) || event.Filter != unix.EVFILT_PROC || event.Fflags&unix.NOTE_EXIT == 0 {
+	if event.Filter != unix.EVFILT_PROC || event.Fflags&unix.NOTE_EXIT == 0 {
 		return false, unix.EINVAL
 	}
 	return childExitState(pid, startTime)
