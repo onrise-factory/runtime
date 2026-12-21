@@ -185,6 +185,7 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 			OK       bool   `json:"ok"`
 			Category string `json:"category"`
 			Status   string `json:"status"`
+			Verify   string `json:"verify"`
 		} `json:"allowed"`
 		Direct struct {
 			OK       bool   `json:"ok"`
@@ -206,7 +207,7 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("HTTP diagnosis: proxy=%t caEnv=%+v allowed=%+v denied=%+v direct=%+v loopback=%+v", got.ProxyConfigured, got.CAEnv, got.Allowed, got.Denied, got.Direct, got.Loopback)
-	if !got.WorkWrite || got.OutsideWrite || got.CaseRead || got.KeyRead || !got.AllowedHTTP || !got.ProxyConfigured || got.Direct.OK || got.DeniedHTTP || got.LoopbackUI {
+	if !got.WorkWrite || got.OutsideWrite || got.CaseRead || got.KeyRead || !got.AllowedHTTP || got.Allowed.Status != "200" || got.Allowed.Verify != "0" || !got.ProxyConfigured || got.Direct.OK || got.DeniedHTTP || got.LoopbackUI {
 		t.Fatalf("isolation result: %+v; probe stderr: %s", got, stored.stderr())
 	}
 	if _, err := os.Stat(filepath.Join(work, "write.txt")); err != nil {
