@@ -1,9 +1,13 @@
 package sbx
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -60,7 +64,11 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 	if e.store == nil {
 		return core.StepResult{}, errors.New("sbx: store required")
 	}
-	if err := e.command(ctx, "run", "claude", input.WorkDir, "--detach", "--name", name, "--skills", "off"); err != nil {
+	agent := "claude"
+	if len(input.Args) != 0 && input.Args[0] == "codex" {
+		agent = "codex"
+	}
+	if err := e.command(ctx, "run", agent, input.WorkDir, "--detach", "--name", name, "--skills", "off"); err != nil {
 		return core.StepResult{}, err
 	}
 	defer func() {
@@ -81,11 +89,69 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 			return core.StepResult{}, err
 		}
 	}
-	if err := e.command(ctx, "exec", name, "claude", "-p", "--output-format", "stream-json", "--verbose"); err != nil {
+	argv := []string{"exec", name}
+	if agent == "codex" {
+		argv = append(argv, "-e", "CODEX_HOME="+os.Getenv("CODEX_HOME"), "codex", "exec", "--json", "-C", input.WorkDir)
+	} else {
+		argv = append(argv, "claude", "-p", "--output-format", "stream-json", "--verbose")
+	}
+	if input.Prompt != "" {
+		argv = append(argv, input.Prompt)
+	}
+	if err := e.stream(ctx, input, argv); err != nil {
 		if ctx.Err() != nil {
 			return core.StepResult{Status: core.StepCancelled}, ctx.Err()
 		}
 		return core.StepResult{Status: core.StepFailed}, nil
 	}
 	return core.StepResult{Status: core.StepSucceeded}, nil
+}
+
+func (e *Executor) stream(ctx context.Context, input core.StepInput, args []string) error {
+	cmd := exec.CommandContext(ctx, e.path, args...) //nolint:gosec // trusted sbx path and separate argv
+	cmd.Stdin = nil
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	key := fmt.Sprintf("runs/%s/steps/%s/attempts/%s/transcript.jsonl", input.RunID, input.StepID, input.AttemptID)
+	var transcript []byte
+	reader := bufio.NewReader(stdout)
+	var readErr error
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err == nil {
+			transcript = append(transcript, line...)
+			if e.blobs != nil {
+				if putErr := e.blobs.Put(context.Background(), key, bytes.NewReader(transcript)); putErr != nil {
+					readErr = putErr
+					break
+				}
+			}
+			if input.Transcript != nil {
+				if _, writeErr := input.Transcript.Write(line); writeErr != nil {
+					readErr = writeErr
+					break
+				}
+			}
+			continue
+		}
+		if !errors.Is(err, io.EOF) {
+			readErr = err
+		}
+		break
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return fmt.Errorf("sbx transcript: %w", readErr)
+	}
+	if waitErr != nil {
+		return fmt.Errorf("sbx exec: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }

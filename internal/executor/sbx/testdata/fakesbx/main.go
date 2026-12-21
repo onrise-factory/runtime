@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 func main() {
@@ -21,6 +22,11 @@ func main() {
 	case "run":
 		if len(os.Args) > 3 {
 			_ = os.WriteFile(filepath.Join(os.Args[3], "written-by-guest"), []byte("ok"), 0o600)
+		}
+	case "exec":
+		if os.Getenv("FAKE_SBX_STREAM") == "1" {
+			_, _ = os.Stdout.Write([]byte("{\"type\":\"message\"}\n"))
+			time.Sleep(2 * time.Second)
 		}
 	}
 }
