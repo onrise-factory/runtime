@@ -56,7 +56,7 @@ describe('bootstrap build output', () => {
 
   it('emits the bootstrap as a self-contained classic script with no import/export', () => {
     const script = readFileSync(join(outDir, 'theme-bootstrap.js'), 'utf8')
-    expect(script).not.toMatch(/\bimport\s/)
+    expect(script).not.toMatch(/\bimport\b/)
     expect(script).not.toMatch(/\bexport\s/)
   })
 })
