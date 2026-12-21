@@ -25,6 +25,86 @@ import (
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
+// stageCommit is one parsed git-log record matching commitStage's
+// contract (internal/pipeline/git.go): subject "onrise: <name>" plus an
+// Onrise-Stage: <index> trailer in the body. stage is -1 if no such
+// trailer was found.
+type stageCommit struct {
+	subject string
+	stage   int
+}
+
+// parseStageCommits parses the n most recent commits in dir into one
+// stageCommit per commit, newest first. It uses NUL ("\x00") immediately
+// followed by git's own automatic per-entry trailing newline as the
+// record terminator, not NUL alone: git appends that trailing newline
+// after every --format expansion regardless of a custom separator
+// placed before it, so splitting on a bare "\x00" leaves a leading "\n"
+// on every subject but the first and a spurious trailing empty record.
+// A real commit message can never contain a NUL byte, so this two-byte
+// terminator can only occur at a boundary this format string inserted.
+func parseStageCommits(t *testing.T, dir string, n int) []stageCommit {
+	t.Helper()
+	out, err := exec.Command("git", "-C", dir, "log", "--format=%s%x01%B%x00", fmt.Sprintf("-%d", n)).Output() //nolint:gosec // disposable test-owned worktree path
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := strings.TrimSuffix(string(out), "\x00\n")
+	if trimmed == "" {
+		return nil
+	}
+	records := strings.Split(trimmed, "\x00\n")
+	commits := make([]stageCommit, len(records))
+	for i, rec := range records {
+		parts := strings.SplitN(rec, "\x01", 2)
+		if len(parts) != 2 {
+			t.Fatalf("malformed commit record %d: missing field separator (len %d)", i, len(rec))
+		}
+		stageIdx := -1
+		for _, line := range strings.Split(parts[1], "\n") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "Onrise-Stage: "); ok {
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					t.Fatalf("commit %d: bad Onrise-Stage trailer %q: %v", i, v, err)
+				}
+				stageIdx = n
+			}
+		}
+		commits[i] = stageCommit{subject: parts[0], stage: stageIdx}
+	}
+	return commits
+}
+
+// checkStageCommits validates commits (newest first, as parseStageCommits
+// returns them) against stageNames' pipeline contract: exactly one commit
+// per stage, each with the matching "onrise: <name>" subject and
+// Onrise-Stage trailer, in descending stage order (the last stage's
+// commit first, matching internal/pipeline/executor.go's per-stage
+// commit loop). Reported errors carry only indices and stage names,
+// never a commit's own subject or body text.
+func checkStageCommits(commits []stageCommit, stageNames []string) error {
+	if len(commits) != len(stageNames) {
+		return fmt.Errorf("stage commit count: got %d want %d", len(commits), len(stageNames))
+	}
+	seen := make([]bool, len(stageNames))
+	for i, c := range commits {
+		if c.stage < 0 || c.stage >= len(stageNames) {
+			return fmt.Errorf("commit at position %d: stage %d out of range (missing or malformed Onrise-Stage trailer)", i, c.stage)
+		}
+		if seen[c.stage] {
+			return fmt.Errorf("stage %d: duplicate commit", c.stage)
+		}
+		seen[c.stage] = true
+		if wantStage := len(stageNames) - 1 - i; c.stage != wantStage {
+			return fmt.Errorf("commit at position %d: stage %d, want %d (wrong order)", i, c.stage, wantStage)
+		}
+		if want := "onrise: " + stageNames[c.stage]; c.subject != want {
+			return fmt.Errorf("commit for stage %d: subject mismatch", c.stage)
+		}
+	}
+	return nil
+}
+
 func sampleFixture(t *testing.T) (string, string, csfs.Factory) {
 	t.Helper()
 	home, work := realHome(t)
@@ -89,6 +169,87 @@ func TestSampleFactory_LoadsDraftAndReview(t *testing.T) {
 			t.Fatalf("empty %s prompt", stage.Name)
 		}
 	}
+}
+
+// makeStageCommitRepo creates a disposable git repo with one commit per
+// entry, in the order given, using commitStage's exact message shape
+// (internal/pipeline/git.go): subject and body passed straight through
+// as given to "git commit". It never echoes git's own output, since
+// that would otherwise reprint whatever subject/body the test supplied.
+func makeStageCommitRepo(t *testing.T, commits []struct{ subject, body string }) string {
+	t.Helper()
+	dir := t.TempDir()
+	git := func(args ...string) {
+		cmd := exec.Command("git", args...) //nolint:gosec // fixed test-owned git commands
+		cmd.Dir = dir
+		if _, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	git("init")
+	for _, c := range commits {
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", c.subject, "-m", c.body)
+	}
+	return dir
+}
+
+// TestParseStageCommits_RealDisposableGitHistory is the factory#99
+// review-round-2 regression test for the git-log framing bug: a bare
+// "\x00" separator leaves a leading "\n" on every subject but the first
+// commit's and a spurious trailing empty record, because git always
+// appends its own trailing newline after a --format expansion. It
+// exercises parseStageCommits and checkStageCommits -- the exact
+// helpers TestSampleFactoryClaudeSmoke uses -- against real, disposable
+// git history, offline and without any Claude/SRT involvement.
+func TestParseStageCommits_RealDisposableGitHistory(t *testing.T) {
+	trailer := func(attempt string, stage int) string {
+		return fmt.Sprintf("Onrise-Attempt: %s\nOnrise-Stage: %d", attempt, stage)
+	}
+	type rec = struct{ subject, body string }
+
+	t.Run("two valid commits in correct order", func(t *testing.T) {
+		dir := makeStageCommitRepo(t, []rec{
+			{"onrise: draft", trailer("a1", 0)},
+			{"onrise: review", trailer("a1", 1)},
+		})
+		commits := parseStageCommits(t, dir, 2)
+		if err := checkStageCommits(commits, []string{"draft", "review"}); err != nil {
+			t.Fatalf("expected valid history to pass: %v", err)
+		}
+	})
+
+	t.Run("wrong order", func(t *testing.T) {
+		dir := makeStageCommitRepo(t, []rec{
+			{"onrise: review", trailer("a1", 1)},
+			{"onrise: draft", trailer("a1", 0)},
+		})
+		commits := parseStageCommits(t, dir, 2)
+		if err := checkStageCommits(commits, []string{"draft", "review"}); err == nil {
+			t.Fatal("expected swapped stage order to be rejected")
+		}
+	})
+
+	t.Run("duplicate stage", func(t *testing.T) {
+		dir := makeStageCommitRepo(t, []rec{
+			{"onrise: draft", trailer("a1", 0)},
+			{"onrise: draft again", trailer("a1", 0)},
+		})
+		commits := parseStageCommits(t, dir, 2)
+		if err := checkStageCommits(commits, []string{"draft", "review"}); err == nil {
+			t.Fatal("expected a repeated stage index to be rejected")
+		}
+	})
+
+	t.Run("missing trailer", func(t *testing.T) {
+		dir := makeStageCommitRepo(t, []rec{
+			{"onrise: draft", "Onrise-Attempt: a1"}, // no Onrise-Stage trailer
+			{"onrise: review", trailer("a1", 1)},
+		})
+		commits := parseStageCommits(t, dir, 2)
+		if err := checkStageCommits(commits, []string{"draft", "review"}); err == nil {
+			t.Fatal("expected a missing Onrise-Stage trailer to be rejected")
+		}
+	})
 }
 
 // sampleGitHub is the fake GitHub client TestSampleFactoryClaudeSmoke and
@@ -282,47 +443,13 @@ func TestSampleFactoryClaudeSmoke(t *testing.T) {
 	// commitStage), not a loose substring of the combined log: subject
 	// "onrise: <stage.Name>" and an "Onrise-Stage: <index>" trailer in
 	// the body, one commit per stage, newest-first in git log order.
-	log, err := exec.Command("git", "-C", work, "log", "--format=%s%x01%B%x00", "-2").Output() //nolint:gosec // disposable worktree path
-	if err != nil {
+	stageNames := make([]string, len(factory.Pipeline.Stages))
+	for i, stage := range factory.Pipeline.Stages {
+		stageNames[i] = stage.Name
+	}
+	commits := parseStageCommits(t, work, len(stageNames))
+	if err := checkStageCommits(commits, stageNames); err != nil {
 		t.Fatal(err)
-	}
-	records := strings.Split(strings.TrimRight(string(log), "\x00"), "\x00")
-	if len(records) != len(factory.Pipeline.Stages) {
-		t.Fatalf("stage commit count: got %d want %d: %q", len(records), len(factory.Pipeline.Stages), log)
-	}
-	stageCommits := make([]int, len(records))
-	for i, rec := range records {
-		parts := strings.SplitN(rec, "\x01", 2)
-		if len(parts) != 2 {
-			t.Fatalf("malformed commit record: %q", rec)
-		}
-		subject, body := parts[0], parts[1]
-		stageIdx := -1
-		for _, line := range strings.Split(body, "\n") {
-			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "Onrise-Stage: "); ok {
-				n, err := strconv.Atoi(v)
-				if err != nil {
-					t.Fatalf("commit %q: bad Onrise-Stage trailer %q: %v", subject, v, err)
-				}
-				stageIdx = n
-			}
-		}
-		if stageIdx < 0 || stageIdx >= len(factory.Pipeline.Stages) {
-			t.Fatalf("commit %q: missing or out-of-range Onrise-Stage trailer (got %d)", subject, stageIdx)
-		}
-		if want := "onrise: " + factory.Pipeline.Stages[stageIdx].Name; subject != want {
-			t.Fatalf("commit for stage %d: subject %q, want %q", stageIdx, subject, want)
-		}
-		stageCommits[i] = stageIdx
-	}
-	// git log is newest-first, so the commits must appear in descending
-	// stage order: the last stage's commit (review) first, the first
-	// stage's commit (draft) last.
-	for i, stageIdx := range stageCommits {
-		wantStage := len(factory.Pipeline.Stages) - 1 - i
-		if stageIdx != wantStage {
-			t.Fatalf("stage commit order: position %d has stage %d, want %d: %v", i, stageIdx, wantStage, stageCommits)
-		}
 	}
 	t.Log("sample run: succeeded; distinct, correctly ordered stage commits present")
 }
