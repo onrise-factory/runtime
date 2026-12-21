@@ -57,7 +57,11 @@ jobs:
           pkgdir="$(npm root -g)/@anthropic-ai/sandbox-runtime"
           ls "$pkgdir" 2>&1
           find "$pkgdir" -iname '*bwrap*' -o -iname '*bubblewrap*' 2>&1 | head -20
-          grep -rl 'bwrap' "$pkgdir" 2>/dev/null | head -10 || true
+          echo "--- vendor dir ---"
+          find "$pkgdir/vendor" -maxdepth 3 2>&1 | head -40
+          echo "--- where does apply-seccomp / setgroups come from? ---"
+          grep -rl 'apply-seccomp' "$pkgdir" 2>/dev/null | head -5 || echo "no match for apply-seccomp"
+          grep -rl 'setgroups' "$pkgdir" 2>/dev/null | head -5 || echo "no match for setgroups"
         if: runner.os == 'Linux'
       - name: Verify real sandbox behavior (temp diagnostic)
         env:
