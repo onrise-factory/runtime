@@ -8,16 +8,8 @@ interface ModeSample {
 declare global {
   interface Window {
     __onriseModeSamples?: ModeSample[]
+    __onrisePainted?: boolean
   }
-}
-
-interface ScreencastFrameEvent {
-  data: string
-  sessionId: number
-}
-
-interface FrameNavigatedEvent {
-  frame: { parentId?: string }
 }
 
 // The average of R/G/B weighted by perceived brightness (standard relative
@@ -27,7 +19,7 @@ async function averageLuminance(page: import('@playwright/test').Page, base64Jpe
     const image = new Image()
     const loaded = new Promise<void>((resolve, reject) => {
       image.onload = () => resolve()
-      image.onerror = () => reject(new Error('failed to decode the screencast frame'))
+      image.onerror = () => reject(new Error('failed to decode the screenshot'))
     })
     image.src = dataUrl
     await loaded
@@ -65,43 +57,29 @@ test('a localStorage override applied before a reload paints dark from the start
     // event loop, which is after it has already executed every blocking
     // <script> it encountered, including the bootstrap script.
     document.addEventListener('readystatechange', () => record(`readystate:${document.readyState}`))
-
     window.__onriseModeSamples = samples
+
+    // A nested requestAnimationFrame only fires once the browser has
+    // rendered the frame scheduled by the outer one, so this is a reliable
+    // "has painted at least once" signal for *this* document - unlike a CDP
+    // screencast, whose frames can't be reliably correlated to a specific
+    // navigation (an in-flight frame from the page being replaced can be
+    // delivered after the new navigation's own lifecycle events).
+    window.__onrisePainted = false
+    requestAnimationFrame(() => requestAnimationFrame(() => (window.__onrisePainted = true)))
   })
 
   await page.emulateMedia({ colorScheme: 'light' })
   await page.goto('/gallery.html')
   await page.evaluate(() => window.localStorage.setItem('onrise-ui-mode', 'dark'))
 
-  // A screencast gives actual painted frames, unlike requestAnimationFrame
-  // (which runs before the browser paints that frame) or getComputedStyle
-  // (which reflects the DOM, not what was ever displayed on screen).
   const cdp = await context.newCDPSession(page)
-  await cdp.send('Page.enable')
-  await cdp.send('Page.startScreencast', {
-    format: 'jpeg',
-    quality: 60,
-    maxWidth: 160,
-    maxHeight: 160,
-    everyNthFrame: 1,
-  })
-
-  let mainFrameNavigated = false
-  const framesAfterNavigation: string[] = []
-  cdp.on('Page.frameNavigated', (event: FrameNavigatedEvent) => {
-    if (event.frame.parentId === undefined) mainFrameNavigated = true
-  })
-  cdp.on('Page.screencastFrame', (event: ScreencastFrameEvent) => {
-    void cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId })
-    // Only keep frames that belong to the reloaded document: the commit of
-    // frameNavigated happens before the new document is parsed or painted,
-    // so this is the first point a frame could show the new page at all.
-    if (mainFrameNavigated) framesAfterNavigation.push(event.data)
-  })
-
   await page.reload()
-  await expect.poll(() => framesAfterNavigation.length, { timeout: 5000 }).toBeGreaterThan(0)
-  await cdp.send('Page.stopScreencast')
+  await page.waitForFunction(() => window.__onrisePainted === true)
+  // A single, synchronous capture of the current compositor output, taken
+  // only once the reloaded document itself has confirmed it has painted -
+  // not a stream of frames that has to be matched back to this navigation.
+  const { data: screenshotJpeg } = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 80 })
 
   const samples = await page.evaluate(() => window.__onriseModeSamples ?? [])
   const afterScriptStart = samples.filter((sample) => sample.at !== 'script-start')
@@ -115,10 +93,8 @@ test('a localStorage override applied before a reload paints dark from the start
   const decodePage = await context.newPage()
   await decodePage.goto('about:blank')
   try {
-    for (const frame of framesAfterNavigation) {
-      const luminance = await averageLuminance(decodePage, frame)
-      expect(luminance, 'a frame painted after the reload was not dark').toBeLessThan(80)
-    }
+    const luminance = await averageLuminance(decodePage, screenshotJpeg)
+    expect(luminance, 'the frame painted after the reload was not dark').toBeLessThan(80)
   } finally {
     await decodePage.close()
   }
