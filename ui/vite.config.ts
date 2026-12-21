@@ -32,6 +32,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         app: fileURLToPath(new URL('./index.html', import.meta.url)),
+        gallery: fileURLToPath(new URL('./gallery.html', import.meta.url)),
         bootstrap: fileURLToPath(new URL('./src/theme/bootstrap.entry.ts', import.meta.url)),
       },
       output: {

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { STATE_NAMES } from './tokenCatalog'
 
 const tokensCss = readFileSync(resolve(process.cwd(), 'src/theme/tokens.css'), 'utf8')
 
@@ -57,18 +58,7 @@ describe('tokens.css', () => {
     expect(compact).toMatch(/--onrise-row-height:\s*28px;/)
   })
 
-  const states = [
-    'queued',
-    'running',
-    'succeeded',
-    'cancelled',
-    'waiting-approval',
-    'blocked',
-    'needs-reconcile',
-    'failed',
-  ]
-
-  it.each(states)('carries a light and dark bg/fg pair for state "%s"', (state) => {
+  it.each(STATE_NAMES)('carries a light and dark bg/fg pair for state "%s"', (state) => {
     const bgPattern = new RegExp(`--onrise-state-${state}-bg:\\s*oklch\\([^;]+\\);`)
     const fgPattern = new RegExp(`--onrise-state-${state}-fg:\\s*oklch\\([^;]+\\);`)
     expect(root).toMatch(bgPattern)

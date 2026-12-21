@@ -1,3 +1,13 @@
+import { registry } from './registry'
+
 export default function App() {
-  return <h1>ONRISE</h1>
+  const [page] = registry
+  const Page = page.component
+
+  return (
+    <div>
+      <h1>ONRISE</h1>
+      <Page />
+    </div>
+  )
 }
