@@ -18,6 +18,10 @@ func main() {
 	if len(os.Args) == 1 {
 		return
 	}
+	if os.Getenv("FAKE_SBX_HYPERVISOR") == "1" {
+		_, _ = os.Stderr.Write([]byte("hypervisor unavailable\n"))
+		os.Exit(1)
+	}
 	switch os.Args[1] {
 	case "run":
 		if len(os.Args) > 3 {
@@ -33,5 +37,10 @@ func main() {
 		}
 	case "ls":
 		_, _ = os.Stdout.Write([]byte(os.Getenv("FAKE_SBX_NAMES")))
+	case "policy":
+		if os.Getenv("FAKE_SBX_DENY") == "1" {
+			_, _ = os.Stderr.Write([]byte("HTTP 403 Approval required: api.anthropic.com\n"))
+			os.Exit(1)
+		}
 	}
 }

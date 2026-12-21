@@ -17,6 +17,30 @@ import (
 )
 
 var validID = regexp.MustCompile(`^[a-z0-9-]+$`)
+var ErrDependency = errors.New("sbx dependency unavailable")
+var ErrNetworkDenied = errors.New("sbx network denied")
+
+type DependencyError struct {
+	Cause  error
+	Detail string
+}
+
+func (e *DependencyError) Error() string {
+	return fmt.Sprintf("%s: %s; install Docker Sandboxes and enable virtualization; run sbx login, sbx policy init <preset>, then /login inside the sandbox", ErrDependency, e.Detail)
+}
+func (e *DependencyError) Unwrap() error        { return errors.Join(ErrDependency, e.Cause) }
+func (e *DependencyError) Is(target error) bool { return target == ErrDependency }
+func (e *DependencyError) ExitCode() int        { return 2 }
+
+func classify(stage string, cause error, output string) error {
+	if strings.Contains(strings.ToLower(output), "hypervisor") || strings.Contains(strings.ToLower(output), "virtualization") {
+		return &DependencyError{Cause: cause, Detail: output}
+	}
+	if strings.Contains(output, "403") && strings.Contains(output, "Approval required") {
+		return fmt.Errorf("%w at %s: %s", ErrNetworkDenied, stage, output)
+	}
+	return fmt.Errorf("sbx %s: %w: %s", stage, cause, output)
+}
 
 type Executor struct {
 	path    string
@@ -31,7 +55,7 @@ var _ core.Executor = (*Executor)(nil)
 func New(blobs core.BlobStore, store core.Store, hosts []string) (*Executor, error) {
 	path, err := exec.LookPath("sbx")
 	if err != nil {
-		return nil, err
+		return nil, &DependencyError{Cause: err, Detail: "sbx binary not found"}
 	}
 	e := &Executor{path: path, blobs: blobs, store: store, hosts: append([]string(nil), hosts...), timeout: 60 * time.Minute}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -39,6 +63,10 @@ func New(blobs core.BlobStore, store core.Store, hosts []string) (*Executor, err
 	cmd := exec.CommandContext(ctx, path, "ls", "-q") //nolint:gosec // resolved sbx binary
 	output, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return nil, classify("ls", err, strings.TrimSpace(string(exit.Stderr)))
+		}
 		return nil, fmt.Errorf("sbx startup sweep: %w", err)
 	}
 	for _, name := range strings.Fields(string(output)) {
@@ -66,7 +94,7 @@ func (e *Executor) command(ctx context.Context, args ...string) error {
 	cmd.Stdin = nil
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("sbx %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
+		return classify(args[0], err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -125,6 +153,9 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) {
 			return core.StepResult{Status: core.StepTimeout}, nil
 		}
+		if errors.Is(err, ErrNetworkDenied) || errors.Is(err, ErrDependency) {
+			return core.StepResult{}, err
+		}
 		return core.StepResult{Status: core.StepFailed}, nil
 	}
 	return core.StepResult{Status: core.StepSucceeded}, nil
@@ -174,7 +205,7 @@ func (e *Executor) stream(ctx context.Context, input core.StepInput, args []stri
 		return fmt.Errorf("sbx transcript: %w", readErr)
 	}
 	if waitErr != nil {
-		return fmt.Errorf("sbx exec: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+		return classify("exec", waitErr, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }

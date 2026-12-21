@@ -43,8 +43,14 @@ func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) 
 			return nil, err
 		}
 		var attemptStore core.Store
-		if len(stores) != 0 { attemptStore = stores[0] }
-		return sbx.New(blobs, attemptStore, hosts)
+		if len(stores) != 0 {
+			attemptStore = stores[0]
+		}
+		selected, err := sbx.New(blobs, attemptStore, hosts)
+		if err != nil {
+			return nil, err
+		}
+		return selected, nil
 	default:
 		return nil, fmt.Errorf("sandbox level %d is not available in this build", level)
 	}

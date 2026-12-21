@@ -158,6 +158,60 @@ func TestCancelTimeoutAndSweep(t *testing.T) {
 	}
 }
 
+func TestSbxDependencyAndDeniedNetwork(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		_, err := New(nil, nil, nil)
+		var dependency *DependencyError
+		if !errors.Is(err, ErrDependency) || !errors.As(err, &dependency) || dependency.ExitCode() != 2 {
+			t.Fatalf("dependency = %v", err)
+		}
+		if !strings.Contains(err.Error(), "sbx login") || !strings.Contains(err.Error(), "sbx policy init") || !strings.Contains(err.Error(), "/login") {
+			t.Fatalf("hints = %v", err)
+		}
+	})
+	t.Run("hypervisor", func(t *testing.T) {
+		fake(t)
+		t.Setenv("FAKE_SBX_HYPERVISOR", "1")
+		_, err := New(nil, nil, nil)
+		var dependency *DependencyError
+		if !errors.Is(err, ErrDependency) || !errors.As(err, &dependency) || dependency.ExitCode() != 2 {
+			t.Fatalf("dependency = %v", err)
+		}
+	})
+	t.Run("denied", func(t *testing.T) {
+		log := fake(t)
+		t.Setenv("FAKE_SBX_DENY", "1")
+		store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		ctx := context.Background()
+		if err := store.WithTx(ctx, func(tx core.StoreTx) error {
+			if err := tx.CreateRun(ctx, core.Run{ID: "run-deny", Factory: "test", CreatedAt: time.Now()}); err != nil {
+				return err
+			}
+			return tx.RecordAttemptIntent(ctx, "run-deny", core.Attempt{ID: "attempt-deny", StartedAt: time.Now()})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e, err := New(nil, store, []string{"api.anthropic.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = e.Run(ctx, core.StepInput{RunID: "run-deny", StepID: "run_agent", AttemptID: "attempt-deny", WorkDir: t.TempDir()})
+		if !errors.Is(err, ErrNetworkDenied) || !strings.Contains(err.Error(), "api.anthropic.com") {
+			t.Fatalf("network error = %v", err)
+		}
+		for _, argv := range calls(t, log) {
+			if strings.Contains(strings.Join(argv, " "), "approval respond") {
+				t.Fatal("answered approval")
+			}
+		}
+	})
+}
+
 func calls(t *testing.T, path string) [][]string {
 	t.Helper()
 	data, err := os.ReadFile(path)

@@ -100,6 +100,18 @@ func TestSelectLevel2AndAllowHosts(t *testing.T) {
 	}
 }
 
+func TestSelectLevel2DependencyError(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	got, err := executor.Select(2, fakeBlobStore{}, t.TempDir())
+	if got != nil || !errors.Is(err, sbx.ErrDependency) {
+		t.Fatalf("Select(2) = %v, %v", got, err)
+	}
+	var dependency *sbx.DependencyError
+	if !errors.As(err, &dependency) || dependency.ExitCode() != 2 {
+		t.Fatalf("exit class = %v", err)
+	}
+}
+
 func selectTools(t *testing.T, missing string) {
 	t.Helper()
 	dir := t.TempDir()
