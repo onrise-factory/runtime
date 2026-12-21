@@ -1,0 +1,13 @@
+@import 'tailwindcss';
+@import '../theme/tokens.css';
+
+@theme {
+  --color-primary: var(--onrise-color-primary);
+  --radius-onrise: var(--onrise-radius);
+  --spacing-1: var(--onrise-space-1);
+  --spacing-2: var(--onrise-space-2);
+  --spacing-3: var(--onrise-space-3);
+  --spacing-4: var(--onrise-space-4);
+  --font-size-body: var(--onrise-font-body);
+  --font-size-meta: var(--onrise-font-meta);
+}

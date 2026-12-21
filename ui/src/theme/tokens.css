@@ -1,0 +1,57 @@
+:root {
+  --onrise-color-primary: oklch(52% 0.19 258);
+  --onrise-radius: 6px;
+  --onrise-space-1: 4px;
+  --onrise-space-2: 8px;
+  --onrise-space-3: 12px;
+  --onrise-space-4: 16px;
+  --onrise-border-width: 1px;
+  --onrise-font-body: 13px;
+  --onrise-font-meta: 12px;
+  --onrise-sidebar-width: 216px;
+  --onrise-sidebar-rail: 56px;
+  --onrise-header-height: 40px;
+  --onrise-row-height: 32px;
+
+  --onrise-state-queued-bg: oklch(94% 0.006 258);
+  --onrise-state-queued-fg: oklch(42% 0.015 258);
+  --onrise-state-running-bg: oklch(92% 0.05 258);
+  --onrise-state-running-fg: oklch(42% 0.16 258);
+  --onrise-state-succeeded-bg: oklch(93% 0.004 258);
+  --onrise-state-succeeded-fg: oklch(44% 0.01 258);
+  --onrise-state-cancelled-bg: oklch(92% 0.004 258);
+  --onrise-state-cancelled-fg: oklch(46% 0.01 258);
+  --onrise-state-waiting-approval-bg: oklch(94% 0.09 85);
+  --onrise-state-waiting-approval-fg: oklch(43% 0.12 70);
+  --onrise-state-blocked-bg: oklch(93% 0.09 25);
+  --onrise-state-blocked-fg: oklch(43% 0.17 25);
+  --onrise-state-needs-reconcile-bg: oklch(92% 0.08 310);
+  --onrise-state-needs-reconcile-fg: oklch(43% 0.15 310);
+  --onrise-state-failed-bg: oklch(92% 0.1 20);
+  --onrise-state-failed-fg: oklch(42% 0.18 20);
+}
+
+[data-mode='dark'] {
+  --onrise-color-primary: oklch(54% 0.155 258);
+
+  --onrise-state-queued-bg: oklch(28% 0.012 258);
+  --onrise-state-queued-fg: oklch(80% 0.012 258);
+  --onrise-state-running-bg: oklch(30% 0.07 258);
+  --onrise-state-running-fg: oklch(82% 0.1 258);
+  --onrise-state-succeeded-bg: oklch(27% 0.01 258);
+  --onrise-state-succeeded-fg: oklch(78% 0.012 258);
+  --onrise-state-cancelled-bg: oklch(26% 0.008 258);
+  --onrise-state-cancelled-fg: oklch(76% 0.01 258);
+  --onrise-state-waiting-approval-bg: oklch(30% 0.08 85);
+  --onrise-state-waiting-approval-fg: oklch(84% 0.1 85);
+  --onrise-state-blocked-bg: oklch(30% 0.09 25);
+  --onrise-state-blocked-fg: oklch(85% 0.12 25);
+  --onrise-state-needs-reconcile-bg: oklch(30% 0.08 310);
+  --onrise-state-needs-reconcile-fg: oklch(85% 0.1 310);
+  --onrise-state-failed-bg: oklch(30% 0.1 20);
+  --onrise-state-failed-fg: oklch(85% 0.14 20);
+}
+
+[data-density='compact'] {
+  --onrise-row-height: 28px;
+}
