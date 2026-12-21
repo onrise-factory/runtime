@@ -27,10 +27,13 @@ var ErrCleanupUncertain = errors.New("procs: cleanup outcome is uncertain")
 // signalled, or could not confirm, the agent's group: actionable,
 // unresolved state.
 type LifecycleOutcome struct {
-	// Cause is "exited" (the agent exited on its own), "canceled" (ctx
-	// was done), "control-eof" (control was closed or received on), or
-	// "observation-failed" (the dedicated launch parent's own exit
-	// report never arrived or never resolved).
+	// Cause is "exited" or "observation-failed" (the agent's own,
+	// source-confirmed outcome -- never overridden by a caller's ctx or
+	// control, however they happen to be set when Run returns), or,
+	// when the stop pipe's EOF is what ended it, "canceled"/
+	// "control-eof" for the specific caller whose own ctx/control
+	// caused that, or "stopped" for any other caller observing the same
+	// stop (e.g. a concurrent call whose own ctx never fired).
 	Cause string
 
 	ExitCode   int
@@ -56,49 +59,50 @@ func (h *LaunchHandle) requestStop() {
 // an early or parallel Wait itself -- the dedicated launch parent is
 // the sole waiter and reaper for the whole lifetime of the agent; Run
 // only asks it, via the stop pipe, to end that lifetime early, then
-// waits (bounded) for its one authoritative exit report.
+// waits (bounded) for its one authoritative exit report, and always
+// releases its own end of the stop pipe before returning.
 //
-// Run may be called repeatedly, including concurrently: each call
-// independently races its own ctx/control against the single shared
-// exit report, and requesting a stop is idempotent, so no call can
+// h.exitReady is checked first, without blocking, ahead of any race
+// against ctx/control: once the parent's own report has arrived, it is
+// authoritative and must never be second-guessed by a ctx or control
+// that merely happens to also be ready by the time this call noticed
+// -- that would misattribute an exit that already happened. Run may be
+// called repeatedly, including concurrently: every call reads the same
+// shared report, and requesting a stop is idempotent, so no call can
 // interleave with, or duplicate, the parent's own cleanup.
 func (h *LaunchHandle) Run(ctx context.Context, control <-chan struct{}) LifecycleOutcome {
-	cause := ""
 	select {
 	case <-h.exitReady:
-	case <-ctx.Done():
-		cause = "canceled"
-		h.requestStop()
-	case <-control:
-		cause = "control-eof"
-		h.requestStop()
+	default:
+		select {
+		case <-h.exitReady:
+		case <-ctx.Done():
+			h.requestStop()
+		case <-control:
+			h.requestStop()
+		}
 	}
+	// Idempotent: a no-op here if the branch above already requested
+	// it, and otherwise releases the pipe once the agent is already
+	// confirmed done -- fd hygiene even when neither ctx nor control
+	// ever fired.
+	defer h.requestStop()
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), waitLimit)
 	defer cancel()
 	select {
 	case <-waitCtx.Done():
-		if cause == "" {
-			cause = "observation-failed"
-		}
-		return LifecycleOutcome{Cause: cause, CleanupErr: fmt.Errorf("%w: exit report not received", ErrLaunchUncertain)}
+		return LifecycleOutcome{Cause: h.localCause(ctx, control, "observation-failed"), CleanupErr: fmt.Errorf("%w: exit report not received", ErrLaunchUncertain)}
 	case <-h.exitReady:
 	}
 
 	h.mu.RLock()
 	reply, ok := h.exitReply, h.exitOK
 	h.mu.RUnlock()
-	if cause == "" {
-		if ok {
-			cause = "exited"
-		} else {
-			cause = "observation-failed"
-		}
-	}
 	if !ok {
-		return LifecycleOutcome{Cause: cause, CleanupErr: ErrLaunchUncertain}
+		return LifecycleOutcome{Cause: h.localCause(ctx, control, "observation-failed"), CleanupErr: ErrLaunchUncertain}
 	}
-	out := LifecycleOutcome{Cause: cause, ExitCode: reply.ExitCode}
+	out := LifecycleOutcome{Cause: h.localCause(ctx, control, reply.Outcome), ExitCode: reply.ExitCode}
 	if reply.Error != "" {
 		out.ExitErr = errors.New(reply.Error)
 	}
@@ -108,24 +112,56 @@ func (h *LaunchHandle) Run(ctx context.Context, control <-chan struct{}) Lifecyc
 	return out
 }
 
+// localCause refines the agent's authoritative outcome into this
+// specific caller's own reason for returning now, but only when that
+// outcome is "stopped": "exited" and "observation-failed" are never
+// overridden, since no ctx or control of any caller's own can make a
+// confirmed exit, or a confirmed observation failure, into something
+// else. For "stopped", a caller whose own ctx or control is itself
+// done/closed reports which; any other concurrent caller -- one whose
+// own ctx/control never fired, because some other caller's did --
+// reports the generic, still-true "stopped".
+func (h *LaunchHandle) localCause(ctx context.Context, control <-chan struct{}, outcome string) string {
+	if outcome != "stopped" {
+		return outcome
+	}
+	select {
+	case <-ctx.Done():
+		return "canceled"
+	default:
+	}
+	select {
+	case <-control:
+		return "control-eof"
+	default:
+	}
+	return "stopped"
+}
+
 // runAgentLifecycle is the dedicated launch parent's sole owner of
 // agent for the whole of its life after "ready": it races a
 // non-reaping observation of agent's own exit against stop reporting
 // that the caller gave up waiting, then hands off to the single
 // cleanup path shared by every outcome, and sends exactly one final
-// "exit" reply.
+// "exit" reply carrying that authoritative outcome.
 func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os.File) {
-	awaitExitOrStop(id, stop)
+	outcome := awaitExitOrStop(id, stop)
 	waitErr, cleanupErr := killAndConfirmAgent(agent, id, waitLimit)
 	code := -1
 	if agent.ProcessState != nil {
 		code = agent.ProcessState.ExitCode()
 	}
-	_ = enc.Encode(launchReply{Kind: "exit", PID: id.PID, ExitCode: code, Error: waitErrorExceptExit(waitErr), CleanupError: cleanupErrString(cleanupErr)})
+	_ = enc.Encode(launchReply{Kind: "exit", PID: id.PID, ExitCode: code, Error: waitErrorExceptExit(waitErr), CleanupError: cleanupErrString(cleanupErr), Outcome: outcome})
 }
 
 // awaitExitOrStop blocks until id's own process exits (observed, never
-// reaped) or stop reports EOF/another read error, whichever is first.
+// reaped), that observation itself errors, or stop reports EOF/another
+// read error -- whichever is first -- and reports which, as the one
+// authoritative source of why the agent's lifecycle is ending: a
+// confirmed exit and an observation failure are never conflated, and
+// neither is ever reported as "stopped" merely because some caller's
+// ctx or control also happened to be ready by the time it checked.
+//
 // It never signals and never Waits: killAndConfirmAgent alone decides
 // and acts once this returns, so a stop request and a natural exit can
 // never be handled out of order or in parallel with the final Wait.
@@ -135,16 +171,20 @@ func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os
 // cancellation, but a losing blocked stop.Read has no way to be
 // interrupted without closing stop, which remains this handle's to
 // close -- it is bounded instead by this process's own, imminent exit.
-func awaitExitOrStop(id Identity, stop *os.File) {
+func awaitExitOrStop(id Identity, stop *os.File) string {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	exited := make(chan struct{})
+	exited := make(chan string, 1)
 	go func() {
-		defer close(exited)
 		for {
 			done, err := ObserveChildExit(ctx, id.PID, id.StartTime)
-			if done || err != nil {
+			if done {
+				exited <- "exited"
+				return
+			}
+			if err != nil {
+				exited <- "observation-failed"
 				return
 			}
 		}
@@ -158,8 +198,10 @@ func awaitExitOrStop(id Identity, stop *os.File) {
 	}()
 
 	select {
-	case <-exited:
+	case outcome := <-exited:
+		return outcome
 	case <-stopped:
+		return "stopped"
 	}
 }
 

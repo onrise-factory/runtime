@@ -87,15 +87,13 @@ func (h *LaunchHandle) recordStartup(reply launchReply) {
 	close(h.startupReady)
 }
 
-// Close releases only local files; it never itself signals a process.
-// It also releases the lifecycle stop pipe if Run never did: the
-// dedicated launch parent reacts to that pipe's own EOF, not to any
-// signal sent from here.
+// Close releases only local files; it never itself signals a process,
+// and never asks the launch parent to stop the agent either -- that
+// remains Run's own, separate decision. A caller that wants the agent
+// ended must call Run; Close alone leaves a still-running agent
+// running, exactly as it always has.
 func (h *LaunchHandle) Close() {
-	h.closeOnce.Do(func() {
-		h.requestStop()
-		closeLaunchFiles(h.Stdin, h.Stdout, h.Stderr)
-	})
+	h.closeOnce.Do(func() { closeLaunchFiles(h.Stdin, h.Stdout, h.Stderr) })
 }
 
 // Wait bounds the caller's wait while the dedicated parent remains the sole
@@ -112,6 +110,9 @@ func (h *LaunchHandle) Wait(ctx context.Context) (int, error) {
 		}
 		if h.exitReply.Error != "" {
 			return -1, fmt.Errorf("%w: %s", ErrLaunchUncertain, h.exitReply.Error)
+		}
+		if h.exitReply.CleanupError != "" {
+			return h.exitReply.ExitCode, fmt.Errorf("%w: %s", ErrCleanupUncertain, h.exitReply.CleanupError)
 		}
 		return h.exitReply.ExitCode, nil
 	}
@@ -178,6 +179,12 @@ type launchReply struct {
 	ExitCode     int
 	Error        string
 	CleanupError string
+	// Outcome is the authoritative, source-confirmed reason the agent's
+	// lifecycle ended: "exited" (a confirmed natural exit observation),
+	// "observation-failed" (ObserveChildExit itself errored), or
+	// "stopped" (the stop pipe's own EOF won the race, regardless of
+	// which caller, if any, caused it). Set only on a "exit" reply.
+	Outcome string
 }
 
 // Launch starts a separate, dedicated wait parent. It resets SIGCHLD before

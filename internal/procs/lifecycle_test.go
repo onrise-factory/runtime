@@ -9,12 +9,27 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 )
+
+// readEOFBounded asserts f hits EOF without a regression (a reappeared
+// leak, a descendant never actually cleaned up) hanging the test
+// itself: a plain, unbounded Read here would block forever instead of
+// failing.
+func readEOFBounded(t *testing.T, f *os.File) {
+	t.Helper()
+	if err := f.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	if _, err := f.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("Read: %v, want EOF", err)
+	}
+}
 
 func TestLifecycle_NaturalExit_ReportsExitedCleanly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -68,9 +83,7 @@ func TestLifecycle_NaturalLeaderExit_KillsSurvivingDescendant_ClosesOutput(t *te
 	if out.CleanupErr != nil {
 		t.Fatalf("cleanupErr = %v", out.CleanupErr)
 	}
-	if _, err := h.Stdout.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Fatalf("stdout still open: descendant was not cleaned up: %v", err)
-	}
+	readEOFBounded(t, h.Stdout)
 	if IsAlive(descendantPID) {
 		t.Fatalf("descendant %d still alive after cleanup", descendantPID)
 	}
@@ -99,9 +112,7 @@ func TestLifecycle_ContextCancel_KillsAgent_ReportsCanceled(t *testing.T) {
 	if out.CleanupErr != nil {
 		t.Fatalf("cleanupErr = %v", out.CleanupErr)
 	}
-	if _, err := h.Stdout.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Fatalf("stdout did not close: %v", err)
-	}
+	readEOFBounded(t, h.Stdout)
 }
 
 // TestLifecycle_ControlEOF_KillsAgent_ReportsControlEOF exercises the
@@ -127,11 +138,16 @@ func TestLifecycle_ControlEOF_KillsAgent_ReportsControlEOF(t *testing.T) {
 	}
 }
 
-// TestLifecycle_ConcurrentCallers_AllObserveCanceled proves Run is safe
-// to call repeatedly and concurrently: every caller independently races
-// the same shared exit report, and the idempotent stop request can
-// never be interleaved with, or duplicated by, a second caller.
-func TestLifecycle_ConcurrentCallers_AllObserveCanceled(t *testing.T) {
+// TestLifecycle_ConcurrentCallers_ConsistentAcrossMixedTriggers proves
+// Run is safe to call repeatedly and concurrently, and that its cause
+// stays consistent even when callers don't share one ctx: one caller's
+// own ctx actually fires ("canceled"); the rest pass a ctx that never
+// does, relying only on the stop that caller caused. Those must never
+// be misattributed as "exited" (the agent never ends on its own here)
+// -- only "canceled" or the generic, still-true "stopped" are correct,
+// so this avoids the brittle, single-shared-ctx assertion that only
+// "canceled" is ever the first caller.
+func TestLifecycle_ConcurrentCallers_ConsistentAcrossMixedTriggers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	h, err := Launch(ctx, helperCommand("waitability-child-fast"), helperCommand("sleep-ignore-term"))
@@ -140,7 +156,7 @@ func TestLifecycle_ConcurrentCallers_AllObserveCanceled(t *testing.T) {
 	}
 	defer h.Close()
 
-	runCtx, runCancel := context.WithCancel(context.Background())
+	triggerCtx, triggerCancel := context.WithCancel(context.Background())
 	const n = 8
 	results := make([]LifecycleOutcome, n)
 	var wg sync.WaitGroup
@@ -148,16 +164,20 @@ func TestLifecycle_ConcurrentCallers_AllObserveCanceled(t *testing.T) {
 	for i := range results {
 		go func(i int) {
 			defer wg.Done()
-			results[i] = h.Run(runCtx, nil)
+			if i == 0 {
+				results[i] = h.Run(triggerCtx, nil)
+				return
+			}
+			results[i] = h.Run(context.Background(), nil)
 		}(i)
 	}
 	time.Sleep(20 * time.Millisecond)
-	runCancel()
+	triggerCancel()
 	wg.Wait()
 
 	for i, out := range results {
-		if out.Cause != "canceled" {
-			t.Fatalf("result %d: cause = %q, want canceled", i, out.Cause)
+		if out.Cause != "canceled" && out.Cause != "stopped" {
+			t.Fatalf("result %d: cause = %q, want canceled or stopped", i, out.Cause)
 		}
 		if out.CleanupErr != nil {
 			t.Fatalf("result %d: cleanupErr = %v", i, out.CleanupErr)
@@ -236,6 +256,115 @@ func TestKillAndConfirmAgent_StaleIdentity_NeverSignals(t *testing.T) {
 	if n := atomic.LoadInt32(&calls); n != 0 {
 		t.Fatalf("signaled a group despite a stale identity: %d call(s)", n)
 	}
+}
+
+// TestKillAndConfirmAgent_InconclusiveSignal_FallsBackToGroupIsEmpty
+// proves an ESRCH/EPERM reported by the SIGKILL send is never treated
+// as either outcome on its own: the real SIGKILL underneath this
+// mislabeled send still reaches and empties the group, so cleanup must
+// still report success through groupIsEmpty, the same
+// ErrCleanupUncertain-free result a caller of Run would see.
+func TestKillAndConfirmAgent_InconclusiveSignal_FallsBackToGroupIsEmpty(t *testing.T) {
+	cmd := helperCommand("sleep-ignore-term")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		t.Fatalf("waiting for helper ready signal: %v", err)
+	}
+	id := Identity{PID: cmd.Process.Pid, StartTime: mustStartTime(t, cmd.Process.Pid), GroupID: cmd.Process.Pid}
+
+	orig := signalGroupFn
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		_ = signalGroup(pgid, sig)
+		return syscall.ESRCH
+	}
+	defer func() { signalGroupFn = orig }()
+
+	_, cleanupErr := killAndConfirmAgent(cmd, id, 2*time.Second)
+	if cleanupErr != nil {
+		t.Fatalf("cleanupErr = %v, want nil", cleanupErr)
+	}
+}
+
+// TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain
+// proves the opposite of the case above: an inconclusive signal error
+// that never actually reached a real descendant, which is genuinely
+// still alive in the same group, must surface ErrCleanupUncertain, not
+// a false success -- the leader itself exits on its own either way, so
+// this also proves the scan, not the leader's own Wait, is what
+// decides the outcome here.
+func TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain(t *testing.T) {
+	leader := helperCommand("waitability-child-delay")
+	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := leader.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	id := Identity{PID: leader.Process.Pid, StartTime: mustStartTime(t, leader.Process.Pid), GroupID: leader.Process.Pid}
+
+	// The descendant moves itself into leader's group, so its own
+	// Handle-recorded GroupID (its pre-join, now-stale own PID) is no
+	// longer where it actually lives: cleanup must target leader's
+	// group directly, a real SIGKILL this test deliberately keeps
+	// separate from the fake-ESRCH signalGroupFn below.
+	descendant := startReadyHelperJoiningGroup(t, leader.Process.Pid)
+	defer func() { _ = signalGroup(leader.Process.Pid, syscall.SIGKILL); _, _ = descendant.Wait() }()
+
+	orig := signalGroupFn
+	signalGroupFn = func(int, syscall.Signal) error { return syscall.ESRCH }
+	defer func() { signalGroupFn = orig }()
+
+	_, cleanupErr := killAndConfirmAgent(leader, id, 2*time.Second)
+	if !errors.Is(cleanupErr, ErrCleanupUncertain) {
+		t.Fatalf("cleanupErr = %v, want ErrCleanupUncertain", cleanupErr)
+	}
+}
+
+// TestKillAndConfirmAgent_BoundedWaitTimesOut_SurfacesCleanupUncertain
+// proves a Wait that never returns in time -- the real agent surviving
+// well past the bound, as if stuck in an uninterruptible sleep -- is
+// reported as uncertain, never silently treated as reaped.
+func TestKillAndConfirmAgent_BoundedWaitTimesOut_SurfacesCleanupUncertain(t *testing.T) {
+	cmd := helperCommand("sleep-ignore-term")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		t.Fatalf("waiting for helper ready signal: %v", err)
+	}
+	id := Identity{PID: cmd.Process.Pid, StartTime: mustStartTime(t, cmd.Process.Pid), GroupID: cmd.Process.Pid}
+
+	orig := cmdWaitFn
+	block := make(chan struct{})
+	defer close(block)
+	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
+	defer func() { cmdWaitFn = orig }()
+
+	_, cleanupErr := killAndConfirmAgent(cmd, id, 200*time.Millisecond)
+	if !errors.Is(cleanupErr, ErrCleanupUncertain) {
+		t.Fatalf("cleanupErr = %v, want ErrCleanupUncertain", cleanupErr)
+	}
+}
+
+func mustStartTime(t *testing.T, pid int) int64 {
+	t.Helper()
+	st, err := readStartTime(pid)
+	if err != nil {
+		t.Fatalf("readStartTime(%d): %v", pid, err)
+	}
+	return st
 }
 
 // TestAwaitExitOrStop_NaturalExitWins and
