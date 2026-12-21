@@ -61,12 +61,15 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 	}
 	pidFile := filepath.Join(work, "cli.pid")
 	launchFile := filepath.Join(work, "sandbox-launch.pid")
-	shimDir := t.TempDir()
-	shim := "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = /usr/bin/sandbox-exec ]; then\n    printf '%s' \"$$\" > \"$PROBE_LAUNCH_FILE\"\n  fi\ndone\nexec /usr/bin/env \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(shimDir, "env"), []byte(shim), 0700); err != nil { //nolint:gosec // disposable executable fixture
-		t.Fatal(err)
+	env := append(os.Environ(), "PROBE_HOLD_PID="+pidFile)
+	if runtime.GOOS == "darwin" {
+		shimDir := t.TempDir()
+		shim := "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = /usr/bin/sandbox-exec ]; then\n    printf '%s' \"$$\" > \"$PROBE_LAUNCH_FILE\"\n  fi\ndone\nexec /usr/bin/env \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "env"), []byte(shim), 0700); err != nil { //nolint:gosec // disposable executable fixture
+			t.Fatal(err)
+		}
+		env = append(env, "PROBE_LAUNCH_FILE="+launchFile, "PATH="+shimDir+":"+os.Getenv("PATH"))
 	}
-	env := append(os.Environ(), "PROBE_HOLD_PID="+pidFile, "PROBE_LAUNCH_FILE="+launchFile, "PATH="+shimDir+":"+os.Getenv("PATH"))
 	executor, err := New(&realBlobs{values: map[string]string{}}, home, nil, host.WithClaudePath(launcher), host.WithEnv(env), host.WithTimeout(25*time.Second), host.WithGrace(100*time.Millisecond))
 	if err != nil {
 		t.Fatal(err)
@@ -109,16 +112,20 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		}
 		t.Fatal("CLI did not start")
 	}
-	launchData, launchErr := os.ReadFile(launchFile) //nolint:gosec // disposable fixture path
-	launchPID, parseErr := strconv.Atoi(strings.TrimSpace(string(launchData)))
-	if launchErr != nil || parseErr != nil || launchPID <= 1 {
-		cancel()
-		if err := <-done; err != nil {
-			t.Logf("step after cancel: %v", err)
+	var launchPID int
+	if runtime.GOOS == "darwin" {
+		launchData, launchErr := os.ReadFile(launchFile) //nolint:gosec // disposable fixture path
+		pid, parseErr := strconv.Atoi(strings.TrimSpace(string(launchData)))
+		if launchErr != nil || parseErr != nil || pid <= 1 {
+			cancel()
+			if err := <-done; err != nil {
+				t.Logf("step after cancel: %v", err)
+			}
+			t.Fatalf("sandbox-exec launch not recorded: read=%v parse=%v", launchErr, parseErr)
 		}
-		t.Fatalf("sandbox-exec launch not recorded: read=%v parse=%v", launchErr, parseErr)
+		launchPID = pid
+		t.Logf("sandbox-exec launch pid=%d (image may be replaced by exec)", launchPID)
 	}
-	t.Logf("sandbox-exec launch pid=%d (image may be replaced by exec)", launchPID)
 	snapshot := processSnapshot(t)
 	var cli observedProcess
 	for _, p := range snapshot {
@@ -143,13 +150,15 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		t.Logf("process lineage pid=%d ppid=%d pgid=%d image=%s", p.pid, p.ppid, p.pgid, filepath.Base(strings.Fields(p.command)[0]))
 		pid = p.ppid
 	}
-	launchIdentity := snapshot[launchPID]
-	if launchIdentity.pid == 0 || launchIdentity.pgid != cli.pgid {
-		cancel()
-		if err := <-done; err != nil {
-			t.Logf("step after cancel: %v", err)
+	if runtime.GOOS == "darwin" {
+		launchIdentity := snapshot[launchPID]
+		if launchIdentity.pid == 0 || launchIdentity.pgid != cli.pgid {
+			cancel()
+			if err := <-done; err != nil {
+				t.Logf("step after cancel: %v", err)
+			}
+			t.Fatalf("sandbox-exec launch pid %d not in live CLI process group", launchPID)
 		}
-		t.Fatalf("sandbox-exec launch pid %d not in live CLI process group", launchPID)
 	}
 	observed := map[int]observedProcess{}
 	for _, p := range snapshot {
