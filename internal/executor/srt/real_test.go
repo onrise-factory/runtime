@@ -109,12 +109,27 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 		t.Fatalf("allowed HTTP control unavailable: %v", err)
 	}
 	_ = response.Body.Close()
-	hostCurl := exec.Command("curl", "--fail", "--silent", "--output", os.DevNull, "--max-time", "5", allowedURL) //nolint:gosec // fixed fixture URL
+	var caBundle string
+	if runtime.GOOS == "darwin" {
+		roots, err := exec.Command("security", "find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain").Output()
+		if err != nil || !strings.Contains(string(roots), "-----BEGIN CERTIFICATE-----") {
+			t.Fatalf("macOS system root export failed: %v", err)
+		}
+		caBundle = filepath.Join(work, "system-roots.pem")
+		if err := os.WriteFile(caBundle, roots, 0600); err != nil { //nolint:gosec // public system trust anchors in disposable fixture
+			t.Fatal(err)
+		}
+	}
+	hostCurlArgs := []string{"--fail", "--silent", "--output", os.DevNull, "--max-time", "5"}
+	if caBundle != "" {
+		hostCurlArgs = append(hostCurlArgs, "--cacert", caBundle)
+	}
+	hostCurl := exec.Command("curl", append(hostCurlArgs, allowedURL)...) //nolint:gosec // fixed fixture URL
 	if err := hostCurl.Run(); err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
-			t.Logf("host curl HTTPS control: exit=%d", exit.ExitCode())
+			t.Fatalf("host curl HTTPS control: exit=%d", exit.ExitCode())
 		} else {
-			t.Logf("host curl HTTPS control: %T", err)
+			t.Fatalf("host curl HTTPS control: %T", err)
 		}
 	} else {
 		t.Log("host curl HTTPS control: success")
@@ -133,7 +148,7 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec node "+probe+" \"$@\"\n"), 0700); err != nil { //nolint:gosec // disposable executable fixture
 		t.Fatal(err)
 	}
-	env := append(os.Environ(), "PROBE_WORK_FILE="+filepath.Join(work, "write.txt"), "PROBE_OUTSIDE_FILE="+outside, "PROBE_CASE_FILE="+caseFile, "PROBE_KEY_FILE="+keyFile, "PROBE_ALLOWED_URL="+allowedURL, "PROBE_DENIED_URL="+deniedURL, "PROBE_UI_URL="+uiURL, "PROBE_RESULT_FILE="+resultFile)
+	env := append(os.Environ(), "PROBE_WORK_FILE="+filepath.Join(work, "write.txt"), "PROBE_OUTSIDE_FILE="+outside, "PROBE_CASE_FILE="+caseFile, "PROBE_KEY_FILE="+keyFile, "PROBE_ALLOWED_URL="+allowedURL, "PROBE_DENIED_URL="+deniedURL, "PROBE_UI_URL="+uiURL, "PROBE_RESULT_FILE="+resultFile, "PROBE_CA_BUNDLE="+caBundle)
 	stored := &realBlobs{values: map[string]string{}}
 	executor, err := New(stored, home, []string{"example.com"}, host.WithClaudePath(launcher), host.WithEnv(env), host.WithTimeout(30*time.Second))
 	if err != nil {

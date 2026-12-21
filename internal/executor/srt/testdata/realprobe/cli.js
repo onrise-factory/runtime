@@ -14,7 +14,7 @@ if (process.env.PROBE_HOLD_PID) {
 
 function request(url, direct = false) {
   return new Promise(resolve => {
-    const child = spawn('curl', ['--fail', '--silent', '--output', '/dev/null', '--max-time', '5', '--write-out', '%{http_code}|%{ssl_verify_result}', ...(direct ? ['--noproxy', '*'] : []), url]);
+    const child = spawn('curl', ['--fail', '--silent', '--output', '/dev/null', '--max-time', '5', '--write-out', '%{http_code}|%{ssl_verify_result}', ...(process.env.PROBE_CA_BUNDLE ? ['--cacert', process.env.PROBE_CA_BUNDLE] : []), ...(direct ? ['--noproxy', '*'] : []), url]);
     let status = '';
     child.stdout.on('data', data => { status += data.toString(); });
     child.on('error', error => resolve({ ok: false, category: error.code || 'spawn', status: '000' }));
