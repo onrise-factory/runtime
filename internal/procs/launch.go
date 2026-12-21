@@ -139,6 +139,8 @@ type launchRequest struct {
 	Timeout           time.Duration
 	IdentityReadFault bool
 	ReadyGatePath     string
+	GroupGatePath     string
+	GroupLookupFault  syscall.Errno
 	FencedDir         string
 	FencedPermit      ownership.Record
 }
@@ -147,6 +149,8 @@ type launchRequest struct {
 var launchIdentityReadFault bool
 var launchProbeTimeout = probeLimit
 var launchReadyGatePath string
+var launchGroupGatePath string
+var launchGroupLookupFault syscall.Errno
 var beforeLaunchAuthorization func()
 
 // The authorization decision is serialized by mu. The successful context
@@ -323,7 +327,7 @@ func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permi
 			h.exitReply, h.exitOK = reply, true
 		}
 	}()
-	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, FencedDir: fencedDir, FencedPermit: permit}
+	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit}
 	go func() {
 		_ = json.NewEncoder(configW).Encode(req)
 		_ = configW.Close()
@@ -477,7 +481,28 @@ func runLaunchParent() int {
 		_ = enc.Encode(launchReply{Kind: "exit", PID: pid, ExitCode: agent.ProcessState.ExitCode()})
 		return 1
 	}
+	if req.GroupGatePath != "" {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(req.GroupGatePath); err == nil {
+				break
+			} //nolint:gosec // test-only gate path
+			if time.Now().After(deadline) {
+				_ = agent.Wait()
+				return 1
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	group, err := processGroupID(pid)
+	if req.GroupLookupFault != 0 {
+		group, err = 0, req.GroupLookupFault
+	}
+	if errors.Is(err, syscall.ESRCH) {
+		// Darwin may reject Getpgid for an exited, still-waitable child.
+		// Only a matching zombie's process-table group settles that race.
+		group, err = exitedChildGroup(pid, start)
+	}
 	if err != nil || group != pid {
 		_ = enc.Encode(launchReply{Kind: "agent-error", PID: pid, Error: fmt.Sprintf("agent group unverified: group=%d error=%v", group, err)})
 		_ = agent.Wait()

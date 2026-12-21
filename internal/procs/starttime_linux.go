@@ -43,6 +43,19 @@ func isZombieLinux(pid int) (bool, error) {
 	return state == "Z" || state == "X", nil
 }
 
+// exitedChildGroup reads the unreaped child's recorded group when Getpgid
+// races its exit. A live or changed identity never authorizes a group.
+func exitedChildGroup(pid int, start int64) (int, error) {
+	state, actualStart, group, err := readProcStat(pid)
+	if err != nil {
+		return 0, err
+	}
+	if actualStart != start || (state != "Z" && state != "X") {
+		return 0, ErrStaleIdentity
+	}
+	return group, nil
+}
+
 // readProcStat reads /proc/<pid>/stat and returns its state (field 3),
 // starttime (field 22) and pgrp (field 5, the process group id) fields.
 func readProcStat(pid int) (state string, startTime int64, pgrp int, err error) {
