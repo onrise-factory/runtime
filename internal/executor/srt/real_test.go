@@ -155,7 +155,7 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !got.WorkWrite || got.OutsideWrite || got.CaseRead || got.KeyRead || !got.AllowedHTTP || got.DeniedHTTP || got.LoopbackUI {
-		t.Fatalf("isolation result: %+v", got)
+		t.Fatalf("isolation result: %+v; probe stderr: %s", got, stored.stderr())
 	}
 	if _, err := os.Stat(filepath.Join(work, "write.txt")); err != nil {
 		t.Fatalf("worktree write missing: %v", err)

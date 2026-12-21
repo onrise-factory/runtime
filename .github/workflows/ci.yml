@@ -34,6 +34,7 @@ jobs:
           fi
           npm install --global @anthropic-ai/sandbox-runtime@0.0.84
           test "$(srt --version)" = 0.0.84
+          command -v curl
       - name: Verify real sandbox behavior
         env:
           CI: 'true'

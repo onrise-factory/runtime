@@ -2,6 +2,7 @@ package srt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,14 +24,19 @@ type observedProcess struct {
 
 func processSnapshot(t *testing.T) map[int]observedProcess {
 	t.Helper()
-	out, err := exec.Command("ps", "-eo", "pid=,ppid=,pgid=,comm=").Output()
+	out, err := exec.Command("ps", "-eo", "pid=,ppid=,pgid=,args=").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	processes := make(map[int]observedProcess)
 	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
 		var p observedProcess
-		if _, err := fmt.Sscan(line, &p.pid, &p.ppid, &p.pgid, &p.command); err == nil {
+		if _, err := fmt.Sscan(strings.Join(fields[:3], " "), &p.pid, &p.ppid, &p.pgid); err == nil {
+			p.command = strings.Join(fields[3:], " ")
 			processes[p.pid] = p
 		}
 	}
@@ -64,20 +70,23 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		result, err := executor.Run(ctx, core.StepInput{RunID: "probe", StepID: "hold", AttemptID: "one", WorkDir: work, Prompt: "hold"})
-		if err == nil && result.Status != core.StepCancelled {
-			err = fmt.Errorf("cancel status: %v", result.Status)
+		if result.Status != core.StepCancelled || !errors.Is(err, context.Canceled) {
+			err = fmt.Errorf("cancel result: status %v, error %v", result.Status, err)
+		} else {
+			err = nil
 		}
 		done <- err
 	}()
-	var cliPID int
+	started := false
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		data, err := os.ReadFile(pidFile) //nolint:gosec // disposable fixture path
 		if err == nil {
-			cliPID, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			_, err = strconv.Atoi(strings.TrimSpace(string(data)))
 			if err != nil {
 				t.Fatal(err)
 			}
+			started = true // the PID file is a readiness signal; its PID belongs to the sandbox namespace
 			break
 		}
 		select {
@@ -87,7 +96,7 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if cliPID == 0 {
+	if !started {
 		cancel()
 		if err := <-done; err != nil {
 			t.Logf("step after cancel: %v", err)
@@ -95,8 +104,14 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		t.Fatal("CLI did not start")
 	}
 	snapshot := processSnapshot(t)
-	cli, ok := snapshot[cliPID]
-	if !ok {
+	var cli observedProcess
+	for _, p := range snapshot {
+		if strings.Contains(p.command, "node "+probe+" ") {
+			cli = p
+			break
+		}
+	}
+	if cli.pid == 0 {
 		cancel()
 		if err := <-done; err != nil {
 			t.Logf("step after cancel: %v", err)
@@ -109,9 +124,9 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 			observed[p.pid] = p
 		}
 	}
-	for pid := cliPID; pid > 1; {
+	for pid := cli.pid; pid > 1 && pid != os.Getpid(); {
 		p, ok := snapshot[pid]
-		if !ok {
+		if !ok || p.pgid != cli.pgid {
 			break
 		}
 		observed[pid] = p
@@ -134,13 +149,11 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		}
 	}
 	cancel()
+	var runErr error
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
+	case runErr = <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("cancel did not finish")
+		runErr = fmt.Errorf("cancel did not finish")
 	}
 	for pid, p := range observed {
 		deadline := time.Now().Add(3 * time.Second)
@@ -159,5 +172,8 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 	}
 	if runtime.GOOS == "darwin" && !roles["sandbox-exec"] {
 		t.Errorf("macOS sandbox-exec not observed: %v", roles)
+	}
+	if runErr != nil {
+		t.Error(runErr)
 	}
 }

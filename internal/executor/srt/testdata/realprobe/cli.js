@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 const fs = require('node:fs');
-const http = require('node:http');
-const https = require('node:https');
+const { spawn } = require('node:child_process');
 
 if (process.argv.includes('--version')) {
   process.stdout.write('probe 1\n');
@@ -15,13 +14,9 @@ if (process.env.PROBE_HOLD_PID) {
 
 function request(url) {
   return new Promise(resolve => {
-    const client = url.startsWith('https:') ? https : http;
-    const req = client.get(url, { timeout: 5000 }, response => {
-      response.resume();
-      response.on('end', () => resolve(true));
-    });
-    req.on('timeout', () => req.destroy());
-    req.on('error', () => resolve(false));
+    const child = spawn('curl', ['--fail', '--silent', '--show-error', '--output', '/dev/null', '--max-time', '5', url]);
+    child.on('error', error => { console.error(`${url}: ${error.message}`); resolve(false); });
+    child.on('close', code => resolve(code === 0));
   });
 }
 
