@@ -13,6 +13,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 type blobs struct{}
@@ -25,6 +26,10 @@ func (blobs) Get(context.Context, string) (io.ReadCloser, error) { return nil, c
 func (blobs) Exists(context.Context, string) (bool, error)       { return false, nil }
 
 func runFixture(t *testing.T, envExtra ...string) (string, string, string, string) {
+	return runFixtureWithOptions(t, nil, envExtra...)
+}
+
+func runFixtureWithOptions(t *testing.T, extra []host.Option, envExtra ...string) (string, string, string, string) {
 	t.Helper()
 	home := t.TempDir()
 	var err error
@@ -53,7 +58,7 @@ func runFixture(t *testing.T, envExtra ...string) (string, string, string, strin
 	}
 	t.Setenv("PATH", bin)
 	claude := filepath.Join(bin, "claude")
-	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v1; exit 0; fi\nenv > \"$FAKECLAUDE_ENV_OUT\"\necho '{\"type\":\"result\",\"result\":\"done\"}'\n"
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v1; exit 0; fi\n/usr/bin/env > \"$FAKECLAUDE_ENV_OUT\"\necho '{\"type\":\"result\",\"result\":\"done\"}'\n"
 	if err := os.WriteFile(claude, []byte(script), 0700); err != nil { //nolint:gosec // test executable
 		t.Fatal(err)
 	}
@@ -61,7 +66,8 @@ func runFixture(t *testing.T, envExtra ...string) (string, string, string, strin
 	envOut := filepath.Join(home, "env.txt")
 	env := append(os.Environ(), "FAKESRT_ARGV_OUT="+argvOut, "FAKECLAUDE_ENV_OUT="+envOut)
 	env = append(env, envExtra...)
-	e, err := New(blobs{}, home, []string{"api.anthropic.com"}, host.WithClaudePath(claude), host.WithEnv(env))
+	options := append([]host.Option{host.WithClaudePath(claude), host.WithEnv(env)}, extra...)
+	e, err := New(blobs{}, home, []string{"api.anthropic.com"}, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +77,45 @@ func runFixture(t *testing.T, envExtra ...string) (string, string, string, strin
 	}
 	return home, claude, argvOut, envOut
 }
+
+func TestRun_FencedPreservesSRTCommand(t *testing.T) {
+	probeBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fixture's home is allocated inside runFixtureWithOptions, so the
+	// trusted attempt directory is independent of the SRT settings path.
+	dir := filepath.Join(t.TempDir(), "attempt")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	option := host.WithFencedLaunch(dir, ownership.Record{Attempt: "attempt", Generation: 1, Nonce: "n"}, func() *exec.Cmd { return exec.Command(probeBinary, "-test.run=^TestFencedSRTProbeChild$") }) //nolint:gosec // re-executes this test binary
+	home, claude, argvOut, envOut := runFixtureWithOptions(t, []host.Option{option}, "GITHUB_TOKEN=secret", "GH_TOKEN=secret")
+	data, err := os.ReadFile(argvOut) //nolint:gosec // test-owned output path
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--settings", filepath.Join(home, "runs", "one", "srt-settings.json"), "--", claude, "-p", "--output-format", "stream-json", "--verbose", "--settings", filepath.Join(home, "runs", "one", "settings.json")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv: %v want %v", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(home, "runs", "one", "srt-settings.json")); err != nil {
+		t.Fatal(err)
+	}
+	env, err := os.ReadFile(envOut) //nolint:gosec // test-owned output path
+	if err != nil || !strings.Contains(string(env), "FAKECLAUDE_ENV_OUT=") {
+		t.Fatalf("env: %v %s", err, env)
+	}
+	if strings.Contains(string(env), "GITHUB_TOKEN=") || strings.Contains(string(env), "GH_TOKEN=") {
+		t.Fatalf("tokens reached fenced SRT agent")
+	}
+}
+
+func TestFencedSRTProbeChild(t *testing.T) {}
 
 func TestRun_WrapsClaudeAfterSettingsWrite(t *testing.T) {
 	home, claude, argvOut, _ := runFixture(t)

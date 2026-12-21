@@ -202,6 +202,7 @@ type launchReply struct {
 	// "stopped" (the stop pipe's own EOF won the race, regardless of
 	// which caller, if any, caused it). Set only on a "exit" reply.
 	Outcome string
+	ExitAt  time.Time
 }
 
 // Launch starts a separate, dedicated wait parent. It resets SIGCHLD before

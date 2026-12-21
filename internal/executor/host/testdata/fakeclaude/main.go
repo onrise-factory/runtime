@@ -158,6 +158,12 @@ func runScript() int {
 	if !stderrFirst {
 		writeStderr()
 	}
+	if path := os.Getenv("FAKECLAUDE_OUTPUT_DONE_FILE"); path != "" {
+		_ = os.WriteFile(path, []byte("done"), 0o600) //nolint:gosec // test-owned marker
+	}
+	if os.Getenv("FAKECLAUDE_SELF_SIGNAL") == "1" {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+	}
 
 	// Keeps writing short stdout lines well past any typical kernel pipe
 	// buffer, ignoring SIGPIPE and retrying a failed write forever
