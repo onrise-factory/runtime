@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     name: test (${{ matrix.os }})
     env:
@@ -23,6 +23,31 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install real sandbox runtime
+        run: |
+          if [ "${{ runner.os }}" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap socat ripgrep
+          fi
+          npm install --global @anthropic-ai/sandbox-runtime@0.0.84
+          test "$(srt --version)" = 0.0.84
+          command -v curl
+      - name: temp diagnostic - kernel and apparmor state
+        run: |
+          uname -a
+          cat /etc/os-release || true
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1 || true
+          cat /proc/sys/kernel/unprivileged_userns_clone 2>&1 || true
+          bwrap --version 2>&1 || true
+          dpkg -l bubblewrap 2>&1 || true
+        if: runner.os == 'Linux'
+      - name: Verify real sandbox behavior (temp diagnostic)
+        env:
+          CI: 'true'
+        run: go test ./internal/executor/srt/... -run 'TestRealSRT_' -count=1 -v
       - run: go build ./...
       - run: go test ./...
       - run: go vet ./...
