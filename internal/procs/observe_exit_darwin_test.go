@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -51,35 +52,53 @@ func TestObserveChildExitEventsRetriesUnconfirmedExit(t *testing.T) {
 func TestObserveChildExitEventsTerminationAndErrors(t *testing.T) {
 	noteExit := unix.Kevent_t{Filter: unix.EVFILT_PROC, Fflags: unix.NOTE_EXIT}
 	for _, tc := range []struct {
-		name string
-		ctx  func() (context.Context, context.CancelFunc)
-		want error
+		name     string
+		deadline bool
+		want     error
 	}{
-		{"cancel", func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, context.Canceled},
-		{"deadline", func() (context.Context, context.CancelFunc) {
-			return context.WithTimeout(context.Background(), time.Millisecond)
-		}, context.DeadlineExceeded},
+		{"cancel", false, context.Canceled},
+		{"deadline", true, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := tc.ctx()
-			defer cancel()
-			waits := 0
-			wait := func() (unix.Kevent_t, bool, error) {
-				waits++
-				select {
-				case <-ctx.Done():
-					return unix.Kevent_t{}, false, nil
-				case <-time.After(time.Millisecond):
+			synctest.Test(t, func(t *testing.T) {
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if tc.deadline {
+					ctx, cancel = context.WithTimeout(context.Background(), 25*time.Millisecond)
+				} else {
+					ctx, cancel = context.WithCancel(context.Background())
+				}
+				defer cancel()
+				entered := make(chan struct{})
+				if !tc.deadline {
+					go func() {
+						<-entered
+						select {
+						case <-time.After(25 * time.Millisecond):
+							cancel()
+						case <-ctx.Done():
+						}
+					}()
+				}
+				waits := 0
+				noBackoff := errors.New("repeated immediate event without backoff")
+				wait := func() (unix.Kevent_t, bool, error) {
+					waits++
+					if waits == 1 {
+						close(entered)
+					}
+					if waits > 3 {
+						cancel()
+						return unix.Kevent_t{}, false, noBackoff
+					}
 					return noteExit, true, nil
 				}
-			}
-			if tc.name == "cancel" {
-				go func() { <-time.After(time.Millisecond); cancel() }()
-			}
-			exited, err := observeChildExitEvents(ctx, func() (bool, error) { return false, nil }, func() (unix.Kevent_t, bool, error) { return noteExit, true, nil }, wait)
-			if exited || !errors.Is(err, tc.want) || waits > 10 {
-				t.Fatalf("exited=%v err=%v waits=%d", exited, err, waits)
-			}
+				start := time.Now()
+				exited, err := observeChildExitEvents(ctx, func() (bool, error) { return false, nil }, func() (unix.Kevent_t, bool, error) { return noteExit, true, nil }, wait)
+				if exited || !errors.Is(err, tc.want) || waits != 3 || time.Since(start) != 25*time.Millisecond {
+					t.Fatalf("exited=%v err=%v waits=%d elapsed=%v", exited, err, waits, time.Since(start))
+				}
+			})
 		})
 	}
 	identityErr := unix.ECHILD
