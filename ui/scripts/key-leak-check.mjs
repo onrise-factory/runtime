@@ -63,7 +63,7 @@ export async function buildFixtureWithLeak(key) {
     // Without this, loading the fixture's (TypeScript) vite.config.ts still
     // bundles it into node_modules/.vite-temp under the real process cwd
     // (the real ui/), not under root - 'runner' loads it without that step.
-    configLoader: 'runner',
+    configLoader: 'native',
     build: { outDir, emptyOutDir: true },
     logLevel: 'silent',
     define: {
@@ -82,7 +82,7 @@ async function runCli() {
 
   const { build } = await import('vite')
   const outDir = mkdtempSync(join(tmpdir(), 'onrise-key-leak-'))
-  await build({ build: { outDir, emptyOutDir: true }, logLevel: 'silent' })
+  await build({ configLoader: 'native', build: { outDir, emptyOutDir: true }, logLevel: 'silent' })
   const hits = findKeyLeaks(outDir, key)
   if (hits.length > 0) {
     console.error('test key material leaked into the build output:')

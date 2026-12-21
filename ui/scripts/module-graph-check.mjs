@@ -5,7 +5,10 @@ const REQUIRED_ENTRY_SUFFIXES = ['src/main.tsx', 'src/theme/bootstrap.entry.ts']
 
 export async function collectModuleGraph() {
   const { build } = await import('vite')
-  const result = await build({ build: { write: false }, logLevel: 'silent' })
+  // Without this, loading vite.config.ts bundles it into the real
+  // node_modules/.vite-temp regardless of build.write, which can race with
+  // any other test file's own real-project build running concurrently.
+  const result = await build({ configLoader: 'native', build: { write: false }, logLevel: 'silent' })
   const outputs = Array.isArray(result) ? result : [result]
   const moduleIds = new Set()
   for (const output of outputs) {

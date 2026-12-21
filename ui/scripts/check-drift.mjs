@@ -47,7 +47,7 @@ async function runCli() {
     : resolve(uiRoot, '../internal/web/static')
   const freshDir = mkdtempSync(join(tmpdir(), 'onrise-ui-drift-'))
   try {
-    await build({ root: uiRoot, build: { outDir: freshDir, emptyOutDir: true }, logLevel: 'warn' })
+    await build({ root: uiRoot, configLoader: 'native', build: { outDir: freshDir, emptyOutDir: true }, logLevel: 'warn' })
     const { ok, differences } = compareTrees(freshDir, committedDir)
     if (!ok) {
       console.error('Build drift detected between a fresh build and the committed internal/web/static/:')

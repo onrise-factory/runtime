@@ -10,7 +10,10 @@ const outDir = mkdtempSync(join(tmpdir(), 'onrise-ui-built-css-'))
 let builtCss = ''
 
 beforeAll(async () => {
-  await build({ build: { outDir, emptyOutDir: true }, logLevel: 'silent' })
+  // Without this, loading vite.config.ts bundles it into the real
+  // node_modules/.vite-temp regardless of outDir, which can race with any
+  // other test file's own real-project build running concurrently.
+  await build({ configLoader: 'native', build: { outDir, emptyOutDir: true }, logLevel: 'silent' })
   const cssFiles = readdirSync(join(outDir, 'assets')).filter((file) => file.endsWith('.css'))
   builtCss = cssFiles.map((file) => readFileSync(join(outDir, 'assets', file), 'utf8')).join('\n')
 }, 60_000)

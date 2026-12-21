@@ -7,7 +7,10 @@ import { build } from 'vite'
 const outDir = mkdtempSync(join(tmpdir(), 'onrise-ui-build-'))
 
 beforeAll(async () => {
-  await build({ build: { outDir, emptyOutDir: true }, logLevel: 'silent' })
+  // Without this, loading vite.config.ts bundles it into the real
+  // node_modules/.vite-temp regardless of outDir, which can race with any
+  // other test file's own real-project build running concurrently.
+  await build({ configLoader: 'native', build: { outDir, emptyOutDir: true }, logLevel: 'silent' })
 }, 60_000)
 
 afterAll(() => {
