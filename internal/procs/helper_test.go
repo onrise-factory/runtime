@@ -125,6 +125,8 @@ func runHelperMode(mode string) int {
 		return 0
 	case "spawn-grandchild":
 		return spawnDescendantAndSleep(nil)
+	case "spawn-grandchild-then-exit":
+		return spawnDescendantInheritingStdoutThenExit()
 	case "setsid-detach":
 		return spawnDescendantAndSleep(&syscall.SysProcAttr{Setsid: true})
 	case "join-other-group":
@@ -159,6 +161,23 @@ func spawnDescendantAndSleep(attr *syscall.SysProcAttr) int {
 
 	_, _ = fmt.Fprintf(os.Stdout, "ready %d\n", descendant.Process.Pid)
 	time.Sleep(time.Hour)
+	return 0
+}
+
+// spawnDescendantInheritingStdoutThenExit starts a sleep-ignore-term
+// descendant that explicitly inherits this process's own stdout (the
+// launch-level pipe, not a private one), then exits immediately without
+// waiting for it: the descendant stays in this leader's process group
+// and keeps that pipe's write end open after the leader is gone,
+// simulating a real owned descendant surviving its leader while still
+// holding the agent's output open.
+func spawnDescendantInheritingStdoutThenExit() int {
+	descendant := helperCommand("sleep-ignore-term")
+	descendant.Stdout = os.Stdout
+	if err := descendant.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	return 0
 }
 

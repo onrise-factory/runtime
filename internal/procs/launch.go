@@ -42,6 +42,8 @@ type LaunchHandle struct {
 	exitReply             launchReply
 	exitOK                bool
 	closeOnce             sync.Once
+	stop                  *os.File
+	stopOnce              sync.Once
 }
 
 func (h *LaunchHandle) Identity() Identity { h.mu.RLock(); defer h.mu.RUnlock(); return h.identity }
@@ -85,8 +87,15 @@ func (h *LaunchHandle) recordStartup(reply launchReply) {
 	close(h.startupReady)
 }
 
+// Close releases only local files; it never itself signals a process.
+// It also releases the lifecycle stop pipe if Run never did: the
+// dedicated launch parent reacts to that pipe's own EOF, not to any
+// signal sent from here.
 func (h *LaunchHandle) Close() {
-	h.closeOnce.Do(func() { closeLaunchFiles(h.Stdin, h.Stdout, h.Stderr) })
+	h.closeOnce.Do(func() {
+		h.requestStop()
+		closeLaunchFiles(h.Stdin, h.Stdout, h.Stderr)
+	})
 }
 
 // Wait bounds the caller's wait while the dedicated parent remains the sole
@@ -163,11 +172,12 @@ func (a *launchAuthorization) grant(ctx context.Context) error {
 }
 
 type launchReply struct {
-	Kind     string
-	PID      int
-	Identity Identity
-	ExitCode int
-	Error    string
+	Kind         string
+	PID          int
+	Identity     Identity
+	ExitCode     int
+	Error        string
+	CleanupError string
 }
 
 // Launch starts a separate, dedicated wait parent. It resets SIGCHLD before
@@ -217,20 +227,25 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW)
 		return nil, err
 	}
-	exe, err := os.Executable()
+	stopR, stopW, err := os.Pipe()
 	if err != nil {
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW)
 		return nil, err
 	}
-	parent := exec.Command(exe, launchParentArg) //nolint:gosec // re-executes our own binary with a fixed argument
-	parent.ExtraFiles = []*os.File{configR, statusW, stdinR, stdoutW, stderrW, controlR}
-	if err := parent.Start(); err != nil {
-		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW)
+	exe, err := os.Executable()
+	if err != nil {
+		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
 		return nil, err
 	}
-	closeLaunchFiles(configR, statusW, stdinR, stdoutW, stderrW, controlR)
+	parent := exec.Command(exe, launchParentArg) //nolint:gosec // re-executes our own binary with a fixed argument
+	parent.ExtraFiles = []*os.File{configR, statusW, stdinR, stdoutW, stderrW, controlR, stopR}
+	if err := parent.Start(); err != nil {
+		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
+		return nil, err
+	}
+	closeLaunchFiles(configR, statusW, stdinR, stdoutW, stderrW, controlR, stopR)
 	first := make(chan launchReply, 1)
-	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, startupReady: make(chan struct{}), exitReady: make(chan struct{})}
+	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, stop: stopW, startupReady: make(chan struct{}), exitReady: make(chan struct{})}
 	go func() { _ = parent.Wait() }()
 	go func() {
 		defer close(first)
@@ -330,7 +345,8 @@ func runLaunchParent() int {
 	stdout := os.NewFile(6, "agent-stdout")
 	stderr := os.NewFile(7, "agent-stderr")
 	control := os.NewFile(8, "launch-control")
-	defer closeLaunchFiles(config, status, stdin, stdout, stderr, control)
+	stop := os.NewFile(9, "launch-stop")
+	defer closeLaunchFiles(config, status, stdin, stdout, stderr, control, stop)
 	enc := json.NewEncoder(status)
 	var req launchRequest
 	if err := json.NewDecoder(io.LimitReader(config, 1<<20)).Decode(&req); err != nil {
@@ -416,9 +432,7 @@ func runLaunchParent() int {
 		}
 	}
 	_ = enc.Encode(launchReply{Kind: "ready", PID: pid, Identity: Identity{PID: pid, StartTime: start, GroupID: group}})
-	err = agent.Wait()
-	code := agent.ProcessState.ExitCode()
-	_ = enc.Encode(launchReply{Kind: "exit", PID: pid, ExitCode: code, Error: waitErrorExceptExit(err)})
+	runAgentLifecycle(enc, agent, Identity{PID: pid, StartTime: start, GroupID: group}, stop)
 	return 0
 }
 
