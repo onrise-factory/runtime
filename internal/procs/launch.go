@@ -42,6 +42,8 @@ type LaunchHandle struct {
 	exitReply             launchReply
 	exitOK                bool
 	closeOnce             sync.Once
+	stop                  *os.File
+	stopOnce              sync.Once
 }
 
 func (h *LaunchHandle) Identity() Identity { h.mu.RLock(); defer h.mu.RUnlock(); return h.identity }
@@ -85,12 +87,20 @@ func (h *LaunchHandle) recordStartup(reply launchReply) {
 	close(h.startupReady)
 }
 
+// Close releases only local files; it never itself signals a process,
+// and never asks the launch parent to stop the agent either -- that
+// remains Run's own, separate decision. A caller that wants the agent
+// ended must call Run; Close alone leaves a still-running agent
+// running, exactly as it always has.
 func (h *LaunchHandle) Close() {
 	h.closeOnce.Do(func() { closeLaunchFiles(h.Stdin, h.Stdout, h.Stderr) })
 }
 
 // Wait bounds the caller's wait while the dedicated parent remains the sole
-// waiter. A timeout leaves the handle usable for another Wait call.
+// waiter. A timeout leaves the handle usable for another Wait call. Error
+// and CleanupError are independent facts and both surface when both occur:
+// the returned error matches errors.Is against ErrLaunchUncertain,
+// ErrCleanupUncertain, or both, never losing one for the other.
 func (h *LaunchHandle) Wait(ctx context.Context) (int, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, waitLimit)
 	defer cancel()
@@ -98,14 +108,23 @@ func (h *LaunchHandle) Wait(ctx context.Context) (int, error) {
 	case <-waitCtx.Done():
 		return -1, waitCtx.Err()
 	case <-h.exitReady:
-		if !h.exitOK {
-			return -1, ErrLaunchUncertain
-		}
-		if h.exitReply.Error != "" {
-			return -1, fmt.Errorf("%w: %s", ErrLaunchUncertain, h.exitReply.Error)
-		}
-		return h.exitReply.ExitCode, nil
 	}
+	if !h.exitOK {
+		return -1, ErrLaunchUncertain
+	}
+	code := h.exitReply.ExitCode
+	var errs []error
+	if h.exitReply.Error != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrLaunchUncertain, h.exitReply.Error))
+		code = -1
+	}
+	if h.exitReply.CleanupError != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrCleanupUncertain, h.exitReply.CleanupError))
+	}
+	if len(errs) > 0 {
+		return code, errors.Join(errs...)
+	}
+	return code, nil
 }
 
 type launchSpec struct {
@@ -163,11 +182,18 @@ func (a *launchAuthorization) grant(ctx context.Context) error {
 }
 
 type launchReply struct {
-	Kind     string
-	PID      int
-	Identity Identity
-	ExitCode int
-	Error    string
+	Kind         string
+	PID          int
+	Identity     Identity
+	ExitCode     int
+	Error        string
+	CleanupError string
+	// Outcome is the authoritative, source-confirmed reason the agent's
+	// lifecycle ended: "exited" (a confirmed natural exit observation),
+	// "observation-failed" (ObserveChildExit itself errored), or
+	// "stopped" (the stop pipe's own EOF won the race, regardless of
+	// which caller, if any, caused it). Set only on a "exit" reply.
+	Outcome string
 }
 
 // Launch starts a separate, dedicated wait parent. It resets SIGCHLD before
@@ -217,22 +243,36 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW)
 		return nil, err
 	}
-	exe, err := os.Executable()
+	stopR, stopW, err := os.Pipe()
 	if err != nil {
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW)
 		return nil, err
 	}
-	parent := exec.Command(exe, launchParentArg) //nolint:gosec // re-executes our own binary with a fixed argument
-	parent.ExtraFiles = []*os.File{configR, statusW, stdinR, stdoutW, stderrW, controlR}
-	if err := parent.Start(); err != nil {
-		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW)
+	exe, err := os.Executable()
+	if err != nil {
+		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
 		return nil, err
 	}
-	closeLaunchFiles(configR, statusW, stdinR, stdoutW, stderrW, controlR)
+	parent := exec.Command(exe, launchParentArg) //nolint:gosec // re-executes our own binary with a fixed argument
+	parent.ExtraFiles = []*os.File{configR, statusW, stdinR, stdoutW, stderrW, controlR, stopR}
+	if err := parent.Start(); err != nil {
+		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
+		return nil, err
+	}
+	closeLaunchFiles(configR, statusW, stdinR, stdoutW, stderrW, controlR, stopR)
 	first := make(chan launchReply, 1)
-	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, startupReady: make(chan struct{}), exitReady: make(chan struct{})}
+	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, stop: stopW, startupReady: make(chan struct{}), exitReady: make(chan struct{})}
 	go func() { _ = parent.Wait() }()
 	go func() {
+		// By the time this goroutine's single decode loop ends, on any
+		// path, releasing stop is always safe: either the agent was
+		// never started (decode failed before or at "prepared"), or the
+		// launch parent already finished using it (it sent its own
+		// final reply, or died, in which case nothing is left reading
+		// the other end anyway). This is the only release a Wait-only
+		// caller -- Run and Close never called -- or any early-failure
+		// Launch return, ever gets.
+		defer h.requestStop()
 		defer close(first)
 		defer close(h.exitReady)
 		defer closeLaunchFiles(statusR)
@@ -330,7 +370,8 @@ func runLaunchParent() int {
 	stdout := os.NewFile(6, "agent-stdout")
 	stderr := os.NewFile(7, "agent-stderr")
 	control := os.NewFile(8, "launch-control")
-	defer closeLaunchFiles(config, status, stdin, stdout, stderr, control)
+	stop := os.NewFile(9, "launch-stop")
+	defer closeLaunchFiles(config, status, stdin, stdout, stderr, control, stop)
 	enc := json.NewEncoder(status)
 	var req launchRequest
 	if err := json.NewDecoder(io.LimitReader(config, 1<<20)).Decode(&req); err != nil {
@@ -416,9 +457,7 @@ func runLaunchParent() int {
 		}
 	}
 	_ = enc.Encode(launchReply{Kind: "ready", PID: pid, Identity: Identity{PID: pid, StartTime: start, GroupID: group}})
-	err = agent.Wait()
-	code := agent.ProcessState.ExitCode()
-	_ = enc.Encode(launchReply{Kind: "exit", PID: pid, ExitCode: code, Error: waitErrorExceptExit(err)})
+	runAgentLifecycle(enc, agent, Identity{PID: pid, StartTime: start, GroupID: group}, stop)
 	return 0
 }
 
