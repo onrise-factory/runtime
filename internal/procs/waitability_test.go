@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -85,6 +86,11 @@ func runWaitabilityHelper(mode string) int {
 		waitErr := child.Wait()
 		if mode == "waitability-ignore" {
 			uncertain := errors.Is(observedErr, syscall.ECHILD) || errors.Is(observedErr, syscall.ESRCH) || errors.Is(observedErr, os.ErrNotExist)
+			// Darwin's kqueue observer reports unexpected EV_ERROR as EIO.
+			// EIO is uncertainty; only the separate ECHILD wait establishes auto-reap.
+			if runtime.GOOS == "darwin" && errors.Is(observedErr, syscall.EIO) {
+				uncertain = true
+			}
 			if exited || !uncertain || !errors.Is(waitErr, syscall.ECHILD) {
 				fmt.Fprintf(os.Stderr, "ignored SIGCHLD: observed=%v observation=%v wait=%v\n", exited, observedErr, waitErr)
 				return 1
