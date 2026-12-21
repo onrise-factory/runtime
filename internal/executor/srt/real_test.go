@@ -143,17 +143,34 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got struct {
-		WorkWrite    bool `json:"workWrite"`
-		OutsideWrite bool `json:"outsideWrite"`
-		CaseRead     bool `json:"caseRead"`
-		KeyRead      bool `json:"keyRead"`
-		AllowedHTTP  bool `json:"allowedHTTP"`
-		DeniedHTTP   bool `json:"deniedHTTP"`
-		LoopbackUI   bool `json:"loopbackUI"`
+		WorkWrite       bool `json:"workWrite"`
+		OutsideWrite    bool `json:"outsideWrite"`
+		CaseRead        bool `json:"caseRead"`
+		KeyRead         bool `json:"keyRead"`
+		AllowedHTTP     bool `json:"allowedHTTP"`
+		DeniedHTTP      bool `json:"deniedHTTP"`
+		LoopbackUI      bool `json:"loopbackUI"`
+		ProxyConfigured bool `json:"proxyConfigured"`
+		Allowed         struct {
+			OK       bool   `json:"ok"`
+			Category string `json:"category"`
+			Status   string `json:"status"`
+		} `json:"allowed"`
+		Denied struct {
+			OK       bool   `json:"ok"`
+			Category string `json:"category"`
+			Status   string `json:"status"`
+		} `json:"denied"`
+		Loopback struct {
+			OK       bool   `json:"ok"`
+			Category string `json:"category"`
+			Status   string `json:"status"`
+		} `json:"loopback"`
 	}
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("HTTP diagnosis: proxy=%t allowed=%+v denied=%+v loopback=%+v", got.ProxyConfigured, got.Allowed, got.Denied, got.Loopback)
 	if !got.WorkWrite || got.OutsideWrite || got.CaseRead || got.KeyRead || !got.AllowedHTTP || got.DeniedHTTP || got.LoopbackUI {
 		t.Fatalf("isolation result: %+v; probe stderr: %s", got, stored.stderr())
 	}

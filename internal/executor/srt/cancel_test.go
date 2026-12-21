@@ -118,6 +118,15 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 		}
 		t.Fatal("CLI PID not live")
 	}
+	for pid := cli.pid; pid > 1 && pid != os.Getpid(); {
+		p, ok := snapshot[pid]
+		if !ok {
+			t.Logf("process lineage missing pid=%d", pid)
+			break
+		}
+		t.Logf("process lineage pid=%d ppid=%d pgid=%d image=%s", p.pid, p.ppid, p.pgid, filepath.Base(strings.Fields(p.command)[0]))
+		pid = p.ppid
+	}
 	observed := map[int]observedProcess{}
 	for _, p := range snapshot {
 		if p.pgid == cli.pgid {
