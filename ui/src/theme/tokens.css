@@ -12,6 +12,7 @@
   --onrise-sidebar-rail: 56px;
   --onrise-header-height: 40px;
   --onrise-row-height: 32px;
+  --onrise-bg: oklch(99% 0.002 258);
 
   --onrise-state-queued-bg: oklch(94% 0.006 258);
   --onrise-state-queued-fg: oklch(42% 0.015 258);
@@ -33,6 +34,7 @@
 
 [data-mode='dark'] {
   --onrise-color-primary: oklch(54% 0.155 258);
+  --onrise-bg: oklch(16% 0.01 258);
 
   --onrise-state-queued-bg: oklch(28% 0.012 258);
   --onrise-state-queued-fg: oklch(80% 0.012 258);
@@ -54,4 +56,8 @@
 
 [data-density='compact'] {
   --onrise-row-height: 28px;
+}
+
+html {
+  background-color: var(--onrise-bg);
 }

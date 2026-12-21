@@ -33,6 +33,14 @@ describe('tokens.css', () => {
     expect(dark).toMatch(/--onrise-color-primary:\s*oklch\(54% 0\.155 258\);/)
   })
 
+  it('carries a distinct page background for light and dark', () => {
+    const lightBg = root.match(/--onrise-bg:\s*([^;]+);/)?.[1]
+    const darkBg = dark.match(/--onrise-bg:\s*([^;]+);/)?.[1]
+    expect(lightBg).toBeTruthy()
+    expect(darkBg).toBeTruthy()
+    expect(lightBg).not.toBe(darkBg)
+  })
+
   it('carries the radius, spacing steps and border width', () => {
     expect(root).toMatch(/--onrise-radius:\s*6px;/)
     expect(root).toMatch(/--onrise-space-1:\s*4px;/)

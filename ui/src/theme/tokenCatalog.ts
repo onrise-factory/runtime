@@ -25,6 +25,7 @@ export const BASE_TOKEN_NAMES = [
   '--onrise-sidebar-rail',
   '--onrise-header-height',
   '--onrise-row-height',
+  '--onrise-bg',
 ] as const
 
 export const STATE_TOKEN_NAMES: readonly string[] = STATE_NAMES.flatMap((state) => [
