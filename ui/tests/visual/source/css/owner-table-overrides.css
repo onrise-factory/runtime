@@ -1,0 +1,9 @@
+:root {
+  --state-succeeded-bg: oklch(93% 0.004 258);
+  --state-succeeded-fg: oklch(44% 0.01 258);
+}
+.dark {
+  --state-succeeded-bg: oklch(27% 0.01 258);
+  --state-succeeded-fg: oklch(78% 0.012 258);
+}
+.data-table thead th { height: 40px; }

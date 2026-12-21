@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Settings · ONRISE Runtime</title>
+<script src="js/app.js"></script>
+<link rel="stylesheet" href="vendor/basecoat/basecoat-mira.cdn.min.css">
+<link rel="stylesheet" href="css/overrides.css">
+</head>
+<body>
+<div class="app-shell">
+<aside class="app-sidebar" id="app-sidebar">
+  <div class="sidebar-head">
+    <div class="brand"><span class="brand-mark">OR</span><span class="brand-name">ONRISE</span></div>
+    <button type="button" class="btn" data-variant="ghost" data-size="icon-sm" id="sidebar-toggle"
+      aria-controls="app-sidebar" aria-expanded="true" aria-label="Collapse sidebar"><svg class="icon"><use href="icons/icons.svg#panel-left"></use></svg></button>
+  </div>
+  <nav class="app-nav" aria-label="Primary">
+    <a class="nav-item" href="index.html"><svg class="icon"><use href="icons/icons.svg#layers"></use></svg><span class="nav-label">Runs</span></a>
+    <a class="nav-item" href="approval.html"><svg class="icon"><use href="icons/icons.svg#list-checks"></use></svg><span class="nav-label">Approvals</span><span class="nav-badge">3</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#git-branch"></use></svg><span class="nav-label">Factories</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#shield-check"></use></svg><span class="nav-label">Evidence</span></a>
+    <a class="nav-item is-active" href="settings.html"><svg class="icon"><use href="icons/icons.svg#settings"></use></svg><span class="nav-label">Settings</span></a>
+  </nav>
+  <div class="sidebar-foot">
+    <button type="button" class="btn theme-toggle-btn" data-variant="ghost" data-size="icon-sm" id="theme-toggle"
+      aria-label="Toggle color theme"><svg class="icon icon-sun"><use href="icons/icons.svg#sun"></use></svg><svg class="icon icon-moon"><use href="icons/icons.svg#moon"></use></svg></button>
+  </div>
+</aside>
+  <div class="main-col">
+    <header class="topbar">
+    <nav class="breadcrumb" aria-label="Breadcrumb"><span class="breadcrumb-item">ONRISE</span><svg class="icon icon-xs"><use href="icons/icons.svg#chevron-right"></use></svg><span class="breadcrumb-item is-current">Settings</span></nav>
+    <span class="status-pill"><span class="status-pill-dot"></span>onrise is running on <span class="mono">127.0.0.1:7417</span></span>
+  </header>
+    <main class="page">
+      <div class="page-header">
+        <div>
+          <div class="page-title">Settings</div>
+          <div class="page-subtitle">Local to this machine — stored in ~/.onrise/config.yaml.</div>
+        </div>
+      </div>
+
+      <div class="settings-grid">
+        <section class="settings-section">
+          <div class="settings-section-head">GitHub connection</div>
+          <div class="settings-section-body">
+            <div class="settings-row">
+              <span class="label">Account</span>
+              <span class="value"><svg class="icon icon-sm"><use href="icons/icons.svg#user"></use></svg>hieu-tran</span>
+            </div>
+            <div class="settings-row">
+              <span class="label">Scopes</span>
+              <span class="value mono">repo, read:org</span>
+            </div>
+            <div class="settings-row">
+              <span class="label">Token source</span>
+              <span class="value">gh CLI (keychain)</span>
+            </div>
+            <div class="settings-row">
+              <span class="label">Status</span>
+              <span class="value"><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></span>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-section-head">Agent CLIs detected</div>
+          <div class="settings-section-body">
+            <div class="settings-row">
+              <span class="label"><svg class="icon icon-sm"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span>
+              <span class="value">v2.1.4 · logged in (subscription) · <span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>ready</span></span>
+            </div>
+            <div class="settings-row">
+              <span class="label"><svg class="icon icon-sm"><use href="icons/icons.svg#cpu"></use></svg>Codex</span>
+              <span class="value">not detected on PATH</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-section-head">Sandbox level</div>
+          <div class="settings-section-body">
+            <div class="settings-row">
+              <span class="label">Level</span>
+              <span class="value">
+                <select class="select">
+                  <option selected>0 — host (default)</option>
+                  <option>1 — sandbox-runtime</option>
+                  <option>2 — Docker Sandboxes</option>
+                </select>
+              </span>
+            </div>
+          </div>
+          <div class="risk-banner">
+            <svg class="icon icon-sm"><use href="icons/icons.svg#triangle-alert"></use></svg>
+            <span>Level 0 runs the agent with your own permissions. It can reach this local UI and, depending
+            on the CLI, may be able to read holdout scenarios and the signing key. Prefer level 1 or 2 for
+            repositories you do not fully trust.</span>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-section-head">Cost limit</div>
+          <div class="settings-section-body">
+            <div class="settings-row">
+              <span class="label"><svg class="icon icon-sm"><use href="icons/icons.svg#dollar-sign"></use></svg>Max cost per run</span>
+              <span class="value"><input class="input mono w-5rem" type="text" value="5.00"></span>
+            </div>
+            <div class="settings-row">
+              <span class="label">Price table last checked</span>
+              <span class="value mono">2026-12-01</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-section-head">Server</div>
+          <div class="settings-section-body">
+            <div class="settings-row">
+              <span class="label">Port</span>
+              <span class="value"><input class="input mono w-5rem" type="text" value="7417"></span>
+            </div>
+            <div class="settings-row">
+              <span class="label">Bind address</span>
+              <span class="value mono">127.0.0.1 only</span>
+            </div>
+            <div class="settings-row">
+              <span class="label"><svg class="icon icon-sm"><use href="icons/icons.svg#key"></use></svg>Signing key</span>
+              <span class="value mono">~/.onrise/keys/ed25519.key (0600)</span>
+            </div>
+          </div>
+        </section>
+
+        <div>
+          <button type="button" class="btn" data-variant="primary">Save changes</button>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+<script src="vendor/basecoat/js/basecoat.min.js"></script>
+<script src="vendor/basecoat/js/tabs.min.js"></script>
+</body>
+</html>

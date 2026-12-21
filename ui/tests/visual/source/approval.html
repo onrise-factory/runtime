@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Approve run_c71fa9e2 · ONRISE Runtime</title>
+<script src="js/app.js"></script>
+<link rel="stylesheet" href="vendor/basecoat/basecoat-mira.cdn.min.css">
+<link rel="stylesheet" href="css/overrides.css">
+</head>
+<body>
+<div class="app-shell">
+<aside class="app-sidebar" id="app-sidebar">
+  <div class="sidebar-head">
+    <div class="brand"><span class="brand-mark">OR</span><span class="brand-name">ONRISE</span></div>
+    <button type="button" class="btn" data-variant="ghost" data-size="icon-sm" id="sidebar-toggle"
+      aria-controls="app-sidebar" aria-expanded="true" aria-label="Collapse sidebar"><svg class="icon"><use href="icons/icons.svg#panel-left"></use></svg></button>
+  </div>
+  <nav class="app-nav" aria-label="Primary">
+    <a class="nav-item" href="index.html"><svg class="icon"><use href="icons/icons.svg#layers"></use></svg><span class="nav-label">Runs</span></a>
+    <a class="nav-item is-active" href="approval.html"><svg class="icon"><use href="icons/icons.svg#list-checks"></use></svg><span class="nav-label">Approvals</span><span class="nav-badge">3</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#git-branch"></use></svg><span class="nav-label">Factories</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#shield-check"></use></svg><span class="nav-label">Evidence</span></a>
+    <a class="nav-item" href="settings.html"><svg class="icon"><use href="icons/icons.svg#settings"></use></svg><span class="nav-label">Settings</span></a>
+  </nav>
+  <div class="sidebar-foot">
+    <button type="button" class="btn theme-toggle-btn" data-variant="ghost" data-size="icon-sm" id="theme-toggle"
+      aria-label="Toggle color theme"><svg class="icon icon-sun"><use href="icons/icons.svg#sun"></use></svg><svg class="icon icon-moon"><use href="icons/icons.svg#moon"></use></svg></button>
+  </div>
+</aside>
+  <div class="main-col">
+    <header class="topbar">
+    <nav class="breadcrumb" aria-label="Breadcrumb"><span class="breadcrumb-item">ONRISE</span><svg class="icon icon-xs"><use href="icons/icons.svg#chevron-right"></use></svg><span class="breadcrumb-item">Approvals</span><svg class="icon icon-xs"><use href="icons/icons.svg#chevron-right"></use></svg><span class="breadcrumb-item is-current">run_c71fa9e2</span></nav>
+    <span class="status-pill"><span class="status-pill-dot"></span>onrise is running on <span class="mono">127.0.0.1:7417</span></span>
+  </header>
+    <main class="page">
+      <a class="link text-sm" href="index.html"><svg class="icon icon-xs"><use href="icons/icons.svg#arrow-left"></use></svg> Back to runs</a>
+      <div class="run-header">
+        <div class="run-header-top">
+          <span class="run-header-title mono">run_c71fa9e2</span>
+          <span class="status-badge" data-state="waiting_approval"><svg class="icon"><use href="icons/icons.svg#clock"></use></svg>Waiting approval</span>
+        </div>
+        <div class="run-header-meta">
+          <span class="meta-item"><svg class="icon icon-sm"><use href="icons/icons.svg#git-pull-request"></use></svg><a class="link" href="https://github.com/onrise-factory/runtime/issues/156">#156 Localhost UI: approval gate screen</a></span>
+          <span class="meta-item mono"><svg class="icon icon-sm"><use href="icons/icons.svg#git-branch"></use></svg>onrise/run-c71fa9e2/design</span>
+          <span class="meta-item"><svg class="icon icon-sm"><use href="icons/icons.svg#external-link"></use></svg><a class="link" href="https://github.com/onrise-factory/runtime/pull/331">PR #331</a></span>
+          <span class="meta-item"><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></span>
+        </div>
+        <div class="budget-row">
+          <svg class="icon icon-sm"><use href="icons/icons.svg#gauge"></use></svg>
+          <div class="budget-bar-track"><div class="budget-bar-fill" data-over="false" data-pct="17"></div></div>
+          <span class="budget-label"><strong>$0.87</strong> of $5.00 cap</span>
+        </div>
+      </div>
+      <div class="gate-card">
+        <div class="gate-card-head">
+          <span class="gate-kind"><svg class="icon icon-sm"><use href="icons/icons.svg#shield-check"></use></svg>Approval gate — design</span>
+          <span class="gate-progress">1 of 2 required approvers</span>
+        </div>
+        <p class="gate-summary">
+          Reviewing the design for the approval-gate screen before implementation starts: gate card layout,
+          the approve/reject actions, and the CSRF- and Origin-protected endpoints they call (P2-02). The
+          design artifact is attached to the pull request below.
+        </p>
+        <a class="link text-sm" href="https://github.com/onrise-factory/runtime/pull/331/files">
+          <svg class="icon icon-xs"><use href="icons/icons.svg#external-link"></use></svg> View design artifact on PR #331</a>
+
+        <div class="approver-list">
+          <div class="approver-row">
+            <span class="who"><span class="avatar-dot">AL</span>alice-dev</span>
+            <span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>approved</span>
+            <span class="text-muted mono">14m ago</span>
+          </div>
+          <div class="approver-row">
+            <span class="who"><span class="avatar-dot">—</span>Waiting for a second approver</span>
+            <span class="text-muted">—</span>
+            <span class="text-muted">—</span>
+          </div>
+        </div>
+
+        <div class="gate-actions">
+          <button type="button" class="btn" data-variant="primary" id="approve-action"><svg class="icon icon-sm"><use href="icons/icons.svg#check"></use></svg>Approve</button>
+          <button type="button" class="btn" data-variant="outline" id="reject-action-trigger" data-dialog-open="reject-dialog"><svg class="icon icon-sm"><use href="icons/icons.svg#x"></use></svg>Reject</button>
+        </div>
+        <p class="gate-note">
+          Approving here counts as the user behind the runtime's GitHub token (read from <span class="mono">GET /user</span>
+          at startup). Commenting <span class="mono">/approve</span> or <span class="mono">/reject [reason]</span> on
+          PR #331 works the same way and is counted once, whichever arrives first.
+        </p>
+      </div>
+
+      <dialog class="dialog" id="reject-dialog" aria-labelledby="reject-dialog-title" aria-describedby="reject-dialog-desc">
+        <div>
+          <header>
+            <h2 id="reject-dialog-title">Reject this gate</h2>
+            <p id="reject-dialog-desc">The run moves to <span class="status-badge" data-state="blocked">blocked</span> with your comment as the reason. This cannot be undone from the UI.</p>
+          </header>
+          <form id="reject-form">
+            <section>
+              <label class="label" for="reject-reason">Reason</label>
+              <textarea class="textarea" id="reject-reason" rows="4" placeholder="Why does this design need changes?" required></textarea>
+            </section>
+            <footer>
+              <button type="button" class="btn" data-variant="outline" data-dialog-close>Cancel</button>
+              <button type="submit" class="btn" data-variant="destructive"><svg class="icon icon-sm"><use href="icons/icons.svg#x"></use></svg>Reject run</button>
+            </footer>
+          </form>
+          <button type="button" class="btn" data-variant="ghost" data-size="icon-sm" aria-label="Close dialog" data-dialog-close><svg class="icon"><use href="icons/icons.svg#x"></use></svg></button>
+        </div>
+      </dialog>
+
+    </main>
+  </div>
+</div>
+<script src="vendor/basecoat/js/basecoat.min.js"></script>
+<script src="vendor/basecoat/js/tabs.min.js"></script>
+</body>
+</html>

@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Runs · ONRISE Runtime</title>
+<script src="js/app.js"></script>
+<link rel="stylesheet" href="vendor/basecoat/basecoat-mira.cdn.min.css">
+<link rel="stylesheet" href="css/overrides.css">
+</head>
+<body>
+<div class="app-shell">
+<aside class="app-sidebar" id="app-sidebar">
+  <div class="sidebar-head">
+    <div class="brand"><span class="brand-mark">OR</span><span class="brand-name">ONRISE</span></div>
+    <button type="button" class="btn" data-variant="ghost" data-size="icon-sm" id="sidebar-toggle"
+      aria-controls="app-sidebar" aria-expanded="true" aria-label="Collapse sidebar"><svg class="icon"><use href="icons/icons.svg#panel-left"></use></svg></button>
+  </div>
+  <nav class="app-nav" aria-label="Primary">
+    <a class="nav-item is-active" href="index.html"><svg class="icon"><use href="icons/icons.svg#layers"></use></svg><span class="nav-label">Runs</span></a>
+    <a class="nav-item" href="approval.html"><svg class="icon"><use href="icons/icons.svg#list-checks"></use></svg><span class="nav-label">Approvals</span><span class="nav-badge">3</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#git-branch"></use></svg><span class="nav-label">Factories</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#shield-check"></use></svg><span class="nav-label">Evidence</span></a>
+    <a class="nav-item" href="settings.html"><svg class="icon"><use href="icons/icons.svg#settings"></use></svg><span class="nav-label">Settings</span></a>
+  </nav>
+  <div class="sidebar-foot">
+    <button type="button" class="btn theme-toggle-btn" data-variant="ghost" data-size="icon-sm" id="theme-toggle"
+      aria-label="Toggle color theme"><svg class="icon icon-sun"><use href="icons/icons.svg#sun"></use></svg><svg class="icon icon-moon"><use href="icons/icons.svg#moon"></use></svg></button>
+  </div>
+</aside>
+  <div class="main-col">
+    <header class="topbar">
+    <nav class="breadcrumb" aria-label="Breadcrumb"><span class="breadcrumb-item">ONRISE</span><svg class="icon icon-xs"><use href="icons/icons.svg#chevron-right"></use></svg><span class="breadcrumb-item is-current">Runs</span></nav>
+    <span class="status-pill"><span class="status-pill-dot"></span>onrise is running on <span class="mono">127.0.0.1:7417</span></span>
+  </header>
+    <main class="page">
+      <div class="page-header">
+        <div>
+          <div class="page-title">Runs</div>
+          <div class="page-subtitle">All runs across every factory on this machine.</div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <select class="select">
+          <option value="">All states</option>
+          <option>Queued</option>
+          <option>Running</option>
+          <option>Waiting approval</option>
+          <option>Blocked</option>
+          <option>Needs reconcile</option>
+          <option>Succeeded</option>
+          <option>Failed</option>
+          <option>Cancelled</option>
+        </select>
+        <select class="select">
+          <option value="">All factories</option>
+          <option>onrise-factory/runtime</option>
+          <option>csfs-dev/csfs</option>
+        </select>
+        <div class="toolbar-search">
+          <svg class="icon icon-sm"><use href="icons/icons.svg#search"></use></svg>
+          <input class="input" type="search" placeholder="Search issue, run id or branch">
+        </div>
+        <div class="density-toggle" role="group" aria-label="Row density">
+          <button type="button" data-density-option="comfortable" aria-pressed="true">Comfortable</button>
+          <button type="button" data-density-option="compact" aria-pressed="false">Compact</button>
+        </div>
+      </div>
+
+      <div class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Run</th>
+              <th>Issue</th>
+              <th>Factory</th>
+              <th>Stage</th>
+              <th>State</th>
+              <th>Agent</th>
+              <th>Cost</th>
+              <th>Duration</th>
+              <th>Updated</th>
+            </tr>
+          </thead>
+          <tbody>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_8f3c2a1b</a></td>
+          <td class="cell-issue"><span class="issue-num">#142</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/142">Sandbox level 1 blocks outbound DNS correctly</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">checks</td>
+          <td><span class="status-badge" data-state="blocked"><svg class="icon"><use href="icons/icons.svg#triangle-alert"></use></svg>Blocked</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$2.14</td>
+          <td class="cell-muted mono">9m 58s</td>
+          <td class="cell-muted">2m ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_c71fa9e2</a></td>
+          <td class="cell-issue"><span class="issue-num">#156</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/156">Localhost UI: approval gate screen</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">design</td>
+          <td><span class="status-badge" data-state="waiting_approval"><svg class="icon"><use href="icons/icons.svg#clock"></use></svg>Waiting approval</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$0.87</td>
+          <td class="cell-muted mono">4m 12s</td>
+          <td class="cell-muted">6m ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_1d4b7e60</a></td>
+          <td class="cell-issue"><span class="issue-num">#161</span><a class="link" href="https://github.com/csfs-dev/csfs/issues/161">CSFS loader: reject unsupported fan-out edges</a></td>
+          <td class="cell-muted">csfs-dev/csfs</td>
+          <td class="cell-muted mono">implement</td>
+          <td><span class="status-badge" data-state="running"><svg class="icon"><use href="icons/icons.svg#loader"></use></svg>Running</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#cpu"></use></svg>Codex</span></td>
+          <td class="cell-id">$1.32</td>
+          <td class="cell-muted mono">3m 41s</td>
+          <td class="cell-muted">just now</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_9a02cc3f</a></td>
+          <td class="cell-issue"><span class="issue-num">#159</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/159">Evidence record: changeRefs populated with PR url</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">diff</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$3.41</td>
+          <td class="cell-muted mono">14m 02s</td>
+          <td class="cell-muted">11m ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_3e6d8a71</a></td>
+          <td class="cell-issue"><span class="issue-num">#158</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/158">Worktree manager: reset to base commit on crash</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">checks</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$2.78</td>
+          <td class="cell-muted mono">11m 37s</td>
+          <td class="cell-muted">22m ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_77b1f4c9</a></td>
+          <td class="cell-issue"><span class="issue-num">#163</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/163">Polling EventSource: back off on 403 from GitHub</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">holdout</td>
+          <td><span class="status-badge" data-state="needs_reconcile"><svg class="icon"><use href="icons/icons.svg#circle-alert"></use></svg>Needs reconcile</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#cpu"></use></svg>Codex</span></td>
+          <td class="cell-id">$1.95</td>
+          <td class="cell-muted mono">7m 20s</td>
+          <td class="cell-muted">28m ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_0c9e2d3a</a></td>
+          <td class="cell-issue"><span class="issue-num">#155</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/155">onrise doctor: detect missing Codex CLI</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">spec</td>
+          <td><span class="status-badge" data-state="queued"><svg class="icon"><use href="icons/icons.svg#circle-dot"></use></svg>Queued</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$0.00</td>
+          <td class="cell-muted mono">0s</td>
+          <td class="cell-muted">31m ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_4f1a6b82</a></td>
+          <td class="cell-issue"><span class="issue-num">#152</span><a class="link" href="https://github.com/csfs-dev/csfs/issues/152">Go validator: duplicate YAML key rejection</a></td>
+          <td class="cell-muted">csfs-dev/csfs</td>
+          <td class="cell-muted mono">diff</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$1.64</td>
+          <td class="cell-muted mono">8m 55s</td>
+          <td class="cell-muted">42m ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_b2d5e913</a></td>
+          <td class="cell-issue"><span class="issue-num">#149</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/149">Ed25519 signer: 0600 key file permissions</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$0.91</td>
+          <td class="cell-muted mono">4m 48s</td>
+          <td class="cell-muted">1h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_e83f0a27</a></td>
+          <td class="cell-issue"><span class="issue-num">#164</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/164">Install script: checksum verification on macOS arm64</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">implement</td>
+          <td><span class="status-badge" data-state="failed"><svg class="icon"><use href="icons/icons.svg#circle-x"></use></svg>Failed</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#cpu"></use></svg>Codex</span></td>
+          <td class="cell-id">$2.03</td>
+          <td class="cell-muted mono">6m 14s</td>
+          <td class="cell-muted">1h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_6a7c1b4d</a></td>
+          <td class="cell-issue"><span class="issue-num">#146</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/146">/approve comment: permission check via collaborators API</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$1.22</td>
+          <td class="cell-muted mono">5m 30s</td>
+          <td class="cell-muted">1h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_f05d8e3c</a></td>
+          <td class="cell-issue"><span class="issue-num">#160</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/160">Holdout runner: never expose case title to agent</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">holdout</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$2.56</td>
+          <td class="cell-muted mono">10m 19s</td>
+          <td class="cell-muted">2h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_2b9a4f10</a></td>
+          <td class="cell-issue"><span class="issue-num">#165</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/165">Cost cap: stop step mid-attempt when estimate exceeds cap</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">checks</td>
+          <td><span class="status-badge" data-state="cancelled"><svg class="icon"><use href="icons/icons.svg#ban"></use></svg>Cancelled</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$0.44</td>
+          <td class="cell-muted mono">1m 52s</td>
+          <td class="cell-muted">2h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_d41e7c88</a></td>
+          <td class="cell-issue"><span class="issue-num">#151</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/151">SQLite store: migration runner with embedded SQL files</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$1.78</td>
+          <td class="cell-muted mono">7m 03s</td>
+          <td class="cell-muted">3h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_a6c0f352</a></td>
+          <td class="cell-issue"><span class="issue-num">#148</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/148">Process tree kill: survive PID reuse on restart</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#cpu"></use></svg>Codex</span></td>
+          <td class="cell-id">$2.91</td>
+          <td class="cell-muted mono">12m 41s</td>
+          <td class="cell-muted">3h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_57f3b9ae</a></td>
+          <td class="cell-issue"><span class="issue-num">#167</span><a class="link" href="https://github.com/csfs-dev/csfs/issues/167">Bowtie conformance run against csfs fixtures in CI</a></td>
+          <td class="cell-muted">csfs-dev/csfs</td>
+          <td class="cell-muted mono">implement</td>
+          <td><span class="status-badge" data-state="running"><svg class="icon"><use href="icons/icons.svg#loader"></use></svg>Running</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$0.68</td>
+          <td class="cell-muted mono">2m 05s</td>
+          <td class="cell-muted">4h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_c0a8d6f1</a></td>
+          <td class="cell-issue"><span class="issue-num">#144</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/144">DBOS Transact Go: recovery harness kill point K5</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$3.20</td>
+          <td class="cell-muted mono">15m 58s</td>
+          <td class="cell-muted">5h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_93e2b7d4</a></td>
+          <td class="cell-issue"><span class="issue-num">#166</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/166">First-run warning: host mode risk text, version 1</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">design</td>
+          <td><span class="status-badge" data-state="waiting_approval"><svg class="icon"><use href="icons/icons.svg#clock"></use></svg>Waiting approval</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$0.33</td>
+          <td class="cell-muted mono">1m 40s</td>
+          <td class="cell-muted">5h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_7cd1a0f6</a></td>
+          <td class="cell-issue"><span class="issue-num">#141</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/141">GitHub client: marker-based duplicate-free comments</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#cpu"></use></svg>Codex</span></td>
+          <td class="cell-id">$1.87</td>
+          <td class="cell-muted mono">9m 12s</td>
+          <td class="cell-muted">6h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_4d8f2e95</a></td>
+          <td class="cell-issue"><span class="issue-num">#169</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/169">Windows support: process tree kill via Job Objects</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">spec</td>
+          <td><span class="status-badge" data-state="queued"><svg class="icon"><use href="icons/icons.svg#circle-dot"></use></svg>Queued</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#cpu"></use></svg>Codex</span></td>
+          <td class="cell-id">$0.00</td>
+          <td class="cell-muted mono">0s</td>
+          <td class="cell-muted">7h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_b1a7c3e8</a></td>
+          <td class="cell-issue"><span class="issue-num">#153</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/153">onrise verify: distinct exit reasons for bad signature</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$1.05</td>
+          <td class="cell-muted mono">4m 22s</td>
+          <td class="cell-muted">8h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_e2f90a4c</a></td>
+          <td class="cell-issue"><span class="issue-num">#157</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/157">Release pipeline: goreleaser cross-build for 3 OSes</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">checks</td>
+          <td><span class="status-badge" data-state="failed"><svg class="icon"><use href="icons/icons.svg#circle-x"></use></svg>Failed</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$2.47</td>
+          <td class="cell-muted mono">8m 09s</td>
+          <td class="cell-muted">9h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_8a3d1f6b</a></td>
+          <td class="cell-issue"><span class="issue-num">#162</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/162">Scenario score added to evidence record cost field</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">diff</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#cpu"></use></svg>Codex</span></td>
+          <td class="cell-id">$1.59</td>
+          <td class="cell-muted mono">6m 47s</td>
+          <td class="cell-muted">10h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_f7c4b2d0</a></td>
+          <td class="cell-issue"><span class="issue-num">#168</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/168">Docker Sandboxes: level 2 executor network policy</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">design</td>
+          <td><span class="status-badge" data-state="waiting_approval"><svg class="icon"><use href="icons/icons.svg#clock"></use></svg>Waiting approval</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$0.76</td>
+          <td class="cell-muted mono">3m 18s</td>
+          <td class="cell-muted">11h ago</td>
+        </tr>
+        <tr>
+          <td class="cell-id"><a class="link" href="run.html">run_0d6e9a3f</a></td>
+          <td class="cell-issue"><span class="issue-num">#150</span><a class="link" href="https://github.com/onrise-factory/runtime/issues/150">Templ UI shell: runs list pagination at 50 per page</a></td>
+          <td class="cell-muted">onrise-factory/runtime</td>
+          <td class="cell-muted mono">done</td>
+          <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          <td><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></td>
+          <td class="cell-id">$2.12</td>
+          <td class="cell-muted mono">9m 40s</td>
+          <td class="cell-muted">1d ago</td>
+        </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="pagination-footer">
+        <span>Showing 1–25 of 184 runs</span>
+        <div class="pagination-controls">
+          <button type="button" class="btn" data-variant="outline" data-size="sm" disabled><svg class="icon icon-xs"><use href="icons/icons.svg#chevron-left"></use></svg>Prev</button>
+          <span class="text-muted">Page 1 of 8</span>
+          <button type="button" class="btn" data-variant="outline" data-size="sm">Next<svg class="icon icon-xs"><use href="icons/icons.svg#chevron-right"></use></svg></button>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+<script src="vendor/basecoat/js/basecoat.min.js"></script>
+<script src="vendor/basecoat/js/tabs.min.js"></script>
+</body>
+</html>
