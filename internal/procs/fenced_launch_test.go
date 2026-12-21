@@ -5,6 +5,7 @@ package procs
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -221,12 +222,11 @@ func TestFencedLaunchMissingOrInvalidAuthorizationNeverStartsAgent(t *testing.T)
 	}
 }
 
-func TestFencedLaunchLockExcludesSpawnAndDoesNotLeakToAgent(t *testing.T) {
+func TestFencedLaunchLockExcludesSpawn(t *testing.T) {
 	dir, permit := fencedAttempt(t)
 	marker := filepath.Join(t.TempDir(), "started")
-	agent := helperCommand("mark-start-sleep")
+	agent := helperCommand("mark-start")
 	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
-	locked := make(chan struct{})
 	var held *ownership.Lock
 	beforeLaunchAuthorization = func() {
 		lock, err := ownership.Acquire(context.Background(), dir)
@@ -235,40 +235,54 @@ func TestFencedLaunchLockExcludesSpawnAndDoesNotLeakToAgent(t *testing.T) {
 			return
 		}
 		held = lock
-		close(locked)
 	}
 	defer func() { beforeLaunchAuthorization = nil }()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	type result struct {
-		h   *LaunchHandle
-		err error
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+	if held == nil {
+		t.Fatal("test did not acquire ownership lock")
 	}
-	done := make(chan result, 1)
-	go func() {
-		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
-		done <- result{h, err}
-	}()
-	<-locked
-	select {
-	case r := <-done:
-		if r.h != nil {
-			r.h.Close()
+	defer func() {
+		if held != nil {
+			_ = held.Close()
 		}
-		t.Fatalf("launch crossed held lock: %v", r.err)
-	case <-time.After(50 * time.Millisecond):
+	}()
+	if h == nil || !errors.Is(err, ErrLaunchUncertain) {
+		t.Fatalf("launch while lock held: %v %v", h, err)
 	}
+	defer h.Close()
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("spawn crossed locked boundary: %v", err)
 	}
 	if err := held.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := <-done
-	if r.h == nil || r.err != nil {
-		t.Fatalf("launch: %v %v", r.h, r.err)
+	held = nil
+	if decision, err := ownership.Recover(ctx, dir); decision != ownership.FencedDecision || err != nil {
+		t.Fatalf("unlaunched reservation: %v %v", decision, err)
 	}
-	defer r.h.Close()
+}
+
+func TestFencedLaunchLockDoesNotLeakToAgent(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	agent := helperCommand("mark-start-sleep")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ready := make([]byte, len("ready\n"))
+	if _, err := io.ReadFull(h.Stdout, ready); err != nil || string(ready) != "ready\n" {
+		t.Fatalf("agent readiness: %q %v", ready, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "started" { //nolint:gosec // marker is under this test's TempDir
+		t.Fatalf("agent marker: %q %v", data, err)
+	}
 	lock, err := ownership.Acquire(ctx, dir)
 	if err != nil {
 		t.Fatalf("lock retained by child: %v", err)
@@ -276,11 +290,8 @@ func TestFencedLaunchLockExcludesSpawnAndDoesNotLeakToAgent(t *testing.T) {
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if outcome := r.h.Run(ctx, closedControl()); outcome.CleanupErr != nil {
+	if outcome := h.Run(ctx, closedControl()); outcome.CleanupErr != nil {
 		t.Fatalf("cleanup: %+v", outcome)
-	}
-	if data, err := os.ReadFile(marker); err != nil || string(data) != "started" { //nolint:gosec // marker is under this test's TempDir
-		t.Fatalf("agent marker: %q %v", data, err)
 	}
 }
 
