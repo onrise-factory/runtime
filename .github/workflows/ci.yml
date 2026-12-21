@@ -27,20 +27,24 @@ jobs:
         with:
           node-version: '24'
       - name: Install real sandbox runtime
+        if: runner.os == 'macOS'
         run: |
-          if [ "${{ runner.os }}" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y bubblewrap socat ripgrep
-          fi
           npm install --global @anthropic-ai/sandbox-runtime@0.0.84
           test "$(srt --version)" = 0.0.84
           command -v curl
       - name: Verify real sandbox behavior
+        if: runner.os == 'macOS'
         env:
           CI: 'true'
         run: go test ./internal/executor/srt/... -run 'TestRealSRT_' -count=1 -v
       - run: go build ./...
-      - run: go test ./...
+      # Temporary #97: owner manually verifies real SRT on Ubuntu; remove this skip to restore hosted coverage.
+      - name: Test (Ubuntu, excluding real SRT)
+        if: runner.os == 'Linux'
+        run: go test ./... -skip '^TestRealSRT_'
+      - name: Test (macOS)
+        if: runner.os == 'macOS'
+        run: go test ./...
       - run: go vet ./...
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
