@@ -5,6 +5,13 @@ export interface GalleryPage {
   id: string
   title: string
   component: ComponentType
+  exports: readonly string[]
 }
 
-export const registry: readonly GalleryPage[] = [{ id: 'tokens', title: 'Tokens & theme', component: TokensPage }]
+export function missingGalleryEntries(exported: readonly string[], covered: readonly string[]): string[] {
+  return exported.filter((name) => !covered.includes(name))
+}
+
+export const registry: readonly GalleryPage[] = [
+  { id: 'tokens', title: 'Tokens & theme', component: TokensPage, exports: [] },
+]
