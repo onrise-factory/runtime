@@ -1,0 +1,37 @@
+name: Temporary SRT startup proof (do not merge)
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/srt-startup-proof.yml
+      - internal/executor/srt/startup_proof_test.go
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    name: startup (${{ matrix.os }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install real sandbox runtime 0.0.84
+        run: |
+          if [ "${{ runner.os }}" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap socat ripgrep
+          fi
+          npm install --global @anthropic-ai/sandbox-runtime@0.0.84
+          test "$(srt --version)" = 0.0.84
+      - name: Prove startup with generated settings
+        run: go test -tags=srtstartup ./internal/executor/srt -run '^TestSRTStartupProof$' -count=1 -v
