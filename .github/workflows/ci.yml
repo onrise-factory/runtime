@@ -43,6 +43,15 @@ jobs:
           cat /proc/sys/kernel/unprivileged_userns_clone 2>&1 || true
           bwrap --version 2>&1 || true
           dpkg -l bubblewrap 2>&1 || true
+          echo "--- aa-status ---"
+          sudo aa-status 2>&1 | head -5 || true
+          echo "--- bwrap apparmor profile shipped by package? ---"
+          dpkg -L bubblewrap 2>&1 | grep -i apparmor || echo "none listed by dpkg -L"
+          ls -la /etc/apparmor.d/ 2>&1 | grep -i bwrap || echo "no /etc/apparmor.d/*bwrap* file"
+          echo "--- is bwrap confined right now? ---"
+          sudo aa-status 2>&1 | grep -i bwrap || echo "bwrap not listed in aa-status"
+          echo "--- apparmor_parser version ---"
+          apparmor_parser --version 2>&1 || true
         if: runner.os == 'Linux'
       - name: Verify real sandbox behavior (temp diagnostic)
         env:
