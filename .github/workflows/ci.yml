@@ -54,8 +54,8 @@ jobs:
           apparmor_parser --version 2>&1 || true
           echo "--- does srt use the system bwrap, or ship its own? ---"
           which bwrap srt
-          node -e "console.log(require.resolve('@anthropic-ai/sandbox-runtime/package.json'))" 2>&1 || true
-          pkgdir=$(dirname "$(node -e "console.log(require.resolve('@anthropic-ai/sandbox-runtime/package.json'))" 2>/dev/null)")
+          pkgdir="$(npm root -g)/@anthropic-ai/sandbox-runtime"
+          ls "$pkgdir" 2>&1
           find "$pkgdir" -iname '*bwrap*' -o -iname '*bubblewrap*' 2>&1 | head -20
           grep -rl 'bwrap' "$pkgdir" 2>/dev/null | head -10 || true
         if: runner.os == 'Linux'
