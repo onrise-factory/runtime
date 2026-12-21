@@ -19,6 +19,7 @@ const helperModeEnv = "GO_PROCS_TEST_HELPER"
 // targetPgidEnv names the target process group for the "join-other-group"
 // helper mode.
 const targetPgidEnv = "GO_PROCS_TEST_TARGET_PGID"
+const startMarkerEnv = "GO_PROCS_TEST_START_MARKER"
 
 // TestMain intercepts helper-process invocations before the normal test
 // suite runs: when helperModeEnv is set, this binary is the re-exec'd child
@@ -92,6 +93,12 @@ func startReadyHelperJoiningGroup(t *testing.T, targetPgid int) *Handle {
 
 func runHelperMode(mode string) int {
 	switch mode {
+	case "mark-start":
+		if err := os.WriteFile(os.Getenv(startMarkerEnv), []byte("started"), 0600); err != nil { //nolint:gosec // test-only path set by the parent test under t.TempDir
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	case "launch-ignored-parent":
 		signal.Ignore(syscall.SIGCHLD)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

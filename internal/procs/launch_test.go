@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -84,21 +85,6 @@ func TestLaunchIdentityFailureNeverSignals(t *testing.T) {
 	}
 }
 
-func TestLaunchCancellationBoundsCallerAndPreventsAgentStart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	h, err := Launch(ctx, helperCommand("waitability-child-delay"), helperCommand("sleep-ignore-term"))
-	if h == nil || !errors.Is(err, ErrLaunchUncertain) {
-		t.Fatalf("handle=%v err=%v", h, err)
-	}
-	defer h.Close()
-	settle, stop := context.WithTimeout(context.Background(), 2*time.Second)
-	defer stop()
-	if _, err := h.Wait(settle); !errors.Is(err, ErrLaunchUncertain) {
-		t.Fatalf("wait: %v", err)
-	}
-}
-
 func TestLaunchProbeFailureClosesChildDescriptors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -156,5 +142,87 @@ func TestLaunchProbeTimeoutNeverStartsAgent(t *testing.T) {
 	}
 	if _, err := h.Wait(ctx); !errors.Is(err, ErrLaunchUncertain) {
 		t.Fatalf("wait=%v", err)
+	}
+}
+
+func TestLaunchCancelBeforeAuthorizationPreventsSpawn(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "agent-started")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	entered, release := make(chan struct{}), make(chan struct{})
+	beforeLaunchAuthorization = func() { close(entered); <-release }
+	defer func() { beforeLaunchAuthorization = nil }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		h   *LaunchHandle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() { h, err := Launch(ctx, helperCommand("waitability-child-fast"), agent); done <- result{h, err} }()
+	<-entered
+	cancel()
+	close(release)
+	r := <-done
+	if r.h == nil || !errors.Is(r.err, ErrLaunchUncertain) {
+		t.Fatalf("handle=%v err=%v", r.h, r.err)
+	}
+	defer r.h.Close()
+	settle, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if _, err := r.h.ResolveStartup(settle); !errors.Is(err, context.Canceled) {
+		t.Fatalf("startup=%v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("agent start marker exists: %v", err)
+	}
+}
+
+func TestLaunchCancelAfterAuthorizationRetainsReadyIdentity(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "agent-started")
+	gate := filepath.Join(t.TempDir(), "release-ready")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	launchReadyGatePath = gate
+	defer func() { launchReadyGatePath = "" }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		h   *LaunchHandle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() { h, err := Launch(ctx, helperCommand("waitability-child-fast"), agent); done <- result{h, err} }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		//nolint:gosec // test-owned marker under t.TempDir
+		if data, err := os.ReadFile(marker); err == nil && string(data) == "started" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("agent did not start before ready gate")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	r := <-done
+	if r.h == nil || !errors.Is(r.err, ErrLaunchCommittedPending) {
+		t.Fatalf("handle=%v err=%v", r.h, r.err)
+	}
+	defer r.h.Close()
+	if err := os.WriteFile(gate, []byte("release"), 0600); err != nil {
+		t.Fatal(err)
+	} //nolint:gosec // test-owned gate under t.TempDir
+	settle, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	id, err := r.h.ResolveStartup(settle)
+	if err != nil || id.PID <= 1 || id.GroupID != id.PID || id.StartTime == 0 || r.h.Identity() != id || r.h.PID() != id.PID {
+		t.Fatalf("resolved identity=%+v error=%v handle id=%+v pid=%d", id, err, r.h.Identity(), r.h.PID())
+	}
+	if code, err := r.h.Wait(settle); code != 0 || err != nil {
+		t.Fatalf("wait=%d,%v", code, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "started" { //nolint:gosec // marker is created under this test's t.TempDir
+		t.Fatalf("agent marker=%q error=%v", data, err)
 	}
 }

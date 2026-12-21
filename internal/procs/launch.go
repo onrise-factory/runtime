@@ -24,7 +24,8 @@ const waitLimit = 5 * time.Second
 
 var ErrUnsafeCommand = errors.New("procs: unsafe launch command")
 var ErrProbeUnverified = errors.New("procs: probe was not observed and waited successfully")
-var ErrLaunchUncertain = errors.New("procs: launch outcome uncertain; retain handle and inspect PID")
+var ErrLaunchUncertain = errors.New("procs: launch outcome uncertain; retain handle and resolve startup before using identity")
+var ErrLaunchCommittedPending = fmt.Errorf("%w: agent start authorized; resolve startup on retained handle", ErrLaunchUncertain)
 
 // LaunchHandle owns the caller's pipe ends. The dedicated launch parent is
 // the sole waiter for the probe and agent. Close releases only local files;
@@ -32,16 +33,57 @@ var ErrLaunchUncertain = errors.New("procs: launch outcome uncertain; retain han
 // failed, but is not authorization to signal that PID or its group.
 type LaunchHandle struct {
 	Stdin, Stdout, Stderr *os.File
+	mu                    sync.RWMutex
 	identity              Identity
 	pid                   int
+	startupReady          chan struct{}
+	startupReply          launchReply
 	exitReady             chan struct{}
 	exitReply             launchReply
 	exitOK                bool
 	closeOnce             sync.Once
 }
 
-func (h *LaunchHandle) Identity() Identity { return h.identity }
-func (h *LaunchHandle) PID() int           { return h.pid }
+func (h *LaunchHandle) Identity() Identity { h.mu.RLock(); defer h.mu.RUnlock(); return h.identity }
+func (h *LaunchHandle) PID() int           { h.mu.RLock(); defer h.mu.RUnlock(); return h.pid }
+
+// ResolveStartup obtains the eventual authoritative startup result after a
+// bounded Launch return. Only a ready reply supplies a signalable identity.
+func (h *LaunchHandle) ResolveStartup(ctx context.Context) (Identity, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, waitLimit)
+	defer cancel()
+	select {
+	case <-waitCtx.Done():
+		return Identity{}, waitCtx.Err()
+	case <-h.startupReady:
+	}
+	h.mu.RLock()
+	reply := h.startupReply
+	h.mu.RUnlock()
+	switch reply.Kind {
+	case "ready":
+		return reply.Identity, nil
+	case "probe-error":
+		return Identity{}, fmt.Errorf("%w: %s", ErrProbeUnverified, reply.Error)
+	case "canceled":
+		return Identity{}, context.Canceled
+	default:
+		return Identity{}, fmt.Errorf("%w: %s", ErrLaunchUncertain, reply.Error)
+	}
+}
+
+func (h *LaunchHandle) recordStartup(reply launchReply) {
+	h.mu.Lock()
+	h.startupReply = reply
+	if reply.Kind == "ready" || reply.Kind == "agent-error" {
+		h.pid = reply.PID
+	}
+	if reply.Kind == "ready" {
+		h.identity = reply.Identity
+	}
+	h.mu.Unlock()
+	close(h.startupReady)
+}
 
 func (h *LaunchHandle) Close() {
 	h.closeOnce.Do(func() { closeLaunchFiles(h.Stdin, h.Stdout, h.Stderr) })
@@ -75,11 +117,50 @@ type launchRequest struct {
 	Probe, Agent      launchSpec
 	Timeout           time.Duration
 	IdentityReadFault bool
+	ReadyGatePath     string
 }
 
 // Test injection is copied into the private launch request before re-exec.
 var launchIdentityReadFault bool
 var launchProbeTimeout = probeLimit
+var launchReadyGatePath string
+var beforeLaunchAuthorization func()
+
+// The authorization decision is serialized by mu. The successful context
+// check in grant is the commit point; committed records that decision before
+// the grant byte is written. Cancellation that wins before the check writes
+// a refusal byte. Later cancellation cannot revoke the grant and is pending.
+type launchAuthorization struct {
+	mu                 sync.Mutex
+	control            *os.File
+	committed, refused bool
+}
+
+func (a *launchAuthorization) cancel() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.committed {
+		return true
+	}
+	if !a.refused {
+		a.refused = true
+		_, _ = a.control.Write([]byte{0})
+		_ = a.control.Close()
+	}
+	return false
+}
+
+func (a *launchAuthorization) grant(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.refused || ctx.Err() != nil {
+		return context.Canceled
+	}
+	a.committed = true
+	_, err := a.control.Write([]byte{1})
+	_ = a.control.Close()
+	return err
+}
 
 type launchReply struct {
 	Kind     string
@@ -149,7 +230,7 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 	}
 	closeLaunchFiles(configR, statusW, stdinR, stdoutW, stderrW, controlR)
 	first := make(chan launchReply, 1)
-	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, exitReady: make(chan struct{})}
+	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, startupReady: make(chan struct{}), exitReady: make(chan struct{})}
 	go func() { _ = parent.Wait() }()
 	go func() {
 		defer close(first)
@@ -157,44 +238,63 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 		defer closeLaunchFiles(statusR)
 		dec := json.NewDecoder(statusR)
 		var reply launchReply
-		if dec.Decode(&reply) != nil {
+		if err := dec.Decode(&reply); err != nil {
+			h.recordStartup(launchReply{Kind: "uncertain", Error: "launch parent closed before startup reply: " + err.Error()})
 			return
 		}
 		first <- reply
+		if reply.Kind != "prepared" {
+			h.recordStartup(reply)
+			return
+		}
+		if err := dec.Decode(&reply); err != nil {
+			h.recordStartup(launchReply{Kind: "uncertain", Error: "launch parent closed after preparation: " + err.Error()})
+			return
+		}
+		h.recordStartup(reply)
 		if dec.Decode(&reply) == nil {
 			h.exitReply, h.exitOK = reply, true
 		}
 	}()
-	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault}
+	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath}
 	go func() {
 		_ = json.NewEncoder(configW).Encode(req)
 		_ = configW.Close()
 	}()
-	launchDone := make(chan struct{})
-	defer close(launchDone)
-	defer closeLaunchFiles(controlW)
-	go func() {
-		select {
-		case <-launchCtx.Done():
-			_ = controlW.Close()
-		case <-launchDone:
-		}
-	}()
+	authorization := &launchAuthorization{control: controlW}
+	stopCancellation := context.AfterFunc(launchCtx, func() { authorization.cancel() })
+	defer stopCancellation()
 	select {
 	case <-launchCtx.Done():
+		authorization.cancel()
 		return h, fmt.Errorf("%w: %w", ErrLaunchUncertain, launchCtx.Err())
 	case reply, ok := <-first:
 		if !ok {
+			authorization.cancel()
 			return h, ErrLaunchUncertain
 		}
-		h.pid, h.identity = reply.PID, reply.Identity
-		if reply.Kind == "probe-error" {
-			return h, fmt.Errorf("%w: %s", ErrProbeUnverified, reply.Error)
+		if reply.Kind != "prepared" {
+			authorization.cancel()
+			_, err := h.ResolveStartup(context.Background())
+			return h, err
 		}
-		if reply.Kind != "ready" {
-			return h, fmt.Errorf("%w: %s", ErrLaunchUncertain, reply.Error)
-		}
-		return h, nil
+	}
+	if beforeLaunchAuthorization != nil {
+		beforeLaunchAuthorization()
+	}
+	if err := authorization.grant(launchCtx); err != nil {
+		authorization.cancel()
+		return h, fmt.Errorf("%w: authorization: %v", ErrLaunchUncertain, err)
+	}
+	if err := launchCtx.Err(); err != nil {
+		return h, fmt.Errorf("%w: %w", ErrLaunchCommittedPending, err)
+	}
+	select {
+	case <-launchCtx.Done():
+		return h, fmt.Errorf("%w: %w", ErrLaunchCommittedPending, launchCtx.Err())
+	case <-h.startupReady:
+		_, err := h.ResolveStartup(context.Background())
+		return h, err
 	}
 }
 
@@ -249,7 +349,7 @@ func runLaunchParent() int {
 		return 1
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), req.Timeout)
-	go func() { _, _ = io.Copy(io.Discard, control); cancel() }()
+	defer cancel()
 	exited, obsErr := ObserveChildExit(ctx, probe.Process.Pid, probeID)
 	if obsErr != nil || !exited {
 		_ = enc.Encode(launchReply{Kind: "probe-error", PID: probe.Process.Pid, Error: fmt.Sprintf("observation: exited=%v error=%v", exited, obsErr)})
@@ -264,7 +364,15 @@ func runLaunchParent() int {
 		_ = enc.Encode(launchReply{Kind: "probe-error", Error: "launch canceled: " + err.Error()})
 		return 1
 	}
-	cancel()
+	if err := enc.Encode(launchReply{Kind: "prepared"}); err != nil {
+		return 1
+	}
+	var decision [1]byte
+	n, err := control.Read(decision[:])
+	if err != nil || n != 1 || decision[0] != 1 {
+		_ = enc.Encode(launchReply{Kind: "canceled", Error: "agent start was not authorized"})
+		return 1
+	}
 	agent := commandFromSpec(req.Agent)
 	agent.Stdin, agent.Stdout, agent.Stderr = stdin, stdout, stderr
 	agent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -290,6 +398,22 @@ func runLaunchParent() int {
 		_ = agent.Wait()
 		_ = enc.Encode(launchReply{Kind: "exit", PID: pid, ExitCode: agent.ProcessState.ExitCode()})
 		return 1
+	}
+	if req.ReadyGatePath != "" {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			//nolint:gosec // test-only gate path supplied within this package
+			if _, err := os.Stat(req.ReadyGatePath); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = enc.Encode(launchReply{Kind: "agent-error", PID: pid, Error: "ready gate timed out"})
+				_ = agent.Wait()
+				_ = enc.Encode(launchReply{Kind: "exit", PID: pid, ExitCode: agent.ProcessState.ExitCode()})
+				return 1
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 	_ = enc.Encode(launchReply{Kind: "ready", PID: pid, Identity: Identity{PID: pid, StartTime: start, GroupID: group}})
 	err = agent.Wait()
