@@ -39,6 +39,7 @@ func Run(args []string, stdout io.Writer) int {
 	}
 	fs := flag.NewFlagSet("fakeagent", flag.ContinueOnError)
 	worktree := fs.String("worktree", "", "worktree directory to edit a file in (agent mode)")
+	editRole := fs.String("edit-role", "", "optional test fixture writer role")
 	sleep := fs.Duration("sleep", 0, "duration to sleep before proceeding")
 	childSleep := fs.Duration("child-sleep", 0, "duration the spawned child sleeps (agent mode)")
 	childExit := fs.Int("child-exit", 0, "exit code the spawned child uses (agent mode)")
@@ -54,7 +55,7 @@ func Run(args []string, stdout io.Writer) int {
 
 	enc := json.NewEncoder(stdout)
 
-	editedPath, err := editOneFile(*worktree)
+	editedPath, err := editOneFile(*worktree, *editRole)
 	if err != nil {
 		_, _ = fmt.Fprintf(stdout, "error editing file: %v\n", err)
 		return 1
@@ -101,13 +102,16 @@ func logAction(enc *json.Encoder, action map[string]any) {
 	}
 }
 
-func editOneFile(worktree string) (string, error) {
+func editOneFile(worktree, role string) (string, error) {
 	path := filepath.Join(worktree, "agent-edit.txt")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // worktree is the caller-controlled per-iteration ONRISE_HOME subdirectory, never external input
 	if err != nil {
 		return "", err
 	}
 	line := fmt.Sprintf("edited at %s\n", time.Now().UTC().Format(time.RFC3339Nano))
+	if role == "original" || role == "replay" {
+		line = fmt.Sprintf("edited by %s\n", role)
+	}
 	if _, err := f.WriteString(line); err != nil {
 		_ = f.Close()
 		return "", err

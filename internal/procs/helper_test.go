@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -95,6 +96,16 @@ func runHelperMode(mode string) int {
 	switch mode {
 	case "mark-start":
 		if err := os.WriteFile(os.Getenv(startMarkerEnv), []byte("started"), 0600); err != nil { //nolint:gosec // test-only path set by the parent test under t.TempDir
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	case "mark-start-wait-exit":
+		if err := os.WriteFile(os.Getenv(startMarkerEnv), []byte("started"), 0600); err != nil { //nolint:gosec // test-owned marker path
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

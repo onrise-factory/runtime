@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -436,7 +438,54 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 	if err != nil {
 		return nil, err
 	}
+	if p.Engine == "engine-adapter" && os.Getenv("ONRISE_K2_FAILURE_EVIDENCE") == "1" && kp == "K2" && !rec.InvariantResults["I2"] {
+		fmt.Fprintln(os.Stderr, k2FailureEvidence(rec, home, worktreeDir))
+	}
 	return rec, nil
+}
+
+// k2FailureEvidence reads only the fake agent's known edit file and the
+// test shim's one-byte Resume exit record. It reports counts, never contents.
+func k2FailureEvidence(rec *RunRecord, home, worktree string) string {
+	editPath := filepath.Join(worktree, "agent-edit.txt")
+	state := "present"
+	var original, replay, unknown int
+	info, err := os.Lstat(editPath)
+	switch {
+	case os.IsNotExist(err):
+		state = "missing"
+	case err != nil || !info.Mode().IsRegular() || info.Size() > 4096:
+		state = "unavailable"
+	default:
+		f, openErr := os.Open(editPath) //nolint:gosec // fixed fixture name under this attempt's private worktree; contents are counted, never printed
+		if openErr != nil {
+			state = "unavailable"
+		} else {
+			data, readErr := io.ReadAll(io.LimitReader(f, 4097))
+			_ = f.Close()
+			if readErr != nil || len(data) > 4096 {
+				state = "unavailable"
+			} else {
+				for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+					switch line {
+					case "edited by original":
+						original++
+					case "edited by replay":
+						replay++
+					default:
+						unknown++
+					}
+				}
+			}
+		}
+	}
+	resumeExit := "unknown"
+	if info, err := os.Lstat(filepath.Join(home, "k2-resume-outcome.txt")); err == nil && info.Mode().IsRegular() && info.Size() == 1 {
+		if data, err := os.ReadFile(filepath.Join(home, "k2-resume-outcome.txt")); err == nil && len(data) == 1 && (data[0] == '0' || data[0] == '1' || data[0] == '2') { //nolint:gosec // fixed one-byte fixture under this attempt's private home
+			resumeExit = string(data)
+		}
+	}
+	return fmt.Sprintf("K2 failure evidence: edit_file=%s original=%d replay=%d unknown=%d resume_exit=%s I4=%v I5=%v", state, original, replay, unknown, resumeExit, rec.InvariantResults["I4"], rec.InvariantResults["I5"])
 }
 
 // checkAllInvariants runs I1..I5 against one attempt's on-disk state and

@@ -20,7 +20,7 @@ describe('DataTable', () => {
     const { unmount } = render(<DataTable rows={rows} columns={columns} />)
     expect(screen.getByRole('columnheader')).toBeInTheDocument()
     expect(screen.getAllByRole('row')[1]).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Compact rows' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Compact' }))
     expect(localStorage.getItem('onrise-ui-density')).toBe('compact')
     unmount()
     render(<DataTable rows={rows} columns={columns} />)

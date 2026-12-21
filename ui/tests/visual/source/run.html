@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>run_8f3c2a1b · ONRISE Runtime</title>
+<script src="js/app.js"></script>
+<link rel="stylesheet" href="vendor/basecoat/basecoat-mira.cdn.min.css">
+<link rel="stylesheet" href="css/overrides.css">
+</head>
+<body>
+<div class="app-shell">
+<aside class="app-sidebar" id="app-sidebar">
+  <div class="sidebar-head">
+    <div class="brand"><span class="brand-mark">OR</span><span class="brand-name">ONRISE</span></div>
+    <button type="button" class="btn" data-variant="ghost" data-size="icon-sm" id="sidebar-toggle"
+      aria-controls="app-sidebar" aria-expanded="true" aria-label="Collapse sidebar"><svg class="icon"><use href="icons/icons.svg#panel-left"></use></svg></button>
+  </div>
+  <nav class="app-nav" aria-label="Primary">
+    <a class="nav-item is-active" href="index.html"><svg class="icon"><use href="icons/icons.svg#layers"></use></svg><span class="nav-label">Runs</span></a>
+    <a class="nav-item" href="approval.html"><svg class="icon"><use href="icons/icons.svg#list-checks"></use></svg><span class="nav-label">Approvals</span><span class="nav-badge">3</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#git-branch"></use></svg><span class="nav-label">Factories</span></a>
+    <a class="nav-item" href="#"><svg class="icon"><use href="icons/icons.svg#shield-check"></use></svg><span class="nav-label">Evidence</span></a>
+    <a class="nav-item" href="settings.html"><svg class="icon"><use href="icons/icons.svg#settings"></use></svg><span class="nav-label">Settings</span></a>
+  </nav>
+  <div class="sidebar-foot">
+    <button type="button" class="btn theme-toggle-btn" data-variant="ghost" data-size="icon-sm" id="theme-toggle"
+      aria-label="Toggle color theme"><svg class="icon icon-sun"><use href="icons/icons.svg#sun"></use></svg><svg class="icon icon-moon"><use href="icons/icons.svg#moon"></use></svg></button>
+  </div>
+</aside>
+  <div class="main-col">
+    <header class="topbar">
+    <nav class="breadcrumb" aria-label="Breadcrumb"><span class="breadcrumb-item">ONRISE</span><svg class="icon icon-xs"><use href="icons/icons.svg#chevron-right"></use></svg><span class="breadcrumb-item">Runs</span><svg class="icon icon-xs"><use href="icons/icons.svg#chevron-right"></use></svg><span class="breadcrumb-item is-current">run_8f3c2a1b</span></nav>
+    <span class="status-pill"><span class="status-pill-dot"></span>onrise is running on <span class="mono">127.0.0.1:7417</span></span>
+  </header>
+    <main class="page">
+      <a class="link text-sm" href="index.html"><svg class="icon icon-xs"><use href="icons/icons.svg#arrow-left"></use></svg> Back to runs</a>
+      <div class="run-header">
+        <div class="run-header-top">
+          <span class="run-header-title mono">run_8f3c2a1b</span>
+          <span class="status-badge" data-state="blocked"><svg class="icon"><use href="icons/icons.svg#triangle-alert"></use></svg>Blocked</span>
+        </div>
+        <div class="run-header-meta">
+          <span class="meta-item"><svg class="icon icon-sm"><use href="icons/icons.svg#git-pull-request"></use></svg><a class="link" href="https://github.com/onrise-factory/runtime/issues/142">#142 Sandbox level 1 blocks outbound DNS correctly</a></span>
+          <span class="meta-item mono"><svg class="icon icon-sm"><use href="icons/icons.svg#git-branch"></use></svg>onrise/run-8f3c2a1b/implement</span>
+          <span class="meta-item"><svg class="icon icon-sm"><use href="icons/icons.svg#external-link"></use></svg><a class="link" href="https://github.com/onrise-factory/runtime/pull/318">PR #318</a></span>
+          <span class="meta-item"><span class="agent-chip"><svg class="icon"><use href="icons/icons.svg#terminal"></use></svg>Claude Code</span></span>
+        </div>
+        <div class="budget-row">
+          <svg class="icon icon-sm"><use href="icons/icons.svg#gauge"></use></svg>
+          <div class="budget-bar-track"><div class="budget-bar-fill" data-over="false" data-pct="43"></div></div>
+          <span class="budget-label"><strong>$2.14</strong> of $5.00 cap</span>
+        </div>
+      </div>
+      <div class="run-layout">
+        <div class="panel">
+          <div class="panel-header">Stages</div>
+          <div class="panel-body">
+            <ol class="timeline">
+        <li class="timeline-step" data-status="done">
+          <span class="timeline-dot"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg></span>
+          <div class="timeline-title">spec</div>
+          <div class="timeline-meta">1 attempt · 0m 42s</div>
+
+        </li>
+        <li class="timeline-step" data-status="done">
+          <span class="timeline-dot"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg></span>
+          <div class="timeline-title">design</div>
+          <div class="timeline-meta">1 attempt · 1m 58s · 1 approval recorded</div>
+
+        </li>
+        <li class="timeline-step" data-status="done">
+          <span class="timeline-dot"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg></span>
+          <div class="timeline-title">implement</div>
+          <div class="timeline-meta">2 attempts (1 retry) · 6m 21s</div>
+
+        </li>
+        <li class="timeline-step" data-status="blocked">
+          <span class="timeline-dot"><svg class="icon"><use href="icons/icons.svg#triangle-alert"></use></svg></span>
+          <div class="timeline-title">checks</div>
+          <div class="timeline-meta">3 of 3 attempts · 0m 38s (last)</div>
+          <div class="timeline-reason"><strong>Blocked:</strong> go test ./... exited 1 — retries.max=2 exhausted, onFailure: block</div>
+        </li>
+        <li class="timeline-step" data-status="pending">
+          <span class="timeline-dot"><svg class="icon"><use href="icons/icons.svg#circle-dot"></use></svg></span>
+          <div class="timeline-title">holdout</div>
+          <div class="timeline-meta">not started</div>
+
+        </li>
+        <li class="timeline-step" data-status="pending">
+          <span class="timeline-dot"><svg class="icon"><use href="icons/icons.svg#circle-dot"></use></svg></span>
+          <div class="timeline-title">diff</div>
+          <div class="timeline-meta">not started</div>
+
+        </li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="tabs" id="run-tabs">
+          <nav role="tablist" aria-orientation="horizontal">
+            <button type="button" role="tab" id="run-tabs-tab-1" aria-controls="run-tabs-panel-1" aria-selected="true" tabindex="0"><svg class="icon icon-sm"><use href="icons/icons.svg#terminal"></use></svg>Transcript</button>
+            <button type="button" role="tab" id="run-tabs-tab-2" aria-controls="run-tabs-panel-2" aria-selected="false" tabindex="-1"><svg class="icon icon-sm"><use href="icons/icons.svg#list-checks"></use></svg>Checks</button>
+            <button type="button" role="tab" id="run-tabs-tab-3" aria-controls="run-tabs-panel-3" aria-selected="false" tabindex="-1"><svg class="icon icon-sm"><use href="icons/icons.svg#shield-check"></use></svg>Evidence</button>
+            <button type="button" role="tab" id="run-tabs-tab-4" aria-controls="run-tabs-panel-4" aria-selected="false" tabindex="-1"><svg class="icon icon-sm"><use href="icons/icons.svg#file-diff"></use></svg>Files changed</button>
+          </nav>
+
+          <div role="tabpanel" id="run-tabs-panel-1" aria-labelledby="run-tabs-tab-1" tabindex="0">
+            <div class="tab-pane-pad">
+              <div class="transcript-head">
+                <span class="live-indicator"><span class="live-dot"></span>Stopped — last line 2m ago</span>
+                <button type="button" class="btn" data-variant="outline" data-size="sm"><svg class="icon icon-xs"><use href="icons/icons.svg#copy"></use></svg>Copy</button>
+              </div>
+              <div class="transcript-box"><span class="transcript-line"><span class="ts">15:40:00Z</span>[implement] attempt 2 — applying patch to internal/executor/sandbox_linux.go</span>
+<span class="transcript-line"><span class="ts">15:41:01Z</span>[implement] go build ./... — ok (3.2s)</span>
+<span class="transcript-line"><span class="ts">15:42:02Z</span>[checks] running lint — ok (4.1s)</span>
+<span class="transcript-line"><span class="ts">15:43:03Z</span>[checks] running go test ./... (attempt 1/3)</span>
+<span class="transcript-line"><span class="ts">15:44:04Z</span>    --- FAIL: TestSandboxLevel1_BlocksOutboundDNS (0.41s)</span>
+<span class="transcript-line"><span class="ts">15:45:05Z</span>        sandbox_test.go:118: dial udp 1.1.1.1:53: expected blocked, got allowed</span>
+<span class="transcript-line"><span class="ts">15:40:06Z</span>[checks] attempt 1 failed, exit 1 — retrying after backoffSeconds=5</span>
+<span class="transcript-line"><span class="ts">15:41:07Z</span>[checks] running go test ./... (attempt 2/3)</span>
+<span class="transcript-line"><span class="ts">15:42:08Z</span>        sandbox_test.go:118: dial udp 1.1.1.1:53: expected blocked, got allowed</span>
+<span class="transcript-line"><span class="ts">15:43:00Z</span>[checks] attempt 2 failed, exit 1 — retrying after backoffSeconds=5</span>
+<span class="transcript-line"><span class="ts">15:44:01Z</span>[checks] running go test ./... (attempt 3/3)</span>
+<span class="transcript-line"><span class="ts">15:45:02Z</span>        sandbox_test.go:118: dial udp 1.1.1.1:53: expected blocked, got allowed</span>
+<span class="transcript-line"><span class="ts">15:40:03Z</span>[checks] attempt 3 failed, exit 1 — retries exhausted, onFailure: block</span>
+<span class="transcript-line"><span class="ts">15:41:04Z</span>[pipeline] run moved to blocked: check gate &#x27;unit tests&#x27; out of retries</span>
+</div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="run-tabs-panel-2" aria-labelledby="run-tabs-tab-2" tabindex="0" hidden>
+            <div class="tab-pane-pad">
+              <div class="data-table-wrap">
+                <table class="data-table checks-table">
+                  <thead><tr><th>Check</th><th>Attempt</th><th>Exit code</th><th>Duration</th><th>Status</th></tr></thead>
+                  <tbody>
+          <tr>
+            <td class="mono">lint</td>
+            <td class="mono">1 / 1</td>
+            <td class="mono">0</td>
+            <td class="mono">4s</td>
+            <td><span class="status-badge" data-state="succeeded"><svg class="icon"><use href="icons/icons.svg#circle-check"></use></svg>Succeeded</span></td>
+          </tr>
+          <tr>
+            <td class="mono">go test ./...</td>
+            <td class="mono">1 / 3</td>
+            <td class="mono">1</td>
+            <td class="mono">38s</td>
+            <td><span class="status-badge" data-state="failed"><svg class="icon"><use href="icons/icons.svg#circle-x"></use></svg>Failed</span></td>
+          </tr>
+          <tr>
+            <td class="mono">go test ./...</td>
+            <td class="mono">2 / 3</td>
+            <td class="mono">1</td>
+            <td class="mono">41s</td>
+            <td><span class="status-badge" data-state="failed"><svg class="icon"><use href="icons/icons.svg#circle-x"></use></svg>Failed</span></td>
+          </tr>
+          <tr>
+            <td class="mono">go test ./...</td>
+            <td class="mono">3 / 3</td>
+            <td class="mono">1</td>
+            <td class="mono">36s</td>
+            <td><span class="status-badge" data-state="blocked"><svg class="icon"><use href="icons/icons.svg#triangle-alert"></use></svg>Blocked</span></td>
+          </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="run-tabs-panel-3" aria-labelledby="run-tabs-tab-3" tabindex="0" hidden>
+            <div class="tab-pane-pad">
+              <ul class="evidence-list">
+        <li class="evidence-row">
+          <span class="evidence-seq mono">01</span>
+          <span class="mono">stage.spec</span>
+          <span class="cell-muted mono">key a1:f3…9c</span>
+          <span class="evidence-sig" data-valid="true"><svg class="icon icon-sm"><use href="icons/icons.svg#circle-check"></use></svg>valid</span>
+        </li>
+        <li class="evidence-row">
+          <span class="evidence-seq mono">02</span>
+          <span class="mono">stage.design</span>
+          <span class="cell-muted mono">key a1:f3…9c</span>
+          <span class="evidence-sig" data-valid="true"><svg class="icon icon-sm"><use href="icons/icons.svg#circle-check"></use></svg>valid</span>
+        </li>
+        <li class="evidence-row">
+          <span class="evidence-seq mono">03</span>
+          <span class="mono">stage.implement</span>
+          <span class="cell-muted mono">key a1:f3…9c</span>
+          <span class="evidence-sig" data-valid="true"><svg class="icon icon-sm"><use href="icons/icons.svg#circle-check"></use></svg>valid</span>
+        </li>
+              </ul>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="run-tabs-panel-4" aria-labelledby="run-tabs-tab-4" tabindex="0" hidden>
+            <div class="tab-pane-pad">
+              <ul class="files-list">
+        <li class="files-row">
+          <svg class="icon icon-sm"><use href="icons/icons.svg#file-diff"></use></svg>
+          <span class="path">internal/executor/sandbox_linux.go</span>
+          <span class="diffstat-add">+84</span>
+          <span class="diffstat-del">-12</span>
+        </li>
+        <li class="files-row">
+          <svg class="icon icon-sm"><use href="icons/icons.svg#file-diff"></use></svg>
+          <span class="path">internal/executor/sandbox_test.go</span>
+          <span class="diffstat-add">+146</span>
+          <span class="diffstat-del">-0</span>
+        </li>
+        <li class="files-row">
+          <svg class="icon icon-sm"><use href="icons/icons.svg#file-diff"></use></svg>
+          <span class="path">internal/config/sandbox.go</span>
+          <span class="diffstat-add">+22</span>
+          <span class="diffstat-del">-4</span>
+        </li>
+        <li class="files-row">
+          <svg class="icon icon-sm"><use href="icons/icons.svg#file-diff"></use></svg>
+          <span class="path">docs/sandbox.md</span>
+          <span class="diffstat-add">+18</span>
+          <span class="diffstat-del">-0</span>
+        </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+<script src="vendor/basecoat/js/basecoat.min.js"></script>
+<script src="vendor/basecoat/js/tabs.min.js"></script>
+</body>
+</html>

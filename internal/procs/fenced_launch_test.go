@@ -5,9 +5,11 @@ package procs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -134,37 +136,36 @@ func TestFencedLaunchCancellationAfterGrantRetainsActionableState(t *testing.T) 
 	dir, permit := fencedAttempt(t)
 	marker := filepath.Join(t.TempDir(), "started")
 	gate := filepath.Join(t.TempDir(), "ready")
-	agent := helperCommand("mark-start")
+	agent := helperCommand("mark-start-wait-exit")
 	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
 	launchReadyGatePath = gate
-	defer func() { launchReadyGatePath = "" }()
 	ctx, cancel := context.WithCancel(context.Background())
-	type result struct {
-		h   *LaunchHandle
-		err error
-	}
-	done := make(chan result, 1)
+	done := make(chan fencedLaunchResult, 1)
+	var r fencedLaunchResult
+	collected := false
+	defer func() {
+		if err := cleanupFencedLaunchCancellation(cancel, gate, done, &r, collected); err != nil {
+			t.Error(err)
+		}
+		launchReadyGatePath = ""
+	}()
 	go func() {
 		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
-		done <- result{h, err}
+		done <- fencedLaunchResult{h, err}
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatal("agent did not start")
-		}
-		time.Sleep(5 * time.Millisecond)
+	if err := waitForFencedLaunchMarker(marker, done, time.Now().Add(5*time.Second), &r, &collected); err != nil {
+		t.Fatal(err)
 	}
 	cancel()
-	r := <-done
+	select {
+	case r = <-done:
+		collected = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("launch did not return after cancellation")
+	}
 	if r.h == nil || !errors.Is(r.err, ErrLaunchCommittedPending) {
 		t.Fatalf("launch: %v %v", r.h, r.err)
 	}
-	defer r.h.Close()
 	lock, err := ownership.Acquire(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
@@ -182,8 +183,159 @@ func TestFencedLaunchCancellationAfterGrantRetainsActionableState(t *testing.T) 
 	if id, err := r.h.ResolveStartup(settle); err != nil || id.PID != record.AgentPID {
 		t.Fatalf("startup: %+v %v", id, err)
 	}
+	if err := r.h.Stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if code, err := r.h.Wait(settle); code != 0 || err != nil {
 		t.Fatalf("wait: %d %v", code, err)
+	}
+}
+
+type fencedLaunchResult struct {
+	h   *LaunchHandle
+	err error
+}
+
+func waitForFencedLaunchMarker(marker string, done <-chan fencedLaunchResult, deadline time.Time, r *fencedLaunchResult, collected *bool) error {
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			return nil
+		}
+		select {
+		case *r = <-done:
+			*collected = true
+			if r.err != nil {
+				return fmt.Errorf("agent did not start: launch returned: %w", r.err)
+			}
+			return errors.New("agent did not start: unexpected launch success before marker")
+		default:
+		}
+		if time.Now().After(deadline) {
+			return errors.New("agent did not start: marker deadline exceeded")
+		}
+		select {
+		case *r = <-done:
+			*collected = true
+			if r.err != nil {
+				return fmt.Errorf("agent did not start: launch returned: %w", r.err)
+			}
+			return errors.New("agent did not start: unexpected launch success before marker")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestWaitForFencedLaunchMarkerEarlyResult(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"failure", errors.New("spawn failed"), "spawn failed"},
+		{"success", nil, "unexpected launch success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "absent")
+			gate := filepath.Join(t.TempDir(), "ready")
+			read, stdin, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = read.Close() }()
+			h := &LaunchHandle{Stdin: stdin}
+			done := make(chan fencedLaunchResult, 1)
+			done <- fencedLaunchResult{h: h, err: tc.err}
+			var r fencedLaunchResult
+			collected := false
+			got := waitForFencedLaunchMarker(marker, done, time.Now().Add(-time.Second), &r, &collected)
+			if got == nil || !strings.Contains(got.Error(), tc.want) || !collected || r.h != h || (tc.err != nil && !errors.Is(got, tc.err)) {
+				t.Errorf("early result: error=%v collected=%v handle=%v", got, collected, r.h)
+			}
+			if err := cleanupFencedLaunchCancellation(func() {}, gate, done, &r, collected); err != nil {
+				t.Fatal(err)
+			}
+			if len(done) != 0 {
+				t.Fatal("launch result was not collected exactly once")
+			}
+			if _, err := stdin.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("stdin remains open: %v", err)
+			}
+		})
+	}
+}
+
+func TestWaitForFencedLaunchMarkerDeadline(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "absent")
+	done := make(chan fencedLaunchResult)
+	var r fencedLaunchResult
+	collected := false
+	err := waitForFencedLaunchMarker(marker, done, time.Now().Add(-time.Second), &r, &collected)
+	if err == nil || !strings.Contains(err.Error(), "marker deadline exceeded") || collected {
+		t.Fatalf("deadline: error=%v collected=%v", err, collected)
+	}
+}
+
+func cleanupFencedLaunchCancellation(cancel context.CancelFunc, gate string, done <-chan fencedLaunchResult, r *fencedLaunchResult, collected bool) error {
+	cancel()
+	defer func() {
+		if r.h != nil {
+			r.h.Close()
+		}
+	}()
+	gateErr := os.WriteFile(gate, []byte("release"), 0o600) //nolint:gosec // test-owned gate
+	if !collected {
+		select {
+		case *r = <-done:
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("launch did not return during cleanup: %w", context.DeadlineExceeded)
+		}
+	}
+	return gateErr
+}
+
+func TestFencedLaunchCancellationCleanupAfterDeadline(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "ready")
+	read, stdin, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = read.Close() }()
+	h := &LaunchHandle{Stdin: stdin}
+	done := make(chan fencedLaunchResult, 1)
+	canceled := false
+	var r fencedLaunchResult
+	err = cleanupFencedLaunchCancellation(func() { canceled = true; done <- fencedLaunchResult{h: h} }, gate, done, &r, false)
+	if err != nil || !canceled || r.h != h {
+		t.Fatalf("cleanup: canceled=%v result=%v error=%v", canceled, r.h, err)
+	}
+	if _, err := os.Stat(gate); err != nil {
+		t.Fatalf("gate: %v", err)
+	}
+	if _, err := stdin.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("stdin remains open: %v", err)
+	}
+}
+
+func TestFencedLaunchCancellationCleanupAfterUnexpectedResult(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "ready")
+	read, stdin, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = read.Close() }()
+	h := &LaunchHandle{Stdin: stdin}
+	done := make(chan fencedLaunchResult)
+	r := fencedLaunchResult{h: h, err: ErrLaunchUncertain}
+	canceled := false
+	err = cleanupFencedLaunchCancellation(func() { canceled = true }, gate, done, &r, true)
+	if err != nil || !canceled || r.h != h {
+		t.Fatalf("cleanup: canceled=%v result=%v error=%v", canceled, r.h, err)
+	}
+	if _, err := os.Stat(gate); err != nil {
+		t.Fatalf("gate: %v", err)
+	}
+	if _, err := stdin.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("stdin remains open: %v", err)
 	}
 }
 
