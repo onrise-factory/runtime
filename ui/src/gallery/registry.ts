@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react'
+import { ComponentsPage } from './pages/ComponentsPage'
 import { TokensPage } from './pages/TokensPage'
 
 export interface GalleryPage {
@@ -14,4 +15,5 @@ export function missingGalleryEntries(exported: readonly string[], covered: read
 
 export const registry: readonly GalleryPage[] = [
   { id: 'tokens', title: 'Tokens & theme', component: TokensPage, exports: [] },
+  { id: 'components', title: 'Components', component: ComponentsPage, exports: ['AppShell', 'Sidebar', 'StatusBadge', 'DataTable'] },
 ]

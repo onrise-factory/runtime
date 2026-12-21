@@ -40,7 +40,7 @@ commit the result.
 
 ## Gallery
 
-`gallery.html` is a dev-only page listing every design token. Run
+`gallery.html` is a dev-only page listing design tokens and reusable component variants. Run
 `npm run dev` and open it, or build and serve `internal/web/static/
 gallery.html` to see the production version.
 
