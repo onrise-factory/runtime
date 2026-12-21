@@ -15,6 +15,15 @@ export function TokensPage() {
   const [tokens] = useState<TokenRow[]>(readTokens)
 
   return (
+    <div className="component-gallery">
+    <h2>Shared settings controls</h2>
+    <div className="settings-story"><section className="settings-section">
+      <div className="settings-section-head">Cost limit</div>
+      <div className="settings-section-body">
+        <div className="settings-row"><span className="label"><svg className="icon icon-sm" aria-hidden="true"><use href="/icons/icons.svg#dollar-sign" /></svg>Max cost per run</span><span className="value"><input className="settings-input mono" aria-label="Max cost per run" defaultValue="5.00" /></span></div>
+        <div className="settings-row"><span className="label">Price table last checked</span><span className="value mono">2026-12-01</span></div>
+      </div>
+    </section></div>
     <table>
       <caption>Design tokens</caption>
       <thead>
@@ -32,5 +41,6 @@ export function TokensPage() {
         ))}
       </tbody>
     </table>
+    </div>
   )
 }

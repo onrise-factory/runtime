@@ -16,10 +16,13 @@
     "typecheck": "tsc -b",
     "test": "vitest run",
     "test:browser": "playwright test",
+    "test:visual": "playwright test --config playwright.visual.config.ts",
+    "test:visual:update": "node scripts/refresh-visual.mjs",
     "test:security": "vitest run --config vite.security.config.ts",
     "check:drift": "node scripts/check-drift.mjs"
   },
   "dependencies": {
+    "@radix-ui/react-tabs": "^1.2.6",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

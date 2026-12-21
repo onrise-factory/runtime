@@ -9,6 +9,6 @@ describe('component gallery', () => {
       expect(screen.getAllByText(label).length).toBeGreaterThan(0)
     }
     expect(screen.getAllByText('A'.repeat(200)).find((element) => element.classList.contains('cell-label'))).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Compact rows' })).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Compact' }).length).toBeGreaterThan(0)
   })
 })

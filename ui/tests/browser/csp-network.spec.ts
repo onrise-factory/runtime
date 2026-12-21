@@ -55,3 +55,20 @@ test('the gallery loads offline under a self-only CSP with no violations', async
   expect(cspViolations).toEqual([])
   expect(nonOkSameOriginResponses).toEqual([])
 })
+
+test('tabs and open dialog inject no styles or CSP violations', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__cspViolations = []
+    document.addEventListener('securitypolicyviolation', (event) => window.__cspViolations?.push(event.violatedDirective))
+  })
+  await page.goto('/gallery.html')
+  await page.getByRole('button', { name: 'Run detail' }).click()
+  await page.getByRole('tab', { name: 'Evidence' }).click()
+  await page.getByRole('button', { name: 'Approval' }).click()
+  await page.getByRole('button', { name: 'Reject', exact: true }).first().focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('dialog[open]')).toBeVisible()
+  expect(await page.locator('[style]').evaluateAll((nodes) => nodes.map((node) => [node.tagName, node.getAttribute('style')]))).toEqual([])
+  expect(await page.locator('style').count()).toBe(0)
+  expect(await page.evaluate(() => window.__cspViolations)).toEqual([])
+})
