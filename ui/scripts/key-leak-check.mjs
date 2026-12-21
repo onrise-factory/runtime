@@ -60,6 +60,10 @@ export async function buildFixtureWithLeak(key) {
   const { build } = await import('vite')
   await build({
     root: fixtureRoot,
+    // Without this, loading the fixture's (TypeScript) vite.config.ts still
+    // bundles it into node_modules/.vite-temp under the real process cwd
+    // (the real ui/), not under root - 'runner' loads it without that step.
+    configLoader: 'runner',
     build: { outDir, emptyOutDir: true },
     logLevel: 'silent',
     define: {

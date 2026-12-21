@@ -1,13 +1,30 @@
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { build } from 'vite'
 import { buildFixtureWithLeak, findKeyLeaks, generateTestKey } from './key-leak-check.mjs'
-import { compareTrees } from './check-drift.mjs'
+import { compareTrees, listFilesRecursively } from './check-drift.mjs'
 
+const uiRoot = fileURLToPath(new URL('..', import.meta.url))
 const committedStaticDir = fileURLToPath(new URL('../../internal/web/static', import.meta.url))
+const realViteTempDir = join(uiRoot, 'node_modules', '.vite-temp')
+
+// Hashes every file's content, not just its name, so an in-place rewrite of
+// an existing cache entry is caught too, not only a newly added file. Other
+// test files in this run may legitimately build the real tree and touch
+// node_modules/.vite-temp, so this snapshot is compared against another
+// snapshot of the same real tree, not asserted to be empty.
+function snapshotDir(dir) {
+  if (!existsSync(dir)) return {}
+  const snapshot = {}
+  for (const file of listFilesRecursively(dir)) {
+    snapshot[file] = createHash('sha256').update(readFileSync(join(dir, file))).digest('hex')
+  }
+  return snapshot
+}
 
 describe('generateTestKey', () => {
   it('produces a raw 32-byte seed, its hex and base64 forms, and a PEM', () => {
@@ -67,9 +84,11 @@ describe('findKeyLeaks', () => {
 })
 
 describe('positive control: a build of this UI that intentionally exposes the key', () => {
-  it('is caught by findKeyLeaks in every encoding it leaked, without touching the committed output', async () => {
+  it('is caught by findKeyLeaks in every encoding it leaked, without touching the real checkout', async () => {
     const committedSnapshot = mkdtempSync(join(tmpdir(), 'onrise-key-leak-committed-snapshot-'))
     cpSync(committedStaticDir, committedSnapshot, { recursive: true })
+    const beforeViteTempSnapshot = snapshotDir(realViteTempDir)
+    const beforeTopLevel = readdirSync(uiRoot).sort()
 
     const key = generateTestKey()
     const { fixtureRoot, outDir } = await buildFixtureWithLeak(key)
@@ -90,6 +109,9 @@ describe('positive control: a build of this UI that intentionally exposes the ke
       rmSync(outDir, { recursive: true, force: true })
       rmSync(committedSnapshot, { recursive: true, force: true })
     }
+
+    expect(snapshotDir(realViteTempDir)).toEqual(beforeViteTempSnapshot)
+    expect(readdirSync(uiRoot).sort()).toEqual(beforeTopLevel)
   }, 30_000)
 })
 
