@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -87,7 +88,7 @@ func TestLauncherWinsRecoveryCannotOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	decision, err := Recover(context.Background(), dir)
-	if err != nil || decision != Reconcile {
+	if !errors.Is(err, ErrReconciliationRequired) || decision != Reconcile {
 		t.Fatalf("live recovery: %v %v", decision, err)
 	}
 	lock, err := Acquire(context.Background(), dir)
@@ -108,8 +109,17 @@ func TestRecoveryRetainsUncertainEvidence(t *testing.T) {
 	}{
 		{"missing", func(string) error { return nil }},
 		{"malformed", func(d string) error { return os.WriteFile(filepath.Join(d, recordName), []byte("{"), 0o600) }},
+		{"incomplete", func(d string) error {
+			return os.WriteFile(filepath.Join(d, recordName), []byte(`{"attempt":"a","generation":7,"helper_pid":1,"helper_start":1,"phase":"fenced"}`), 0o600)
+		}},
 		{"mismatched", func(d string) error {
 			return os.WriteFile(filepath.Join(d, recordName), []byte(`{"attempt":"other","generation":1,"nonce":"n","helper_pid":1,"helper_start":1,"phase":"reserved"}`), 0o600)
+		}},
+		{"untrusted-fenced-field", func(d string) error {
+			return os.WriteFile(filepath.Join(d, recordName), []byte(`{"attempt":"a","generation":7,"nonce":"n","helper_pid":1,"helper_start":1,"phase":"fenced","trusted":true}`), 0o600)
+		}},
+		{"conflicting-fenced-phase", func(d string) error {
+			return os.WriteFile(filepath.Join(d, recordName), []byte(`{"attempt":"a","generation":7,"nonce":"n","helper_pid":1,"helper_start":1,"phase":"running","phase":"fenced"}`), 0o600)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,7 +128,7 @@ func TestRecoveryRetainsUncertainEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			decision, err := Recover(context.Background(), dir)
-			if decision != Reconcile || err == nil {
+			if decision != Reconcile || !errors.Is(err, ErrReconciliationRequired) {
 				t.Fatalf("unsafe proof: %v %v", decision, err)
 			}
 			if tc.name != "missing" {
@@ -128,6 +138,61 @@ func TestRecoveryRetainsUncertainEvidence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRecoveryRequiresActionForUnprovenCleanup(t *testing.T) {
+	for _, phase := range []string{Launching, RunningPhase, Complete} {
+		t.Run(phase, func(t *testing.T) {
+			dir := attemptDir(t)
+			r := attempt()
+			r.Phase = phase
+			if phase != Launching {
+				r.AgentPID = 999
+			}
+			lock, err := Acquire(context.Background(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := lock.write(r); err != nil {
+				t.Fatal(err)
+			}
+			_ = lock.Close()
+			decision, err := Recover(context.Background(), dir)
+			if decision != Reconcile || !errors.Is(err, ErrReconciliationRequired) || !strings.Contains(err.Error(), phase) {
+				t.Fatalf("missing actionable reconciliation: %v %v", decision, err)
+			}
+			lock, err = Acquire(context.Background(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retained, readErr := lock.Read()
+			_ = lock.Close()
+			if readErr != nil || retained != r {
+				t.Fatalf("evidence changed: %+v %v", retained, readErr)
+			}
+		})
+	}
+}
+
+func TestInterruptedLaunchWriteDoesNotAuthorizeDelayedSpawn(t *testing.T) {
+	dir := attemptDir(t)
+	r := attempt()
+	if err := Reserve(context.Background(), dir, r); err != nil {
+		t.Fatal(err)
+	}
+	// A partial temporary write never reaches the atomic record replacement.
+	if err := os.WriteFile(filepath.Join(dir, ".ownership-interrupted"), []byte(`{"phase":"launching"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := Recover(context.Background(), dir)
+	if decision != FencedDecision || err != nil {
+		t.Fatalf("interrupted transition: %v %v", decision, err)
+	}
+	called := false
+	err = Launch(context.Background(), dir, r, func() (int, error) { called = true; return 999, nil })
+	if called || !errors.Is(err, ErrTransition) {
+		t.Fatalf("old launch authorized: called=%t err=%v", called, err)
 	}
 }
 
@@ -148,7 +213,7 @@ func TestRecoveryAcrossActorCrash(t *testing.T) {
 				if again, err := Recover(context.Background(), dir); again != FencedDecision || err != nil {
 					t.Fatalf("idempotence: %v %v", again, err)
 				}
-			} else if decision != Reconcile || (mode == "before" && err == nil) || (mode != "before" && err != nil) {
+			} else if decision != Reconcile || (mode == "before" && err == nil) || (mode != "before" && !errors.Is(err, ErrReconciliationRequired)) {
 				t.Fatalf("crash recovery: %v %v", decision, err)
 			}
 			if mode != "before" {
