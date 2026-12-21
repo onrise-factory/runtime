@@ -100,6 +100,8 @@ func runHelperMode(mode string) int {
 		return 0
 	case "spawn-grandchild":
 		return spawnDescendantAndSleep(nil)
+	case "spawn-grandchild-then-exit":
+		return spawnDescendantThenExit()
 	case "setsid-detach":
 		return spawnDescendantAndSleep(&syscall.SysProcAttr{Setsid: true})
 	case "join-other-group":
@@ -136,6 +138,33 @@ func spawnDescendantAndSleep(attr *syscall.SysProcAttr) int {
 
 	_, _ = fmt.Fprintf(os.Stdout, "ready %d\n", descendant.Process.Pid)
 	time.Sleep(time.Hour)
+	return 0
+}
+
+// spawnDescendantThenExit starts a sleep-ignore-term descendant in this
+// process's own group, reports this process's readiness together with
+// the descendant's PID, and then returns immediately instead of
+// sleeping: the descendant goes on living after its parent (the group
+// leader) has already exited, the real leader-exits-before-a-surviving-
+// descendant scenario a Supervisor's cleanup must still catch.
+func spawnDescendantThenExit() int {
+	descendant := helperCommand("sleep-ignore-term")
+
+	stdout, err := descendant.StdoutPipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := descendant.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	_, _ = fmt.Fprintf(os.Stdout, "ready %d\n", descendant.Process.Pid)
 	return 0
 }
 

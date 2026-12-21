@@ -43,7 +43,7 @@ func TestSupervisor_Launch_ProbeSucceeds_StartsAgentInOwnSeparateGroup(t *testin
 }
 
 func TestSupervisor_Launch_NonZeroProbeExit_NeverStartsAgent(t *testing.T) {
-	probe := exec.Command("false") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	probe := exec.Command("false")       //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := exec.Command("sleep", "30") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 
 	sv, err := (&Supervisor{}).Launch(probe, agent)
@@ -59,11 +59,15 @@ func TestSupervisor_Launch_NonZeroProbeExit_NeverStartsAgent(t *testing.T) {
 	waitUntilGone(t, probe.Process.Pid)
 }
 
-func TestSupervisor_Launch_ProbeTimeout_KillsProbeAndNeverStartsAgent(t *testing.T) {
-	probe := exec.Command("sleep", "30") //nolint:gosec // test-only: fixed args, no attacker-controlled input
-	agent := exec.Command("sleep", "30") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+func TestSupervisor_Launch_ProbeTimeout_NeverSignalsProbe_OnlyItsOwnSelfTerminationEndsIt(t *testing.T) {
+	const probeSleep = 300 * time.Millisecond
+	probe := exec.Command("sleep", "0.3") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	agent := exec.Command("sleep", "30")  //nolint:gosec // test-only: fixed args, no attacker-controlled input
 
+	start := time.Now()
 	sv, err := (&Supervisor{ProbeTimeout: 50 * time.Millisecond}).Launch(probe, agent)
+	elapsed := time.Since(start)
+
 	if sv != nil {
 		t.Fatalf("Launch returned a non-nil Supervised for a hung probe")
 	}
@@ -72,6 +76,14 @@ func TestSupervisor_Launch_ProbeTimeout_KillsProbeAndNeverStartsAgent(t *testing
 	}
 	if agent.Process != nil {
 		t.Fatalf("agent was started despite the probe timing out")
+	}
+	// If Launch had signalled the probe instead of only ever performing a
+	// no-signal bounded Wait, it would have returned shortly after the
+	// 50ms probe timeout. Taking roughly as long as the probe's own
+	// unsignalled sleep proves no signal was ever sent to it: the only
+	// way it could end was its own self-termination.
+	if elapsed < probeSleep/2 {
+		t.Fatalf("Launch returned after %s, want roughly >= %s (the probe's own unsignalled self-termination): looks like the probe was signalled", elapsed, probeSleep)
 	}
 	waitUntilGone(t, probe.Process.Pid)
 }
@@ -177,7 +189,48 @@ func TestSupervisor_Run_AgentExitsOnItsOwn_ReapsAndReportsCleanExit(t *testing.T
 		t.Fatalf("ExitState = %v, want a successful exit", out.ExitState)
 	}
 	if out.CleanupErr != nil {
-		t.Fatalf("CleanupErr = %v, want nil (agent exited on its own; nothing to clean up)", out.CleanupErr)
+		t.Fatalf("CleanupErr = %v, want nil (agent exited cleanly with no descendants left behind)", out.CleanupErr)
+	}
+}
+
+func TestSupervisor_Run_LeaderExitsNaturally_StillKillsSurvivingDescendant(t *testing.T) {
+	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	agent := helperCommand("spawn-grandchild-then-exit")
+
+	sv, err := (&Supervisor{}).Launch(probe, agent)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	line, err := bufio.NewReader(sv.Stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("draining agent Stdout for the descendant's PID: %v", err)
+	}
+	grandchildPID := parseDescendantPID(t, line)
+	t.Cleanup(func() { killAndReap(t, grandchildPID) })
+	ensureHandleCleanup(t, sv.agent)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out := sv.Run(ctx, nil)
+
+	if out.Cause != "exited" {
+		t.Fatalf("Cause = %q, want %q", out.Cause, "exited")
+	}
+	if out.ExitErr != nil {
+		t.Fatalf("ExitErr = %v, want nil", out.ExitErr)
+	}
+	if out.ExitState == nil || !out.ExitState.Success() {
+		t.Fatalf("ExitState = %v, want a successful exit: the leader exits cleanly on its own", out.ExitState)
+	}
+	if out.CleanupErr != nil {
+		t.Fatalf("CleanupErr = %v, want nil", out.CleanupErr)
+	}
+	if !processGone(sv.Identity().PID) {
+		t.Errorf("leader %d still alive after Run", sv.Identity().PID)
+	}
+	if !processGone(grandchildPID) {
+		t.Errorf("grandchild %d, a real survivor of the leader's natural exit, still alive after Run", grandchildPID)
 	}
 }
 
@@ -254,11 +307,44 @@ func TestSupervisor_Run_ControlEOF_KillsAgentGroupAndRealSurvivor(t *testing.T) 
 	}
 }
 
+func TestSupervisor_Run_ControlReaderGoroutine_UnblocksOnNonControlOutcome(t *testing.T) {
+	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	agent := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+
+	sv, err := (&Supervisor{}).Launch(probe, agent)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	controlR, controlW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = controlW.Close() }()
+
+	// controlW is deliberately never closed and nothing is ever written
+	// to it: the agent exits on its own instead, so Run must still return
+	// promptly -- Run clearing control's read deadline is what unblocks
+	// its reader goroutine, rather than Run waiting on it.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan RunOutcome, 1)
+	go func() { done <- sv.Run(ctx, controlR) }()
+	out := waitForOutcome(t, done)
+
+	if out.Cause != "exited" {
+		t.Fatalf("Cause = %q, want %q", out.Cause, "exited")
+	}
+	if err := controlR.Close(); err != nil {
+		t.Fatalf("closing control read end: %v", err)
+	}
+}
+
 func TestSupervisor_Run_SimulatedStaleIdentityAtKillTime_NeverSignalsAnyone(t *testing.T) {
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("sleep-ignore-term")
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
+	sv, err := (&Supervisor{KillTimeout: 200 * time.Millisecond}).Launch(probe, agent)
 	if err != nil {
 		t.Fatalf("Launch: %v", err)
 	}
@@ -269,38 +355,74 @@ func TestSupervisor_Run_SimulatedStaleIdentityAtKillTime_NeverSignalsAnyone(t *t
 	unrelated, _ := startReadyHelper(t, "sleep-ignore-term")
 	ensureHandleCleanup(t, unrelated)
 
-	orig := DefaultLookup
-	t.Cleanup(func() { DefaultLookup = orig })
+	orig := readStartTime
+	t.Cleanup(func() { readStartTime = orig })
 	id := sv.Identity()
-	DefaultLookup = func(pid int) (Identity, error) {
+	readStartTime = func(pid int) (int64, error) {
 		if pid == id.PID {
 			// Simulate the identity no longer matching -- e.g. the PID
-			// was reused -- without ever touching a real process.
-			return Identity{PID: pid, StartTime: id.StartTime + 1, GroupID: id.GroupID}, nil
+			// was reused -- without ever touching a real process. This
+			// also makes Run's own background exit-observer report the
+			// agent as no longer matching almost immediately, so "exited"
+			// is the Cause this produces -- not load-bearing, since
+			// killAndConfirm runs identically for every Cause.
+			return id.StartTime + 1, nil
 		}
 		return orig(pid)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan RunOutcome, 1)
-	go func() { done <- sv.Run(ctx, nil) }()
-	cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out := sv.Run(ctx, nil)
 
-	out := waitForOutcome(t, done)
-	if out.Cause != "canceled" {
-		t.Fatalf("Cause = %q, want %q", out.Cause, "canceled")
-	}
 	if !errors.Is(out.CleanupErr, ErrStaleIdentity) {
 		t.Fatalf("CleanupErr = %v, want ErrStaleIdentity", out.CleanupErr)
 	}
 	if out.ExitState != nil {
-		t.Fatalf("ExitState = %v, want nil: a stale identity must never be reaped as if resolved", out.ExitState)
+		t.Fatalf("ExitState = %v, want nil: a genuinely still-running process behind a simulated stale identity must never be reported as reaped", out.ExitState)
 	}
 	if processGone(id.PID) {
 		t.Errorf("agent %d was signalled despite a simulated stale identity", id.PID)
 	}
 	if processGone(unrelated.Identity().PID) {
 		t.Errorf("an unrelated process was signalled during the stale-identity check")
+	}
+}
+
+func TestSupervisor_Run_SimultaneousExitAndCancel_PicksExactlyOneOutcomeSafely(t *testing.T) {
+	for i := range 20 {
+		probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+		agent := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+
+		sv, err := (&Supervisor{}).Launch(probe, agent)
+		if err != nil {
+			t.Fatalf("iteration %d: Launch: %v", i, err)
+		}
+
+		// Canceled before Run even starts: ctx.Done() and the agent's own
+		// near-instant exit are both ready almost immediately, a genuine,
+		// unforced race between Run's select cases. killAndConfirm must
+		// run exactly once either way, whichever wins.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		out := sv.Run(ctx, nil)
+
+		if out.Cause != "exited" && out.Cause != "canceled" {
+			t.Fatalf("iteration %d: Cause = %q, want \"exited\" or \"canceled\"", i, out.Cause)
+		}
+		if out.CleanupErr != nil {
+			t.Fatalf("iteration %d: CleanupErr = %v, want nil", i, out.CleanupErr)
+		}
+		// Either a clean exit (it finished first) or a kill-induced exit
+		// (cancellation won while it was still starting) is legitimate;
+		// a nil ExitState (an abandoned reap) is not.
+		if out.ExitState == nil {
+			t.Fatalf("iteration %d: ExitState = nil, want the leader reaped either way", i)
+		}
+		if !processGone(sv.Identity().PID) {
+			t.Fatalf("iteration %d: agent %d still alive after Run", i, sv.Identity().PID)
+		}
 	}
 }
 
@@ -357,7 +479,7 @@ func waitUntilGone(t *testing.T, pid int) {
 	deadline := time.Now().Add(5 * time.Second)
 	for !processGone(pid) {
 		if time.Now().After(deadline) {
-			t.Fatalf("process %d still alive 5s after the probe gate should have killed it", pid)
+			t.Fatalf("process %d still alive 5s after it was expected to be fully reaped", pid)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
