@@ -192,3 +192,54 @@ func TestWriteSettings_RejectsRedirects(t *testing.T) {
 		t.Fatal("run symlink accepted")
 	}
 }
+
+// TestResolveStateDir_ResolvesMissingDirUnderSymlinkedParent is a
+// factory#99 review-round-1 regression test: when CLAUDE_CONFIG_DIR's
+// leaf directory doesn't exist yet but a parent path component is a
+// symlink, resolveStateDir must still return the canonical path under
+// the symlink's real target, not the unresolved symlinked path --
+// otherwise the sandbox policy and the CLAUDE_CODE_TMPDIR directory
+// created under it would be anchored to a path a symlinked ancestor
+// could redirect.
+func TestResolveStateDir_ResolvesMissingDirUnderSymlinkedParent(t *testing.T) {
+	target, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(link, "state") // leaf missing; "link" is a symlink
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+
+	got, err := resolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(target, "state")
+	if got != want {
+		t.Fatalf("resolveStateDir: got %q, want canonical %q (not the unresolved symlinked path)", got, want)
+	}
+	if info, err := os.Stat(got); err != nil || !info.IsDir() {
+		t.Fatalf("resolveStateDir did not create the directory: %v", err)
+	}
+}
+
+// TestResolveStateDir_FailsClosedWhenUnresolvable is the negative
+// counterpart: if the configured state dir cannot be created or
+// resolved at all, resolveStateDir must return an error rather than
+// silently falling back to an unresolved path.
+func TestResolveStateDir_FailsClosedWhenUnresolvable(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(blocker, "state") // "blocker" is a file: MkdirAll through it must fail
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+
+	if _, err := resolveStateDir(); err == nil {
+		t.Fatal("resolveStateDir: expected an error when the state dir cannot be created/resolved, got nil")
+	}
+}

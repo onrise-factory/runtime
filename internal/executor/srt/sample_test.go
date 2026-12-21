@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -277,12 +278,51 @@ func TestSampleFactoryClaudeSmoke(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(work, "README.md")); err != nil {
 		t.Fatalf("sample output missing: %v", err)
 	}
-	log, err := exec.Command("git", "-C", work, "log", "--format=%s", "-2").Output() //nolint:gosec // disposable worktree path
+	// Match the actual pipeline contract (internal/pipeline/git.go's
+	// commitStage), not a loose substring of the combined log: subject
+	// "onrise: <stage.Name>" and an "Onrise-Stage: <index>" trailer in
+	// the body, one commit per stage, newest-first in git log order.
+	log, err := exec.Command("git", "-C", work, "log", "--format=%s%x01%B%x00", "-2").Output() //nolint:gosec // disposable worktree path
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(log), "draft") || !strings.Contains(string(log), "review") {
-		t.Fatalf("stage commits missing: %s", log)
+	records := strings.Split(strings.TrimRight(string(log), "\x00"), "\x00")
+	if len(records) != len(factory.Pipeline.Stages) {
+		t.Fatalf("stage commit count: got %d want %d: %q", len(records), len(factory.Pipeline.Stages), log)
 	}
-	t.Log("sample run: succeeded; draft and review commits present")
+	stageCommits := make([]int, len(records))
+	for i, rec := range records {
+		parts := strings.SplitN(rec, "\x01", 2)
+		if len(parts) != 2 {
+			t.Fatalf("malformed commit record: %q", rec)
+		}
+		subject, body := parts[0], parts[1]
+		stageIdx := -1
+		for _, line := range strings.Split(body, "\n") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "Onrise-Stage: "); ok {
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					t.Fatalf("commit %q: bad Onrise-Stage trailer %q: %v", subject, v, err)
+				}
+				stageIdx = n
+			}
+		}
+		if stageIdx < 0 || stageIdx >= len(factory.Pipeline.Stages) {
+			t.Fatalf("commit %q: missing or out-of-range Onrise-Stage trailer (got %d)", subject, stageIdx)
+		}
+		if want := "onrise: " + factory.Pipeline.Stages[stageIdx].Name; subject != want {
+			t.Fatalf("commit for stage %d: subject %q, want %q", stageIdx, subject, want)
+		}
+		stageCommits[i] = stageIdx
+	}
+	// git log is newest-first, so the commits must appear in descending
+	// stage order: the last stage's commit (review) first, the first
+	// stage's commit (draft) last.
+	for i, stageIdx := range stageCommits {
+		wantStage := len(factory.Pipeline.Stages) - 1 - i
+		if stageIdx != wantStage {
+			t.Fatalf("stage commit order: position %d has stage %d, want %d: %v", i, stageIdx, wantStage, stageCommits)
+		}
+	}
+	t.Log("sample run: succeeded; distinct, correctly ordered stage commits present")
 }

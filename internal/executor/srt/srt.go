@@ -41,18 +41,28 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	if err != nil {
 		return core.StepResult{}, err
 	}
-	claudeTmp, cleanupClaudeTmp, err := claudeCodeTmpdirDefault()
-	if err != nil {
-		return core.StepResult{}, err
+	options := make([]host.Option, 0, len(e.options)+3)
+	cleanup := func() {}
+	if os.Getenv("CLAUDE_CODE_TMPDIR") == "" {
+		// Only inject a default when the operator hasn't already set
+		// CLAUDE_CODE_TMPDIR in our own process env: appending our own
+		// value to os.Environ() would otherwise win (Cmd.Env keeps the
+		// last occurrence of a duplicate key), silently overriding a
+		// path the operator owns and manages themselves. This default
+		// goes first so any WithEnv already in e.options (a caller
+		// intentionally supplying its own environment, as the real SRT
+		// isolation tests do) still overrides it outright --
+		// host.WithEnv's own contract is "override the base
+		// environment", not "merge with it".
+		claudeTmp, cleanupClaudeTmp, err := claudeCodeTmpdirDefault()
+		if err != nil {
+			return core.StepResult{}, err
+		}
+		cleanup = cleanupClaudeTmp
+		options = append(options, host.WithEnv(append(os.Environ(), "CLAUDE_CODE_TMPDIR="+claudeTmp)))
 	}
-	defer cleanupClaudeTmp()
-	// The default env goes first so any WithEnv already in e.options (a
-	// caller intentionally supplying its own environment, as the real
-	// SRT isolation tests do) overrides it outright -- host.WithEnv's own
-	// contract is "override the base environment", not "merge with it",
-	// and this fix must not silently reintroduce CLAUDE_CODE_TMPDIR into
-	// an env a caller deliberately stripped.
-	options := append([]host.Option{host.WithEnv(append(os.Environ(), "CLAUDE_CODE_TMPDIR="+claudeTmp))}, e.options...)
+	defer cleanup()
+	options = append(options, e.options...)
 	options = append(options, host.WithSettingsRoot(filepath.Join(e.home, "runs")), host.WithCommandWrapper(func(path string, argv []string) (string, []string) {
 		return e.srtPath, append([]string{"--settings", settingsPath, "--", path}, argv...)
 	}))
@@ -78,13 +88,6 @@ func claudeCodeTmpdirDefault() (dir string, cleanup func(), err error) {
 	state, err := resolveStateDir()
 	if err != nil {
 		return "", func() {}, err
-	}
-	// state (CLAUDE_CONFIG_DIR) is the same already-trusted root
-	// WriteSettings lists in allowWrite; it may not exist yet if Claude
-	// Code itself hasn't run there before, so ensure it does before
-	// creating the fresh child directory inside it.
-	if err := os.MkdirAll(state, 0700); err != nil {
-		return "", func() {}, fmt.Errorf("srt: creating state dir %s: %w", state, err)
 	}
 	dir, err = os.MkdirTemp(state, "claude-tmp-")
 	if err != nil {

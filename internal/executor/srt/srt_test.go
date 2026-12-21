@@ -194,6 +194,81 @@ func TestRun_SetsClaudeCodeTmpdirByDefault(t *testing.T) {
 	}
 }
 
+// TestRun_PreservesOperatorClaudeCodeTmpdir is a factory#99 review-round-1
+// regression test: if CLAUDE_CODE_TMPDIR is already set in the operator's
+// own environment when no caller host.WithEnv is supplied, Run must pass
+// that value through unchanged and must never create, touch, or clean up
+// anything under it -- it is not ours to manage. Appending our own value
+// to os.Environ() would otherwise win (exec.Cmd.Env keeps the last
+// occurrence of a duplicate key), silently discarding the operator's path.
+func TestRun_PreservesOperatorClaudeCodeTmpdir(t *testing.T) {
+	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	srtBin := filepath.Join(bin, "srt")
+	build := exec.Command("go", "build", "-o", srtBin, "./testdata/fakesrt") //nolint:gosec // fixed test binary build
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build fake: %v %s", err, out)
+	}
+	for _, name := range []string{"node", "bwrap", "socat", "rg"} {
+		body := "#!/bin/sh\nexit 0\n"
+		if name == "node" {
+			body = "#!/bin/sh\necho v22.12.0\n"
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0700); err != nil { //nolint:gosec // test executable
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	claude := filepath.Join(bin, "claude")
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v1; exit 0; fi\necho \"CLAUDE_CODE_TMPDIR=$CLAUDE_CODE_TMPDIR\" > \"$FAKECLAUDE_ENV_OUT\"\necho '{\"type\":\"result\",\"result\":\"done\"}'\n"
+	if err := os.WriteFile(claude, []byte(script), 0700); err != nil { //nolint:gosec // test executable
+		t.Fatal(err)
+	}
+
+	operatorTmp := t.TempDir() // deliberately not under CLAUDE_CONFIG_DIR: the operator manages it, not Run
+	marker := filepath.Join(operatorTmp, "marker.txt")
+	if err := os.WriteFile(marker, []byte("operator-owned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CODE_TMPDIR", operatorTmp)
+
+	work := filepath.Join(home, "worktrees", "one")
+	if err := os.MkdirAll(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	envOut := filepath.Join(home, "env.txt")
+	t.Setenv("FAKECLAUDE_ENV_OUT", envOut)
+	e, err := New(blobs{}, home, []string{"api.anthropic.com"}, host.WithClaudePath(claude))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(context.Background(), core.StepInput{RunID: "one", StepID: "step", AttemptID: "attempt", WorkDir: work, Prompt: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(envOut) //nolint:gosec // test-owned output
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for _, line := range strings.Split(string(data), "\n") {
+		if val, ok := strings.CutPrefix(line, "CLAUDE_CODE_TMPDIR="); ok {
+			got = val
+		}
+	}
+	if got != operatorTmp {
+		t.Fatalf("CLAUDE_CODE_TMPDIR passed to child: got %q, want operator's own %q", got, operatorTmp)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("operator-owned marker file disturbed: %v", err)
+	}
+}
+
 // TestClaudeCodeTmpdirDefault_FreshPrivateAndCleanedUp unit-tests the
 // helper directly: each call must return a fresh (never reused), 0700
 // directory under the resolved state dir, and the returned cleanup
