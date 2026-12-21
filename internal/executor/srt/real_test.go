@@ -99,7 +99,7 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { _ = server.Close() })
 	uiURL := "http://" + listener.Addr().String()
-	allowedURL := "http://example.com/"
+	allowedURL := "https://example.com/"
 	deniedURL := "https://example.org/"
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -109,6 +109,16 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 		t.Fatalf("allowed HTTP control unavailable: %v", err)
 	}
 	_ = response.Body.Close()
+	hostCurl := exec.Command("curl", "--fail", "--silent", "--output", os.DevNull, "--max-time", "5", allowedURL) //nolint:gosec // fixed fixture URL
+	if err := hostCurl.Run(); err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			t.Logf("host curl HTTPS control: exit=%d", exit.ExitCode())
+		} else {
+			t.Logf("host curl HTTPS control: %T", err)
+		}
+	} else {
+		t.Log("host curl HTTPS control: success")
+	}
 	response, err = http.Get(uiURL) //nolint:gosec // loopback fixture URL from listener address
 	if err != nil {
 		t.Fatalf("loopback UI control unavailable: %v", err)
@@ -151,7 +161,12 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 		DeniedHTTP      bool `json:"deniedHTTP"`
 		LoopbackUI      bool `json:"loopbackUI"`
 		ProxyConfigured bool `json:"proxyConfigured"`
-		Allowed         struct {
+		CAEnv           struct {
+			Node bool `json:"node"`
+			SSL  bool `json:"ssl"`
+			Curl bool `json:"curl"`
+		} `json:"caEnv"`
+		Allowed struct {
 			OK       bool   `json:"ok"`
 			Category string `json:"category"`
 			Status   string `json:"status"`
@@ -175,7 +190,7 @@ func TestRealSRT_FileAndNetworkIsolation(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("HTTP diagnosis: proxy=%t allowed=%+v denied=%+v direct=%+v loopback=%+v", got.ProxyConfigured, got.Allowed, got.Denied, got.Direct, got.Loopback)
+	t.Logf("HTTP diagnosis: proxy=%t caEnv=%+v allowed=%+v denied=%+v direct=%+v loopback=%+v", got.ProxyConfigured, got.CAEnv, got.Allowed, got.Denied, got.Direct, got.Loopback)
 	if !got.WorkWrite || got.OutsideWrite || got.CaseRead || got.KeyRead || !got.AllowedHTTP || !got.ProxyConfigured || got.Direct.OK || got.DeniedHTTP || got.LoopbackUI {
 		t.Fatalf("isolation result: %+v; probe stderr: %s", got, stored.stderr())
 	}
