@@ -134,7 +134,7 @@ func TestFencedLaunchCancellationAfterGrantRetainsActionableState(t *testing.T) 
 	dir, permit := fencedAttempt(t)
 	marker := filepath.Join(t.TempDir(), "started")
 	gate := filepath.Join(t.TempDir(), "ready")
-	agent := helperCommand("mark-start")
+	agent := helperCommand("mark-start-wait-exit")
 	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
 	launchReadyGatePath = gate
 	defer func() { launchReadyGatePath = "" }()
@@ -181,6 +181,9 @@ func TestFencedLaunchCancellationAfterGrantRetainsActionableState(t *testing.T) 
 	defer stop()
 	if id, err := r.h.ResolveStartup(settle); err != nil || id.PID != record.AgentPID {
 		t.Fatalf("startup: %+v %v", id, err)
+	}
+	if err := r.h.Stdin.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if code, err := r.h.Wait(settle); code != 0 || err != nil {
 		t.Fatalf("wait: %d %v", code, err)
