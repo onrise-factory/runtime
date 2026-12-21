@@ -113,7 +113,9 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 	launchPID, parseErr := strconv.Atoi(strings.TrimSpace(string(launchData)))
 	if launchErr != nil || parseErr != nil || launchPID <= 1 {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Logf("step after cancel: %v", err)
+		}
 		t.Fatalf("sandbox-exec launch not recorded: read=%v parse=%v", launchErr, parseErr)
 	}
 	t.Logf("sandbox-exec launch pid=%d (image may be replaced by exec)", launchPID)
@@ -144,7 +146,9 @@ func TestRealSRT_CancelStopsWholeTree(t *testing.T) {
 	launchIdentity := snapshot[launchPID]
 	if launchIdentity.pid == 0 || launchIdentity.pgid != cli.pgid {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Logf("step after cancel: %v", err)
+		}
 		t.Fatalf("sandbox-exec launch pid %d not in live CLI process group", launchPID)
 	}
 	observed := map[int]observedProcess{}
