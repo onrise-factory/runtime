@@ -74,8 +74,9 @@ type Engine struct {
 	ctx     tdbos.Context
 	cleanup func()
 
-	launchOnce sync.Once
-	launchErr  error
+	launchOnce     sync.Once
+	launchErr      error
+	prelaunchCheck func() error
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
@@ -91,6 +92,16 @@ type Engine struct {
 	// nil in production; the harness shim sets it (SetIntentRecordedHookForTest)
 	// to announce K1 at exactly that moment (fix round 4, issue 4).
 	onIntentRecorded func(runID, attemptID string) error
+}
+
+// Option configures an Engine before it can be launched.
+type Option func(*Engine)
+
+// WithPrelaunchCheck installs an optional, per-Engine check before DBOS Launch.
+// A nil check leaves the existing launch behavior unchanged. A failed check is
+// cached by the Engine's launchOnce, so this Engine cannot retry it.
+func WithPrelaunchCheck(check func() error) Option {
+	return func(e *Engine) { e.prelaunchCheck = check }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -142,7 +153,7 @@ type attemptRow struct {
 // file with store (opened separately by the caller, against the same
 // root, via internal/store/sqlite.Open). exec runs each attempt's one
 // step.
-func Open(_ context.Context, home string, store core.Store, exec core.Executor) (*Engine, error) {
+func Open(_ context.Context, home string, store core.Store, exec core.Executor, opts ...Option) (*Engine, error) {
 	dbPath := filepath.Join(home, "onrise.db")
 	db, err := openSQLiteSystemDB(dbPath)
 	if err != nil {
@@ -173,6 +184,9 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor) 
 	}
 
 	e := &Engine{store: store, exec: exec, home: home, db: db, ctx: dctx}
+	for _, opt := range opts {
+		opt(e)
+	}
 	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
 
@@ -201,6 +215,12 @@ func (e *Engine) Close() error {
 // already-launched Context is not what any of these methods want).
 func (e *Engine) ensureLaunched() error {
 	e.launchOnce.Do(func() {
+		if e.prelaunchCheck != nil {
+			if err := e.prelaunchCheck(); err != nil {
+				e.launchErr = err
+				return
+			}
+		}
 		e.launchErr = e.ctx.Launch()
 	})
 	return e.launchErr
