@@ -4,6 +4,7 @@ package procs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -294,23 +296,27 @@ func TestKillAndConfirmAgent_InconclusiveSignal_FallsBackToGroupIsEmpty(t *testi
 	}
 }
 
-// killPIDAndReap independently SIGKILLs pid and reaps it with wait,
-// bounded by timeout, regardless of whether production code's own
-// signal or an earlier setup/assertion step ever reached or ran it --
-// teardown must never depend on either, or it can block for as long as
-// a SIGTERM-ignoring helper's hour-long sleep. A repeated signal
-// (ESRCH) or repeated wait (ECHILD) after production code already
-// succeeded is harmless and never blocks, so this never races a Wait
-// already under way; it only ever runs after that one returned.
-func killPIDAndReap(t *testing.T, pid int, wait func() error, timeout time.Duration) {
+// killPIDAndReap independently reaps a process, bounded by timeout,
+// regardless of whether production code's own signal or an earlier
+// setup/assertion step ever ran -- teardown must never depend on
+// either, or it can block for an hour-long SIGTERM-ignoring sleep. It
+// signals and waits through proc, Go's own pidfd-backed os.Process,
+// never a raw PID that could since be reused by an unrelated process.
+// alreadyReaped (nil if that could never apply) skips the signal and
+// wait once production code's own real Wait already completed, so
+// this is never a second signal after a reap, nor a competing wait.
+func killPIDAndReap(t *testing.T, proc *os.Process, alreadyReaped func() bool, wait func() error, timeout time.Duration) {
 	t.Helper()
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	if alreadyReaped != nil && alreadyReaped() {
+		return
+	}
+	_ = proc.Signal(syscall.SIGKILL)
 	done := make(chan struct{})
 	go func() { _ = wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(timeout):
-		t.Errorf("pid %d did not reap within %s", pid, timeout)
+		t.Errorf("pid %d did not reap within %s", proc.Pid, timeout)
 	}
 }
 
@@ -327,16 +333,17 @@ func TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain(t *testi
 	if err := leader.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	// Registered before any later, fallible step: a setup or assertion
-	// failure below must still reap leader, never depend on
-	// killAndConfirmAgent itself having been reached.
-	defer killPIDAndReap(t, leader.Process.Pid, func() error { _, err := leader.Process.Wait(); return err }, 2*time.Second)
+	// Registered before any later, fallible step; must still reap
+	// leader even if killAndConfirmAgent is never reached.
+	// ProcessState is only ever set by a real Wait that completed.
+	defer killPIDAndReap(t, leader.Process, func() bool { return leader.ProcessState != nil },
+		func() error { _, err := leader.Process.Wait(); return err }, 2*time.Second)
 	id := Identity{PID: leader.Process.Pid, StartTime: mustStartTime(t, leader.Process.Pid), GroupID: leader.Process.Pid}
 
 	// The descendant moves into leader's group, so its own stale,
 	// pre-join GroupID is never where it lives: target it by PID.
 	descendant := startReadyHelperJoiningGroup(t, leader.Process.Pid)
-	defer killPIDAndReap(t, descendant.Identity().PID, func() error { _, err := descendant.Wait(); return err }, 2*time.Second)
+	defer killPIDAndReap(t, descendant.cmd.Process, nil, func() error { _, err := descendant.Wait(); return err }, 2*time.Second)
 
 	// Proves the real, current membership instead of assuming the
 	// later self-Setpgid into leader's existing group was honored.
@@ -359,14 +366,15 @@ func TestKillAndConfirmAgent_ScanStillNotEmpty_SurfacesCleanupUncertain(t *testi
 }
 
 // TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI
-// drives a genuine killAndConfirmAgent timeout -- not a hand-written
-// string -- through the exact launchReply struct and JSON codec
-// Launch's own goroutine decodes, over a real pipe, into a handle
-// built the way Launch builds one, then checks it via the public Wait
-// and Run: fails if the real CleanupError is dropped by
-// cleanupErrString, the wire encoding, or either method's own
-// parsing, not merely by killAndConfirmAgent's private return value.
-// A fabricated Error alongside it proves both facts still combine.
+// calls the real runAgentLifecycle directly, in process -- it is just
+// a function, so no re-exec is needed -- with a real child, a stop
+// pipe reporting EOF immediately, and an injected cmdWaitFn forcing
+// killAndConfirmAgent's own bounded-wait timeout. That naturally
+// yields both a non-empty Error and CleanupError, via this exact
+// function's own enc.Encode over the real JSON codec, checked through
+// the public Wait and Run: fails if either field is ever dropped, or
+// either method mis-parses what was actually produced -- not a
+// hand-built reply.
 func TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI(t *testing.T) {
 	cmd := helperCommand("sleep-ignore-term")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -377,57 +385,51 @@ func TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI(t *test
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer killPIDAndReap(t, cmd.Process.Pid, func() error { _, err := cmd.Process.Wait(); return err }, 2*time.Second)
+	defer killPIDAndReap(t, cmd.Process, func() bool { return cmd.ProcessState != nil },
+		func() error { _, err := cmd.Process.Wait(); return err }, 2*time.Second)
 	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
 		t.Fatalf("waiting for helper ready signal: %v", err)
 	}
 	id := Identity{PID: cmd.Process.Pid, StartTime: mustStartTime(t, cmd.Process.Pid), GroupID: cmd.Process.Pid}
 
-	orig := cmdWaitFn
-	block := make(chan struct{})
-	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
-	_, cleanupErr := killAndConfirmAgent(cmd, id, 200*time.Millisecond)
-	cmdWaitFn = orig
-	close(block)
-	if !errors.Is(cleanupErr, ErrCleanupUncertain) {
-		t.Fatalf("killAndConfirmAgent cleanupErr = %v, want ErrCleanupUncertain", cleanupErr)
-	}
-
-	reply := launchReply{ExitCode: 7, Error: "agent wait failed", CleanupError: cleanupErrString(cleanupErr), Outcome: "exited"}
-	pr, pw, err := os.Pipe()
+	// stop reports EOF immediately, running cleanup right away.
+	stopR, stopW, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("Pipe: %v", err)
 	}
-	if err := json.NewEncoder(pw).Encode(reply); err != nil {
-		t.Fatalf("Encode: %v", err)
-	}
-	_ = pw.Close()
-	var decoded launchReply
-	if err := json.NewDecoder(pr).Decode(&decoded); err != nil {
+	_ = stopW.Close()
+	defer func() { _ = stopR.Close() }()
+
+	orig := cmdWaitFn
+	block := make(chan struct{})
+	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
+	var statusBuf bytes.Buffer
+	runAgentLifecycle(json.NewEncoder(&statusBuf), cmd, id, stopR)
+	cmdWaitFn = orig
+	close(block)
+
+	var reply launchReply
+	if err := json.NewDecoder(&statusBuf).Decode(&reply); err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	_ = pr.Close()
+	if reply.Error == "" || reply.CleanupError == "" || !strings.Contains(reply.CleanupError, ErrCleanupUncertain.Error()) {
+		t.Fatalf("reply = %+v, want Error and CleanupError (mentioning %q) both set", reply, ErrCleanupUncertain.Error())
+	}
 
 	newHandle := func() *LaunchHandle {
-		h := &LaunchHandle{exitReady: make(chan struct{}), exitOK: true, exitReply: decoded}
+		h := &LaunchHandle{exitReady: make(chan struct{}), exitOK: true, exitReply: reply}
 		close(h.exitReady)
 		return h
 	}
 
 	code, waitErr := newHandle().Wait(context.Background())
-	if code != -1 {
-		t.Fatalf("code = %d, want -1 (Error present makes ExitCode unreliable)", code)
-	}
-	if !errors.Is(waitErr, ErrLaunchUncertain) || !errors.Is(waitErr, ErrCleanupUncertain) {
-		t.Fatalf("waitErr = %v, want errors.Is true for both ErrLaunchUncertain and ErrCleanupUncertain", waitErr)
+	if code != -1 || !errors.Is(waitErr, ErrLaunchUncertain) || !errors.Is(waitErr, ErrCleanupUncertain) {
+		t.Fatalf("Wait: code=%d, err=%v, want -1 and errors.Is true for both sentinels", code, waitErr)
 	}
 
 	out := newHandle().Run(context.Background(), nil)
-	if out.Cause != "exited" || out.ExitCode != 7 || out.ExitErr == nil || out.CleanupErr == nil {
-		t.Fatalf("outcome = %+v, want both ExitErr and CleanupErr set", out)
-	}
-	if !errors.Is(out.CleanupErr, ErrCleanupUncertain) {
-		t.Fatalf("CleanupErr = %v, want ErrCleanupUncertain", out.CleanupErr)
+	if out.ExitErr == nil || out.CleanupErr == nil || !errors.Is(out.CleanupErr, ErrCleanupUncertain) {
+		t.Fatalf("outcome = %+v, want both set and CleanupErr to be ErrCleanupUncertain", out)
 	}
 }
 
