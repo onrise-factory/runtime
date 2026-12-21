@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -35,7 +36,13 @@ func TestLifecycle_NaturalExit_ReportsExitedCleanly(t *testing.T) {
 // leader that already exited on its own can still leave a live
 // descendant behind in the same group, holding the agent's own output
 // open. Run must clean that descendant up too, identically to a
-// cancellation, before the caller ever sees EOF.
+// cancellation, before the caller ever sees EOF -- and this checks
+// that directly, by PID, not only via the indirect EOF signal.
+//
+// The helper leader only reports "ready <pid>" (letting this test
+// learn which process to check) once its own descendant has itself
+// deterministically proved it is running and holding the output open;
+// see spawnDescendantInheritingStdoutThenExit.
 func TestLifecycle_NaturalLeaderExit_KillsSurvivingDescendant_ClosesOutput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -45,9 +52,13 @@ func TestLifecycle_NaturalLeaderExit_KillsSurvivingDescendant_ClosesOutput(t *te
 	}
 	defer h.Close()
 
-	ready := make([]byte, 6)
-	if _, err := io.ReadFull(h.Stdout, ready); err != nil || string(ready) != "ready\n" {
-		t.Fatalf("stdout = %q, %v", ready, err)
+	line, err := bufio.NewReader(h.Stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading descendant readiness: %v", err)
+	}
+	var descendantPID int
+	if _, err := fmt.Sscanf(line, "ready %d\n", &descendantPID); err != nil {
+		t.Fatalf("parsing descendant pid from %q: %v", line, err)
 	}
 
 	out := h.Run(ctx, nil)
@@ -59,6 +70,9 @@ func TestLifecycle_NaturalLeaderExit_KillsSurvivingDescendant_ClosesOutput(t *te
 	}
 	if _, err := h.Stdout.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("stdout still open: descendant was not cleaned up: %v", err)
+	}
+	if IsAlive(descendantPID) {
+		t.Fatalf("descendant %d still alive after cleanup", descendantPID)
 	}
 }
 

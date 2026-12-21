@@ -123,6 +123,13 @@ func runHelperMode(mode string) int {
 		_, _ = fmt.Fprintln(os.Stdout, "ready")
 		time.Sleep(time.Hour)
 		return 0
+	case "sleep-ignore-term-signal-ready":
+		signal.Ignore(syscall.SIGTERM)
+		ready := os.NewFile(3, "ready-signal")
+		_, _ = ready.Write([]byte{1})
+		_ = ready.Close()
+		time.Sleep(time.Hour)
+		return 0
 	case "spawn-grandchild":
 		return spawnDescendantAndSleep(nil)
 	case "spawn-grandchild-then-exit":
@@ -164,20 +171,42 @@ func spawnDescendantAndSleep(attr *syscall.SysProcAttr) int {
 	return 0
 }
 
-// spawnDescendantInheritingStdoutThenExit starts a sleep-ignore-term
-// descendant that explicitly inherits this process's own stdout (the
-// launch-level pipe, not a private one), then exits immediately without
-// waiting for it: the descendant stays in this leader's process group
+// spawnDescendantInheritingStdoutThenExit starts a descendant that
+// explicitly inherits this process's own stdout (the launch-level
+// pipe, not a private one), so it stays in this leader's process group
 // and keeps that pipe's write end open after the leader is gone,
 // simulating a real owned descendant surviving its leader while still
 // holding the agent's output open.
+//
+// The leader only reports readiness, and only exits, once the
+// descendant has itself proved it reached the point of holding that
+// inherited fd open: a private pipe (fd 3 in the descendant, closed
+// here once started) that the descendant writes to and the leader
+// reads from with a deadline, never a sleep. Without this, the leader
+// can exit -- and be observed as exited -- before the descendant has
+// actually started running, racing the launch parent's own cleanup
+// into killing it before it ever opens anything.
 func spawnDescendantInheritingStdoutThenExit() int {
-	descendant := helperCommand("sleep-ignore-term")
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	descendant := helperCommand("sleep-ignore-term-signal-ready")
 	descendant.Stdout = os.Stdout
+	descendant.ExtraFiles = []*os.File{readyW}
 	if err := descendant.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	_ = readyW.Close()
+	_ = readyR.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := readyR.Read(make([]byte, 1)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	_ = readyR.Close()
+	_, _ = fmt.Fprintf(os.Stdout, "ready %d\n", descendant.Process.Pid)
 	return 0
 }
 
