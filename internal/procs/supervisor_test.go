@@ -18,10 +18,7 @@ func TestSupervisor_Launch_ProbeSucceeds_StartsAgentInOwnSeparateGroup(t *testin
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("sleep-ignore-term")
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
 	ensureHandleCleanup(t, sv.agent)
 
 	ownPgid, err := syscall.Getpgid(0)
@@ -100,9 +97,8 @@ func TestSupervisor_Launch_SigchldIgnored_FailsClosedWithoutStartingAgent(t *tes
 func runSupervisorSigchldIgnoredHelper() int {
 	signal.Ignore(syscall.SIGCHLD)
 
-	// A brief delay, not an instant exit: leaves ObserveChildExit a
-	// window to register before the kernel auto-reaps the probe (the
-	// same race waitability_test.go's "waitability-ignore" case avoids).
+	// A brief delay, not an instant exit, leaves ObserveChildExit a
+	// window to register before the kernel auto-reaps the probe.
 	probe := exec.Command("sleep", "0.2") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := exec.Command("true")         //nolint:gosec // test-only: fixed args, no attacker-controlled input
 
@@ -164,10 +160,7 @@ func TestSupervisor_Run_AgentExitsOnItsOwn_ReapsAndReportsCleanExit(t *testing.T
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -191,10 +184,7 @@ func TestSupervisor_Run_LeaderExitsNaturally_StillKillsSurvivingDescendant(t *te
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("spawn-grandchild-then-exit")
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
 
 	line, err := bufio.NewReader(sv.Stdout).ReadString('\n')
 	if err != nil {
@@ -232,10 +222,7 @@ func TestSupervisor_Run_ContextCanceled_KillsAgent(t *testing.T) {
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("sleep-ignore-term")
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
 	ensureHandleCleanup(t, sv.agent)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -259,10 +246,7 @@ func TestSupervisor_Run_ControlEOF_KillsAgentGroupAndRealSurvivor(t *testing.T) 
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("spawn-grandchild")
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
 
 	line, err := bufio.NewReader(sv.Stdout).ReadString('\n')
 	if err != nil {
@@ -305,10 +289,7 @@ func TestSupervisor_Run_ControlReaderGoroutine_UnblocksOnNonControlOutcome(t *te
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
 
 	controlR, controlW, err := os.Pipe()
 	if err != nil {
@@ -341,10 +322,7 @@ func TestSupervisor_Run_KillTimeoutExpiresAfterSIGKILL_SurfacesCleanupUncertaint
 	// A KillTimeout this small loses the race against even a real
 	// SIGKILL's reap deterministically, proving the Wait after it is
 	// bounded rather than trusted to resolve "fast enough".
-	sv, err := (&Supervisor{KillTimeout: time.Nanosecond}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{KillTimeout: time.Nanosecond}, probe, agent)
 	ensureHandleCleanup(t, sv.agent)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -356,14 +334,49 @@ func TestSupervisor_Run_KillTimeoutExpiresAfterSIGKILL_SurfacesCleanupUncertaint
 	}
 }
 
+// TestSupervisor_Run_InconclusiveGroupSignalError_NeverTrustsItOverGroupIsEmpty
+// simulates the Darwin zombie-group EPERM quirk a real SIGKILL send can
+// hit: an inconclusive error must never be trusted over groupIsEmpty's
+// own check, so a real survivor it never actually reached is still
+// cleanup-uncertain, not a false success.
+func TestSupervisor_Run_InconclusiveGroupSignalError_NeverTrustsItOverGroupIsEmpty(t *testing.T) {
+	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	agent := helperCommand("spawn-grandchild-then-exit")
+
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
+	line, err := bufio.NewReader(sv.Stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("draining agent Stdout for the descendant's PID: %v", err)
+	}
+	grandchildPID := parseDescendantPID(t, line)
+	t.Cleanup(func() { killAndReap(t, grandchildPID) })
+	ensureHandleCleanup(t, sv.agent)
+
+	orig := signalGroupFn
+	t.Cleanup(func() { signalGroupFn = orig })
+	id := sv.Identity()
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		if pgid == id.GroupID {
+			return syscall.EPERM
+		}
+		return orig(pgid, sig)
+	}
+
+	out := sv.Run(context.Background(), nil)
+
+	if !errors.Is(out.CleanupErr, ErrCleanupUncertain) {
+		t.Fatalf("CleanupErr = %v, want ErrCleanupUncertain", out.CleanupErr)
+	}
+	if processGone(grandchildPID) {
+		t.Errorf("descendant %d is gone despite the simulated EPERM never actually sending SIGKILL", grandchildPID)
+	}
+}
+
 func TestSupervisor_Run_SimulatedStaleIdentityAtKillTime_NeverSignalsAnyone(t *testing.T) {
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("sleep-ignore-term")
 
-	sv, err := (&Supervisor{KillTimeout: 200 * time.Millisecond}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{KillTimeout: 200 * time.Millisecond}, probe, agent)
 	ensureHandleCleanup(t, sv.agent)
 
 	// A second, real, unrelated process: proves killAndConfirm never
@@ -408,10 +421,7 @@ func TestSupervisor_Run_SimultaneousExitAndCancel_PicksExactlyOneOutcomeSafely(t
 		probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 		agent := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 
-		sv, err := (&Supervisor{}).Launch(probe, agent)
-		if err != nil {
-			t.Fatalf("iteration %d: Launch: %v", i, err)
-		}
+		sv := mustLaunch(t, &Supervisor{}, probe, agent)
 
 		// Canceled before Run even starts: ctx.Done() and the agent's own
 		// near-instant exit are both ready almost immediately, a genuine,
@@ -444,10 +454,7 @@ func TestSupervisor_WaitBounded_DoesNotReap_RunRemainsSoleWaiter(t *testing.T) {
 	probe := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
 	agent := helperCommand("sleep-ignore-term")
 
-	sv, err := (&Supervisor{}).Launch(probe, agent)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+	sv := mustLaunch(t, &Supervisor{}, probe, agent)
 	ensureHandleCleanup(t, sv.agent)
 
 	exited, err := sv.WaitBounded(context.Background(), 50*time.Millisecond)
@@ -469,6 +476,16 @@ func TestSupervisor_WaitBounded_DoesNotReap_RunRemainsSoleWaiter(t *testing.T) {
 	if !processGone(sv.Identity().PID) {
 		t.Errorf("agent %d still alive after Run's cleanup", sv.Identity().PID)
 	}
+}
+
+// mustLaunch is Launch for a test expecting it to succeed.
+func mustLaunch(t *testing.T, s *Supervisor, probe, agent *exec.Cmd) *Supervised {
+	t.Helper()
+	sv, err := s.Launch(probe, agent)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	return sv
 }
 
 // waitForOutcome waits for Run's result with a generous bound, so a

@@ -10,38 +10,35 @@ import (
 	"time"
 )
 
-// defaultProbeTimeout bounds how long Launch waits for the probe to exit
-// before treating it as hung and failing closed.
+// defaultProbeTimeout bounds how long Launch waits for the probe before
+// treating it as hung and failing closed.
 const defaultProbeTimeout = 5 * time.Second
 
-// defaultKillTimeout bounds the post-SIGKILL group-emptiness proof a
-// Supervised performs during cleanup.
+// defaultKillTimeout bounds cleanup's post-SIGKILL Wait and proof.
 const defaultKillTimeout = 5 * time.Second
 
 // ErrProbeTimedOut is returned by Launch when the probe does not exit
-// within the configured probe timeout. The probe is never signalled (see
-// Launch); the agent is never started.
+// within the configured timeout. It is never signalled (see Launch); the
+// agent is never started.
 var ErrProbeTimedOut = errors.New("procs: probe did not exit within the probe timeout")
 
 // ErrProbeUnverified is returned by Launch when the probe exited but its
-// exit could not be confirmed clean (a non-zero exit, or a Wait error that
-// is not an auto-reap signal). The agent is never started.
+// exit could not be confirmed clean. The agent is never started.
 var ErrProbeUnverified = errors.New("procs: probe exit was not a verified clean exit")
 
 // ErrProbeAutoReaped is returned by Launch when observing or waiting for
-// the probe reports the uncertainty that this process's SIGCHLD/wait
-// machinery cannot be trusted right now -- including the specific case
-// where something already reaped the probe out from under this
-// Supervisor's exclusive, non-reaping observation. The agent is never
-// started: trusting the agent's lifecycle to the same machinery would be
+// the probe reports that this process's SIGCHLD/wait machinery cannot be
+// trusted right now -- including something already reaping the probe
+// out from under this Supervisor's exclusive observation. The agent is
+// never started: trusting its lifecycle to the same machinery would be
 // unsafe.
 var ErrProbeAutoReaped = errors.New("procs: probe could not be exclusively observed and waited; this process's wait machinery is not trustworthy right now")
 
-// ErrCleanupUncertain wraps a RunOutcome's CleanupErr when killAndConfirm
-// cannot confirm the group ended up empty: a bounded Wait that timed out
-// or failed unexpectedly after SIGKILL, or a SIGKILL-reported ESRCH that
-// groupIsEmpty's own strict check then failed to confirm as genuine
-// absence. Unresolved, actionable state -- never proof the group is gone.
+// ErrCleanupUncertain wraps CleanupErr when killAndConfirm cannot
+// confirm the group ended up empty: a bounded Wait that timed out or
+// failed unexpectedly after SIGKILL, or an inconclusive SIGKILL send
+// that groupIsEmpty then failed to confirm as genuine absence.
+// Unresolved, actionable state -- never proof the group is gone.
 var ErrCleanupUncertain = errors.New("procs: cleanup outcome is uncertain")
 
 // Supervisor starts a short, trusted, bounded, self-terminating probe
@@ -65,11 +62,11 @@ var ErrCleanupUncertain = errors.New("procs: cleanup outcome is uncertain")
 // checking on the agent without taking over sole-waiter responsibility
 // uses WaitBounded, never Handle.Wait directly.
 type Supervisor struct {
-	// ProbeTimeout bounds how long Launch waits for the probe. Zero means
-	// defaultProbeTimeout.
+	// ProbeTimeout bounds how long Launch waits for the probe. Zero
+	// means defaultProbeTimeout.
 	ProbeTimeout time.Duration
-	// KillTimeout bounds the post-SIGKILL group-emptiness proof a
-	// Supervised performs during cleanup. Zero means defaultKillTimeout.
+	// KillTimeout bounds cleanup's post-SIGKILL Wait and group-emptiness
+	// proof. Zero means defaultKillTimeout.
 	KillTimeout time.Duration
 }
 
@@ -111,9 +108,8 @@ func (sv *Supervised) Identity() Identity { return sv.agent.Identity() }
 // Supervisor deliberately never signalled or reaped the agent (see
 // killAndConfirm): treat it as actionable, unresolved state.
 type RunOutcome struct {
-	// Cause is "exited" (the agent exited on its own), "canceled" (the
-	// context passed to Run was done), or "control-eof" (control reported
-	// EOF or another read error).
+	// Cause is "exited", "canceled" (ctx was done), or "control-eof"
+	// (control reported EOF or another read error).
 	Cause string
 
 	ExitState *os.ProcessState
@@ -123,21 +119,18 @@ type RunOutcome struct {
 }
 
 // Launch starts probe directly, with Start, and verifies -- without
-// reaping any other process and without changing this process's signal
-// disposition -- that this Supervisor can exclusively observe and reap a
-// direct child. Only once that succeeds does Launch start agent, also
-// directly and also with Start (its own process group, separate from
-// both probe's and this process's own), with explicit, owned pipes
-// wired to its stdin/stdout/stderr. If verification fails, agent is
-// never started.
+// reaping any other process or changing this process's signal
+// disposition -- that this Supervisor can exclusively observe and reap
+// a direct child. Only then does Launch start agent, also directly,
+// its own process group, with explicit, owned pipes wired to its
+// stdin/stdout/stderr. If verification fails, agent is never started.
 //
-// Whatever the reason, Launch never sends probe any signal: probe is
-// trusted to be self-terminating within a bound on its own, and a
-// failed verification means identity could not be established as still
-// safely probe's own to signal -- exactly when a numeric signal could
-// instead hit an unrelated process whose PID happens to have reused
-// probe's. Launch only ever performs the one, sole, bounded Wait
-// reaping it was always going to require.
+// Launch never sends probe any signal: it is trusted to be
+// self-terminating on its own, and a failed verification means
+// identity could not be established as still safely probe's own to
+// signal -- exactly when a signal could instead hit an unrelated
+// process whose PID has reused probe's. Launch only ever performs the
+// one, sole, bounded Wait reaping it was always going to require.
 func (s *Supervisor) Launch(probe, agent *exec.Cmd) (*Supervised, error) {
 	ph, err := Start(probe)
 	if err != nil {
@@ -198,16 +191,12 @@ func (s *Supervisor) verifyProbe(ph *Handle) error {
 	return nil
 }
 
-// boundedWait performs the sole Wait on h, bounded by timeout, and never
-// itself sends h any signal -- used both when ownership could not be
-// established (no signal may be aimed at it at all) and right after an
-// authorized SIGKILL (which cannot guarantee an immediate exit, e.g. a
-// process stuck in an uninterruptible sleep, so that Wait must stay
-// bounded too). This Supervisor remains the sole caller that ever reaps
-// its own directly-started process -- including, harmlessly, with
-// ECHILD if something else already reaped it. Handle.Wait's sync.Once
-// guard makes a later call safe without this goroutine ever becoming a
-// second, competing waiter.
+// boundedWait performs the sole Wait on h, bounded by timeout, never
+// itself sending h any signal -- used when ownership could not be
+// established and right after an authorized SIGKILL, which cannot
+// guarantee an immediate exit (e.g. a process stuck in an
+// uninterruptible sleep). Handle.Wait's sync.Once guard makes a later
+// call safe without this becoming a second, competing waiter.
 func boundedWait(h *Handle, timeout time.Duration) (*os.ProcessState, error) {
 	type result struct {
 		state *os.ProcessState
@@ -280,23 +269,20 @@ func closeFiles(files ...*os.File) {
 }
 
 // Run blocks until exactly one of three events happens: the agent exits
-// on its own, ctx is done, or control reports EOF (or any other read
-// error). A single select serializes them -- never more than one event
-// decides the outcome, never none. control may be nil, in which case Run
-// only ever reacts to the agent exiting or to ctx.
+// on its own, ctx is done, or control reports EOF or another read
+// error. A single select serializes them -- never more than one, never
+// none. control may be nil, in which case Run only reacts to the agent
+// exiting or to ctx.
 //
-// Whichever wins, Run always hands off to the same killAndConfirm: a
-// leader that already exited naturally can still leave a living
-// descendant behind in its group (the exact survivor scenario this type
-// exists to close), so an on-its-own exit gets the identical
-// ownership-confirmed group signal, sole Wait, and bounded emptiness
-// proof as a cancellation does, tolerating the leader already being a
-// waitable zombie (it must: that is what "exited on its own" means).
+// Whichever wins, Run hands off to the same killAndConfirm: a leader
+// that already exited naturally can still leave a living descendant
+// behind (the exact survivor scenario this type exists to close), so an
+// on-its-own exit gets the identical treatment as a cancellation,
+// tolerating the leader already being a waitable zombie.
 //
 // If control is non-nil and some other event won, Run clears its read
-// deadline to a moment already past before returning: this unblocks its
-// reader goroutine without ever closing control itself (the caller still
-// owns that).
+// deadline to a moment already past before returning, unblocking its
+// reader goroutine without closing control itself (the caller owns it).
 func (sv *Supervised) Run(ctx context.Context, control *os.File) RunOutcome {
 	observeCtx, cancelObserve := context.WithCancel(ctx)
 	defer cancelObserve()
@@ -334,9 +320,8 @@ func (sv *Supervised) Run(ctx context.Context, control *os.File) RunOutcome {
 	case <-ctx.Done():
 		cause = "canceled"
 	case ctrlErr := <-controlDone:
-		// Only that control ended matters here (EOF or any other read
-		// error both mean "stop"), not which: RunOutcome reports cleanup
-		// outcome separately from the reason Run stopped.
+		// Only that control ended matters, not why (EOF or any other
+		// read error both mean "stop").
 		_ = ctrlErr
 		cause = "control-eof"
 	}
@@ -349,12 +334,11 @@ func (sv *Supervised) Run(ctx context.Context, control *os.File) RunOutcome {
 	return RunOutcome{Cause: cause, ExitState: kr.state, ExitErr: kr.waitErr, CleanupErr: kr.cleanupErr}
 }
 
-// WaitBounded blocks for at most timeout for the agent to exit on its
-// own, through a non-reaping observation only: it never signals the
-// agent and never reaps it, so it never takes over the sole-waiter
-// responsibility a concurrently running Run keeps. A caller that wants to
-// bound how long it personally waits, without racing Run's own Wait,
-// calls this instead of reaching for Handle.Wait.
+// WaitBounded blocks for at most timeout for the agent to exit, through
+// a non-reaping observation only: it never signals or reaps, so it
+// never takes over the sole-waiter responsibility a concurrently
+// running Run keeps. Use this instead of Handle.Wait to check without
+// racing Run's own Wait.
 func (sv *Supervised) WaitBounded(ctx context.Context, timeout time.Duration) (exited bool, err error) {
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -369,27 +353,30 @@ type killResult struct {
 	cleanupErr error
 }
 
-// confirmOwnedGroup re-validates, immediately before signalling anything,
-// that id's process is still safely this Supervisor's own to signal: an
-// unsafe group id (validateGroupID), a PID that is fully gone, or a
-// start time that no longer matches (PID reuse) are all ErrStaleIdentity,
-// never signalled. GroupID != PID is checked too, but structurally
-// in-memory, not via a live Getpgid: see the comment below it.
+// confirmOwnedGroup re-validates, immediately before signalling
+// anything, that id's process is still safely this Supervisor's own:
+// an unsafe group id, a fully-gone PID (kill(pid,0)==ESRCH; a waitable
+// zombie still answers that successfully), a start time that no longer
+// matches (PID reuse), or GroupID != PID are all ErrStaleIdentity,
+// never signalled. GroupID is checked structurally, in-memory, never
+// via a live Getpgid: on Darwin, Getpgid on a not-yet-reaped zombie has
+// been observed to fail, the one live syscall here no other call site
+// in this package ever exercises against a confirmed zombie (defaultLookup
+// always short-circuits via isZombie first) -- GroupID is always
+// recorded equal to PID by Start, and nothing else ever retargets a
+// process this Supervisor holds the sole live Handle for, so the PID
+// and start time checks above already prove it.
 //
 // Unlike DefaultLookup (built for StopIdentity, where a zombie might as
-// well not exist), a waitable zombie here counts as owned, not stale: by
-// the time killAndConfirm calls this for an agent that exited on its
-// own, the leader is expected to already be exactly that -- a zombie not
-// yet reaped -- and a zombie's start time does not change until it is
-// reaped, so a match still proves this is the same process.
+// well not exist), a waitable zombie counts as owned here: by the time
+// killAndConfirm calls this for an agent that exited on its own, the
+// leader is expected to already be exactly that, and a zombie's start
+// time does not change until it is reaped.
 func confirmOwnedGroup(id Identity) error {
 	if err := validateGroupID(id.GroupID); err != nil {
 		return err
 	}
 	if errors.Is(syscall.Kill(id.PID, 0), syscall.ESRCH) {
-		// Fully gone, not merely a zombie: kill(pid, 0) only fails ESRCH
-		// once a PID has actually been reaped, never for a waitable
-		// zombie, which still answers it successfully.
 		return ErrStaleIdentity
 	}
 	actualStart, err := readStartTime(id.PID)
@@ -399,41 +386,38 @@ func confirmOwnedGroup(id Identity) error {
 		}
 		return err
 	}
-	if actualStart != id.StartTime {
-		return ErrStaleIdentity
-	}
-	// Not a live processGroupID (Getpgid) re-check: on Darwin, Getpgid
-	// on a not-yet-reaped zombie has been observed to fail -- the one
-	// live syscall here no other call site in this package ever
-	// exercises against a confirmed zombie, since defaultLookup always
-	// short-circuits via isZombie first. GroupID is always recorded
-	// equal to PID by Start, and nothing else ever retargets a process
-	// this Supervisor holds the sole live Handle for, so the
-	// already-verified PID and start time above already prove it.
-	if id.GroupID != id.PID {
+	if actualStart != id.StartTime || id.GroupID != id.PID {
 		return ErrStaleIdentity
 	}
 	return nil
 }
 
+// inconclusiveGroupSignalErr reports whether err from the SIGKILL send
+// itself -- ESRCH, or EPERM (observed on Darwin for a real signal,
+// unlike signal 0, aimed at a group holding only an already-confirmed-
+// owned zombie) -- is proof of nothing either way, never of delivery.
+func inconclusiveGroupSignalErr(err error) bool {
+	return errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM)
+}
+
+// signalGroupFn is signalGroup, indirected so a test can simulate an
+// inconclusive group-signal error without touching a real process.
+var signalGroupFn = signalGroup
+
 // killAndConfirm is Run's single cleanup path for every outcome,
 // including the agent having already exited on its own: confirmOwnedGroup
-// re-validates ownership (tolerating a waitable zombie leader) first,
-// and on failure never signals, only the bounded, signal-free sole Wait
-// so a genuinely still-running process is never abandoned. Once
-// ownership holds, it sends the one final, authorized SIGKILL to the
-// whole group -- catching any descendant left behind even when the
-// leader itself already exited -- then the sole Wait, bounded here too:
-// SIGKILL cannot guarantee an immediate exit, and a timeout or any wait
-// error besides a normal exit is ErrCleanupUncertain, never silently
-// treated as reaped.
-//
-// An ESRCH from the SIGKILL send itself is not proof it reached every
-// member -- only that none matched the group at that instant, weaker
-// than groupIsEmpty's own dedicated strict-absence check. On ESRCH, that
-// check alone decides the outcome; the zombie-aware scan below never
-// runs, since it requires SIGKILL to have actually reached every
-// member, which ESRCH does not establish.
+// re-validates ownership first (tolerating a waitable zombie leader),
+// and on failure never signals, only the bounded, signal-free sole
+// Wait. Once ownership holds, it sends the one final, authorized
+// SIGKILL to the whole group -- catching any descendant left behind
+// even when the leader itself already exited -- then the sole Wait,
+// bounded here too since SIGKILL cannot guarantee an immediate exit; a
+// timeout or any wait error besides a normal exit is
+// ErrCleanupUncertain, never silently treated as reaped. An
+// inconclusiveGroupSignalErr is never trusted either way: groupIsEmpty
+// alone decides the outcome then, and the zombie-aware scan below never
+// runs, since it requires SIGKILL to have actually reached every member.
+
 func (sv *Supervised) killAndConfirm() killResult {
 	id := sv.agent.Identity()
 
@@ -442,8 +426,8 @@ func (sv *Supervised) killAndConfirm() killResult {
 		return killResult{state: state, waitErr: waitErr, cleanupErr: err}
 	}
 
-	signalErr := signalGroup(id.GroupID, syscall.SIGKILL)
-	if signalErr != nil && !errors.Is(signalErr, syscall.ESRCH) {
+	signalErr := signalGroupFn(id.GroupID, syscall.SIGKILL)
+	if signalErr != nil && !inconclusiveGroupSignalErr(signalErr) {
 		state, waitErr := boundedWait(sv.agent, sv.killTimeout)
 		return killResult{state: state, waitErr: waitErr, cleanupErr: signalErr}
 	}
@@ -456,9 +440,9 @@ func (sv *Supervised) killAndConfirm() killResult {
 		}
 	}
 
-	if errors.Is(signalErr, syscall.ESRCH) {
+	if signalErr != nil {
 		if !groupIsEmpty(id.GroupID) {
-			return killResult{state: state, waitErr: waitErr, cleanupErr: fmt.Errorf("%w: SIGKILL reported ESRCH but the group is not confirmed empty", ErrCleanupUncertain)}
+			return killResult{state: state, waitErr: waitErr, cleanupErr: fmt.Errorf("%w: SIGKILL reported %v but the group is not confirmed empty", ErrCleanupUncertain, signalErr)}
 		}
 		return killResult{state: state, waitErr: waitErr}
 	}
