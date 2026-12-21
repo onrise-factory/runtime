@@ -37,7 +37,11 @@ func TestObserveChildExitEventsRetriesUnconfirmedExit(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			exited, err := observeChildExitEvents(ctx, state, register, wait)
-			if err != nil || !exited || checks != 2 || waits != 1 {
+			wantWaits := 2
+			if tc.regEvent {
+				wantWaits = 1
+			}
+			if err != nil || !exited || checks != 2 || waits != wantWaits {
 				t.Fatalf("exited=%v err=%v checks=%d waits=%d", exited, err, checks, waits)
 			}
 		})
