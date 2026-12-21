@@ -99,6 +99,14 @@ func runHelperMode(mode string) int {
 			return 1
 		}
 		return 0
+	case "mark-start-sleep":
+		if err := os.WriteFile(os.Getenv(startMarkerEnv), []byte("started"), 0600); err != nil { //nolint:gosec // test-owned marker path
+			return 1
+		}
+		signal.Ignore(syscall.SIGTERM)
+		_, _ = fmt.Fprintln(os.Stdout, "ready")
+		time.Sleep(time.Hour)
+		return 0
 	case "launch-ignored-parent":
 		signal.Ignore(syscall.SIGCHLD)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -2,7 +2,11 @@
 
 package procs
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
+
+	"golang.org/x/sys/unix"
+)
 
 // darwinZombieState is SZOMB from <sys/proc.h>: "awaiting collection by
 // parent." golang.org/x/sys/unix does not export this constant, and its
@@ -47,4 +51,18 @@ func isZombieDarwin(pid int) (bool, error) {
 		return false, err
 	}
 	return int(kp.Proc.P_stat) == darwinZombieState, nil
+}
+
+// exitedChildGroup reads the process-table group of this helper's
+// still-waitable child. Getpgid can return ESRCH for a Darwin zombie.
+func exitedChildGroup(pid int, start int64) (int, error) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return 0, err
+	}
+	actualStart := int64(kp.Proc.P_starttime.Sec)*1_000_000 + int64(kp.Proc.P_starttime.Usec)
+	if int(kp.Proc.P_pid) != pid || int(kp.Eproc.Ppid) != os.Getpid() || actualStart != start || int(kp.Proc.P_stat) != darwinZombieState {
+		return 0, ErrStaleIdentity
+	}
+	return int(kp.Eproc.Pgid), nil
 }

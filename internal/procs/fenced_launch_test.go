@@ -1,0 +1,402 @@
+//go:build linux || darwin
+
+package procs
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/onrise-factory/runtime/internal/ownership"
+)
+
+func fencedAttempt(t *testing.T) (string, ownership.Record) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "attempt")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir, ownership.Record{Attempt: "attempt", Generation: 1, Nonce: "test-nonce"}
+}
+
+func TestFencedLaunchRecoveryWinsDelayedStart(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	entered, release := make(chan struct{}), make(chan struct{})
+	beforeLaunchAuthorization = func() { close(entered); <-release }
+	defer func() { beforeLaunchAuthorization = nil }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		h   *LaunchHandle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+		done <- result{h, err}
+	}()
+	<-entered
+	decision, err := ownership.Recover(ctx, dir)
+	if err != nil || decision != ownership.FencedDecision {
+		t.Fatalf("recovery: %v %v", decision, err)
+	}
+	close(release)
+	r := <-done
+	if r.h == nil || r.err == nil {
+		t.Fatalf("launch: %v %v", r.h, r.err)
+	}
+	defer r.h.Close()
+	if _, err := r.h.ResolveStartup(ctx); err == nil {
+		t.Fatal("stale launch authorized")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("agent side effect: %v", err)
+	}
+	if decision, err := ownership.Recover(ctx, dir); decision != ownership.FencedDecision || err != nil {
+		t.Fatalf("durable fence: %v %v", decision, err)
+	}
+}
+
+func TestFencedLaunchPersistsBeforeSpawnAndReleasesLock(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand("waitability-child-delay"), dir, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil || record.Phase != ownership.RunningPhase || record.AgentPID != h.Identity().PID || record.HelperPID <= 0 || record.HelperStart == 0 {
+		t.Fatalf("running evidence: %+v %v", record, err)
+	}
+	if decision, err := ownership.Recover(ctx, dir); decision != ownership.Reconcile || err != nil {
+		t.Fatalf("recovery: %v %v", decision, err)
+	}
+	if code, err := h.Wait(ctx); code != 0 || err != nil {
+		t.Fatalf("wait: %d %v", code, err)
+	}
+}
+
+func TestFencedLaunchCancellationBeforeGrantHasNoAgentEffect(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	entered, release := make(chan struct{}), make(chan struct{})
+	beforeLaunchAuthorization = func() { close(entered); <-release }
+	defer func() { beforeLaunchAuthorization = nil }()
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct {
+		h   *LaunchHandle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+		done <- result{h, err}
+	}()
+	<-entered
+	cancel()
+	close(release)
+	r := <-done
+	if r.h == nil || !errors.Is(r.err, ErrLaunchUncertain) {
+		t.Fatalf("launch: %v %v", r.h, r.err)
+	}
+	defer r.h.Close()
+	settle, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if _, err := r.h.ResolveStartup(settle); !errors.Is(err, context.Canceled) {
+		t.Fatalf("startup: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("agent side effect: %v", err)
+	}
+	if decision, err := ownership.Recover(settle, dir); decision != ownership.FencedDecision || err != nil {
+		t.Fatalf("recovery: %v %v", decision, err)
+	}
+}
+
+func TestFencedLaunchCancellationAfterGrantRetainsActionableState(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	gate := filepath.Join(t.TempDir(), "ready")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	launchReadyGatePath = gate
+	defer func() { launchReadyGatePath = "" }()
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct {
+		h   *LaunchHandle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+		done <- result{h, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("agent did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	r := <-done
+	if r.h == nil || !errors.Is(r.err, ErrLaunchCommittedPending) {
+		t.Fatalf("launch: %v %v", r.h, r.err)
+	}
+	defer r.h.Close()
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil || record.Phase != ownership.RunningPhase || record.AgentPID <= 0 {
+		t.Fatalf("actionable evidence: %+v %v", record, err)
+	}
+	if err := os.WriteFile(gate, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	} //nolint:gosec // test-owned gate
+	settle, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if id, err := r.h.ResolveStartup(settle); err != nil || id.PID != record.AgentPID {
+		t.Fatalf("startup: %+v %v", id, err)
+	}
+	if code, err := r.h.Wait(settle); code != 0 || err != nil {
+		t.Fatalf("wait: %d %v", code, err)
+	}
+}
+
+func TestFencedLaunchFastExitDuringGroupLookup(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	gate := filepath.Join(t.TempDir(), "group-lookup")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	launchGroupGatePath = gate
+	launchGroupLookupFault = syscall.ESRCH
+	defer func() { launchGroupGatePath = ""; launchGroupLookupFault = 0 }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		h   *LaunchHandle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+		done <- result{h, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	var pid int
+	for {
+		lock, err := ownership.Acquire(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := lock.Read()
+		_ = lock.Close()
+		if err == nil && record.Phase == ownership.RunningPhase {
+			pid = record.AgentPID
+		}
+		if pid > 0 {
+			zombie, err := isZombie(pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if zombie {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("agent did not exit before lookup")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := os.WriteFile(gate, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	} //nolint:gosec // test-owned gate
+	r := <-done
+	if r.h == nil || r.err != nil {
+		t.Fatalf("fast-exit launch: %v %v", r.h, r.err)
+	}
+	defer r.h.Close()
+	if id := r.h.Identity(); id.PID != pid || id.GroupID != pid || id.StartTime == 0 {
+		t.Fatalf("identity: %+v", id)
+	}
+	if code, err := r.h.Wait(ctx); code != 0 || err != nil {
+		t.Fatalf("wait: %d %v", code, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "started" { //nolint:gosec // marker is under this test's TempDir
+		t.Fatalf("agent side effect: %q %v", data, err)
+	}
+}
+
+func TestFencedLaunchUnknownGroupLookupErrorRetainsUncertainty(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	launchGroupLookupFault = syscall.EIO
+	defer func() { launchGroupLookupFault = 0 }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+	if h == nil || !errors.Is(err, ErrLaunchUncertain) {
+		t.Fatalf("lookup failure: %v %v", h, err)
+	}
+	defer h.Close()
+	if h.Identity() != (Identity{}) {
+		t.Fatalf("unverified identity: %+v", h.Identity())
+	}
+	if code, err := h.Wait(ctx); code != 0 || err != nil {
+		t.Fatalf("agent was signaled or not waited: %d %v", code, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "started" { //nolint:gosec // marker is under this test's TempDir
+		t.Fatalf("agent side effect: %q %v", data, err)
+	}
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil || record.Phase != ownership.RunningPhase || record.AgentPID != h.PID() {
+		t.Fatalf("actionable evidence: %+v %v", record, err)
+	}
+}
+
+func TestFencedLaunchMissingOrInvalidAuthorizationNeverStartsAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(string) error
+	}{
+		{"missing", func(dir string) error { return os.Remove(filepath.Join(dir, "ownership.json")) }},
+		{"invalid", func(dir string) error { return os.WriteFile(filepath.Join(dir, "ownership.json"), []byte("{"), 0o600) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, permit := fencedAttempt(t)
+			marker := filepath.Join(t.TempDir(), "started")
+			agent := helperCommand("mark-start")
+			agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+			beforeLaunchAuthorization = func() {
+				if err := tc.change(dir); err != nil {
+					t.Error(err)
+				}
+			}
+			defer func() { beforeLaunchAuthorization = nil }()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+			if h == nil || !errors.Is(err, ErrLaunchUncertain) {
+				t.Fatalf("launch: %v %v", h, err)
+			}
+			defer h.Close()
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("agent side effect: %v", err)
+			}
+			if decision, err := ownership.Recover(ctx, dir); decision != ownership.Reconcile || err == nil {
+				t.Fatalf("missing proof: %v %v", decision, err)
+			}
+		})
+	}
+}
+
+func TestFencedLaunchLockExcludesSpawn(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	var held *ownership.Lock
+	beforeLaunchAuthorization = func() {
+		lock, err := ownership.Acquire(context.Background(), dir)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		held = lock
+	}
+	defer func() { beforeLaunchAuthorization = nil }()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+	if held == nil {
+		t.Fatal("test did not acquire ownership lock")
+	}
+	defer func() {
+		if held != nil {
+			_ = held.Close()
+		}
+	}()
+	if h == nil || !errors.Is(err, ErrLaunchUncertain) {
+		t.Fatalf("launch while lock held: %v %v", h, err)
+	}
+	defer h.Close()
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("spawn crossed locked boundary: %v", err)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	held = nil
+	if decision, err := ownership.Recover(ctx, dir); decision != ownership.FencedDecision || err != nil {
+		t.Fatalf("unlaunched reservation: %v %v", decision, err)
+	}
+}
+
+func TestFencedLaunchLockDoesNotLeakToAgent(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	agent := helperCommand("mark-start-sleep")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ready := make([]byte, len("ready\n"))
+	if _, err := io.ReadFull(h.Stdout, ready); err != nil || string(ready) != "ready\n" {
+		t.Fatalf("agent readiness: %q %v", ready, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "started" { //nolint:gosec // marker is under this test's TempDir
+		t.Fatalf("agent marker: %q %v", data, err)
+	}
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		t.Fatalf("lock retained by child: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if outcome := h.Run(ctx, closedControl()); outcome.CleanupErr != nil {
+		t.Fatalf("cleanup: %+v", outcome)
+	}
+}
+
+func closedControl() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}

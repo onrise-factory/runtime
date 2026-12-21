@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 const launchParentArg = "--onrise-procs-launch-parent-v1"
@@ -137,12 +139,18 @@ type launchRequest struct {
 	Timeout           time.Duration
 	IdentityReadFault bool
 	ReadyGatePath     string
+	GroupGatePath     string
+	GroupLookupFault  syscall.Errno
+	FencedDir         string
+	FencedPermit      ownership.Record
 }
 
 // Test injection is copied into the private launch request before re-exec.
 var launchIdentityReadFault bool
 var launchProbeTimeout = probeLimit
 var launchReadyGatePath string
+var launchGroupGatePath string
+var launchGroupLookupFault syscall.Errno
 var beforeLaunchAuthorization func()
 
 // The authorization decision is serialized by mu. The successful context
@@ -201,6 +209,20 @@ type launchReply struct {
 // An uncertain result after parent spawn returns a nonnil handle; callers
 // must retain it and must not signal the unverified PID.
 func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) {
+	return launch(ctx, probe, agent, "", ownership.Record{})
+}
+
+// LaunchFenced opts this isolated helper into attempt-scoped ownership. The
+// normal Launch path is unchanged. The caller supplies a fresh generation and
+// nonce; this call binds them to the helper and reserves before authorization.
+func LaunchFenced(ctx context.Context, probe, agent *exec.Cmd, dir string, permit ownership.Record) (*LaunchHandle, error) {
+	if dir == "" {
+		return nil, ownership.ErrTransition
+	}
+	return launch(ctx, probe, agent, dir, permit)
+}
+
+func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permit ownership.Record) (*LaunchHandle, error) {
 	launchCtx, cancelLaunch := context.WithTimeout(ctx, launchLimit)
 	defer cancelLaunch()
 	ps, err := prepareLaunchCommand(probe)
@@ -259,6 +281,15 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
 		return nil, err
 	}
+	if fencedDir != "" {
+		permit.HelperPID = parent.Process.Pid
+		permit.HelperStart, err = readStartTime(parent.Process.Pid)
+		if err != nil {
+			closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
+			_ = parent.Wait()
+			return nil, fmt.Errorf("ownership: helper identity: %w", err)
+		}
+	}
 	closeLaunchFiles(configR, statusW, stdinR, stdoutW, stderrW, controlR, stopR)
 	first := make(chan launchReply, 1)
 	h := &LaunchHandle{Stdin: stdinW, Stdout: stdoutR, Stderr: stderrR, stop: stopW, startupReady: make(chan struct{}), exitReady: make(chan struct{})}
@@ -296,7 +327,7 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 			h.exitReply, h.exitOK = reply, true
 		}
 	}()
-	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath}
+	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit}
 	go func() {
 		_ = json.NewEncoder(configW).Encode(req)
 		_ = configW.Close()
@@ -317,6 +348,12 @@ func Launch(ctx context.Context, probe, agent *exec.Cmd) (*LaunchHandle, error) 
 			authorization.cancel()
 			_, err := h.ResolveStartup(context.Background())
 			return h, err
+		}
+	}
+	if fencedDir != "" {
+		if err := ownership.Reserve(launchCtx, fencedDir, permit); err != nil {
+			authorization.cancel()
+			return h, fmt.Errorf("ownership: reserve: %w", err)
 		}
 	}
 	if beforeLaunchAuthorization != nil {
@@ -417,8 +454,19 @@ func runLaunchParent() int {
 	agent := commandFromSpec(req.Agent)
 	agent.Stdin, agent.Stdout, agent.Stderr = stdin, stdout, stderr
 	agent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := agent.Start(); err != nil {
-		_ = enc.Encode(launchReply{Kind: "agent-error", Error: err.Error()})
+	var startErr error
+	if req.FencedDir != "" {
+		startErr = ownership.Launch(context.Background(), req.FencedDir, req.FencedPermit, func() (int, error) {
+			if err := agent.Start(); err != nil {
+				return 0, err
+			}
+			return agent.Process.Pid, nil
+		})
+	} else {
+		startErr = agent.Start()
+	}
+	if startErr != nil && agent.Process == nil {
+		_ = enc.Encode(launchReply{Kind: "agent-error", Error: startErr.Error()})
 		return 1
 	}
 	closeLaunchFiles(stdin, stdout, stderr)
@@ -433,7 +481,28 @@ func runLaunchParent() int {
 		_ = enc.Encode(launchReply{Kind: "exit", PID: pid, ExitCode: agent.ProcessState.ExitCode()})
 		return 1
 	}
+	if req.GroupGatePath != "" {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(req.GroupGatePath); err == nil {
+				break
+			} //nolint:gosec // test-only gate path
+			if time.Now().After(deadline) {
+				_ = agent.Wait()
+				return 1
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	group, err := processGroupID(pid)
+	if req.GroupLookupFault != 0 {
+		group, err = 0, req.GroupLookupFault
+	}
+	if errors.Is(err, syscall.ESRCH) {
+		// Darwin may reject Getpgid for an exited, still-waitable child.
+		// Only a matching zombie's process-table group settles that race.
+		group, err = exitedChildGroup(pid, start)
+	}
 	if err != nil || group != pid {
 		_ = enc.Encode(launchReply{Kind: "agent-error", PID: pid, Error: fmt.Sprintf("agent group unverified: group=%d error=%v", group, err)})
 		_ = agent.Wait()
@@ -456,7 +525,11 @@ func runLaunchParent() int {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	_ = enc.Encode(launchReply{Kind: "ready", PID: pid, Identity: Identity{PID: pid, StartTime: start, GroupID: group}})
+	if startErr != nil {
+		_ = enc.Encode(launchReply{Kind: "agent-error", PID: pid, Error: "ownership registration: " + startErr.Error()})
+	} else {
+		_ = enc.Encode(launchReply{Kind: "ready", PID: pid, Identity: Identity{PID: pid, StartTime: start, GroupID: group}})
+	}
 	runAgentLifecycle(enc, agent, Identity{PID: pid, StartTime: start, GroupID: group}, stop)
 	return 0
 }
