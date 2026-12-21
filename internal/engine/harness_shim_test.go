@@ -72,7 +72,7 @@ func checkAnnouncingFDs() error {
 // process's inherited file descriptors. It is never a supported public
 // interface — only spike/harness's own orchestrator, via
 // StartAnnouncingProcess, ever starts a process that reaches it.
-func runHarnessChild(args []string) int {
+func runHarnessChild(args []string) (exitCode int) {
 	fs := flag.NewFlagSet("engine-harness-child", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	runtimeUnderTest := fs.Bool("runtime-under-test", false, "")
@@ -90,6 +90,11 @@ func runHarnessChild(args []string) int {
 	approved := fs.Bool("approved", false, "")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *step == "K2" && *action == "resume" {
+		defer func() {
+			_ = os.WriteFile(filepath.Join(*home, "k2-resume-outcome.txt"), []byte(strconv.Itoa(exitCode)), 0o600)
+		}()
 	}
 	if !*runtimeUnderTest {
 		fmt.Fprintln(os.Stderr, "engine-harness: child mode requires -runtime-under-test") //nolint:errcheck // best-effort diagnostic
@@ -125,6 +130,15 @@ func runHarnessChild(args []string) int {
 	spec := harness.RunSpec{RunID: *runID, Step: *step, AttemptID: *attemptID}
 
 	var err error
+	if *step == "K2" && (*action == "start" || *action == "resume") {
+		role := "original"
+		if *action == "resume" {
+			role = "replay"
+		}
+		if setErr := os.Setenv("ONRISE_K2_AGENT_EDIT_ROLE", role); setErr != nil {
+			return 2
+		}
+	}
 	switch *action {
 	case "start":
 		err = e.Start(context.Background(), env, spec)
@@ -207,6 +221,7 @@ var harnessKillPointOrder = []string{"K1", "K2", "K3", "K4", "K5", "K6", "K7"}
 // .github/workflows/engine-harness-50.yml uploads as a CI artifact when
 // run with ONRISE_HARNESS_ITERATIONS=50.
 func TestHarnessMatrix(t *testing.T) {
+	t.Setenv("ONRISE_K2_FAILURE_EVIDENCE", "1")
 	iterations := 10
 	if v := os.Getenv("ONRISE_HARNESS_ITERATIONS"); v != "" {
 		n, err := strconv.Atoi(v)
