@@ -21,7 +21,15 @@ func TestWriteSettings_PathsAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("ONRISE_HOME", real)
-	claude := filepath.Join(t.TempDir(), "claude")
+	// resolveStateDir canonicalizes CLAUDE_CONFIG_DIR (EvalSymlinks after
+	// creating it), which on macOS resolves /var -> /private/var; without
+	// resolving this test's own expectation the same way first, the two
+	// disagree there even though both are correct.
+	claudeRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude := filepath.Join(claudeRoot, "claude")
 	t.Setenv("CLAUDE_CONFIG_DIR", claude)
 	work := filepath.Join(home, "worktrees", "one")
 	for _, p := range []string{work, filepath.Join(home, "worktrees", "two"), filepath.Join(home, "runs")} {
@@ -104,7 +112,14 @@ func TestWriteSettings_RequiredEmptyDenials(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("ONRISE_HOME", real)
-			state := filepath.Join(t.TempDir(), "claude")
+			// See the matching comment in TestWriteSettings_PathsAndPermissions:
+			// resolveStateDir canonicalizes CLAUDE_CONFIG_DIR, so this
+			// expectation must start from an already-resolved root too.
+			stateRoot, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := filepath.Join(stateRoot, "claude")
 			t.Setenv("CLAUDE_CONFIG_DIR", state)
 			work := filepath.Join(home, "worktrees", "one")
 			if err := os.MkdirAll(work, 0700); err != nil {
