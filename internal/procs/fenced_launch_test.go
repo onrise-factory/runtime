@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -152,15 +153,8 @@ func TestFencedLaunchCancellationAfterGrantRetainsActionableState(t *testing.T) 
 		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
 		done <- fencedLaunchResult{h, err}
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("agent did not start")
-		}
-		time.Sleep(5 * time.Millisecond)
+	if err := waitForFencedLaunchMarker(marker, done, time.Now().Add(5*time.Second), &r, &collected); err != nil {
+		t.Fatal(err)
 	}
 	cancel()
 	select {
@@ -200,6 +194,85 @@ func TestFencedLaunchCancellationAfterGrantRetainsActionableState(t *testing.T) 
 type fencedLaunchResult struct {
 	h   *LaunchHandle
 	err error
+}
+
+func waitForFencedLaunchMarker(marker string, done <-chan fencedLaunchResult, deadline time.Time, r *fencedLaunchResult, collected *bool) error {
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			return nil
+		}
+		select {
+		case *r = <-done:
+			*collected = true
+			if r.err != nil {
+				return fmt.Errorf("agent did not start: launch returned: %w", r.err)
+			}
+			return errors.New("agent did not start: unexpected launch success before marker")
+		default:
+		}
+		if time.Now().After(deadline) {
+			return errors.New("agent did not start: marker deadline exceeded")
+		}
+		select {
+		case *r = <-done:
+			*collected = true
+			if r.err != nil {
+				return fmt.Errorf("agent did not start: launch returned: %w", r.err)
+			}
+			return errors.New("agent did not start: unexpected launch success before marker")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestWaitForFencedLaunchMarkerEarlyResult(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"failure", errors.New("spawn failed"), "spawn failed"},
+		{"success", nil, "unexpected launch success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "absent")
+			gate := filepath.Join(t.TempDir(), "ready")
+			read, stdin, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = read.Close() }()
+			h := &LaunchHandle{Stdin: stdin}
+			done := make(chan fencedLaunchResult, 1)
+			done <- fencedLaunchResult{h: h, err: tc.err}
+			var r fencedLaunchResult
+			collected := false
+			got := waitForFencedLaunchMarker(marker, done, time.Now().Add(-time.Second), &r, &collected)
+			if got == nil || !strings.Contains(got.Error(), tc.want) || !collected || r.h != h || (tc.err != nil && !errors.Is(got, tc.err)) {
+				t.Errorf("early result: error=%v collected=%v handle=%v", got, collected, r.h)
+			}
+			if err := cleanupFencedLaunchCancellation(func() {}, gate, done, &r, collected); err != nil {
+				t.Fatal(err)
+			}
+			if len(done) != 0 {
+				t.Fatal("launch result was not collected exactly once")
+			}
+			if _, err := stdin.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("stdin remains open: %v", err)
+			}
+		})
+	}
+}
+
+func TestWaitForFencedLaunchMarkerDeadline(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "absent")
+	done := make(chan fencedLaunchResult)
+	var r fencedLaunchResult
+	collected := false
+	err := waitForFencedLaunchMarker(marker, done, time.Now().Add(-time.Second), &r, &collected)
+	if err == nil || !strings.Contains(err.Error(), "marker deadline exceeded") || collected {
+		t.Fatalf("deadline: error=%v collected=%v", err, collected)
+	}
 }
 
 func cleanupFencedLaunchCancellation(cancel context.CancelFunc, gate string, done <-chan fencedLaunchResult, r *fencedLaunchResult, collected bool) error {
