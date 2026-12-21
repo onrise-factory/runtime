@@ -40,7 +40,11 @@ export function compareTrees(freshDir, committedDir) {
 async function runCli() {
   const { build } = await import('vite')
   const uiRoot = fileURLToPath(new URL('..', import.meta.url))
-  const committedDir = resolve(uiRoot, '../internal/web/static')
+  // Overridable so a test can point this at an isolated copy of the
+  // committed output instead of the real internal/web/static/.
+  const committedDir = process.env.ONRISE_DRIFT_COMMITTED_DIR
+    ? resolve(process.env.ONRISE_DRIFT_COMMITTED_DIR)
+    : resolve(uiRoot, '../internal/web/static')
   const freshDir = mkdtempSync(join(tmpdir(), 'onrise-ui-drift-'))
   try {
     await build({ root: uiRoot, build: { outDir: freshDir, emptyOutDir: true }, logLevel: 'warn' })
