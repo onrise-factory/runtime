@@ -474,12 +474,15 @@ func (s *shimExecutor) Run(_ context.Context, input core.StepInput) (core.StepRe
 const harnessAgentChildSleep = "24h"
 
 func shimStartAgent(env *harness.Env, workDir string) (*exec.Cmd, *bufio.Scanner, error) {
-	cmd := exec.Command(env.AgentBinary, //nolint:gosec // env.AgentBinary is the harness-built fakeagent binary path, never external input
-		"-worktree="+workDir,
+	args := []string{"-worktree=" + workDir,
 		"-sleep=1ms",
-		"-child-sleep="+harnessAgentChildSleep,
+		"-child-sleep=" + harnessAgentChildSleep,
 		"-child-exit=0",
-	)
+	}
+	if role := os.Getenv("ONRISE_K2_AGENT_EDIT_ROLE"); role == "original" || role == "replay" {
+		args = append(args, "-edit-role="+role)
+	}
+	cmd := exec.Command(env.AgentBinary, args...) //nolint:gosec // env.AgentBinary is the harness-built fakeagent binary path, never external input
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

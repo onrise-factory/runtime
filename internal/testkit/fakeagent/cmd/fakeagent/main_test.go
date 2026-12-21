@@ -98,3 +98,21 @@ func TestFakeAgent_EditsOneFile_WritesJSONL_SpawnsOneChild(t *testing.T) {
 		t.Errorf("edited file %s is empty, want agent's edit", edited)
 	}
 }
+
+func TestFakeAgent_LabelsHarnessEditByInvocation(t *testing.T) {
+	binPath := buildFakeAgent(t)
+	worktree := t.TempDir()
+	for _, role := range []string{"original", "replay"} {
+		cmd := exec.Command(binPath, "-worktree="+worktree, "-edit-role="+role, "-child-sleep=1ms") //nolint:gosec // test-owned binary and worktree
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("fakeagent %s: %v: %s", role, err, out)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(worktree, "agent-edit.txt")) //nolint:gosec // fixed fixture file under this test's private worktree
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "edited by original\nedited by replay\n" {
+		t.Errorf("agent edit = %q, want role labels in invocation order", data)
+	}
+}
