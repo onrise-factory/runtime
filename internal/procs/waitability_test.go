@@ -19,7 +19,7 @@ func TestHelperWaitability(t *testing.T) {
 	for _, tc := range []struct{ name, mode, want string }{
 		{"normal and fast exit", "waitability-probe", "observed and waited"},
 		{"uncertain identity", "waitability-uncertain", "uncertain and waited"},
-		{"explicit SIGCHLD ignore", "waitability-ignore", "rejected before spawn"},
+		{"explicit SIGCHLD ignore", "waitability-ignore", "uncertain and auto-reaped"},
 		{"inherited SIGCHLD boundary", "waitability-inherit", "observed and waited\nparent auto-reaped child"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -36,11 +36,10 @@ func runWaitabilityHelper(mode string) int {
 	case "waitability-child-fast":
 		return 0
 	case "waitability-child-delay":
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 		return 0
 	case "waitability-ignore":
 		signal.Ignore(syscall.SIGCHLD)
-		return runWaitabilityHelper("waitability-probe")
 	case "waitability-inherit":
 		signal.Ignore(syscall.SIGCHLD)
 		child := helperCommand("waitability-probe")
@@ -52,12 +51,8 @@ func runWaitabilityHelper(mode string) int {
 		_, _ = fmt.Fprintln(os.Stdout, "parent auto-reaped child")
 		return 0
 	}
-	if signal.Ignored(syscall.SIGCHLD) {
-		_, _ = fmt.Fprintln(os.Stdout, "rejected before spawn")
-		return 0
-	}
 	for _, childMode := range []string{"waitability-child-delay", "waitability-child-fast"} {
-		if mode == "waitability-uncertain" {
+		if mode == "waitability-uncertain" || mode == "waitability-ignore" {
 			childMode = "waitability-child-delay"
 		}
 		exe, err := os.Executable()
@@ -83,12 +78,23 @@ func runWaitabilityHelper(mode string) int {
 		if mode == "waitability-uncertain" {
 			start++
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		// A race-instrumented test child spends about a second exiting.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		exited, observedErr := ObserveChildExit(ctx, child.Process.Pid, start)
 		cancel()
 		waitErr := child.Wait()
+		if mode == "waitability-ignore" {
+			uncertain := errors.Is(observedErr, syscall.ECHILD) || errors.Is(observedErr, syscall.ESRCH) || errors.Is(observedErr, os.ErrNotExist)
+			if exited || !uncertain || !errors.Is(waitErr, syscall.ECHILD) {
+				fmt.Fprintf(os.Stderr, "ignored SIGCHLD: observed=%v observation=%v wait=%v\n", exited, observedErr, waitErr)
+				return 1
+			}
+			_, _ = fmt.Fprintln(os.Stdout, "uncertain and auto-reaped")
+			return 0
+		}
 		if mode == "waitability-uncertain" {
-			if exited || observedErr == nil || waitErr != nil {
+			uncertain := errors.Is(observedErr, syscall.ESTALE) || errors.Is(observedErr, syscall.ECHILD)
+			if exited || !uncertain || waitErr != nil {
 				fmt.Fprintf(os.Stderr, "uncertain: observed=%v observation=%v wait=%v\n", exited, observedErr, waitErr)
 				return 1
 			}
