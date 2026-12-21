@@ -2,7 +2,10 @@ package engine_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +40,7 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	exec := &countedExecutor{}
 	pending := createRun(t, store, "pending-prelaunch")
 	pendingAttempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
@@ -44,6 +48,12 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	firstClosed := false
+	t.Cleanup(func() {
+		if !firstClosed {
+			_ = first.Close()
+		}
+	})
 	if err := first.Start(ctx, pending.ID, pendingAttempt, "approval"); err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +62,24 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 	}
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
+	}
+	firstClosed = true
+	dbosDB, err := sql.Open("sqlite", filepath.Join(root, "onrise.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dbosDB.Close() })
+	workflowStatus := func() (string, sql.NullString) {
+		t.Helper()
+		var status string
+		var queue sql.NullString
+		if err := dbosDB.QueryRowContext(ctx, "SELECT status, queue_name FROM workflow_status WHERE workflow_uuid = ?", string(pendingAttempt.ID)).Scan(&status, &queue); err != nil {
+			t.Fatal(err)
+		}
+		return status, queue
+	}
+	if status, queue := workflowStatus(); status != "PENDING" || queue.Valid {
+		t.Fatalf("pending workflow before check = status %q, queue %q", status, queue.String)
 	}
 
 	rejected := errors.New("prelaunch rejected")
@@ -73,8 +101,25 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 			_ = blocked.Close()
 		}
 	})
+	var releaseOnce sync.Once
+	releaseCheck := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseCheck)
+	arrived := make(chan struct{}, 3)
+	var arrivals atomic.Int32
+	engine.SetLaunchAttemptHookForTest(blocked, func() {
+		order := arrivals.Add(1)
+		arrived <- struct{}{}
+		if order > 1 {
+			<-release
+		}
+	})
 	newRun := createRun(t, store, "new-prelaunch")
 	newAttempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	// Queue approval before any Launch. A replay during this Engine's
+	// rejected launch can consume it and finish the pending workflow.
+	if err := blocked.Send(ctx, pending.ID, "approval", string(pendingAttempt.ID), "alice", true); err != nil {
+		t.Fatal(err)
+	}
 
 	results := make(chan error, 3)
 	go func() { results <- blocked.Recover(ctx) }()
@@ -83,9 +128,20 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("prelaunch check was not entered")
 	}
+	<-arrived // Recover reached the boundary and is holding the check.
 	go func() { results <- blocked.WaitForEvent(ctx, pending.ID, string(pendingAttempt.ID)) }()
 	go func() { results <- blocked.Start(ctx, newRun.ID, newAttempt, "") }()
-	close(release)
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start or WaitForEvent did not reach the launch boundary")
+		}
+	}
+	if got := getRun(t, store, pending.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("pending state before check release = %q", got)
+	}
+	releaseCheck()
 	for range 3 {
 		if err := awaitPrelaunchResult(t, results); !errors.Is(err, rejected) {
 			t.Fatalf("mixed call error = %v, want rejection", err)
@@ -116,8 +172,14 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	blockedClosed = true
+	if status, queue := workflowStatus(); status != "PENDING" || queue.Valid {
+		t.Fatalf("rejected launch requeued pending workflow: status %q, queue %q", status, queue.String)
+	}
+	if got := getRun(t, store, pending.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("pending workflow replayed during rejected launch: state = %q", got)
+	}
 
-	// A fresh Engine can replay the real pending workflow and deliver its approval.
+	// A fresh Engine can replay the pending workflow and consume the queued approval.
 	resumed, err := engine.Open(ctx, root, store, exec)
 	if err != nil {
 		t.Fatal(err)
@@ -126,13 +188,16 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 	if err := resumed.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := resumed.Send(ctx, pending.ID, "approval", string(pendingAttempt.ID), "alice", true); err != nil {
-		t.Fatal(err)
-	}
 	deadline := time.Now().Add(5 * time.Second)
 	for getRun(t, store, pending.ID).State != core.RunSucceeded {
 		if time.Now().After(deadline) {
 			t.Fatal("pending workflow did not resume after approval")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for getRun(t, store, newRun.ID).State != core.RunSucceeded {
+		if time.Now().After(deadline) {
+			t.Fatal("intent-only run was not recovered")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

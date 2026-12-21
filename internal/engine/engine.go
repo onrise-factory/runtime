@@ -74,9 +74,10 @@ type Engine struct {
 	ctx     tdbos.Context
 	cleanup func()
 
-	launchOnce     sync.Once
-	launchErr      error
-	prelaunchCheck func() error
+	launchOnce      sync.Once
+	launchErr       error
+	prelaunchCheck  func() error
+	onLaunchAttempt func()
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
@@ -214,6 +215,9 @@ func (e *Engine) Close() error {
 // most once (research.md's own finding: a second Launch on an
 // already-launched Context is not what any of these methods want).
 func (e *Engine) ensureLaunched() error {
+	if e.onLaunchAttempt != nil {
+		e.onLaunchAttempt()
+	}
 	e.launchOnce.Do(func() {
 		if e.prelaunchCheck != nil {
 			if err := e.prelaunchCheck(); err != nil {
