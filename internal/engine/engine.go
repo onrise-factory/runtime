@@ -23,6 +23,7 @@ import (
 	_ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite" // registers the "sqlite" database/sql driver name Config.SQLiteSystemDB needs
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 // appName is DBOS Config.AppName: required, and must match
@@ -131,6 +132,22 @@ type Engine struct {
 	// process's lifetime only -- never persisted, so a restart starts empty.
 	admitted sync.Map
 
+	// managedGeneration, set by WithManagedGeneration, is the durable
+	// generation (ownership.BindGeneration's own value) this Engine's one
+	// attempt is bound to. Zero (the default, every existing caller) keeps
+	// Start writing the legacy, unmanaged attemptRow exactly as before;
+	// non-zero makes Start bind a managed row at that generation instead
+	// (Factory #100's activation -- the pipeline mints this value before
+	// Open, so the engine's own binding and the host's later fenced launch
+	// agree on one generation, never two independently minted ones).
+	managedGeneration uint64
+
+	// ownershipRecover decides whether a managed, unadmitted attempt's
+	// launch evidence proves it is safe to replay. Defaulted to the real
+	// ownership.Recover in Open; always that function in production, so
+	// this is not a flag -- just a seam a test can still point elsewhere.
+	ownershipRecover func(context.Context, string) (ownership.Decision, error)
+
 	// workDirFunc computes the worktree directory for one run's attempt.
 	// Always e.defaultWorkDir in production; the harness shim overrides
 	// it (SetWorkDirForTest) to point this package's own step execution
@@ -152,6 +169,14 @@ type Option func(*Engine)
 // cached by the Engine's launchOnce, so this Engine cannot retry it.
 func WithPrelaunchCheck(check func() error) Option {
 	return func(e *Engine) { e.prelaunchCheck = check }
+}
+
+// WithManagedGeneration binds this Engine's one attempt to generation
+// (ownership.BindGeneration's own durable value for it), so Start marks
+// it managed instead of writing the legacy unmanaged row. generation == 0
+// (the default) leaves Start's unmanaged path unchanged.
+func WithManagedGeneration(generation uint64) Option {
+	return func(e *Engine) { e.managedGeneration = generation }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -259,6 +284,9 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 	e := &Engine{store: store, exec: exec, home: home, db: db, logFile: logFile, ctx: dctx, shutdownTimeout: defaultShutdownTimeout, activeSteps: make(map[string]chan struct{}), activeStarts: make(map[chan struct{}]struct{})}
 	for _, opt := range opts {
 		opt(e)
+	}
+	if e.ownershipRecover == nil {
+		e.ownershipRecover = ownership.Recover
 	}
 	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
@@ -498,12 +526,18 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	}
-	touched, err := e.saveAttemptRow(ctx, row)
-	if err != nil {
-		return err
-	}
-	if !touched {
-		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, attemptID)
+	if e.managedGeneration != 0 {
+		if err := e.bindManagedAttempt(ctx, row, e.managedGeneration); err != nil {
+			return err
+		}
+	} else {
+		touched, err := e.saveAttemptRow(ctx, row)
+		if err != nil {
+			return err
+		}
+		if !touched {
+			return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, attemptID)
+		}
 	}
 	if e.onIntentRecorded != nil {
 		if err := e.onIntentRecorded(runID, attemptID); err != nil {
@@ -764,6 +798,19 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 // killed before ever calling RunWorkflow. With zero unfinished attempts
 // recorded, this is just the Launch call, which returns in well under a
 // second (AC4).
+//
+// Before touching any managed, unadmitted attempt, Recover first asks the
+// verified ownership layer (ownership.Recover, over the launch directory
+// its own real launch reserved) whether that attempt's launch evidence
+// proves replay is safe. Only a launch that never crossed authorization
+// (ownership.FencedDecision) admits it, in this process only, exactly as
+// AdmitManagedAttempt would; any other answer -- including no evidence at
+// all, a live launch still outstanding, or a lock this call cannot
+// acquire -- changes nothing here, so the attempt stays parked (a workflow
+// with no DBOS record yet is moved to needs_reconcile below; one already
+// mid-flight keeps parking itself at its own awaitAdmission call). Nothing
+// here ever signals the attempt or its process: admitting only lets the
+// existing replay path proceed on its own.
 func (e *Engine) Recover(ctx context.Context) error {
 	if err := e.ensureLaunched(); err != nil {
 		return err
@@ -779,6 +826,14 @@ func (e *Engine) Recover(ctx context.Context) error {
 	known := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		known[row.AttemptID] = true
+
+		if row.Managed && !e.isAttemptAdmittedNow(row.AttemptID) {
+			if dir, dirErr := ownership.LaunchDir(e.home, row.AttemptID, runAgentCheckName); dirErr == nil {
+				if decision, recErr := e.ownershipRecover(ctx, dir); recErr == nil && decision == ownership.FencedDecision {
+					e.admitted.Store(row.AttemptID, row.Generation)
+				}
+			}
+		}
 
 		if _, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID); err != nil {
 			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {

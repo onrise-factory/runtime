@@ -7,6 +7,7 @@ import (
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 // ClosedForTest reports whether Close has actually released the backing
@@ -178,6 +179,15 @@ func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowSt
 func MarkManagedForTest(ctx context.Context, e *Engine, attemptID string, generation uint64) error {
 	_, err := e.db.ExecContext(ctx, `UPDATE engine_attempts SET managed = 1, generation = ? WHERE attempt_id = ?`, generation, attemptID)
 	return err
+}
+
+// OwnershipLaunchDirForTest returns the ownership launch directory
+// Recover's own ownership-verified admission consults for attemptID, so a
+// test can reserve/launch real evidence at exactly the path the production
+// code reads back -- without this package exporting runAgentCheckName
+// itself.
+func OwnershipLaunchDirForTest(e *Engine, attemptID string) (string, error) {
+	return ownership.LaunchDir(e.home, attemptID, runAgentCheckName)
 }
 
 // CountApprovalNotificationsForTest counts the rows DBOS's own
