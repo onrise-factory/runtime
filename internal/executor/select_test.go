@@ -41,9 +41,7 @@ func TestSelect_Level0ReturnsWorkingHostExecutor(t *testing.T) {
 	if !ok {
 		t.Fatalf("Select(0) executor type = %T, want *host.Executor", exec)
 	}
-	// Factory #100's default activation: every level-0 selection carries
-	// the real fenced host launch for its own home, never a legacy
-	// unfenced Executor nobody admits.
+	// Every level-0 selection carries the real fenced host launch.
 	if got := hostExec.FencedHome(); got != home {
 		t.Errorf("Select(0) executor.FencedHome() = %q, want %q (home)", got, home)
 	}

@@ -5,22 +5,25 @@ import (
 	"testing"
 )
 
-// TestGrantVerifyRoundTrip is the pure, trusted-engine-side proof of
-// Grant/Verify's own scoping: a genuine grant reads back exactly for
-// the attempt, step and generation it was made for, and never for a
-// mismatched attempt, a mismatched step, a zero generation, or an
+// A genuine grant for stepKind "run_agent" reads back for that kind
+// verbatim and for any index-prefixed step of it, but never for a
+// mismatched attempt, a different kind, a zero generation, or an
 // unstamped ctx.
 func TestGrantVerifyRoundTrip(t *testing.T) {
 	ctx := Grant(context.Background(), "attempt-a", "run_agent", 7)
 
-	if gen, ok := Verify(ctx, "attempt-a", "run_agent"); !ok || gen != 7 {
-		t.Fatalf("Verify = (ok=%v gen=%d), want ok=true gen=7", ok, gen)
+	for _, stepID := range []string{"run_agent", "0/run_agent", "1/run_agent"} {
+		if gen, ok := Verify(ctx, "attempt-a", stepID); !ok || gen != 7 {
+			t.Fatalf("Verify(%q) = (ok=%v gen=%d), want ok=true gen=7", stepID, ok, gen)
+		}
 	}
-	if _, ok := Verify(ctx, "attempt-b", "run_agent"); ok {
+	if _, ok := Verify(ctx, "attempt-b", "0/run_agent"); ok {
 		t.Fatal("proof granted for attempt-a was accepted for attempt-b")
 	}
-	if _, ok := Verify(ctx, "attempt-a", "other_step"); ok {
-		t.Fatal("proof granted for run_agent was accepted for a different step")
+	for _, stepID := range []string{"other_step", "0/other_step", "0run_agent"} {
+		if _, ok := Verify(ctx, "attempt-a", stepID); ok {
+			t.Fatalf("proof granted for run_agent was accepted for step %q", stepID)
+		}
 	}
 	if _, ok := Verify(context.Background(), "attempt-a", "run_agent"); ok {
 		t.Fatal("an unstamped ctx reported a genuine proof")

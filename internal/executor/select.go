@@ -18,10 +18,8 @@ import (
 func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
-		// Factory #100's activation: every level-0 selection gets the
-		// real fenced host launch by default, coupled atomically (same
-		// commit) to Pipeline.Run's own generation binding and the
-		// engine's fresh-launch admission -- see pipeline.go.
+		// Every level-0 selection gets the real fenced host launch by
+		// default, coupled to Pipeline.Run's admission -- see pipeline.go.
 		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs")), host.WithFencedHome(home)), nil
 	case 1:
 		store, err := config.Load(config.WithHome(home))

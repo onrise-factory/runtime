@@ -170,10 +170,8 @@ func (e *Engine) isAttemptAdmittedNow(attemptID string) bool {
 	return ok
 }
 
-// admittedGeneration returns the exact generation attemptID was
-// admitted at, and whether it is currently admitted at all -- the
-// same, single source of truth isAttemptAdmittedNow checks, read back
-// as the value a trusted dispatch stamps into ctx via dispatch.Grant.
+// admittedGeneration returns the generation attemptID was admitted
+// at, read back as the value dispatch.Grant stamps into ctx.
 func (e *Engine) admittedGeneration(attemptID string) (uint64, bool) {
 	value, ok := e.admitted.Load(attemptID)
 	if !ok {
@@ -345,13 +343,8 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 				return core.StepResult{}, err
 			}
 		}
-		// Stamp genuine, just-verified admission into stepCtx, read
-		// back only through internal/engine/admission. dispatch.Grant
-		// lives in internal/engine/internal/dispatch, nested under
-		// this package: Go's own internal-import rule restricts that
-		// package to code rooted at internal/engine, so no other
-		// caller, however it derives attemptID, stepID or generation,
-		// can import it to mint a lookalike proof.
+		// dispatch.Grant lives in a package nested under this one; no
+		// other caller can import it to mint a lookalike proof.
 		if managed {
 			if generation, ok := e.admittedGeneration(input.AttemptID); ok {
 				stepCtx = dispatch.Grant(stepCtx, input.AttemptID, runAgentCheckName, generation)

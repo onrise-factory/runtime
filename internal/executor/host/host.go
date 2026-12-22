@@ -96,10 +96,8 @@ type fencedLaunch struct {
 var ErrFencedStartup = errors.New("host: fenced startup failed")
 
 // ErrUnauthorizedLaunch means a WithFencedHome Executor's dynamic
-// fenced dispatch was reached through plain Run, which never performs
-// it: only RunManaged, called directly by a trusted managed bridge
-// with the attempt's own durably bound generation, can. It never falls
-// back to an unfenced launch.
+// fenced dispatch was reached without a genuine RunManaged grant. It
+// never falls back to an unfenced launch.
 var ErrUnauthorizedLaunch = errors.New("host: fenced launch requires the trusted RunManaged entry point")
 
 // WithFencedLaunch is an internal, trusted-caller option. The permit,
@@ -131,10 +129,8 @@ func WithFencedHome(home string) Option {
 }
 
 // FencedHome reports the home WithFencedHome set, or "" if unset or
-// WithFencedLaunch's static launch is configured instead. The pipeline's
-// own interface check uses this as its sole signal that Options.Agent is
-// the real default managed host launcher, before letting an attempt
-// self-admit.
+// WithFencedLaunch is configured instead. Pipeline's own check uses
+// this to confirm Options.Agent is the real managed host launcher.
 func (e *Executor) FencedHome() string {
 	if e.fenced != nil {
 		return ""
@@ -273,21 +269,10 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 }
 
 // RunManaged performs the real dynamic fenced launch for input's
-// attempt and step, but only when ctx itself carries genuine proof,
-// scoped to exactly this attempt and step, that a trusted engine
-// dispatch -- not this call's own caller -- already verified this
-// exact attempt is really admitted, and at what generation.
-// admission.ManagedDispatchGeneration is this package's only way to
-// read that proof; it can only ever be genuine, because minting it
-// lives in internal/engine/internal/dispatch, a package nested under
-// internal/engine that Go's own internal-import rule restricts to
-// code rooted there -- not this package, nor anything else outside
-// internal/engine's tree: a boundary the compiler enforces, not a
-// capability racing for first use. It takes no generation (or any
-// other claim) as a plain argument, and self-deriving the correct
-// one (e.g. via ownership.BindGeneration, which anyone can call)
-// proves only the attempt's durable generation, never that this call
-// is the engine's own trusted dispatch.
+// attempt and step, but only when ctx carries genuine proof, scoped
+// to this attempt and step kind, that a trusted engine dispatch
+// already admitted it, and at what generation -- minted in a package
+// nested under internal/engine that this package cannot import.
 func (e *Executor) RunManaged(ctx context.Context, input core.StepInput) (core.StepResult, error) {
 	generation, ok := admission.ManagedDispatchGeneration(ctx, input.AttemptID, input.StepID)
 	if !ok {
@@ -297,11 +282,8 @@ func (e *Executor) RunManaged(ctx context.Context, input core.StepInput) (core.S
 }
 
 func (e *Executor) run(ctx context.Context, input core.StepInput, managedGeneration *uint64) (core.StepResult, error) {
-	// Reject before any work -- claude path resolution, metadata, the
-	// command itself -- rather than after: a WithFencedHome Executor's
-	// dynamic fenced dispatch only ever proceeds for the one call that
-	// RunManaged itself verified against ctx's own genuine dispatch
-	// proof, never a bare claim.
+	// Reject before any work: proceed only for the one call RunManaged
+	// itself verified, never a bare claim.
 	if e.fenced == nil && e.fencedHomeSet && managedGeneration == nil {
 		return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
 	}
@@ -1010,7 +992,6 @@ func (e *Executor) resolveClaudePath() (string, error) {
 	}
 	return path, nil
 }
-
 
 // lookPathInEnv looks up file against the PATH value found in env,
 // rather than the current process's real PATH, so a test can control
