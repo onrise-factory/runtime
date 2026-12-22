@@ -20,15 +20,11 @@ func shQuote(s string) string {
 // real sbx binary on PATH, for the real sbx.Executor to drive
 // unmodified. Every command but these two passes through to realSbx
 // unchanged:
-//   - "exec <name> ... claude ..." (starting the agent) becomes
-//     "exec <name> <everything between the name and the exact "claude"
-//     token> sh <probePath>": the probe never reads CLI args, but a
-//     prefix such as "env -u GH_TOKEN -u GITHUB_TOKEN" between the name
-//     and "claude" survives into the substituted call. The scan starts
-//     only after the sandbox name, so a sandbox named "claude" never
-//     matches on its own name. A subshell does the scan so a caller
-//     whose command has no "claude" token falls through to the plain
-//     passthrough below with "$@" untouched.
+//   - "exec <name> ... claude ..." (starting the agent) becomes "exec
+//     <name> <everything up to the exact "claude" token> sh <probePath>":
+//     a prefix like "env -u GH_TOKEN -u GITHUB_TOKEN" survives. The scan
+//     starts only after the name, so a sandbox named "claude" never
+//     self-matches, and falls through to plain passthrough if not found.
 //   - "ls -q" (sbx.New's startup sweep, which deletes every "onrise-*"
 //     name it can see) is filtered to names starting with ownPrefix.
 //     realSbx's own output is captured first, so a failing real ls

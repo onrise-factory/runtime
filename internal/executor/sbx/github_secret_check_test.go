@@ -10,6 +10,30 @@ import (
 	"github.com/onrise-factory/runtime/internal/core"
 )
 
+// newExecutor combines newAttemptStore and New for tests that need no
+// other access to the store.
+func newExecutor(t *testing.T, runID, attemptID string) *Executor {
+	t.Helper()
+	e, err := New(nil, newAttemptStore(t, runID, attemptID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// assertNoAgentAndCleanedUp fails unless argv shows the agent never
+// started and the sandbox was removed.
+func assertNoAgentAndCleanedUp(t *testing.T, argv [][]string) {
+	t.Helper()
+	if agentCallStarted(argv) {
+		t.Fatalf("agent started: %v", argv)
+	}
+	last := argv[len(argv)-1]
+	if len(last) < 2 || last[0] != "rm" || last[1] != "--force" {
+		t.Fatalf("no cleanup: %v", argv)
+	}
+}
+
 // TestRunStopsOnApplyingGitHubSecret proves checkGithubSecret stops the
 // run, with no agent started and the sandbox removed, whenever a stored
 // GitHub secret applies — sandbox-scoped, global, or a custom secret
@@ -51,11 +75,7 @@ func TestRunStopsOnApplyingGitHubSecret(t *testing.T) {
 					return -1
 				}
 			}, tc.name)
-			store := newAttemptStore(t, runID, "attempt-1")
-			e, err := New(nil, store, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			e := newExecutor(t, runID, "attempt-1")
 			result, err := e.Run(context.Background(), core.StepInput{RunID: runID, StepID: "run_agent", AttemptID: "attempt-1", WorkDir: t.TempDir()})
 			argv := calls(t, log)
 
@@ -89,13 +109,7 @@ func TestRunStopsOnApplyingGitHubSecret(t *testing.T) {
 			if !strings.Contains(err.Error(), "sbx secret rm github") || !strings.Contains(err.Error(), "--sandbox") {
 				t.Fatalf("message missing remedies: %v", err)
 			}
-			if agentCallStarted(argv) {
-				t.Fatalf("agent started: %v", argv)
-			}
-			last := argv[len(argv)-1]
-			if len(last) < 2 || last[0] != "rm" || last[1] != "--force" {
-				t.Fatalf("no cleanup: %v", argv)
-			}
+			assertNoAgentAndCleanedUp(t, argv)
 		})
 	}
 }
@@ -114,12 +128,8 @@ func TestGithubSecretCheckUnclear(t *testing.T) {
 					t.Setenv("FAKE_SBX_SECRET_GLOBAL", mode)
 				}
 				runID := "run-unclear-" + mode + "-" + scope
-				store := newAttemptStore(t, runID, "attempt-1")
-				e, err := New(nil, store, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, err = e.Run(context.Background(), core.StepInput{RunID: runID, StepID: "run_agent", AttemptID: "attempt-1", WorkDir: t.TempDir()})
+				e := newExecutor(t, runID, "attempt-1")
+				_, err := e.Run(context.Background(), core.StepInput{RunID: runID, StepID: "run_agent", AttemptID: "attempt-1", WorkDir: t.TempDir()})
 				var secretErr *GitHubSecretError
 				if !errors.As(err, &secretErr) {
 					t.Fatalf("error = %v, want *GitHubSecretError", err)
@@ -130,14 +140,7 @@ func TestGithubSecretCheckUnclear(t *testing.T) {
 				if !strings.Contains(err.Error(), "did not give a clear answer") || !strings.Contains(err.Error(), "sbx version") {
 					t.Fatalf("unclear message = %v", err)
 				}
-				argv := calls(t, log)
-				if agentCallStarted(argv) {
-					t.Fatalf("agent started: %v", argv)
-				}
-				last := argv[len(argv)-1]
-				if len(last) < 2 || last[0] != "rm" || last[1] != "--force" {
-					t.Fatalf("no cleanup: %v", argv)
-				}
+				assertNoAgentAndCleanedUp(t, calls(t, log))
 			})
 		}
 	}
@@ -149,12 +152,8 @@ func TestGithubSecretCheckUnclear(t *testing.T) {
 
 		log, _ := fake(t)
 		t.Setenv("FAKE_SBX_SECRET_SANDBOX", "hang")
-		store := newAttemptStore(t, "run-unclear-timeout", "attempt-1")
-		e, err := New(nil, store, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = e.Run(context.Background(), core.StepInput{RunID: "run-unclear-timeout", StepID: "run_agent", AttemptID: "attempt-1", WorkDir: t.TempDir()})
+		e := newExecutor(t, "run-unclear-timeout", "attempt-1")
+		_, err := e.Run(context.Background(), core.StepInput{RunID: "run-unclear-timeout", StepID: "run_agent", AttemptID: "attempt-1", WorkDir: t.TempDir()})
 		var secretErr *GitHubSecretError
 		if !errors.As(err, &secretErr) {
 			t.Fatalf("error = %v, want *GitHubSecretError", err)
@@ -174,11 +173,7 @@ func TestGithubSecretCheckUnclear(t *testing.T) {
 func TestCancelDuringGithubSecretCheck(t *testing.T) {
 	log, _ := fake(t)
 	t.Setenv("FAKE_SBX_SECRET_SANDBOX", "hang")
-	store := newAttemptStore(t, "run-ghsecret-cancel", "attempt-1")
-	e, err := New(nil, store, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := newExecutor(t, "run-ghsecret-cancel", "attempt-1")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	time.AfterFunc(200*time.Millisecond, cancel)
@@ -190,14 +185,7 @@ func TestCancelDuringGithubSecretCheck(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || result.Status != core.StepCancelled {
 		t.Fatalf("cancel = %v, %v", result, err)
 	}
-	argv := calls(t, log)
-	if agentCallStarted(argv) {
-		t.Fatalf("agent started: %v", argv)
-	}
-	last := argv[len(argv)-1]
-	if len(last) < 2 || last[0] != "rm" || last[1] != "--force" {
-		t.Fatalf("no cleanup: %v", argv)
-	}
+	assertNoAgentAndCleanedUp(t, calls(t, log))
 }
 
 func TestGithubSecretTargetApplies(t *testing.T) {
@@ -206,6 +194,7 @@ func TestGithubSecretTargetApplies(t *testing.T) {
 		want   bool
 	}{
 		{"github.com", true},
+		{"github.com.", true},
 		{"api.github.com", true},
 		{"*.github.com", true},
 		{"**.github.com", true},

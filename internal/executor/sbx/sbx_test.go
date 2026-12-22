@@ -337,11 +337,9 @@ func TestRunSandboxLifecycle(t *testing.T) {
 	}
 }
 
-// findAgentCall returns the first logged "exec" call whose argv contains
-// an exact token match for agent ("claude" or "codex"), or nil if none
-// did. It is scoped to "exec" calls so the "run claude ..."/"run codex
-// ..." sandbox-creation call, whose second argument is the same agent
-// name, is never mistaken for the agent launch itself.
+// findAgentCall returns the first logged "exec" call containing an
+// exact token match for agent, or nil; scoped to "exec" so the "run
+// claude/codex ..." sandbox-creation call is never mistaken for it.
 func findAgentCall(argv [][]string, agent string) []string {
 	for _, args := range argv {
 		if len(args) == 0 || args[0] != "exec" {
@@ -379,11 +377,7 @@ func assertPrefixBeforeToken(t *testing.T, call []string, token string, prefix [
 func TestAgentStartDropsGitHubTokens(t *testing.T) {
 	t.Run("claude", func(t *testing.T) {
 		log, _ := fake(t)
-		store := newAttemptStore(t, "run-nogh-claude", "attempt-claude")
-		e, err := New(nil, store, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		e := newExecutor(t, "run-nogh-claude", "attempt-claude")
 		if _, err := e.Run(context.Background(), core.StepInput{RunID: "run-nogh-claude", StepID: "run_agent", AttemptID: "attempt-claude", WorkDir: t.TempDir()}); err != nil {
 			t.Fatal(err)
 		}
@@ -397,11 +391,7 @@ func TestAgentStartDropsGitHubTokens(t *testing.T) {
 	t.Run("codex", func(t *testing.T) {
 		log, _ := fake(t)
 		t.Setenv("CODEX_HOME", "/guest/codex")
-		store := newAttemptStore(t, "run-nogh-codex", "attempt-codex")
-		e, err := New(nil, store, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		e := newExecutor(t, "run-nogh-codex", "attempt-codex")
 		input := core.StepInput{RunID: "run-nogh-codex", StepID: "run_agent", AttemptID: "attempt-codex", WorkDir: t.TempDir(), Args: []string{"codex"}}
 		if _, err := e.Run(context.Background(), input); err != nil {
 			t.Fatal(err)
@@ -417,10 +407,8 @@ func TestAgentStartDropsGitHubTokens(t *testing.T) {
 	})
 }
 
-// TestFakeSbxRejectsExecFlagAfterSandboxName locks in the fixture's
-// position rule for sbx flags, directly against the built fake binary,
-// so a later regression in the fixture itself is caught rather than
-// only in production code.
+// TestFakeSbxRejectsExecFlagAfterSandboxName locks in the fixture's own
+// flag-position rule, against the built fake binary directly.
 func TestFakeSbxRejectsExecFlagAfterSandboxName(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "sbx")

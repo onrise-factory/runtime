@@ -24,5 +24,6 @@ To use level 2 with such a secret stored, either remove it (`sbx secret rm
 github`) or store it only for the sandboxes that need it, with `--sandbox`.
 
 Two limits: a registry secret (used to sign in to a package registry, not to
-GitHub) never stops a run, and a secret stored after the run has already
-started is not noticed.
+GitHub) never stops a run, and a secret stored after the agent has started is
+not noticed — the check queries live state right before the agent starts, so
+a secret stored earlier in the run is caught.

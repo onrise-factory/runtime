@@ -11,16 +11,12 @@ import (
 
 var ErrGitHubSecret = errors.New("sbx github secret")
 
-// githubSecretCheckTimeout bounds both secret ls calls together. It is a
-// package-level variable, not a constant, so a test can shorten it to
-// exercise the cancellation path without a real 20s wait.
+// githubSecretCheckTimeout bounds both secret ls calls; a variable, not
+// a constant, so a test can shorten it to exercise cancellation.
 var githubSecretCheckTimeout = 20 * time.Second
 
-// GitHubSecretError reports that sbx has a stored GitHub secret that
-// applies to the sandbox the executor just created, or that the check
-// could not establish whether one does. Unclear is true in the second
-// case: the check itself failed to run or returned something other than
-// a well-formed listing.
+// GitHubSecretError reports an applying stored GitHub secret, or that
+// the check could not tell; Unclear is true in the second case.
 type GitHubSecretError struct {
 	Unclear bool
 }
@@ -35,32 +31,28 @@ func (e *GitHubSecretError) Unwrap() error        { return ErrGitHubSecret }
 func (e *GitHubSecretError) Is(target error) bool { return target == ErrGitHubSecret }
 func (e *GitHubSecretError) ExitCode() int        { return 2 }
 
-// secretListing mirrors the shape of `sbx secret ls --json`. Secrets and
-// CustomSecrets are pointers so a missing or JSON-null field (as
-// opposed to a present, empty array) can be told apart from a usable
-// answer: both are treated as unclear.
+// secretListing mirrors `sbx secret ls --json`. Both fields are
+// pointers so a missing or null array reads as unclear, not empty.
 type secretListing struct {
 	Secrets       *[]secretEntry       `json:"secrets"`
 	CustomSecrets *[]customSecretEntry `json:"custom_secrets"`
 }
 
-// secretEntry is the one shape checkGithubSecret reads from a `secrets`
-// entry. Type and Name are pointers for the same reason as above: an
-// entry missing either field is unclear, not silently "does not apply".
+// secretEntry is one `secrets` entry; Type and Name are pointers so a
+// missing field reads as unclear, not "does not apply".
 type secretEntry struct {
 	Type *string `json:"type"`
 	Name *string `json:"name"`
 }
 
-// customSecretEntry is the one shape checkGithubSecret reads from a
-// `custom_secrets` entry.
+// customSecretEntry is one `custom_secrets` entry.
 type customSecretEntry struct {
 	Targets *[]string `json:"targets"`
 }
 
-// parseListing decodes one `secret ls --json` answer. unclear is true
-// for invalid JSON, a missing or null top-level array, or an entry
-// missing a field the rule below reads.
+// parseListing decodes one `secret ls --json` answer; unclear covers
+// invalid JSON, a missing/null array, or an entry missing a field used
+// above.
 func parseListing(data []byte) (secrets []secretEntry, customTargets [][]string, unclear bool) {
 	var listing secretListing
 	if err := json.Unmarshal(data, &listing); err != nil {
@@ -85,34 +77,22 @@ func parseListing(data []byte) (secrets []secretEntry, customTargets [][]string,
 }
 
 // githubSecretApplies reports whether a custom secret's target may
-// match github.com or a subdomain of it. It errs towards applying: an
-// unparseable or unusual target applies rather than being waved through.
+// match github.com or a subdomain of it. It errs towards applying.
 //
-// It lower-cases the target, drops a trailing numeric port, and drops
-// any leading label that is exactly "*" or "**". What remains applies
-// when it is empty, still contains a character other than a letter,
-// digit, "-" or ".", is exactly "github.com" or ends in ".github.com",
-// or — only when a leading wildcard label was dropped — is a parent
-// domain of github.com (so "*.com" applies, but "*.example.com" does
-// not). Everything else does not apply.
+// It lower-cases the target, drops a trailing numeric port and one
+// trailing dot, then drops any leading "*"/"**" label. What remains
+// applies when empty, when it has a character other than a letter,
+// digit, "-" or ".", when it is "github.com" or ends in ".github.com",
+// or — only after a dropped wildcard — when it is a parent domain of
+// github.com (so "*.com" applies, but "*.example.com" does not).
 func githubSecretApplies(target string) bool {
 	t := strings.ToLower(target)
-
 	if idx := strings.LastIndex(t, ":"); idx >= 0 {
-		port := t[idx+1:]
-		if port != "" {
-			allDigits := true
-			for _, r := range port {
-				if r < '0' || r > '9' {
-					allDigits = false
-					break
-				}
-			}
-			if allDigits {
-				t = t[:idx]
-			}
+		if port := t[idx+1:]; port != "" && strings.IndexFunc(port, func(r rune) bool { return r < '0' || r > '9' }) == -1 {
+			t = t[:idx]
 		}
 	}
+	t = strings.TrimSuffix(t, ".")
 
 	hadWildcard := false
 	for {
@@ -145,18 +125,14 @@ func githubSecretApplies(target string) bool {
 	if t == "github.com" || strings.HasSuffix(t, ".github.com") {
 		return true
 	}
-	if hadWildcard && strings.HasSuffix("github.com", "."+t) {
-		return true
-	}
-	return false
+	return hadWildcard && strings.HasSuffix("github.com", "."+t)
 }
 
-// checkGithubSecret looks for a stored sbx GitHub secret that applies
-// to the named sandbox, with two scoped `secret ls --json` calls (the
-// sandbox's own secrets, then the global ones): two scoped queries
-// avoid relying on the label sbx gives the global scope, which design.md
-// records as never having been observed. Neither call uses --service,
-// because that filter drops custom_secrets entirely.
+// checkGithubSecret looks for a stored sbx GitHub secret that applies to
+// the named sandbox, via two scoped `secret ls --json` calls (the
+// sandbox's own secrets, then the global ones) instead of one unscoped
+// call, since sbx has no fixed label for the global scope. Neither call
+// uses --service, since that filter drops custom_secrets.
 func (e *Executor) checkGithubSecret(ctx context.Context, name string) error {
 	checkCtx, cancel := context.WithTimeout(ctx, githubSecretCheckTimeout)
 	defer cancel()

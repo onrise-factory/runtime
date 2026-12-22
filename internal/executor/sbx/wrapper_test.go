@@ -192,10 +192,8 @@ func TestRealAgentWrapperRefusesToClaimAnExistingName(t *testing.T) {
 }
 
 // TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe proves
-// the wrapper's exec substitution keeps every flag before the name and
-// every token up to the agent binary (the "env -u GH_TOKEN -u
-// GITHUB_TOKEN" prefix), instead of collapsing the call to "exec <name>
-// sh -c <probe>".
+// exec substitution keeps every flag and the "env -u" prefix up to the
+// agent binary, instead of collapsing to "exec <name> sh -c <probe>".
 func TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe(t *testing.T) {
 	wrapperBin, fakeTarget, stateFile, logFile := buildWrapperFixture(t)
 
@@ -220,9 +218,8 @@ func TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe(t *testing.
 }
 
 // TestRealAgentWrapperForwardsSecretListingOnly proves the wrapper
-// forwards only the two read-only secret listing shapes the production
-// code uses, scoped to a sandbox this test created, and refuses every
-// other secret subcommand without forwarding it.
+// forwards only the two read-only secret listing shapes, and refuses
+// every other secret subcommand without forwarding it.
 func TestRealAgentWrapperForwardsSecretListingOnly(t *testing.T) {
 	wrapperBin, fakeTarget, stateFile, logFile := buildWrapperFixture(t)
 
