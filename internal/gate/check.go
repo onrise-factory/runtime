@@ -12,6 +12,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/csfs"
 )
 
+// RunCheck runs a mapped check inside worktree, retrying failed attempts as configured.
 func (r *Runner) RunCheck(ctx context.Context, check csfs.Check, worktree string) (Result, error) {
 	var result Result
 	if check.RetriesMax < 0 || check.RetriesBackoffSeconds < 0 || check.TimeoutSeconds < 0 || len(check.Command) == 0 {

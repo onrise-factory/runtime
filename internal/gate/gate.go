@@ -14,15 +14,22 @@ import (
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
+// OutputLimit is the maximum retained byte count per output stream.
 const OutputLimit = 10 * 1024 * 1024
 
+// ErrWorkingDirectory means the requested directory is invalid, missing, not a directory, or outside the worktree.
 var ErrWorkingDirectory = errors.New("gate: invalid working directory")
+
+// ErrDurationOverflow means a CSFS seconds value cannot fit in time.Duration.
 var ErrDurationOverflow = errors.New("gate: duration overflow")
 
+// Command is one command in its original CSFS form. Argv has one element for a string command.
 type Command struct {
 	Argv     []string
 	IsString bool
 }
+
+// Attempt is the observed outcome of one invocation. StartTime is UTC wall time; DurationMillis is elapsed milliseconds.
 type Attempt struct {
 	Command         Command
 	ExitCode        int
@@ -36,17 +43,24 @@ type Attempt struct {
 	StderrTruncated bool
 	StartError      error
 }
+
+// Result includes every started or attempted invocation in order. Passed means the last attempt exited zero.
 type Result struct {
 	Attempts []Attempt
 	Passed   bool
 }
+
+// Option configures a Runner.
 type Option func(*Runner)
+
+// Runner runs commands and checks.
 type Runner struct {
 	now       func() time.Time
 	wait      func(context.Context, time.Duration) error
 	stopGrace time.Duration
 }
 
+// New constructs a runner with a real clock, cancellable waits, and the standard process stop grace.
 func New(opts ...Option) *Runner {
 	r := &Runner{now: time.Now, wait: func(ctx context.Context, d time.Duration) error {
 		timer := time.NewTimer(d)
@@ -63,6 +77,8 @@ func New(opts ...Option) *Runner {
 	}
 	return r
 }
+
+// WithClock supplies the timestamp source and cancellable retry wait; nil functions retain their defaults.
 func WithClock(now func() time.Time, wait func(context.Context, time.Duration) error) Option {
 	return func(r *Runner) {
 		if now != nil {
@@ -73,6 +89,8 @@ func WithClock(now func() time.Time, wait func(context.Context, time.Duration) e
 		}
 	}
 }
+
+// WithStopGrace overrides procs' 10-second SIGTERM grace; d must be positive.
 func WithStopGrace(d time.Duration) Option {
 	return func(r *Runner) {
 		if d > 0 {
@@ -81,6 +99,7 @@ func WithStopGrace(d time.Duration) Option {
 	}
 }
 
+// RunCommand runs exactly one command in dir, with no retry. A zero timeout means no limit.
 func (r *Runner) RunCommand(ctx context.Context, command Command, dir string, timeout time.Duration) (Attempt, error) {
 	if len(command.Argv) == 0 || timeout < 0 {
 		return Attempt{}, fmt.Errorf("gate: invalid command or timeout")
