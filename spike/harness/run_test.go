@@ -239,7 +239,7 @@ done
 	}
 
 	start := time.Now()
-	killChildAndWait(ap)
+	killChildAndWait(ap, nil)
 	elapsed := time.Since(start)
 	if elapsed > 2*time.Second {
 		t.Errorf("killChildAndWait took %s, want well under 2s -- it must never wait on ap.Wait() alone to end a child stuck ignoring EOF on its ack read", elapsed)
@@ -422,6 +422,79 @@ func TestClassifyChildStderr_PrefixLookalike_DoesNotFalselyClassify(t *testing.T
 	}
 }
 
+// TestClassifyChildStderr_CleanupEPermFailure_PreservesStructuredFields
+// covers the second review blocker: collapsing every "action ... failed"
+// diagnostic to the same undifferentiated label discards the one
+// structured, already-safe information a cleanupLeftoverProcesses EPERM
+// failure carries -- which action (and, for approve/cancel, which kill
+// point, K6/K7), which engine, that the role was "agent", and the
+// numeric process-group id the kernel refused to signal. classifyChildStderr
+// must now surface exactly those fields instead of the generic label,
+// for both the "recovery:" and "engine-harness:" prefixes.
+func TestClassifyChildStderr_CleanupEPermFailure_PreservesStructuredFields(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want string
+	}{
+		{
+			name: "recovery cancel K7",
+			line: `recovery: action "cancel" on engine "stub" failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: operation not permitted` + "\n",
+			want: `recovery: action failed (op=cancel/K7 engine=stub role=agent pgid=4242 errno=EPERM)`,
+		},
+		{
+			name: "engine-harness approve K6",
+			line: `engine-harness: action "approve" on engine "stub-double-approval" failed: cleanupLeftoverProcesses: role=agent: signaling process group 99: operation not permitted` + "\n",
+			want: `engine-harness: action failed (op=approve/K6 engine=stub-double-approval role=agent pgid=99 errno=EPERM)`,
+		},
+		{
+			name: "resume has no kill-point category",
+			line: `recovery: action "resume" on engine "stub" failed: cleanupLeftoverProcesses: role=agent: signaling process group 7: operation not permitted` + "\n",
+			want: `recovery: action failed (op=resume engine=stub role=agent pgid=7 errno=EPERM)`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := classifyChildStderr(c.line)
+			if got != c.want {
+				t.Errorf("classifyChildStderr(%q) = %q, want %q", c.line, got, c.want)
+			}
+		})
+	}
+}
+
+// TestClassifyChildStderr_CleanupFailure_UnsafeFieldsFallBackToGeneric
+// is the negative companion: classifyActionFailure must never guess at a
+// partial decomposition. A role outside classifyRole's fixed enum, or an
+// error that is not exactly the kernel's own EPERM text, falls back to
+// classifyChildStderr's existing generic "action failed" label -- the
+// same one TestClassifyChildStderr_KnownPrefix_NeverEchoesDynamicSuffix
+// already pins for arbitrary dynamic suffixes -- rather than embedding
+// any of this diagnostic's unvalidated text.
+func TestClassifyChildStderr_CleanupFailure_UnsafeFieldsFallBackToGeneric(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "role not in classifyRole's enum",
+			line: `recovery: action "cancel" on engine "stub" failed: cleanupLeftoverProcesses: role=github: signaling process group 4242: operation not permitted` + "\n",
+		},
+		{
+			name: "not an EPERM errno",
+			line: `recovery: action "cancel" on engine "stub" failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: no such file or directory` + "\n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := classifyChildStderr(c.line)
+			if got != "recovery: action failed" {
+				t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback \"recovery: action failed\", never a partial decomposition", c.line, got)
+			}
+		})
+	}
+}
+
 // TestNewAnnouncingChild_DescendantInheritsStderr_WaitDoesNotHang is the
 // regression for a real hang: when cmd.Stderr is a plain io.Writer (not
 // an *os.File), the exec package pipes it through its own internal
@@ -510,6 +583,7 @@ exit 0
 	if err := ap.Wait(); err != nil {
 		t.Errorf("ap.Wait() = %v, want nil", err)
 	}
+	stderr.signalExited()
 
 	select {
 	case <-stderr.done:
@@ -528,16 +602,59 @@ exit 0
 	}
 }
 
+// TestCapturedStderr_LiveChildWritingPastDrainTimeout_NotLost is the
+// regression for the first review blocker: the old drain set a read
+// deadline of childStderrDrainTimeout (2s) from when its goroutine
+// started, not from when the direct child actually exited. A child that
+// is still alive and legitimately writing to its own stderr past that
+// mark would have its pipe's read end closed out from under it,
+// SIGPIPE/EPIPE-ing its next write and losing the delayed diagnostic,
+// even though the child's own exit (and exit code) is otherwise
+// perfectly normal. Bounding from signalExited instead of goroutine
+// start means a still-live child is never bounded at all.
+func TestCapturedStderr_LiveChildWritingPastDrainTimeout_NotLost(t *testing.T) {
+	script := `
+sleep 2.2
+echo delayed-diagnostic 1>&2
+exit 3
+`
+	ap, stderr, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", script})
+	if err != nil {
+		t.Fatalf("newAnnouncingChild: %v", err)
+	}
+	pid := ap.Cmd.Process.Pid
+	t.Cleanup(func() { _ = KillProcessGroupUntilDead(pid, 5*time.Second) })
+
+	for {
+		_, ok, err := ap.Events.Next()
+		if err != nil {
+			t.Fatalf("reading announcements: %v", err)
+		}
+		if !ok {
+			break
+		}
+	}
+	waitErr := ap.Wait()
+	stderr.signalExited()
+	if waitErr == nil {
+		t.Fatal("ap.Wait() = nil, want the script's exit status 3")
+	}
+	if got := stderr.awaited(); got != "delayed-diagnostic" {
+		t.Errorf("stderr.awaited() = %q, want %q -- a diagnostic written by a still-live child past the old 2s-from-start deadline must not be lost, and the child's own exit must stay unaffected (SIGPIPE/EPIPE must never reach it)", got, "delayed-diagnostic")
+	}
+}
+
 // TestCapturedStderr_Awaited_NeverRacesEarlyReadAcrossManyRuns is the
 // regression for the other half of the review blocker: with no
 // synchronization beyond boundedBuffer's own mutex, a read of the
 // captured text right after Wait() returns can run ahead of drain's
 // last Write -- not a data race (the mutex rules that out), but a real
 // logical race that can under-report a diagnostic that was genuinely
-// available moments later. awaited()'s bounded grace period closes that
-// window in the common (no misbehaving descendant) case; run many
-// iterations, intended to also be run under -race and -count>1, to
-// make that reliable rather than incidental.
+// available moments later. awaited() now waits for drain itself to
+// finish instead of racing a fixed wall-clock grace against it, so this
+// can never under-report; run many iterations, intended to also be run
+// under -race and -count>1, to make that reliable rather than
+// incidental.
 func TestCapturedStderr_Awaited_NeverRacesEarlyReadAcrossManyRuns(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		ap, stderr, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", "echo boom-diagnostic 1>&2; exit 7"})
@@ -556,6 +673,7 @@ func TestCapturedStderr_Awaited_NeverRacesEarlyReadAcrossManyRuns(t *testing.T) 
 		if err := ap.Wait(); err == nil {
 			t.Fatalf("iteration %d: ap.Wait() = nil, want the script's exit status 7", i)
 		}
+		stderr.signalExited()
 		if got := stderr.awaited(); got != "boom-diagnostic" {
 			t.Fatalf("iteration %d: awaited() = %q, want %q -- an early, unsynchronized read must never race drain's last write", i, got, "boom-diagnostic")
 		}
@@ -592,6 +710,7 @@ func TestNewAnnouncingChild_CapturesStderr_ReportedOnFailure(t *testing.T) {
 	if err := ap.Wait(); err == nil {
 		t.Fatal("ap.Wait() = nil, want the script's exit status 7")
 	}
+	stderr.signalExited()
 	if got := stderr.awaited(); got != "boom-diagnostic" {
 		t.Errorf("stderr.awaited() = %q, want %q: newAnnouncingChild must capture the child's stderr for diagnosis", got, "boom-diagnostic")
 	}

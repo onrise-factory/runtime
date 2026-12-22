@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -136,67 +138,101 @@ const maxCapturedChildStderrBytes = 4096
 
 // childStderrDrainTimeout bounds how long newAnnouncingChild's own
 // stderr-draining goroutine (see capturedStderr.drain) keeps reading
-// after it starts. A descendant the runtime-under-test child forked,
-// without itself closing the fd on exec, can hold this pipe's write end
-// open long after the directly-exec'd child has exited; without a
-// bound, that would leak one goroutine and one open file descriptor per
-// such invocation, indefinitely, across every run a harness loop (Run,
-// the recovery matrix, ...) drives. Deliberately independent of, and far
-// shorter than, Cmd.Wait()'s own kill-point/I4 timeouts: this only
-// bounds a best-effort diagnostic capture, never any real cleanup,
-// kill-point or recovery timing elsewhere in this package.
+// after the directly-exec'd child has exited (capturedStderr.signalExited).
+// A descendant the runtime-under-test child forked, without itself
+// closing the fd on exec, can hold this pipe's write end open long after
+// the direct child is gone; without a bound measured from that exit,
+// this goroutine would either leak indefinitely (no bound at all) or, if
+// the bound instead ran from when the goroutine started, could expire
+// while the direct child is still alive and legitimately writing to its
+// own stderr -- closing the pipe's read end out from under a live writer
+// raises SIGPIPE/EPIPE on its next write and loses whatever diagnostic it
+// was about to report. Measuring strictly from signalExited avoids both:
+// a still-live child is never bounded at all, only a descendant still
+// holding the pipe open after the direct child has already exited is.
+// Deliberately independent of, and far shorter than, Cmd.Wait()'s own
+// kill-point/I4 timeouts: this only bounds a best-effort diagnostic
+// capture, never any real cleanup, kill-point or recovery timing
+// elsewhere in this package.
 const childStderrDrainTimeout = 2 * time.Second
 
-// childStderrReadGrace bounds how long stderrSuffix's caller waits for
-// capturedStderr.drain to finish before reading whatever it captured so
-// far. Cmd.Wait() returning and drain's goroutine reaching EOF on its
-// pipe are two independently scheduled completions (process reaping vs.
-// the kernel noticing the last write-end copy closed) with no ordering
-// between them; reading immediately on the common, well-behaved path --
-// no descendant inheriting the pipe -- can race ahead of a copy that in
-// fact finishes a moment later, under-reporting a diagnostic that was
-// genuinely available. Unlike childStderrDrainTimeout this is paid on
-// every diagnostic read, so it stays short.
-const childStderrReadGrace = 200 * time.Millisecond
-
 // capturedStderr is a child's captured, bounded stderr together with a
-// signal for when capturing it is done -- EOF, a read error, or
-// childStderrDrainTimeout, whichever comes first (see drain). done lets
-// awaited give the common case a real chance to finish before reading,
-// without ever blocking indefinitely on a misbehaving descendant.
+// signal for when capturing it is done -- EOF/a read error on the pipe,
+// or childStderrDrainTimeout after the direct child has exited
+// (signalExited), whichever comes first (see drain). done is only ever
+// closed once drain has actually finished, so a caller that waits on it
+// (awaited) never reads a partial capture racing drain's last write.
 type capturedStderr struct {
 	buf  *boundedBuffer
 	done chan struct{}
+
+	// childExited is closed exactly once, by signalExited, when the
+	// directly-exec'd child (not any descendant it may have forked) has
+	// been reaped. Every caller that calls Wait on the paired
+	// AnnouncingProcess must also call signalExited, or drain blocks
+	// for as long as the pipe's write end stays open.
+	childExited chan struct{}
+	exitOnce    sync.Once
 }
 
 func newCapturedStderr(limit int) *capturedStderr {
-	return &capturedStderr{buf: &boundedBuffer{limit: limit}, done: make(chan struct{})}
+	return &capturedStderr{
+		buf:         &boundedBuffer{limit: limit},
+		done:        make(chan struct{}),
+		childExited: make(chan struct{}),
+	}
 }
 
-// drain copies r into c.buf until EOF, a read error, or
-// childStderrDrainTimeout elapses, then closes r and signals c.done. It
-// must always run in its own goroutine, one newAnnouncingChild never
-// joins with Cmd.Wait() (see that function's doc for why), and it always
-// closes r itself -- on every exit, including the deadline -- so no path
-// through it leaks the file descriptor.
+// signalExited tells drain that the direct child has been reaped, so a
+// descendant still holding the pipe's write end open is bounded from
+// here, not from whenever drain's goroutine happened to start. Safe to
+// call more than once (only the first call has any effect) or never
+// (drain then waits for EOF alone, exactly as a child that closes its
+// own stderr on exit already produces).
+func (c *capturedStderr) signalExited() {
+	c.exitOnce.Do(func() { close(c.childExited) })
+}
+
+// drain copies r into c.buf until EOF or a read error, then closes r and
+// signals c.done. It must always run in its own goroutine, one
+// newAnnouncingChild never joins with Cmd.Wait() (see that function's
+// doc for why), and it always closes r itself so no path through it
+// leaks the file descriptor. While the direct child is still alive this
+// waits indefinitely: closing a live child's own pipe out from under it
+// would raise SIGPIPE/EPIPE on its next write and lose a diagnostic it
+// was still in the middle of reporting. Only once signalExited reports
+// that the direct child has actually exited does this bound further
+// waiting, to childStderrDrainTimeout, for a descendant that forked from
+// the child and still holds the write end open without having closed it
+// on exec.
 func (c *capturedStderr) drain(r *os.File) {
 	defer close(c.done)
 	defer func() { _ = r.Close() }()
-	_ = r.SetReadDeadline(time.Now().Add(childStderrDrainTimeout))
-	_, _ = io.Copy(c.buf, r)
+
+	copyDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(c.buf, r)
+		close(copyDone)
+	}()
+
+	select {
+	case <-copyDone:
+		return
+	case <-c.childExited:
+	}
+	select {
+	case <-copyDone:
+	case <-time.After(childStderrDrainTimeout):
+	}
 }
 
-// awaited reports c's captured text, first giving drain up to
-// childStderrReadGrace to finish normally -- the common case, where the
-// direct child already exited and so already closed its only copy of
-// the pipe's write end -- rather than reading whatever happened to have
-// arrived by whatever moment the caller got here (see
-// childStderrReadGrace).
+// awaited reports c's captured text, waiting for drain to actually
+// finish first. Every caller reaches this only after the direct child
+// has already been reaped (see signalExited's doc), at which point drain
+// is bounded by childStderrDrainTimeout at the latest, so this never
+// blocks indefinitely.
 func (c *capturedStderr) awaited() string {
-	select {
-	case <-c.done:
-	case <-time.After(childStderrReadGrace):
-	}
+	<-c.done
 	return c.buf.String()
 }
 
@@ -266,9 +302,67 @@ var knownChildStderrLines = []struct {
 	{"engine-harness: action ", "engine-harness: action failed"},
 }
 
+// actionKillPoint names the kill point a child action corresponds to,
+// for the two actions runOneAttempt's K6/K7 cases attribute a specific
+// kill point to; "start" drives K1-K5 and "resume" drives every restart,
+// so neither maps to one single cause category here.
+var actionKillPoint = map[string]string{"approve": "K6", "cancel": "K7"}
+
+// actionFailureCleanupEPermPattern is the one shape among "<prefix>:
+// action %q on engine %q failed: ..." diagnostics (see
+// spike/cmd/recovery/main.go's runChild and internal/engine's
+// harness_shim_test.go) that classifyActionFailure is willing to
+// decompose into structured fields instead of collapsing to
+// classifyChildStderr's generic "action failed" label: a
+// cleanupLeftoverProcesses EPERM, as produced only by
+// spike/harness/stub's cleanupLeftoverProcesses and killGroup (see
+// common.go) when a recorded pgid can no longer be signaled. Matching
+// this pattern is not by itself treated as proof the captured groups are
+// safe to embed -- classifyActionFailure re-validates every one of them
+// against a small, fixed, known-safe set before using any of them.
+var actionFailureCleanupEPermPattern = regexp.MustCompile(
+	`^(recovery|engine-harness): action "([a-z]+)" on engine "([A-Za-z0-9_.-]{1,64})" failed: cleanupLeftoverProcesses: role=([a-z]+): signaling process group (\d{1,10}): .*operation not permitted$`,
+)
+
+// classifyActionFailure decomposes line into a diagnostic that preserves
+// the operation, its kill-point cause category (K6 for approve, K7 for
+// cancel), the engine name, the role and the numeric process-group id of
+// a cleanupLeftoverProcesses EPERM failure -- the one documented residual
+// risk of this package's own macOS process cleanup (signaling a pgid the
+// OS has since reused) -- instead of collapsing it to the same
+// undifferentiated label as every other action failure. Every field is
+// re-validated here after the regex match (the role against
+// classifyRole's fixed enum; the pgid parsed back to confirm it does not
+// overflow); line itself is never otherwise trusted. Anything that does
+// not match this exact shape, or whose role is not "agent", reports
+// ok=false so the caller falls back to the generic label, never a
+// partial or best-guess decomposition -- in particular, the arbitrary
+// text a real Engine implementation's error can otherwise carry (a path,
+// a secret, a control character) never reaches this far.
+func classifyActionFailure(line string) (label string, ok bool) {
+	m := actionFailureCleanupEPermPattern.FindStringSubmatch(line)
+	if m == nil {
+		return "", false
+	}
+	prefix, op, engine, role, pgidStr := m[1], m[2], m[3], m[4], m[5]
+	if classifyRole(role) != "agent" {
+		return "", false
+	}
+	pgid, err := strconv.Atoi(pgidStr)
+	if err != nil {
+		return "", false
+	}
+	cause := op
+	if kp, isKillPointAction := actionKillPoint[op]; isKillPointAction {
+		cause = op + "/" + kp
+	}
+	return fmt.Sprintf("%s: action failed (op=%s engine=%s role=agent pgid=%d errno=EPERM)", prefix, cause, engine, pgid), true
+}
+
 // classifyChildStderr reduces s -- a captured, bounded child-stderr
 // string -- to a diagnostic safe to embed in a harness-level error or CI
-// log: a fixed label if s's first line starts with one of
+// log: classifyActionFailure's structured decomposition when it applies,
+// otherwise a fixed label if s's first line starts with one of
 // knownChildStderrLines's prefixes, or a byte count otherwise. Never the
 // content. A runtime-under-test child's stderr is not limited to this
 // package's own known diagnostic lines -- it is whatever the real agent
@@ -276,7 +370,8 @@ var knownChildStderrLines = []struct {
 // secrets, filesystem paths, or terminal control sequences, none of
 // which this package has any business reproducing, and a line that
 // merely starts with a recognized prefix is no exception: only the
-// fixed label is ever returned, never the prefix-matched line itself.
+// fixed label (or classifyActionFailure's validated fields) is ever
+// returned, never the prefix-matched line itself.
 func classifyChildStderr(s string) string {
 	if s == "" {
 		return ""
@@ -284,6 +379,9 @@ func classifyChildStderr(s string) string {
 	line := s
 	if i := strings.IndexByte(line, '\n'); i >= 0 {
 		line = line[:i]
+	}
+	if label, ok := classifyActionFailure(line); ok {
+		return label
 	}
 	for _, k := range knownChildStderrLines {
 		if strings.HasPrefix(line, k.prefix) {
@@ -370,12 +468,19 @@ func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingPr
 // and exiting. Unlike AnnouncingProcess.Kill (used at an intended kill
 // point, where signaling only the one process, not everything it may
 // have spawned, is the point), this is a harness-level bailout, so
-// killing more than that one process is correct here.
-func killChildAndWait(ap *AnnouncingProcess) {
+// killing more than that one process is correct here. stderr may be nil
+// (a caller with no paired capturedStderr, e.g. a test driving a bare
+// AnnouncingProcess directly); otherwise this always calls
+// stderr.signalExited after reaping the child, the same obligation every
+// other ap.Wait() call site in this package carries.
+func killChildAndWait(ap *AnnouncingProcess, stderr *capturedStderr) {
 	if ap.Cmd.Process != nil {
 		_ = KillProcessGroupUntilDead(ap.Cmd.Process.Pid, 5*time.Second)
 	}
 	_ = ap.Wait()
+	if stderr != nil {
+		stderr.signalExited()
+	}
 }
 
 // runChildKilledAt starts the runtime-under-test, Acks every kill-point
@@ -405,7 +510,7 @@ func runChildKilledAt(ctx context.Context, binary string, f childFlags, target K
 			// reading its own ack channel for an Ack this process has
 			// now given up sending; killChildAndWait guarantees it is
 			// dead instead of trusting it to notice and exit on its own.
-			killChildAndWait(ap)
+			killChildAndWait(ap, stderr)
 			return time.Time{}, time.Time{}, fmt.Errorf("reading announcements (action %s): %w", f.action, err)
 		}
 		if !ok {
@@ -417,18 +522,19 @@ func runChildKilledAt(ctx context.Context, binary string, f childFlags, target K
 		if ev.KillPoint == string(target) {
 			killAt = time.Now()
 			if err := ap.Kill(); err != nil {
-				killChildAndWait(ap)
+				killChildAndWait(ap, stderr)
 				return time.Time{}, time.Time{}, fmt.Errorf("sending SIGKILL (action %s, target %s): %w", f.action, target, err)
 			}
 			killed = true
 			break
 		}
 		if err := ap.Ack(); err != nil {
-			killChildAndWait(ap)
+			killChildAndWait(ap, stderr)
 			return time.Time{}, time.Time{}, fmt.Errorf("acking past %s (action %s): %w", ev.KillPoint, f.action, err)
 		}
 	}
 	_ = ap.Wait() // the kill makes this an expected non-nil error; nothing to assert on.
+	stderr.signalExited()
 	killConfirmedAt = time.Now()
 
 	if !killed {
@@ -449,7 +555,7 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 	for {
 		ev, ok, err := ap.Events.Next()
 		if err != nil {
-			killChildAndWait(ap)
+			killChildAndWait(ap, stderr)
 			return fmt.Errorf("reading announcements (action %s): %w", f.action, err)
 		}
 		if !ok {
@@ -459,12 +565,14 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 			continue
 		}
 		if err := ap.Ack(); err != nil {
-			killChildAndWait(ap)
+			killChildAndWait(ap, stderr)
 			return fmt.Errorf("acking past %s (action %s): %w", ev.KillPoint, f.action, err)
 		}
 	}
-	if err := ap.Wait(); err != nil {
-		return fmt.Errorf("child (action %s) failed: %w%s", f.action, err, stderrSuffix(stderr))
+	waitErr := ap.Wait()
+	stderr.signalExited()
+	if waitErr != nil {
+		return fmt.Errorf("child (action %s) failed: %w%s", f.action, waitErr, stderrSuffix(stderr))
 	}
 	return nil
 }
@@ -550,7 +658,7 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 	// own ack read mid-flight if called any earlier.
 	<-readerDone
 	if readerErr != nil {
-		killChildAndWait(ap)
+		killChildAndWait(ap, stderr)
 		<-i4Done
 		return 0, false, "", fmt.Errorf("reading announcements during restart (action %s): %w", f.action, readerErr)
 	}
@@ -565,6 +673,7 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 	// cleanupLeftoverProcesses signaling a reused PID -- is traceable
 	// instead of reading identically to one still genuinely in progress.
 	waitErr := ap.Wait()
+	stderr.signalExited()
 	<-i4Done
 
 	// No status line ever means I4 cannot tell whether this restart
