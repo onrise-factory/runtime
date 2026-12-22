@@ -163,14 +163,10 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 			replaySafe = false
 		}
 	}
-	// writeStep (executor.go) durably marks a RunAgent step in_progress
-	// before that step's real fenced launch ever runs, so for a managed
-	// attempt a crash in exactly that gap leaves no launch directory for
-	// the loop above to find at all -- the missing-latest-launch case a
-	// stage's eventual git commit, made only once it finishes, can never
-	// catch. Deny replay unless that exact stage's launch independently
-	// fences. An unmanaged Agent never reaches ownership.Reserve at all,
-	// so this never applies to it.
+	// writeStep (executor.go) marks a step in_progress before its real
+	// fenced launch runs, so a managed crash in that gap leaves no
+	// launch directory above to find. Unmanaged Agents never reach
+	// ownership.Reserve, so this never applies to them.
 	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
 	managed := isFencedHost && fha.fencedHome() == p.options.Home
 	if managed && current.Kind == core.StepRunAgent && current.Status == stepInProgress {

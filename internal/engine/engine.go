@@ -578,9 +578,8 @@ func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool 
 			return false
 		}
 	}
-	// A stage beyond the proven prefix already committed means real
-	// progress outran ownership's own evidence -- fail closed rather
-	// than reset/replay from a stale shorter prefix.
+	// A stage beyond the proven prefix already committed: fail closed
+	// rather than reset/replay from a stale shorter prefix.
 	for i := len(entries); i < len(steps); i++ {
 		if durableStageCommitted(row.WorkDir, row.AttemptID, i) {
 			return false

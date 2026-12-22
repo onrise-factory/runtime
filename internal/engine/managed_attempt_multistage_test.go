@@ -109,7 +109,6 @@ func TestRecover_ManagedAttemptMultiStage_OneUnprovenStageRejectsAdmission(t *te
 	if err := ownership.Launch(context.Background(), dir1, record1, func() (int, error) { return 424242, nil }); err != nil {
 		t.Fatalf("ownership.Launch: %v", err)
 	}
-
 	if err := eng.Recover(context.Background()); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
@@ -232,14 +231,11 @@ func TestRecover_ManagedAttemptMultiStage_StrayLaunchDirectoryRejectsAdmission(t
 }
 
 // TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt
-// proves recovering A through an engine admitting only A never
-// delivers B's already-reserved-but-undelivered decision nor
-// reconciles C's Store-only crash intent: a Reopen scoped to one
-// attempt must never mutate another attempt's side effects, even
-// though Recover's single pass walks every row in the shared store.
+// proves recovering A admitted-only-A never delivers B's reserved
+// decision nor reconciles C's Store-only intent, though one Recover
+// pass walks every row in the shared store.
 func TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt(t *testing.T) {
 	root, store := openRootedStore(t)
-
 	runB := createRun(t, store, "scope-b")
 	attemptB := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 	engBSetup, err := engine.Open(context.Background(), root, store, &countedExecutor{})
@@ -257,10 +253,8 @@ func TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt(t *
 	if _, err := engine.ReserveDecisionForTest(context.Background(), engBSetup, string(attemptB.ID), "alice", true); err != nil {
 		t.Fatal(err)
 	}
-	// engBSetup stays open and holds its executor lock: B is actively
-	// served by its own running engine when A reopens, not a dead one.
+	// engBSetup stays open (lock held): B is actively served, not dead.
 	t.Cleanup(func() { _ = engBSetup.Close() })
-
 	runC := createRun(t, store, "scope-c")
 	attemptC := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 	if err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
@@ -268,7 +262,6 @@ func TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt(t *
 	}); err != nil {
 		t.Fatal(err)
 	}
-
 	runA := createRun(t, store, "scope-a")
 	attemptA := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 	execA := &gatedExecutor{admit: func(_, attemptID string) bool { return attemptID == string(attemptA.ID) }}
@@ -285,12 +278,10 @@ func TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt(t *
 	if err := engine.RecordIntentOnlyAttemptForTest(engA, runA.ID, attemptA); err != nil {
 		t.Fatal(err)
 	}
-
 	if err := engA.Recover(context.Background()); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
 	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runA.ID).State })
-
 	if got := getRun(t, store, runB.ID).State; got != core.RunWaitingApproval {
 		t.Fatalf("run B state = %q after A's Recover, want unchanged %q (B's decision must never be delivered by A's Reopen)", got, core.RunWaitingApproval)
 	}
@@ -305,10 +296,8 @@ func TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt(t *
 }
 
 // TestRecover_LaterStageCommittedWithoutProvenLaunchFailsClosed proves
-// proveManagedLaunches fails closed when row's own worktree history
-// already carries a commit for a stage beyond the proven launch
-// prefix: durable evidence inconsistent with ownership's own evidence
-// must never admit a reset/replay from a stale shorter prefix.
+// proveManagedLaunches fails closed on a worktree commit for a stage
+// beyond the proven launch prefix, rather than admit a stale prefix.
 func TestRecover_LaterStageCommittedWithoutProvenLaunchFailsClosed(t *testing.T) {
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "later-stage-committed")

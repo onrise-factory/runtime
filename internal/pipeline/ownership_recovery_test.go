@@ -198,13 +198,9 @@ func TestRecover_LiveLeader_NeverResetsAndParksNeedsReconcile(t *testing.T) {
 }
 
 // TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile
-// proves the gap a stage's eventual git commit can never catch:
-// writeStep (executor.go) durably marks a RunAgent step in_progress
-// before that step's real fenced launch ever runs, so a crash in
-// exactly that gap -- before ownership.Reserve -- leaves no launch
-// directory at all for a managed attempt's latest reached stage.
-// Recover must deny replay, never treat that missing directory as an
-// unreached, safe-to-replay one.
+// proves a managed crash before ownership.Reserve, after writeStep
+// marked the stage in_progress, denies replay rather than treat the
+// missing launch directory as an unreached, safe-to-replay stage.
 func TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile(t *testing.T) {
 	ctx := context.Background()
 	home, _, manager := repoFixture(t)
@@ -236,9 +232,7 @@ func TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile(t *
 	}); err != nil {
 		t.Fatal(err)
 	}
-
-	// No ownership.Reserve ever ran for "write"/RunAgent: the exact
-	// crash gap between writeStep and the real fenced launch.
+	// No ownership.Reserve ever ran for "write"/RunAgent.
 	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
