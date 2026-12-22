@@ -23,38 +23,54 @@ type dispatchProof struct {
 
 var minterOnce sync.Once
 
-// DispatchMinter is the sealed capability required to mint managed-
-// dispatch proof: its only field is unexported, so no package can
-// construct one by writing a struct literal -- Bootstrap is the only
-// source, and it succeeds for at most one caller for the life of the
-// process.
-type DispatchMinter struct{ _ struct{} }
+// DispatchMinter is the capability required to mint managed-dispatch
+// proof. Its only field, authorized, is unexported, but -- unlike a
+// merely-unexported field -- Grant checks it on every call, and its
+// zero value is false: a caller that writes DispatchMinter{} directly,
+// or that calls Bootstrap and discards or ignores the returned bool,
+// ends up with an authorized=false value whose Grant is a deliberate
+// no-op (it returns ctx unchanged, stamping nothing). There is no
+// value of this type, constructed any way, that mints proof unless it
+// came from a Bootstrap call that itself returned ok=true.
+type DispatchMinter struct{ authorized bool }
 
-// Bootstrap grants the one DispatchMinter this process will ever hand
-// out, exactly once: the first caller gets ok=true and a usable
-// Minter; every later call, from anywhere, gets ok=false and a
-// useless zero value. internal/engine's own package init is the
-// intended, and in a correctly linked binary the only possible, first
-// caller: Go runs every imported package's init() functions, in
-// dependency order, before any of the program's own runtime code --
-// including any Agent implementation's Run method, however it is
-// reached -- ever executes. A caller that only tries Bootstrap from
-// inside a Run method is structurally too late: every package's init
-// has already finished by then, so the one Minter is already spent
-// (by internal/engine, in a binary that links it, or otherwise by
-// nobody at all -- never by that caller).
+// Bootstrap grants the one authorized DispatchMinter this process will
+// ever hand out, exactly once: the first caller gets ok=true and a
+// Minter whose Grant actually stamps ctx; every later call, from
+// anywhere -- including one that ignores the returned bool and tries
+// to use the Minter anyway -- gets ok=false and a Minter whose Grant
+// is a no-op, because authorized is false on that value regardless of
+// what the caller does with it. internal/engine's own package init is
+// the intended, and in a binary that links no other package with its
+// own competing init calling Bootstrap, the only actual caller: Go
+// runs every imported package's init() functions, in dependency
+// order, before any of the program's own runtime code -- including
+// any Agent implementation's Run method, however it is reached --
+// ever executes, so a caller that only tries Bootstrap from inside a
+// Run method is always too late to win it. This process ordering is a
+// property of which packages this binary happens to link, not a
+// boundary this type enforces on its own; see ManagedDispatchGeneration
+// and this package's dispatch_test.go for what Grant verifies at use
+// time regardless of how a DispatchMinter value was obtained.
 func Bootstrap() (DispatchMinter, bool) {
 	won := false
 	minterOnce.Do(func() { won = true })
-	return DispatchMinter{}, won
+	return DispatchMinter{authorized: won}, won
 }
 
 // Grant returns a context carrying proof that attemptID is being
-// dispatched at generation. It is a method on DispatchMinter, not a
-// free function: calling it requires already holding the one Minter
-// Bootstrap ever hands out, so a caller with no Minter has no way to
-// mint proof for itself, however it derives attemptID or generation.
-func (DispatchMinter) Grant(ctx context.Context, attemptID string, generation uint64) context.Context {
+// dispatched at generation -- but only if m is actually authorized.
+// An unauthorized Minter (the zero value, or one from a Bootstrap call
+// that returned ok=false) leaves ctx completely unchanged: there is no
+// way to construct or obtain an authorized value except through a
+// winning Bootstrap call, so a caller with no real Minter has no way
+// to mint proof for itself, however it derives attemptID or
+// generation, and however it constructs or discards its own
+// DispatchMinter value.
+func (m DispatchMinter) Grant(ctx context.Context, attemptID string, generation uint64) context.Context {
+	if !m.authorized {
+		return ctx
+	}
 	return context.WithValue(ctx, dispatchKey{}, dispatchProof{attemptID: attemptID, generation: generation})
 }
 
