@@ -55,29 +55,19 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	}
 
 	// Factory #100 Gate 2: an attempt that minted its own ownership
-	// evidence (internal/ownership.AttemptDir, host.Executor's default
-	// fenced launch) is governed by that evidence alone, never the
-	// legacy numeric-group sweep below -- "no numeric restart sweep for
-	// governed attempts" (design notes at c104b9b). procs.RecoverManagedAttempt
-	// independently re-verifies that evidence rather than trusting a
-	// persisted Phase alone, stopping a genuine survivor before
-	// ReplaySafe is ever returned. ownershipForced is set only for
-	// currentAttempt, the one attempt whose step state actually drives
-	// the decision below; an unproven attempt the current step record
-	// does not name has nothing left to replay or reconcile on its own.
+	// evidence is governed by that evidence alone, never the legacy
+	// numeric-group sweep below ("no numeric restart sweep for governed
+	// attempts", design notes at c104b9b). verifyCurrentAttemptOwnership
+	// checks every shape that evidence can take, regardless of StepID; an
+	// attempt with none of those shapes keeps using only the legacy sweep
+	// below, unchanged.
 	ownershipForced := false
-	for _, attempt := range attempts {
-		dir := ownership.AttemptDir(p.options.Home, attempt)
-		if _, statErr := os.Stat(dir); statErr != nil {
-			if os.IsNotExist(statErr) {
-				continue
-			}
-			return statErr
+	if currentAttempt != "" {
+		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, currentAttempt, current.StepID)
+		if err != nil {
+			return err
 		}
-		decision, _ := procs.RecoverManagedAttempt(ctx, dir)
-		if decision != procs.ReplaySafe && attempt == currentAttempt {
-			ownershipForced = true
-		}
+		ownershipForced = forced
 	}
 
 	for _, attempt := range attempts {
@@ -168,6 +158,88 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		}
 		return tx.UpdateRunState(ctx, runID, latest.Version, core.RunNeedsReconcile)
 	})
+}
+
+// verifyCurrentAttemptOwnership independently re-verifies every shape
+// attempt's own ownership evidence can take, regardless of stepID: the
+// pre-c794d75 layout's single record directly at AttemptDir (an attempt
+// launched by that binary, recovered by this one), and every launch
+// under LaunchesSubdir, not only the one stepID names -- an older step
+// written before StepID existed has none, and even a current stepID can
+// be missing or altered relative to what evidence actually recorded. Any
+// launch not itself provable ReplaySafe forces reconciliation; so does
+// stepID naming a launch that evidence does not contain while other
+// evidence for the attempt does. No evidence in either shape leaves the
+// legacy numeric sweep below to handle it, unchanged.
+func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID string) (forced bool, err error) {
+	attemptDir := ownership.AttemptDir(home, attempt)
+
+	hasOldRecord, recordErr := hasOwnershipRecord(ctx, attemptDir)
+	if recordErr != nil {
+		// Never abort Recover on unreadable evidence: force
+		// reconciliation like an unproven launch, not an error.
+		return true, nil
+	}
+	if hasOldRecord {
+		decision, _ := procs.RecoverManagedAttempt(ctx, attemptDir)
+		if decision != procs.ReplaySafe {
+			return true, nil
+		}
+	}
+
+	launchesDir := filepath.Join(attemptDir, ownership.LaunchesSubdir)
+	entries, readErr := os.ReadDir(launchesDir)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			return false, nil // no evidence in either shape: legacy sweep handles it
+		}
+		return false, readErr
+	}
+
+	var expectedID string
+	if stepID != "" {
+		expectedID, err = ownership.LaunchID(attempt, stepID)
+		if err != nil {
+			return false, err
+		}
+	}
+	foundExpected := expectedID == ""
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if entry.Name() == expectedID {
+			foundExpected = true
+		}
+		decision, _ := procs.RecoverManagedAttempt(ctx, filepath.Join(launchesDir, entry.Name()))
+		if decision != procs.ReplaySafe {
+			return true, nil
+		}
+	}
+	return !foundExpected, nil
+}
+
+// hasOwnershipRecord reports whether dir already holds an ownership
+// record (the pre-c794d75 layout's shape), as opposed to an AttemptDir
+// that exists only for its GenerationFile or does not exist at all. Any
+// other error, malformed evidence included, propagates, never read as
+// "no record".
+func hasOwnershipRecord(ctx context.Context, dir string) (bool, error) {
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer func() { _ = lock.Close() }()
+	if _, readErr := lock.Read(); readErr != nil {
+		if os.IsNotExist(readErr) {
+			return false, nil
+		}
+		return false, readErr
+	}
+	return true, nil
 }
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {

@@ -22,12 +22,15 @@ const (
 )
 
 type interruptedStep struct {
-	Stage     string        `json:"stage"`
-	Kind      core.StepKind `json:"kind"`
-	Status    string        `json:"status"`
-	Reason    string        `json:"reason,omitempty"`
-	Changed   []string      `json:"changed,omitempty"`
-	Untracked []string      `json:"untracked,omitempty"`
+	Stage string        `json:"stage"`
+	Kind  core.StepKind `json:"kind"`
+	// StepID is Agent.Run's own identifier for this step, needed by
+	// recovery's ownership.LaunchDir lookup to find its exact launch.
+	StepID    string   `json:"step_id,omitempty"`
+	Status    string   `json:"status"`
+	Reason    string   `json:"reason,omitempty"`
+	Changed   []string `json:"changed,omitempty"`
+	Untracked []string `json:"untracked,omitempty"`
 }
 
 func validPart(s string) bool {

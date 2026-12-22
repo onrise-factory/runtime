@@ -37,7 +37,10 @@ func TestRun_WithOwnershipRootActivatesFencedLaunchWithNoExplicitPermit(t *testi
 		t.Fatalf("status: %s", result.Status)
 	}
 
-	dir := ownership.AttemptDir(root, "a")
+	dir, err := ownership.LaunchDir(root, "a", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
 	lock, err := ownership.Acquire(ctx, dir)
 	if err != nil {
 		t.Fatalf("no ownership record minted by default: %v", err)
@@ -47,12 +50,67 @@ func TestRun_WithOwnershipRootActivatesFencedLaunchWithNoExplicitPermit(t *testi
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if record.Attempt != "a" || record.Generation == 0 || record.Nonce == "" {
-		t.Fatalf("record not minted for this attempt: %+v", record)
+	if record.Attempt != "a#s" || record.Generation == 0 || record.Nonce == "" {
+		t.Fatalf("record not minted for this launch: %+v", record)
 	}
 	if record.Phase != ownership.Complete {
 		t.Fatalf("phase = %q, want %q (verified cleanup never recorded)", record.Phase, ownership.Complete)
 	}
+}
+
+// TestRun_WithOwnershipRootSupportsMultipleLaunchesPerAttempt proves a
+// second launch of the same attempt doesn't collide with the first's
+// now-Complete record, and both share one durable generation.
+func TestRun_WithOwnershipRootSupportsMultipleLaunchesPerAttempt(t *testing.T) {
+	root := t.TempDir()
+	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
+	blobs := newFakeBlobStore()
+	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)), host.WithOwnershipRoot(root))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	first := core.StepInput{WorkDir: t.TempDir(), Prompt: "stage 0", RunID: "r", StepID: "0/run_agent", AttemptID: "a"}
+	if result, err := e.Run(ctx, first); err != nil || result.Status != core.StepSucceeded {
+		t.Fatalf("first launch: result=%+v err=%v", result, err)
+	}
+	second := core.StepInput{WorkDir: t.TempDir(), Prompt: "stage 1", RunID: "r", StepID: "1/run_agent", AttemptID: "a"}
+	if result, err := e.Run(ctx, second); err != nil || result.Status != core.StepSucceeded {
+		t.Fatalf("second launch on the same attempt: result=%+v err=%v", result, err)
+	}
+
+	firstDir, err := ownership.LaunchDir(root, "a", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondDir, err := ownership.LaunchDir(root, "a", "1/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRecord := readOwnershipRecord(t, ctx, firstDir)
+	secondRecord := readOwnershipRecord(t, ctx, secondDir)
+	if firstRecord.Phase != ownership.Complete || secondRecord.Phase != ownership.Complete {
+		t.Fatalf("phases: first=%q second=%q, want both %q", firstRecord.Phase, secondRecord.Phase, ownership.Complete)
+	}
+	if firstRecord.Generation != secondRecord.Generation {
+		t.Fatalf("generation changed across launches of the same attempt: %d != %d", firstRecord.Generation, secondRecord.Generation)
+	}
+	if firstRecord.Nonce == secondRecord.Nonce {
+		t.Fatal("nonce reused across two different launches")
+	}
+}
+
+func readOwnershipRecord(t *testing.T, ctx context.Context, dir string) ownership.Record {
+	t.Helper()
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		t.Fatalf("no ownership record minted at %s: %v", dir, err)
+	}
+	defer func() { _ = lock.Close() }()
+	record, err := lock.Read()
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	return record
 }
 
 // TestRun_WithFencedLaunchOverridesOwnershipRoot proves the explicit,

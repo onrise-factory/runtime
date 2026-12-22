@@ -10,6 +10,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -33,19 +36,40 @@ func (e *Executor) resolveFencedLaunch(input core.StepInput) (*fencedLaunch, err
 	return e.defaultFencedLaunch(input)
 }
 
-// defaultFencedLaunch mints this attempt's own generation and nonce,
-// creates its ownership directory under e.ownershipRoot, and uses
-// procs.DefaultProbe as the trusted probe -- the no-flag default launch
-// configuration for every attempt once WithOwnershipRoot is configured,
-// with no separate opt-in required per attempt.
+// defaultFencedLaunch mints this attempt's own generation -- once,
+// durably, for the attempt's whole lifetime -- and this one launch's own
+// nonce, creates this launch's own ownership directory under
+// e.ownershipRoot, and uses procs.DefaultProbe as the trusted probe --
+// the no-flag default launch configuration for every attempt once
+// WithOwnershipRoot is configured, with no separate opt-in required per
+// attempt or per launch.
 func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, error) {
-	dir := ownership.AttemptDir(e.ownershipRoot, input.AttemptID)
+	generation, err := attemptGeneration(e.ownershipRoot, input.AttemptID)
+	if err != nil {
+		return nil, err
+	}
+	// A factory pipeline with more than one stage calls Agent.Run, and
+	// so eventually this Run, more than once for the same AttemptID
+	// (internal/pipeline/executor.go's own stage loop): stepID is what
+	// already distinguishes those calls uniquely. A caller with no
+	// StepID of its own (every existing direct host.Executor test, or
+	// any attempt that only ever launches once) falls back to
+	// AttemptID alone, preserving today's one-generation-one-launch
+	// directory unchanged.
+	stepID := input.StepID
+	if stepID == "" {
+		stepID = input.AttemptID
+	}
+	id, err := ownership.LaunchID(input.AttemptID, stepID)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := ownership.LaunchDir(e.ownershipRoot, input.AttemptID, stepID)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
 		return nil, fmt.Errorf("host: prepare ownership directory: %w", err)
-	}
-	generation, err := newOwnershipGeneration()
-	if err != nil {
-		return nil, fmt.Errorf("host: mint ownership generation: %w", err)
 	}
 	nonce, err := newOwnershipNonce()
 	if err != nil {
@@ -53,7 +77,7 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 	}
 	return &fencedLaunch{
 		dir:    dir,
-		permit: ownership.Record{Attempt: input.AttemptID, Generation: generation, Nonce: nonce},
+		permit: ownership.Record{Attempt: id, Generation: generation, Nonce: nonce},
 		probe: func() *exec.Cmd {
 			cmd, err := procs.DefaultProbe()
 			if err != nil {
@@ -62,6 +86,110 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 			return cmd
 		},
 	}, nil
+}
+
+// attemptGeneration mints and durably persists a generation once per
+// attempt, at ownership.GenerationFile under its own ownership.AttemptDir,
+// reused by every later launch of the same attempt (Factory #100 Gate 2:
+// one generation per attempt lifetime, never per launch). The value is
+// minted and fsynced into a private temp file, published at path only by
+// linking that complete file in, so path never holds a partial or
+// unsynced value and a failed mint never removes an already-published
+// path. A racing loser's Link fails with ErrExist and reads back the
+// winner's value instead of minting its own.
+func attemptGeneration(root, attempt string) (uint64, error) {
+	dir := ownership.AttemptDir(root, attempt)
+	if err := ensureOwnershipDir(root, dir); err != nil {
+		return 0, fmt.Errorf("host: prepare ownership directory: %w", err)
+	}
+	path := ownership.GenerationFile(root, attempt)
+
+	generation, genErr := newOwnershipGeneration()
+	if genErr != nil {
+		return 0, fmt.Errorf("host: mint ownership generation: %w", genErr)
+	}
+	tmp, err := os.CreateTemp(dir, "generation.tmp-*") //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err != nil {
+		return 0, fmt.Errorf("host: create ownership generation marker: %w", err)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, writeErr := tmp.WriteString(strconv.FormatUint(generation, 10)); writeErr != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("host: persist ownership generation: %w", writeErr)
+	}
+	if syncErr := tmp.Sync(); syncErr != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("host: sync ownership generation: %w", syncErr)
+	}
+	if closeErr := tmp.Close(); closeErr != nil {
+		return 0, fmt.Errorf("host: persist ownership generation: %w", closeErr)
+	}
+
+	if linkErr := os.Link(tmp.Name(), path); linkErr != nil {
+		if !errors.Is(linkErr, os.ErrExist) {
+			return 0, fmt.Errorf("host: publish ownership generation marker: %w", linkErr)
+		}
+		data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
+		if readErr != nil {
+			return 0, fmt.Errorf("host: read ownership generation marker: %w", readErr)
+		}
+		// Retry the directory sync: a prior mint can have published
+		// this marker but still failed it.
+		if syncErr := syncDirFunc(dir); syncErr != nil {
+			return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
+		}
+		won, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+		if parseErr != nil || won == 0 {
+			return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
+		}
+		return won, nil
+	}
+	if syncErr := syncDirFunc(dir); syncErr != nil {
+		return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
+	}
+	return generation, nil
+}
+
+// ensureOwnershipDir is os.MkdirAll(dir, 0o700), plus fsyncing every
+// directory level between root (assumed already durable) and dir,
+// inclusive of dir's own parent. It resyncs every level on every call,
+// never skipping one just because os.Stat already finds it: MkdirAll
+// itself can have already created a level on an earlier call whose
+// return from this exact loop then failed, and a retry that only synced
+// newly-created directories would silently skip retrying that
+// confirmation forever.
+func ensureOwnershipDir(root, dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return err
+	}
+	for cur := dir; cur != root; {
+		parent := filepath.Dir(cur)
+		if err := syncDirFunc(parent); err != nil {
+			return err
+		}
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+// syncDirFunc is syncDir, indirected so a test can deterministically
+// inject a sync failure for a chosen directory -- a real fsync failure
+// (ENOSPC, a remounted-read-only volume, a failing block device) is not
+// something a unit test can reliably provoke by picking a path.
+var syncDirFunc = syncDir
+
+// syncDir fsyncs dir itself, so an entry just created in it is as durable
+// against a crash as the entry's own fsynced contents.
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
 
 // newOwnershipGeneration mints a fresh, non-zero generation:

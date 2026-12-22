@@ -43,8 +43,9 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 			if value, ok := label(kind); !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
 				return core.StepResult{}, fmt.Errorf("pipeline: undeclared step kind %q", kind)
 			}
+			stepID := strconv.Itoa(i) + "/" + string(kind)
 			if e.options.Home != "" {
-				if err := writeStep(e.options.Home, e.runID, string(e.attempt.ID), interruptedStep{Stage: stage.Name, Kind: kind, Status: stepInProgress}); err != nil {
+				if err := writeStep(e.options.Home, e.runID, string(e.attempt.ID), interruptedStep{Stage: stage.Name, Kind: kind, StepID: stepID, Status: stepInProgress}); err != nil {
 					return core.StepResult{}, err
 				}
 			}
@@ -70,7 +71,7 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				var saveErr error
 				result, err := e.options.Agent.Run(agentCtx, core.StepInput{
 					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
-					RunID: e.runID, StepID: strconv.Itoa(i) + "/" + string(kind), AttemptID: string(e.attempt.ID),
+					RunID: e.runID, StepID: stepID, AttemptID: string(e.attempt.ID),
 				}, func(id procs.Identity) {
 					saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
 					if saveErr != nil {
