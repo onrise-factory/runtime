@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,7 +11,10 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub"
 	"github.com/onrise-factory/runtime/spike/harness"
@@ -154,10 +158,65 @@ func runHarnessChild(args []string) (exitCode int) {
 		return 2
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "engine-harness: action %q on engine %q failed: %v\n", *action, *engineName, err) //nolint:errcheck // best-effort diagnostic
+		fmt.Fprintf(os.Stderr, "engine-harness: action %q on engine %q failed: %s\n", *action, *engineName, harnessChildFailureCause(err)) //nolint:errcheck // best-effort diagnostic
 		return 1
 	}
 	return 0
+}
+
+// harnessChildFailureCause reduces err to a diagnostic safe for
+// runHarnessChild to write to this child's captured stderr --
+// spike/harness/run.go's classifyChildStderr later reads that stderr
+// from a less-trusted position (this process has already exited,
+// possibly having run arbitrary agent code) and must never be handed
+// err's own %v text verbatim. The one case this recognizes, via
+// errors.Is rather than any text match, is this module's own
+// Engine.Send (called only from shimEngine.Approve above) returning its
+// documented, exported sentinel engine.ErrNoMatchingWait: a late or
+// mismatched approval decision for a run no longer waiting at that
+// gate/attempt. That failure is a genuine, expected outcome of the real
+// engine-adapter's own approve path (not a bug), so it deserves a
+// fixed, literal label of its own, "no-matching-wait", instead of
+// collapsing into the same generic shape as every other action
+// failure. Anything else falls back to err's own %v text, exactly as
+// before this diagnostic existed.
+func harnessChildFailureCause(err error) string {
+	if errors.Is(err, engine.ErrNoMatchingWait) {
+		return "no-matching-wait"
+	}
+	return fmt.Sprintf("%v", err)
+}
+
+// TestHarnessChildFailureCause_RealSend_ClassifiesAsNoMatchingWait is
+// the producer-level regression for harnessChildFailureCause: it drives
+// this module's own *engine.Engine through a real Start then a Send
+// with the wrong gate (the same mismatch
+// TestSend_MismatchedRunOrGate_DoesNotResume in engine_test.go proves
+// resumes nothing), so the error handed to harnessChildFailureCause is
+// the real engine.ErrNoMatchingWait value Engine.Send actually returns,
+// never a hand-constructed stand-in -- proving the errors.Is branch
+// above actually matches what the real engine-adapter's approve path
+// can genuinely produce.
+func TestHarnessChildFailureCause_RealSend_ClassifiesAsNoMatchingWait(t *testing.T) {
+	eng, store := newTestEngine(t, &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}})
+	run := createRun(t, store, "run-no-matching-wait")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- eng.Start(context.Background(), run.ID, attempt, "g1") }()
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	err := eng.Send(context.Background(), run.ID, "wrong-gate", string(attempt.ID), "alice", true)
+	if !errors.Is(err, engine.ErrNoMatchingWait) {
+		t.Fatalf("Send with wrong gate: err = %v, want ErrNoMatchingWait", err)
+	}
+
+	got := harnessChildFailureCause(err)
+	if got != "no-matching-wait" {
+		t.Errorf("harnessChildFailureCause(%v) = %q, want %q", err, got, "no-matching-wait")
+	}
 }
 
 // prepareHarnessFakes places two copies of this already-running test

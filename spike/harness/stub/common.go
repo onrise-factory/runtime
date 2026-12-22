@@ -33,6 +33,19 @@ func marker(run harness.RunSpec) string {
 	return run.RunID + "/" + run.Step + "/" + run.AttemptID
 }
 
+// ErrInvalidHome is validEnvHome's sentinel for an empty or non-absolute
+// env.Home. Its text is a fixed compile-time constant that never embeds
+// env.Home's own value (whatever that value actually is, including a
+// secret, a control character, or arbitrary attacker-chosen bytes): a
+// caller forwarding this failure into a diagnostic a less-trusted
+// context can read (spike/cmd/recovery/main.go's runChild, over its
+// child's captured stderr) can match it with errors.Is and emit a safe,
+// equally fixed label, without ever formatting this error's %v text --
+// which stays available for a local, in-process caller (a test
+// assertion, a log only this process ever reads) that wants to know
+// which of the two cases applied.
+var ErrInvalidHome = errors.New("stub: invalid env.Home")
+
 // validEnvHome rejects an empty or non-absolute env.Home. Every path
 // function above joins a filename onto env.Home with filepath.Join,
 // which happily returns a path relative to the caller's current working
@@ -43,10 +56,10 @@ func marker(run harness.RunSpec) string {
 // scattering state files across the working directory.
 func validEnvHome(env *harness.Env) error {
 	if env.Home == "" {
-		return fmt.Errorf("env.Home must not be empty")
+		return fmt.Errorf("%w: must not be empty", ErrInvalidHome)
 	}
 	if !filepath.IsAbs(env.Home) {
-		return fmt.Errorf("env.Home must be an absolute path, got %q", env.Home)
+		return fmt.Errorf("%w: must be an absolute path", ErrInvalidHome)
 	}
 	return nil
 }
@@ -374,9 +387,26 @@ func killGroup(pgid int) error {
 	}
 	err := syscall.Kill(-pgid, syscall.SIGKILL)
 	if err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
+		return wrapKillErr(err, pgid)
 	}
 	return nil
+}
+
+// wrapKillErr names the process group a signal failure -- already
+// filtered for ESRCH by the caller -- tried to reach, so a failure such
+// as EPERM says which recorded pgid it came from instead of surfacing a
+// bare "operation not permitted" with nothing to tell it apart from any
+// other agent entry procs.json might hold. EPERM here is exactly the
+// documented residual risk cleanupLeftoverProcesses already calls out:
+// signaling a PID the OS has since reused for an unrelated process
+// group. This only annotates that failure; it never suppresses or
+// retries it, so the caller still fails closed, propagating err
+// unchanged apart from this context.
+func wrapKillErr(err error, pgid int) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("signaling process group %d: %w", pgid, err)
 }
 
 // killGroupUntilDead sends SIGKILL to pgid's process group and keeps
@@ -429,7 +459,7 @@ func cleanupLeftoverProcesses(env *harness.Env) error {
 			continue
 		}
 		if err := killGroupUntilDead(p.PID, 5*time.Second); err != nil {
-			return err
+			return fmt.Errorf("cleanupLeftoverProcesses: role=%s: %w", p.Role, err)
 		}
 	}
 	return nil
