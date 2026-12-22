@@ -12,8 +12,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
-// TestAttemptGeneration_NeverRemintsOverExistingEvidence proves the
-// O_CREAT|O_EXCL marker is read back, not reminted, on every later call.
+// TestAttemptGeneration_NeverRemintsOverExistingEvidence proves the marker is read back, not reminted, on every later call.
 func TestAttemptGeneration_NeverRemintsOverExistingEvidence(t *testing.T) {
 	root := t.TempDir()
 	first, err := attemptGeneration(root, "attempt-1")
@@ -34,9 +33,8 @@ func TestAttemptGeneration_NeverRemintsOverExistingEvidence(t *testing.T) {
 	}
 }
 
-// TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue regresses
-// the race a racing caller used to observe path before its content was
-// synced, and a failed writer could remint a disagreeing value.
+// TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue regresses a
+// race where a caller observed path before its content was synced.
 func TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue(t *testing.T) {
 	root := t.TempDir()
 	const n = 6
@@ -63,8 +61,7 @@ func TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue(t *testing.T) {
 	}
 }
 
-// TestAttemptGeneration_SyncsFileAndDirectory proves the marker's own
-// directory is left in a state syncDir can fsync again without error.
+// TestAttemptGeneration_SyncsFileAndDirectory proves the marker's directory is left syncable without error.
 func TestAttemptGeneration_SyncsFileAndDirectory(t *testing.T) {
 	root := t.TempDir()
 	if _, err := attemptGeneration(root, "attempt-sync"); err != nil {
@@ -75,8 +72,7 @@ func TestAttemptGeneration_SyncsFileAndDirectory(t *testing.T) {
 	}
 }
 
-// TestSyncDir_ReportsAMissingDirectory proves syncDir's error is not
-// swallowed, so attemptGeneration can fail closed on it.
+// TestSyncDir_ReportsAMissingDirectory proves syncDir's error is not swallowed.
 func TestSyncDir_ReportsAMissingDirectory(t *testing.T) {
 	err := syncDir(filepath.Join(t.TempDir(), "missing"))
 	if !errors.Is(err, os.ErrNotExist) {
@@ -85,10 +81,8 @@ func TestSyncDir_ReportsAMissingDirectory(t *testing.T) {
 }
 
 // TestAttemptGeneration_FailedDirectorySyncThenRetrySucceeds injects a
-// one-shot fsync failure for the marker's own directory (deterministic,
-// since a real fsync failure is not reproducible by picking a path): the
-// marker is already written by then, so a retry must read it back
-// unchanged, and must retry the sync rather than silently bypass it.
+// one-shot fsync failure for the marker's directory: a retry must read
+// the already-written marker back unchanged and retry the sync.
 func TestAttemptGeneration_FailedDirectorySyncThenRetrySucceeds(t *testing.T) {
 	root := t.TempDir()
 	dir := ownership.AttemptDir(root, "attempt-retry")
@@ -134,21 +128,27 @@ func TestAttemptGeneration_FailedDirectorySyncThenRetrySucceeds(t *testing.T) {
 	}
 }
 
-// TestAttemptGeneration_ParentDirectorySyncFailureAbortsBeforeWriting
-// injects a one-shot fsync failure for root, the parent of the newly
-// created AttemptsSubdir: preparing the directory must fail closed
-// before the generation file is ever created.
-func TestAttemptGeneration_ParentDirectorySyncFailureAbortsBeforeWriting(t *testing.T) {
-	root := t.TempDir()
+// failSyncFor fails syncDirFunc for target, counting calls; restore undoes it early.
+func failSyncFor(t *testing.T, target string) (calls *int, restore func()) {
+	t.Helper()
 	original := syncDirFunc
 	t.Cleanup(func() { syncDirFunc = original })
+	n := 0
 	syncDirFunc = func(d string) error {
-		if d == root {
-			return errors.New("injected parent sync failure")
+		if d != target {
+			return original(d)
 		}
-		return original(d)
+		n++
+		return errors.New("injected parent sync failure")
 	}
+	return &n, func() { syncDirFunc = original }
+}
 
+// TestAttemptGeneration_ParentDirectorySyncFailureAbortsBeforeWriting: a
+// failed parent sync must fail closed before the marker is ever created.
+func TestAttemptGeneration_ParentDirectorySyncFailureAbortsBeforeWriting(t *testing.T) {
+	root := t.TempDir()
+	failSyncFor(t, root)
 	if _, err := attemptGeneration(root, "attempt-parent"); err == nil {
 		t.Fatal("want an error when a newly created directory's parent sync fails")
 	}
@@ -158,23 +158,11 @@ func TestAttemptGeneration_ParentDirectorySyncFailureAbortsBeforeWriting(t *test
 }
 
 // TestAttemptGeneration_RetryAfterParentSyncFailureStillSyncsExistingDir
-// proves a retry does not skip the parent sync just because an earlier
-// call's MkdirAll already created the directory on disk: the injected
-// failure targets root on every call, including a second one made after
-// the attempt directory already exists, and both must still fail.
+// proves a retry does not skip the parent sync just because MkdirAll
+// already created the directory: both calls must still fail.
 func TestAttemptGeneration_RetryAfterParentSyncFailureStillSyncsExistingDir(t *testing.T) {
 	root := t.TempDir()
-	original := syncDirFunc
-	t.Cleanup(func() { syncDirFunc = original })
-	calls := 0
-	syncDirFunc = func(d string) error {
-		if d == root {
-			calls++
-			return errors.New("injected parent sync failure")
-		}
-		return original(d)
-	}
-
+	calls, restore := failSyncFor(t, root)
 	if _, err := attemptGeneration(root, "attempt-existing"); err == nil {
 		t.Fatal("want an error on the first call")
 	}
@@ -184,11 +172,11 @@ func TestAttemptGeneration_RetryAfterParentSyncFailureStillSyncsExistingDir(t *t
 	if _, err := attemptGeneration(root, "attempt-existing"); err == nil {
 		t.Fatal("retry must still fail: the parent sync must not be skipped just because the directory already exists")
 	}
-	if calls < 2 {
-		t.Fatalf("syncDirFunc(root) was called %d times, want at least 2", calls)
+	if *calls < 2 {
+		t.Fatalf("syncDirFunc(root) was called %d times, want at least 2", *calls)
 	}
 
-	syncDirFunc = original
+	restore()
 	if _, err := attemptGeneration(root, "attempt-existing"); err != nil {
 		t.Fatalf("retry after a fixed sync failed: %v", err)
 	}

@@ -95,22 +95,14 @@ func reconcileSurvivingGroup(id Identity) error {
 	return errDeadLeaderGroup(id)
 }
 
-// errDeadLeaderGroup reports that id's leader is confirmed dead but its
-// group is not empty, with no stable way left to prove who those members
-// now are. A live-or-dead recheck of id.PID, however close to a signal,
-// can never settle it: the OS can have handed id.PID to an unrelated
-// process that became a new, same-numbered group leader and *itself*
-// already exited too, leaving that stranger's own children -- never this
-// attempt's -- as the only thing a numeric pgid probe can find at this
-// exact number. No PID or PGID check distinguishes that from the
-// harmless case where nothing was ever reused. Proving it needs authority
-// that survives independent of any such number -- a dedicated cgroup per
-// launch (membership fixed regardless of PID reuse), or the dedicated
-// helper retaining a pidfd across its own exit -- and this package has
-// neither: the helper is itself already confirmed dead by the time
-// RecoverManagedAttempt ever reaches this call (its own ErrLiveHelper
-// check above refuses to run at all while the helper is alive). Until one
-// exists, fail closed rather than risk signalling a stranger's group.
+// errDeadLeaderGroup reports id's leader confirmed dead but its group
+// non-empty, with no stable way to attribute those members: id.PID can
+// have been reused by an unrelated, already-exited process, leaving a
+// stranger's children as the only thing a numeric pgid probe finds, and
+// no PID/PGID check tells that apart from the harmless case. Lacking
+// authority that survives PID reuse (a dedicated cgroup, or a pidfd the
+// helper keeps across its own exit), fail closed rather than risk
+// signalling a stranger's group.
 func errDeadLeaderGroup(id Identity) error {
 	return fmt.Errorf("%w: attempt leader %d is dead and group %d cannot be attributed without PID/PGID reuse risk; no stable authority to signal it", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
 }
