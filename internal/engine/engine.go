@@ -147,6 +147,23 @@ type Engine struct {
 	// AwaitStepExecutionDone's handling of that gap can be exercised
 	// deterministically. Always nil in production.
 	preStepHook func(attemptID string)
+
+	// runScope, if non-empty, is the one run this Engine instance's own
+	// compositeExecutor was actually built to execute (WithRunScope).
+	// Launch's own DBOS-level replay, and this package's Recover loop,
+	// both sweep EVERY attempt row sharing this home's onrise.db, not
+	// only rows belonging to that run -- and, unlike a managed row, an
+	// unmanaged (legacy, pre-Gate-2) row has no admission gate at all to
+	// stop its real step from ever running (pass 3 review, blocker 2
+	// continuation: "foreign LEGACY unmanaged pending row bypasses
+	// managed gate, executes under wrong load.Factory on Launch"). A row
+	// whose own run_id disagrees with runScope must never reach
+	// e.runStep here, managed or not: it is parked instead, exactly as
+	// an unresolved admission verdict already is, for its own run's
+	// later, correctly-scoped Engine to resume. Empty (the default)
+	// leaves every row eligible, unchanged for every existing caller and
+	// test that does not opt in.
+	runScope string
 }
 
 // Option configures an Engine before it can be launched.
@@ -214,6 +231,20 @@ func WithManagedGenerationProvider(provider func(ctx context.Context, runID stri
 // leaves Recover's existing, unmanaged behavior unchanged.
 func WithRecoveryAdmissionCheck(check func(ctx context.Context, attemptID string) error) Option {
 	return func(e *Engine) { e.recoveryAdmissionCheck = check }
+}
+
+// WithRunScope restricts this Engine instance to ever running a real
+// step, managed or unmanaged, only for runID -- see the runScope field
+// comment. Every caller sharing one onrise.db across more than one
+// run's own Engine instance (Pipeline.Run for a fresh Start, and
+// reconcileManagedEngine for recovery) must set this to its own runID,
+// so a foreign row Launch's replay or Recover's own sweep happens to
+// also touch is parked rather than executed under this instance's own,
+// unrelated compositeExecutor/factory. A nil/empty value (the default)
+// leaves every row eligible, matching every existing caller and test
+// that does not opt in.
+func WithRunScope(runID string) Option {
+	return func(e *Engine) { e.runScope = runID }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel

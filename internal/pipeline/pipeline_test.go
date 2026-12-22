@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,9 +50,11 @@ func (*githubSpy) PostComment(context.Context, string, string, int, string, stri
 type blockingAgent struct {
 	entered chan core.StepInput
 	release chan struct{}
+	calls   atomic.Int32
 }
 
 func (a *blockingAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	a.calls.Add(1)
 	a.entered <- input
 	<-a.release
 	return core.StepResult{Status: core.StepFailed, ExitCode: 7}, nil

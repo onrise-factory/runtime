@@ -215,6 +215,23 @@ func (e *Engine) parkForAdmission(runID, attemptID string) error {
 	return e.awaitAdmission(ctx, runID, attemptID)
 }
 
+// awaitRunScope blocks, bounded only by ctx, for a row this Engine
+// instance's own WithRunScope says it must never execute: there is
+// nothing here for any check to ever resolve (unlike awaitAdmission's
+// poll loop) -- only that other run's own, correctly-scoped Engine can
+// ever admit or run it. Marking parkedForAdmission lets
+// AwaitStepExecutionDone and Close safely abandon this wait exactly as
+// they already do for an unresolved admission verdict, instead of
+// waiting on a done channel nothing will ever close for the right
+// reason.
+func (e *Engine) awaitRunScope(ctx context.Context, attemptID string) error {
+	if se := e.lookupStepExec(attemptID); se != nil {
+		se.parkedForAdmission.Store(true)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // awaitAdmissionIfUnproven guards runAttempt's decision points: a no-op unless managed and unadmitted.
 func (e *Engine) awaitAdmissionIfUnproven(attemptID, runID string) error {
 	managed, err := e.isAttemptManagedNow(attemptID)
@@ -347,6 +364,15 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {
 		if e.preStepHook != nil {
 			e.preStepHook(input.AttemptID)
+		}
+		if e.runScope != "" && row.RunID != e.runScope {
+			// Foreign row (pass 3 review, blocker 2 continuation): never
+			// reached for a managed row admission would otherwise have
+			// parked anyway, and the only gate an unmanaged/legacy row
+			// has at all -- checked here, before e.runStep, never after.
+			if err := e.awaitRunScope(stepCtx, input.AttemptID); err != nil {
+				return core.StepResult{}, err
+			}
 		}
 		if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
 			return core.StepResult{}, merr

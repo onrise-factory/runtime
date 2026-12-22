@@ -100,11 +100,26 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	// WithManagedGenerationProvider for why admitting here is safe only
 	// because of that proof, and what a non-fresh result (never expected
 	// on this, Run's own call path, but defended anyway) leaves parked.
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithManagedGenerationProvider(
-		func(_ context.Context, _ string, attempt core.Attempt) (uint64, bool, error) {
-			return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
-		},
-	))
+	var eng *engine.Engine
+	eng, err = engine.Open(ctx, p.options.Home, p.options.Store, exec,
+		engine.WithManagedGenerationProvider(
+			func(_ context.Context, _ string, attempt core.Attempt) (uint64, bool, error) {
+				return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
+			},
+		),
+		// Start's own Launch (ensureLaunched) replays EVERY still-pending
+		// workflow sharing this home's onrise.db, not only the attempt
+		// this call just started -- a foreign, unverified managed replay
+		// must never be admitted through this call's own runID-scoped
+		// exec/factory, and a foreign legacy/unmanaged row (no admission
+		// gate protects it at all) must never execute under it either
+		// (pass 3 review, blockers 1 and 2): WithRunScope and
+		// crossRunRecoveryAdmissionCheck are the same production wiring
+		// reconcileManagedEngine already uses for recovery, so this fresh
+		// Start path is never the one place that sweep goes unguarded.
+		engine.WithRunScope(runID),
+		engine.WithRecoveryAdmissionCheck(p.crossRunRecoveryAdmissionCheck(runID, &eng)),
+	)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}

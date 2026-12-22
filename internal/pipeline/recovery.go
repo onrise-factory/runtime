@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/engine"
@@ -572,6 +573,44 @@ func (p *Pipeline) ReconcileManagedAdmission(ctx context.Context, eng *engine.En
 	return eng.AdmitManagedAttempt(ctx, attemptID, generation)
 }
 
+// crossRunRecoveryAdmissionCheck builds a WithRecoveryAdmissionCheck
+// closure scoped to runID, shared by every production caller that opens
+// its own Engine against this package's shared onrise.db (Pipeline.Run,
+// for a fresh Start, and reconcileManagedEngine, for recovery): it
+// admits attemptID only once attemptID's own real run (read fresh from
+// the Store's attempts table, never the caller's own runID in scope) is
+// confirmed to be runID and its own reached run_agent evidence verifies
+// replay-safe. An attempt unknown to the Store, or genuinely belonging
+// to a different run, is left exactly as it is -- deferred, never
+// admitted through this engine -- matching WithRunScope's own
+// production step guard so both ever agree on which run this Engine
+// instance is actually allowed to resume (pass 3 review, blocker 1 and
+// blocker 2 continuation). eng is read through a pointer so the caller
+// can pass it before engine.Open itself returns, the same pattern this
+// closure's own call site already used.
+func (p *Pipeline) crossRunRecoveryAdmissionCheck(runID string, eng **engine.Engine) func(ctx context.Context, attemptID string) error {
+	return func(ctx context.Context, attemptID string) error {
+		attemptRunID, rerr := p.attemptRunID(ctx, attemptID)
+		if rerr != nil {
+			if errors.Is(rerr, sql.ErrNoRows) {
+				return nil
+			}
+			return rerr
+		}
+		if attemptRunID != runID {
+			return nil
+		}
+		reached, ok, err := attemptReachedStepIDs(p.options.Home, attemptRunID, attemptID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		return p.ReconcileManagedAdmission(ctx, *eng, attemptID, reached)
+	}
+}
+
 // reconcileManagedEngine is Recover's own automatic activation of
 // ReconcileManagedAdmission, for the one case Recover's legacy,
 // file-based bookkeeping alone can never resolve: a run already sitting
@@ -610,64 +649,16 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 		engine.WithManagedGenerationProvider(func(_ context.Context, _ string, attempt core.Attempt) (uint64, bool, error) {
 			return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
 		}),
-		engine.WithRecoveryAdmissionCheck(func(ctx context.Context, attemptID string) error {
-			// This Engine's one-time Launch sweeps EVERY still-unadmitted
-			// managed row sharing this home's onrise.db, not only
-			// attempts belonging to runID -- the call this
-			// reconcileManagedEngine invocation was actually given
-			// (pass 2 review, blocker 2). Closing over runID here, as
-			// this closure used to, would read a wrong-run attempt's
-			// progress from runID's own path instead of its real one:
-			// at best a readable-but-irrelevant file, at worst (the
-			// common case) no file at all, silently deriving a vacuous,
-			// always-satisfied required set and wrongly admitting an
-			// attempt whose own, real progress (under ITS OWN run's
-			// path) proves it reached launch evidence that is actually
-			// missing. Resolve attemptID's own real run ID fresh, every
-			// call, instead.
-			attemptRunID, rerr := p.attemptRunID(ctx, attemptID)
-			if rerr != nil {
-				if errors.Is(rerr, sql.ErrNoRows) {
-					// Unknown to the Store's own attempts table at all:
-					// nothing to verify, nothing to admit.
-					return nil
-				}
-				return rerr
-			}
-			if attemptRunID != runID {
-				// attemptID belongs to a different run than the one this
-				// call actually has a trustworthy factory for (load.Factory,
-				// captured above) -- even once its own evidence verifies
-				// genuinely safe, admitting it here would hand its real
-				// execution to THIS call's own compositeExecutor, built
-				// from runID's factory, not its own (pass 2 continuation:
-				// "ensure one run cannot execute using another run's
-				// factory"). No per-run factory mapping exists for this
-				// call to select the right one instead, so the only safe
-				// action is to defer: leave it exactly as it is, parked
-				// without a signal -- that other run's own eventual
-				// Pipeline.Recover call opens its own Engine from its own
-				// factory and admits it correctly through this very same
-				// check, once attemptRunID == its own runID.
-				return nil
-			}
-			// attemptID's own reached run_agent launches, never nil: a nil
-			// reached set makes verifyCurrentAttemptOwnership's own
-			// required set vacuously empty, which would admit an attempt
-			// whose real recorded progress proves it must already have
-			// reached launch evidence this call never even looked for.
-			// Untrustworthy progress (ok==false) must fail closed here
-			// exactly as the legacy sweep's own loop above does for it --
-			// never admitted on a guessed-empty reached set either.
-			reached, ok, err := attemptReachedStepIDs(p.options.Home, attemptRunID, attemptID)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return nil
-			}
-			return p.ReconcileManagedAdmission(ctx, eng, attemptID, reached)
-		}),
+		// WithRunScope is this call's own production step guard
+		// (pass 3 review, blocker 2 continuation): this Engine's one-time
+		// Launch, and its own Recover loop below, both sweep EVERY row
+		// sharing this home's onrise.db, not only attempts belonging to
+		// runID -- and a legacy/unmanaged row has no admission gate at
+		// all protecting it the way crossRunRecoveryAdmissionCheck below
+		// protects a managed one. Never executed under this call's own
+		// runID-scoped exec/factory unless its own row.RunID agrees.
+		engine.WithRunScope(runID),
+		engine.WithRecoveryAdmissionCheck(p.crossRunRecoveryAdmissionCheck(runID, &eng)),
 	)
 	if err != nil {
 		return fmt.Errorf("pipeline: open engine for recovery: %w", err)
@@ -685,27 +676,57 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 	// an unresolved admission verdict -- so only a different error fails
 	// this call closed.
 	if err := eng.WaitForEvent(ctx, runID, attemptID); err != nil {
-		if !errors.Is(err, engine.ErrWaitForEventTimeout) {
+		// Either WaitForEvent's own short internal bound elapsed, or ctx
+		// itself (the caller's own, not an Engine.Cancel call) was
+		// cancelled or hit its deadline while still waiting -- neither is
+		// itself a failure of recovery: the attempt can legitimately
+		// still be parked, or its step still genuinely executing, when
+		// the caller stops waiting for whatever reason of its own (pass
+		// 3 review, blocker 3). Only some other, unexpected error fails
+		// this call closed without ever safely waiting below.
+		notYetSettled := errors.Is(err, engine.ErrWaitForEventTimeout) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		if !notYetSettled {
 			return err
 		}
-		// WaitForEvent's own bound elapsed with no durable checkpoint
-		// signalled yet -- this attempt's one step may still be actively
-		// executing in the background goroutine Recover's own Launch
-		// started. The deferred Close above must never run while that is
-		// true: it would shut down the underlying DBOS context mid-step,
-		// and since an interrupted step's result is never checkpointed,
-		// the next recovery's own Launch would then replay (duplicate)
-		// it instead of resuming past it. Wait for that execution to
-		// actually finish -- bounded only by ctx, never by
-		// WaitForEvent's own short internal bound -- before returning to
-		// the deferred Close; a nil result here (nothing was executing)
-		// is the common case and returns immediately.
-		if err := eng.AwaitStepExecutionDone(ctx, attemptID); err != nil {
+		// This attempt's one step may still be actively executing in the
+		// background goroutine Recover's own Launch started. The deferred
+		// Close above must never run while that is true: it would shut
+		// down the underlying DBOS context mid-step, and since an
+		// interrupted step's result is never checkpointed, the next
+		// recovery's own Launch would then replay (duplicate) it instead
+		// of resuming past it -- true whether WaitForEvent gave up because
+		// of its own short bound or because ctx itself was cancelled.
+		// Deliberately NOT ctx: when ctx is what just returned
+		// Canceled/DeadlineExceeded above, reusing it here would make
+		// AwaitStepExecutionDone's own ctx.Done() select branch fire
+		// immediately instead of actually waiting for the step to reach a
+		// safe, durably-checkpointed stopping point -- recreating the
+		// exact premature-Close/duplicate-replay gap this call exists to
+		// close. Bounded (never an indefinite hang) by a fixed, generous
+		// ceiling instead.
+		awaitCtx, cancel := context.WithTimeout(context.Background(), recoveryStepAwaitBound)
+		defer cancel()
+		if awaitErr := eng.AwaitStepExecutionDone(awaitCtx, attemptID); awaitErr != nil {
+			return awaitErr
+		}
+		if !errors.Is(err, engine.ErrWaitForEventTimeout) {
+			// A genuine ctx cancellation, now safely past any active step:
+			// still propagate it, so the caller learns its own ctx (never
+			// an unresolved admission verdict, which WaitForEventTimeout
+			// alone already covers) is why this call stopped waiting.
 			return err
 		}
 	}
 	return nil
 }
+
+// recoveryStepAwaitBound caps how long reconcileManagedEngine ever waits,
+// after its caller's own ctx is already done, for an actively executing
+// step to reach a safe, durably-checkpointed stopping point before this
+// call's deferred Close runs -- generous for any real step, but never an
+// indefinite hang (pass 3 review, blocker 3: "no hangs").
+const recoveryStepAwaitBound = 30 * time.Second
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {
 	dbURL := url.URL{Scheme: "file", Path: filepath.Join(p.options.Home, "onrise.db"), RawQuery: "mode=ro"}
