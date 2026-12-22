@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","ARM64"]') || matrix.os }}
     name: test (${{ matrix.os }})
     env:
       CGO_ENABLED: 0
@@ -43,17 +43,22 @@ jobs:
         if: runner.os == 'Linux'
         run: go test ./... -skip '^TestRealSRT_'
       - name: Test (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         run: go test ./...
+      - name: Test (self-hosted macOS)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: go test -p 1 -count=1 ./...
       - run: go vet ./...
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16.0
       - name: evidence record verifies with the independent dsse tool
         run: |
-          ONRISE_EVIDENCE_FIXTURE_OUT_DIR=/tmp/evidence-fixture-out go test -count=1 ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
-          go build -o /tmp/dsse-demo ./spike/dsse/cmd/dsse-demo
-          out=$(/tmp/dsse-demo --verify --envelope /tmp/evidence-fixture-out/envelope.json --public-key /tmp/evidence-fixture-out/public-key.hex)
+          evidence_dir=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/evidence-fixture.XXXXXX")
+          trap 'rm -rf "$evidence_dir"' EXIT
+          ONRISE_EVIDENCE_FIXTURE_OUT_DIR="$evidence_dir" go test -count=1 ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
+          go build -o "$evidence_dir/dsse-demo" ./spike/dsse/cmd/dsse-demo
+          out=$("$evidence_dir/dsse-demo" --verify --envelope "$evidence_dir/envelope.json" --public-key "$evidence_dir/public-key.hex")
           test "$out" = "valid: accepted"
 
   cross-build:
