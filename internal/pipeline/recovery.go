@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -41,6 +42,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if err != nil {
 		return err
 	}
+	steps := make(map[string]interruptedStep, len(attempts))
 	var current interruptedStep
 	var currentAttempt string
 	for _, attempt := range attempts {
@@ -51,6 +53,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if err != nil {
 			return err
 		}
+		steps[attempt] = step
 		if step.Status == stepInProgress || step.Status == stepResetDone || step.Status == stepNeedsReconcile {
 			current, currentAttempt = step, attempt
 		}
@@ -63,12 +66,12 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// evidence is governed by that evidence alone, never the legacy
 	// numeric-group sweep below ("no numeric restart sweep for governed
 	// attempts", design notes at c104b9b). verifyCurrentAttemptOwnership
-	// checks every shape that evidence can take, regardless of StepID; an
-	// attempt with none of those shapes keeps using only the legacy sweep
-	// below, unchanged. Every governed attempt is verified here, not only
-	// currentAttempt: an earlier attempt's own unproven cleanup must block
-	// a later attempt's reset/replay exactly as the current attempt's own
-	// would, before either ever happens (pass 2 review, blocker 3).
+	// checks every shape that evidence can take; an attempt with none of
+	// those shapes keeps using only the legacy sweep below, unchanged.
+	// Every governed attempt is verified here, not only currentAttempt:
+	// an earlier attempt's own unproven cleanup must block a later
+	// attempt's reset/replay exactly as the current attempt's own would,
+	// before either ever happens (pass 2 review, blocker 3).
 	ownershipForced := false
 	earlierOwnershipUnverified := false
 	currentGoverned := false
@@ -79,18 +82,22 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if attempt == currentAttempt {
 			currentGoverned = true
 		}
-		// The launch-match requirement inside verifyCurrentAttemptOwnership
-		// only makes sense for the current attempt's own, genuinely
-		// interrupted run_agent step -- no other step kind, and no other
-		// attempt, ever has a StepID a launch could be keyed to (blocker
-		// 4). Every governed attempt's existing launches are still fully
-		// verified regardless; only the "stepID names a launch missing
-		// from evidence" check is scoped this way.
-		stepID := ""
-		if attempt == currentAttempt && current.Kind == core.StepRunAgent {
-			stepID = current.StepID
+		// reachedRunAgentStepIDs derives, from this attempt's own last
+		// known step alone, every run_agent launch its own progress
+		// proves it must already have reached durable evidence for --
+		// never merely which launch directories happen to remain (pass
+		// 3 review): a non-agent current step (e.g. commit) still
+		// requires its own stage's run_agent evidence, and this is
+		// computed per attempt, guarding an earlier attempt exactly as
+		// the current one.
+		var reached []string
+		if step, ok := steps[attempt]; ok {
+			reached, err = reachedRunAgentStepIDs(step.StepID, step.Kind)
+			if err != nil {
+				return err
+			}
 		}
-		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attempt, stepID)
+		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attempt, reached)
 		if err != nil {
 			return err
 		}
@@ -244,17 +251,20 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 }
 
 // verifyCurrentAttemptOwnership independently re-verifies every shape
-// attempt's own ownership evidence can take, regardless of stepID: the
-// pre-c794d75 layout's single record directly at AttemptDir (an attempt
-// launched by that binary, recovered by this one), and every launch
-// under LaunchesSubdir, not only the one stepID names -- an older step
-// written before StepID existed has none, and even a current stepID can
-// be missing or altered relative to what evidence actually recorded. Any
-// launch not itself provable ReplaySafe forces reconciliation; so does
-// stepID naming a launch that evidence does not contain while other
-// evidence for the attempt does. No evidence in either shape leaves the
-// legacy numeric sweep below to handle it, unchanged.
-func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID string) (forced bool, err error) {
+// attempt's own ownership evidence can take: the pre-c794d75 layout's
+// single record directly at AttemptDir (an attempt launched by that
+// binary, recovered by this one), and every launch under LaunchesSubdir,
+// not only the ones reachedStepIDs names -- an older step written before
+// StepID existed has none, and even a reached one can be missing or
+// altered relative to what evidence actually recorded. Any launch not
+// itself provable ReplaySafe forces reconciliation; so does a reached
+// StepID naming a launch evidence does not contain at all -- whether
+// there is no launch evidence whatsoever or merely that one entry is
+// missing from otherwise-present evidence (pass 3 review): a durably
+// reached run_agent step is never satisfied merely by the absence of
+// anything to check. No evidence in either shape and nothing reached
+// leaves the legacy numeric sweep below to handle it, unchanged.
+func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt string, reachedStepIDs []string) (forced bool, err error) {
 	attemptDir := ownership.AttemptDir(home, attempt)
 
 	hasOldRecord, recordErr := hasOwnershipRecord(ctx, attemptDir)
@@ -270,36 +280,95 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID st
 		}
 	}
 
+	required := make(map[string]bool, len(reachedStepIDs))
+	for _, stepID := range reachedStepIDs {
+		id, err := ownership.LaunchID(attempt, stepID)
+		if err != nil {
+			return false, err
+		}
+		required[id] = false
+	}
+
 	launchesDir := filepath.Join(attemptDir, ownership.LaunchesSubdir)
 	entries, readErr := os.ReadDir(launchesDir)
 	if readErr != nil {
 		if os.IsNotExist(readErr) {
-			return false, nil // no evidence in either shape: legacy sweep handles it
+			// No launch evidence at all: safe only if nothing this
+			// attempt's own progress says it must have reached either
+			// -- never relying solely on there being nothing to list.
+			return len(required) != 0, nil
 		}
 		return false, readErr
 	}
 
-	var expectedID string
-	if stepID != "" {
-		expectedID, err = ownership.LaunchID(attempt, stepID)
-		if err != nil {
-			return false, err
-		}
-	}
-	foundExpected := expectedID == ""
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		if entry.Name() == expectedID {
-			foundExpected = true
+		if _, ok := required[entry.Name()]; ok {
+			required[entry.Name()] = true
 		}
 		decision, _ := procs.RecoverManagedAttempt(ctx, filepath.Join(launchesDir, entry.Name()))
 		if decision != procs.ReplaySafe {
 			return true, nil
 		}
 	}
-	return !foundExpected, nil
+	for _, found := range required {
+		if !found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// reachedRunAgentStepIDs derives, from stepID and kind alone -- an
+// attempt's own last known interrupted step, never from what evidence
+// happens to list -- every run_agent StepID ("<stage>/run_agent") the
+// attempt's own progress proves it must have reached: compositeExecutor
+// runs every stage's steps strictly in order for one attempt (executor.go),
+// so stepID's own stage number alone proves every earlier stage's
+// run_agent already ran, and stepID's own stage's run_agent too, once
+// kind is itself run_agent or comes after it in stageSteps' fixed order.
+// A pre-Gate-2 record with no StepID returns nil: there is nothing to
+// derive, and the legacy "verify only what evidence actually lists"
+// behavior is preserved for it unchanged.
+func reachedRunAgentStepIDs(stepID string, kind core.StepKind) ([]string, error) {
+	if stepID == "" {
+		return nil, nil
+	}
+	stageStr, _, ok := strings.Cut(stepID, "/")
+	if !ok {
+		return nil, fmt.Errorf("pipeline: malformed step ID %q", stepID)
+	}
+	stage, err := strconv.Atoi(stageStr)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: malformed step ID %q: %w", stepID, err)
+	}
+	last := stage - 1
+	if stepAtOrAfterRunAgent(kind) {
+		last = stage
+	}
+	out := make([]string, 0, last+1)
+	for i := 0; i <= last; i++ {
+		out = append(out, strconv.Itoa(i)+"/"+string(core.StepRunAgent))
+	}
+	return out, nil
+}
+
+// stepAtOrAfterRunAgent reports whether kind comes at or after run_agent
+// in stageSteps' fixed per-stage order (executor.go): true for run_agent
+// itself and for every step kind that follows it within the same stage.
+func stepAtOrAfterRunAgent(kind core.StepKind) bool {
+	agentIdx, kindIdx := -1, -1
+	for i, k := range stageSteps {
+		if k == core.StepRunAgent {
+			agentIdx = i
+		}
+		if k == kind {
+			kindIdx = i
+		}
+	}
+	return agentIdx != -1 && kindIdx != -1 && kindIdx >= agentIdx
 }
 
 // hasOwnershipRecord reports whether dir already holds an ownership
@@ -339,8 +408,8 @@ func hasOwnershipRecord(ctx context.Context, dir string) (bool, error) {
 // attempt parked at needs_reconcile with no signal, precisely as if
 // this call had never run, never duplicating or racing the ownership
 // layer's own eventual cleanup.
-func (p *Pipeline) ReconcileManagedAdmission(ctx context.Context, eng *engine.Engine, attemptID, stepID string) error {
-	forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attemptID, stepID)
+func (p *Pipeline) ReconcileManagedAdmission(ctx context.Context, eng *engine.Engine, attemptID string, reached []string) error {
+	forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attemptID, reached)
 	if err != nil {
 		return err
 	}
@@ -393,7 +462,7 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 			return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
 		}),
 		engine.WithRecoveryAdmissionCheck(func(ctx context.Context, attemptID string) error {
-			return p.ReconcileManagedAdmission(ctx, eng, attemptID, "")
+			return p.ReconcileManagedAdmission(ctx, eng, attemptID, nil)
 		}),
 	)
 	if err != nil {
