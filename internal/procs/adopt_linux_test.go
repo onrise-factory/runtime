@@ -242,3 +242,31 @@ func TestReapAdoptedDescendants_ProcScanMissesRealChild_FailsClosedViaKernelChec
 		t.Fatalf("child %d no longer alive after the false-clean scan: %v", cmd.Process.Pid, err)
 	}
 }
+
+// TestVerifyNoChildrenRemainKernel_ContextExpiresDuringCheck_FailsClosed
+// deterministically reproduces ctx expiring during the final kernel
+// check itself: waitidNoChildrenFn is overridden to sleep well past
+// ctx's own deadline before making the real waitid(P_ALL, ...) call,
+// which genuinely returns ECHILD (this test process has no children).
+// A genuine ECHILD is not, by itself, enough: it only proves the
+// kernel had none at the instant the syscall ran, not that this
+// happened within ctx's bound, so verifyNoChildrenRemainKernel must
+// still fail closed as ErrCleanupUncertain rather than accept that
+// ECHILD as success just because the check itself succeeded.
+func TestVerifyNoChildrenRemainKernel_ContextExpiresDuringCheck_FailsClosed(t *testing.T) {
+	orig := waitidNoChildrenFn
+	waitidNoChildrenFn = func() error {
+		time.Sleep(300 * time.Millisecond)
+		return orig()
+	}
+	defer func() { waitidNoChildrenFn = orig }()
+
+	// 50ms is ample margin for the call above to still be pending when
+	// ctx expires, and 300ms guarantees the real waitid call -- and its
+	// genuine ECHILD -- lands well after that deadline has passed.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := verifyNoChildrenRemainKernel(ctx); !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("verifyNoChildrenRemainKernel = %v, want ErrCleanupUncertain (ctx expired during the kernel check, even though waitid itself reported ECHILD)", err)
+	}
+}

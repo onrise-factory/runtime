@@ -51,7 +51,7 @@ func reapAdoptedDescendants(ctx context.Context) error {
 			return fmt.Errorf("%w: %v", ErrCleanupUncertain, err)
 		}
 		if len(children) == 0 {
-			return verifyNoChildrenRemainKernel()
+			return verifyNoChildrenRemainKernel(ctx)
 		}
 		for _, pid := range children {
 			if err := ctx.Err(); err != nil {
@@ -123,6 +123,15 @@ func childrenOf(ctx context.Context, parent int) ([]int, error) {
 	return children, nil
 }
 
+// waitidNoChildrenFn is the raw waitid(P_ALL, ...) call
+// verifyNoChildrenRemainKernel uses, indirected so a test can
+// deterministically simulate ctx expiring during this exact kernel
+// check -- the very race the ctx recheck right below guards -- instead
+// of relying on real scheduling timing to land in that window.
+var waitidNoChildrenFn = func() error {
+	return unix.Waitid(unix.P_ALL, 0, nil, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT|unix.WALL, nil)
+}
+
 // verifyNoChildrenRemainKernel cross-checks a childrenOf scan that
 // reported zero candidates against the kernel's own child-reaper
 // bookkeeping, entirely independent of /proc: waitid(P_ALL, ...) with
@@ -136,9 +145,20 @@ func childrenOf(ctx context.Context, parent int) ([]int, error) {
 // Anything else -- a real child the kernel still has that the scan
 // missed, or any error from the check itself -- fails closed as
 // ErrCleanupUncertain, never as a silently accepted "clean".
-func verifyNoChildrenRemainKernel() error {
-	err := unix.Waitid(unix.P_ALL, 0, nil, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT|unix.WALL, nil)
+//
+// ECHILD alone is still not enough: it only proves the kernel had no
+// children at the instant waitidNoChildrenFn ran, not that this
+// happened within ctx's own bound. The non-blocking syscall itself is
+// normally near-instant, but scheduling delay on a loaded host can let
+// ctx's deadline pass between the last check in the caller's loop and
+// this one returning, so ctx is rechecked once more right here, after
+// a genuine ECHILD, before it is ever accepted as success.
+func verifyNoChildrenRemainKernel(ctx context.Context) error {
+	err := waitidNoChildrenFn()
 	if errors.Is(err, unix.ECHILD) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("%w: %v (kernel reported no children, but not within ctx's deadline)", ErrCleanupUncertain, ctxErr)
+		}
 		return nil
 	}
 	if err == nil {
