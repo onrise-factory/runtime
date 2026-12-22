@@ -4,7 +4,11 @@ package procs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,13 +19,125 @@ import (
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
+// drainProofScenarioDirEnv names the fenced directory shared by the
+// launcher and client below, two genuinely independent OS processes with
+// no shared Go state.
+const drainProofScenarioDirEnv = "GO_PROCS_TEST_DRAIN_PROOF_DIR"
+
+// failf writes to stderr, never stdout: runDrainProofLauncher's stdout is
+// read as the "ready <pid>" line only, so any error here must never land
+// there and be misread as one.
+func failf(format string, args ...any) int { fmt.Fprintf(os.Stderr, format+"\n", args...); return 1 }
+
+// runDrainProofScenario is finding #6's regression: a launcher, a real
+// separate process LaunchFenced-ing a setsid-detach agent, is SIGKILLed
+// directly once ready -- a genuine loss of the original caller, not a
+// same-process simulated stop -- then an independent client process,
+// with no inherited LaunchHandle, reads only the persisted ownership
+// record and polls RequestDrainProof. The setsid descendant's actual
+// liveness is checked only once the client reports DRAINED=1.
+func runDrainProofScenario() int {
+	// A PID-namespace-reset PID is not unique across runs on the shared
+	// host filesystem; os.MkdirTemp is.
+	dir, err := os.MkdirTemp("", "dpns")
+	if err != nil {
+		return failf("RESULT=mkdir-error: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	launcher := helperCommand("drain-proof-launcher")
+	launcher.Env = append(launcher.Env, drainProofScenarioDirEnv+"="+dir)
+	stdout, err := launcher.StdoutPipe()
+	if err != nil {
+		return failf("RESULT=pipe-error: %v", err)
+	}
+	if err := launcher.Start(); err != nil {
+		return failf("RESULT=launcher-start-error: %v", err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		return failf("RESULT=launcher-ready-error: %v", err)
+	}
+	descendantPID := parseDescendantPIDOrZero(line)
+	if descendantPID == 0 {
+		return failf("RESULT=parse-error: %s", line)
+	}
+	// Simulate the original caller crashing: SIGKILL it directly, with no
+	// chance to run deferred cleanup, closing every fd it held -- exactly
+	// as a real crash would.
+	if err := launcher.Process.Kill(); err != nil {
+		return failf("RESULT=kill-error: %v", err)
+	}
+	_ = launcher.Wait()
+
+	client := helperCommand("drain-proof-client")
+	client.Env = append(client.Env, drainProofScenarioDirEnv+"="+dir)
+	out, err := client.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("DRAINED=1")) {
+		return failf("RESULT=client-error: %v\n%s", err, out)
+	}
+	exists, state, err := rawProcState(descendantPID)
+	if err != nil {
+		return failf("RESULT=state-check-error pid=%d err=%v", descendantPID, err)
+	}
+	if exists && state != "Z" && state != "X" {
+		return failf("RESULT=descendant-still-alive pid=%d state=%s", descendantPID, state)
+	}
+	fmt.Println("RESULT=ok")
+	return 0
+}
+
+func runDrainProofLauncher() int {
+	dir := os.Getenv(drainProofScenarioDirEnv)
+	permit := ownership.Record{Attempt: filepath.Base(dir), Generation: 1, Nonce: "scenario-nonce"}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand("setsid-detach"), dir, permit)
+	if err != nil {
+		return failf("%v", err)
+	}
+	line, err := bufio.NewReader(h.Stdout).ReadString('\n')
+	if err != nil {
+		return failf("%v", err)
+	}
+	fmt.Print(line)
+	select {}
+}
+
+// runDrainProofClient is the independent replacement process: it never
+// saw the launcher's LaunchHandle or pipes, only the durably persisted
+// ownership record this directory names.
+func runDrainProofClient() int {
+	dir := os.Getenv(drainProofScenarioDirEnv)
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		return failf("client-error: %v", err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil {
+		return failf("client-error: %v", err)
+	}
+	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		reply, err := RequestDrainProof(ctx, dir, req)
+		cancel()
+		if err == nil && reply.Status == DrainProofDrained {
+			fmt.Println("DRAINED=1")
+			return 0
+		}
+		if time.Now().After(deadline) {
+			return failf("client-error: deadline, last reply=%+v err=%v", reply, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // shortTempDir returns a short-named directory outside t.TempDir(), whose
 // own path already embeds the full test name and can alone exceed
 // AF_UNIX's sun_path limit (108 bytes on Linux) well before any of this
-// package's own code runs -- see
-// TestStartDrainProofServer_PathTooLongForUnixSocketIsNonFatal, which
-// pins that exact, real failure mode deliberately instead of letting it
-// happen by accident to a long-named test like this file very nearly did.
+// package's own code runs.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "dp")
@@ -33,8 +149,8 @@ func shortTempDir(t *testing.T) string {
 }
 
 // shortFencedAttempt is fencedAttempt's own short-path equivalent, for
-// every test in this file: each one depends on the drain-proof listener
-// actually binding, which a long enough t.TempDir() path alone can
+// every test in this file: on Darwin the drain-proof listener still binds
+// to a filesystem path, which a long enough t.TempDir() path alone can
 // already prevent.
 func shortFencedAttempt(t *testing.T) (string, ownership.Record) {
 	t.Helper()
@@ -63,62 +179,25 @@ func recordFromDisk(t *testing.T, dir string) ownership.Record {
 	return r
 }
 
-func TestRequestDrainProof_NewProcessObtainsProofAfterLeaderCrash(t *testing.T) {
-	orig := drainProofGrace
-	drainProofGrace = 200 * time.Millisecond
-	defer func() { drainProofGrace = orig }()
-
+// launchFencedWithAgent starts a fenced launch with agentMode under a
+// bounded ctx and returns the ready record read from disk -- the way a
+// brand new process, never seeing h, would obtain it.
+func launchFencedWithAgent(t *testing.T, agentMode string) (context.Context, string, ownership.Record, *LaunchHandle) {
+	t.Helper()
 	dir, permit := shortFencedAttempt(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand("sleep-ignore-term"), dir, permit)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand(agentMode), dir, permit)
 	if err != nil {
 		t.Fatalf("LaunchFenced: %v", err)
 	}
-
-	// The record on disk is the only thing a brand new process has: it
-	// never saw h or any pipe h owns.
-	record := recordFromDisk(t, dir)
-	if record.AgentPID == 0 || record.HelperPID == 0 {
-		t.Fatalf("record missing identity: %+v", record)
-	}
-	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
-
-	// Simulate the original caller crashing: close its pipes without
-	// asking the agent to stop through the normal Run path. Closing h's
-	// stop pipe write end is exactly what an OS-level process crash
-	// does to that fd, and is what the dedicated launch parent reacts
-	// to.
-	h.requestStop()
-
-	deadline := time.Now().Add(5 * time.Second)
-	var reply DrainProofReply
-	for {
-		reply, err = RequestDrainProof(ctx, dir, req)
-		if err == nil && reply.Status == DrainProofDrained {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("never observed DrainProofDrained: reply=%+v err=%v", reply, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if reply.Identity.PID != record.AgentPID {
-		t.Fatalf("reply identity = %+v, want PID %d", reply.Identity, record.AgentPID)
-	}
-
-	h.Close()
+	return ctx, dir, recordFromDisk(t, dir), h
 }
 
-// TestRequestDrainProof_DrainedImpliesSetsidDescendantGoneOnLinux is the
-// drain-proof regression for the exact Factory #100 case this task names:
-// on Linux, where the dedicated launch parent is a subreaper,
-// DrainProofDrained must not be reported while a setsid(2) descendant the
-// leader spawned -- then adopted by this helper once the leader died --
-// is still alive. It directly checks the descendant's own liveness
-// against the Status this package's own public API returned, rather than
-// trusting reapAdoptedDescendants' internals.
+// TestRequestDrainProof_DrainedImpliesSetsidDescendantGoneOnLinux: on
+// Linux, DrainProofDrained must not be reported while a setsid(2)
+// descendant the leader spawned, then adopted once the leader died, is
+// still alive.
 func TestRequestDrainProof_DrainedImpliesSetsidDescendantGoneOnLinux(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("subreaper-based adoption is Linux-only; Darwin keeps the pinned group-only limitation")
@@ -127,14 +206,7 @@ func TestRequestDrainProof_DrainedImpliesSetsidDescendantGoneOnLinux(t *testing.
 	drainProofGrace = 200 * time.Millisecond
 	defer func() { drainProofGrace = orig }()
 
-	dir, permit := shortFencedAttempt(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand("setsid-detach"), dir, permit)
-	if err != nil {
-		t.Fatalf("LaunchFenced: %v", err)
-	}
+	ctx, dir, record, h := launchFencedWithAgent(t, "setsid-detach")
 	line, err := bufio.NewReader(h.Stdout).ReadString('\n')
 	if err != nil {
 		t.Fatalf("waiting for agent ready signal: %v", err)
@@ -145,28 +217,15 @@ func TestRequestDrainProof_DrainedImpliesSetsidDescendantGoneOnLinux(t *testing.
 			killAndReap(t, descendantPID)
 		}
 	})
-
-	record := recordFromDisk(t, dir)
 	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
 
 	h.requestStop()
-
-	deadline := time.Now().Add(10 * time.Second)
-	var reply DrainProofReply
-	for {
-		reply, err = RequestDrainProof(ctx, dir, req)
-		if err == nil && reply.Status == DrainProofDrained {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("never observed DrainProofDrained: reply=%+v err=%v", reply, err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofDrained {
+		t.Fatalf("never observed DrainProofDrained: %+v", reply)
 	}
 	if !processGone(descendantPID) {
 		t.Fatalf("DrainProofDrained reported while setsid descendant %d is still alive", descendantPID)
 	}
-
 	h.Close()
 }
 
@@ -175,20 +234,11 @@ func TestRequestDrainProof_MismatchedIdentityNeverReportsDrained(t *testing.T) {
 	drainProofGrace = 500 * time.Millisecond
 	defer func() { drainProofGrace = orig }()
 
-	dir, permit := shortFencedAttempt(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand("sleep-ignore-term"), dir, permit)
-	if err != nil {
-		t.Fatalf("LaunchFenced: %v", err)
-	}
-	record := recordFromDisk(t, dir)
+	ctx, dir, record, h := launchFencedWithAgent(t, "sleep-ignore-term")
 	h.requestStop()
 	_, _ = h.Wait(ctx)
 
-	wrongAgentPID := record.AgentPID + 1
-	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: wrongAgentPID}
+	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID + 1}
 	reply, err := RequestDrainProof(ctx, dir, req)
 	if err != nil {
 		t.Fatalf("RequestDrainProof: %v", err)
@@ -196,7 +246,6 @@ func TestRequestDrainProof_MismatchedIdentityNeverReportsDrained(t *testing.T) {
 	if reply.Status != DrainProofMismatch {
 		t.Fatalf("status = %q, want mismatch for a request naming the wrong agent PID", reply.Status)
 	}
-
 	h.Close()
 }
 
@@ -205,60 +254,90 @@ func TestRequestDrainProof_HelperGoneAfterGraceIsConnectionErrorNotSuccess(t *te
 	drainProofGrace = 50 * time.Millisecond
 	defer func() { drainProofGrace = orig }()
 
-	dir, permit := shortFencedAttempt(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand("waitability-child-fast"), dir, permit)
-	if err != nil {
-		t.Fatalf("LaunchFenced: %v", err)
-	}
-	record := recordFromDisk(t, dir)
+	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
 	if _, err := h.Wait(ctx); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	// Past the grace window the helper process itself has exited and
-	// removed its socket; a query must fail to connect, never silently
-	// report drained from a stale or reused path.
+	// Past the grace window the helper has exited and released its
+	// listener; a query must fail to connect, never report drained from
+	// a stale or reused address.
 	time.Sleep(2 * time.Second)
-
 	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
-	_, err = RequestDrainProof(ctx, dir, req)
-	if err == nil {
+	if _, err := RequestDrainProof(ctx, dir, req); err == nil {
 		t.Fatal("expected a connection error once the helper's grace window has elapsed")
 	}
-
 	h.Close()
 }
 
 func TestDrainProofServer_NilReceiverIsSafeForNonFencedLaunch(t *testing.T) {
 	var s *drainProofServer
-	s.setAgent(Identity{PID: 1, StartTime: 1, GroupID: 1})
+	s.setAgent(Identity{PID: 1, StartTime: 1, GroupID: 1}, false)
 	s.conclude("exited", time.Now(), true)
-	srv, stop := startDrainProofServer("", ownership.Record{})
+	srv, stop := startDrainProofServer("", ownership.Record{}, true)
 	if srv != nil {
 		t.Fatalf("startDrainProofServer(\"\", ...) = %v, want nil", srv)
 	}
 	stop()
 }
 
-// TestStartDrainProofServer_PathTooLongForUnixSocketIsNonFatal pins a
-// real constraint discovered while building this feature: AF_UNIX's
-// sun_path is capped at 108 bytes on Linux (104 on BSD/Darwin), and a
-// fenced attempt directory deep or long enough to exceed that, once
-// drainProofSocketName is appended, must never fail the launch itself or
-// be mistaken for anything but "no drain-proof capability for this
-// attempt" -- startDrainProofServer's documented, non-fatal fallback.
-func TestStartDrainProofServer_PathTooLongForUnixSocketIsNonFatal(t *testing.T) {
+// TestDrainProofServer_Handle_StateMachine pins, cheaply and
+// deterministically, the exact transition every finding depends on:
+// never Drained before conclude(drained=true), and never with
+// registrationFailed or !fullCoverage set.
+func TestDrainProofServer_Handle_StateMachine(t *testing.T) {
+	srv := &drainProofServer{helperPID: 1, helperStart: 2, generation: 3, nonce: "n", fullCoverage: true}
+	req := DrainProofRequest{HelperPID: 1, HelperStart: 2, Generation: 3, Nonce: "n", AgentPID: 42}
+	check := func(want DrainProofStatus) {
+		t.Helper()
+		if got := srv.handle(req).Status; got != want {
+			t.Fatalf("status = %q, want %q", got, want)
+		}
+	}
+	check(DrainProofPending)
+	srv.setAgent(Identity{PID: 42, StartTime: 9, GroupID: 42}, false)
+	check(DrainProofPending)
+	srv.conclude("exited", time.Now(), false)
+	check(DrainProofUncertain)
+	srv.conclude("exited", time.Now(), true)
+	check(DrainProofDrained)
+	srv.fullCoverage = false
+	check(DrainProofUncertain)
+	srv.fullCoverage, srv.registrationFailed = true, true
+	check(DrainProofUncertain)
+}
+
+// pins the fix for AF_UNIX's sun_path limit (108 bytes on Linux): a
+// fencedDir long enough to fail the old filesystem-path listener must
+// still get a genuinely working socket via Linux's abstract namespace --
+// never a silent no-op denying a legitimate recovery its proof.
+func TestStartDrainProofServer_LongFencedDirStillUsableOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract-namespace addressing is Linux-only; Darwin keeps its pinned filesystem-path limitation")
+	}
 	dir := filepath.Join(shortTempDir(t), strings.Repeat("x", 200))
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	srv, stop := startDrainProofServer(dir, ownership.Record{HelperPID: 1, HelperStart: 1, Generation: 1, Nonce: "n"})
-	if srv != nil {
-		t.Fatalf("startDrainProofServer with an over-length path = %v, want nil", srv)
+	permit := ownership.Record{HelperPID: os.Getpid(), HelperStart: mustStartTime(t, os.Getpid()), Generation: 1, Nonce: "n"}
+	srv, stop := startDrainProofServer(dir, permit, true)
+	if srv == nil {
+		t.Fatal("startDrainProofServer with an over-length path = nil, want a usable server on Linux")
 	}
-	stop()
+	defer stop()
+
+	req := DrainProofRequest{HelperPID: permit.HelperPID, HelperStart: permit.HelperStart, Generation: permit.Generation, Nonce: permit.Nonce, AgentPID: 7}
+	srv.setAgent(Identity{PID: 7, StartTime: 1, GroupID: 7}, false)
+	srv.conclude("exited", time.Now(), true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	reply, err := RequestDrainProof(ctx, dir, req)
+	if err != nil {
+		t.Fatalf("RequestDrainProof over a long fencedDir: %v", err)
+	}
+	if reply.Status != DrainProofDrained {
+		t.Fatalf("status = %q, want drained", reply.Status)
+	}
 }
 
 func TestRequestDrainProof_UnreachableDirIsConnectionErrorNeverSuccess(t *testing.T) {
@@ -268,4 +347,141 @@ func TestRequestDrainProof_UnreachableDirIsConnectionErrorNeverSuccess(t *testin
 	if err == nil {
 		t.Fatal("expected a dial error for a directory with no drain-proof listener")
 	}
+}
+
+// proves finding #1: a real, live process (this one) answers at the
+// exact address RequestDrainProof would dial, but is not -- by kernel
+// peer-identity -- the named helper incarnation, so it must be rejected
+// before ever writing the request's Nonce or Generation.
+func TestRequestDrainProof_RejectsSwappedPeerBeforeSendingRequestSecrets(t *testing.T) {
+	dir := shortTempDir(t)
+	req := DrainProofRequest{HelperPID: 1, HelperStart: 999999999, Generation: 1, Nonce: "n", AgentPID: 1}
+	addr := drainProofDialAddr(dir, req)
+	ln, err := net.Listen("unix", addr)
+	if err != nil {
+		t.Fatalf("net.Listen(%q): %v", addr, err)
+	}
+	defer func() { _ = ln.Close() }()
+	sentBytes := make(chan int, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, _ := conn.Read(make([]byte, 1))
+		sentBytes <- n
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := RequestDrainProof(ctx, dir, req); !errors.Is(err, ErrDrainProofPeerUnverified) {
+		t.Fatalf("err = %v, want ErrDrainProofPeerUnverified", err)
+	}
+	select {
+	case n := <-sentBytes:
+		if n > 0 {
+			t.Fatal("RequestDrainProof sent request bytes to an unverified peer")
+		}
+	case <-time.After(time.Second):
+	}
+}
+
+// pollDrainProofConcluded polls until a reply past DrainProofPending.
+func pollDrainProofConcluded(ctx context.Context, t *testing.T, dir string, req DrainProofRequest) DrainProofReply {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		reply, err := RequestDrainProof(ctx, dir, req)
+		if err == nil && reply.Status != DrainProofPending {
+			return reply
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("never concluded: reply=%+v err=%v", reply, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// covers findings #2 (ownership registration failure) and #3 (no full
+// coverage on this platform): genuine cleanup, yet never Drained.
+func TestRequestDrainProof_FailsClosedDespiteGenuineCleanup(t *testing.T) {
+	origGrace := drainProofGrace
+	drainProofGrace = 300 * time.Millisecond
+	defer func() { drainProofGrace = origGrace }()
+
+	t.Run("ownership registration failed", func(t *testing.T) {
+		origFault := launchOwnershipRunningFault
+		launchOwnershipRunningFault = true
+		defer func() { launchOwnershipRunningFault = origFault }()
+
+		dir, permit := shortFencedAttempt(t)
+		var early ownership.Record
+		beforeLaunchAuthorization = func() { early = recordFromDisk(t, dir) }
+		defer func() { beforeLaunchAuthorization = nil }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand("waitability-child-fast"), dir, permit)
+		if err == nil {
+			t.Fatal("LaunchFenced: want an error reflecting the injected ownership registration failure")
+		}
+		agentPID := h.PID()
+		if agentPID == 0 || early.HelperPID == 0 {
+			t.Fatalf("missing identity to build request: agentPID=%d early=%+v", agentPID, early)
+		}
+		if _, err := h.Wait(ctx); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		req := DrainProofRequest{HelperPID: early.HelperPID, HelperStart: early.HelperStart, Generation: early.Generation, Nonce: early.Nonce, AgentPID: agentPID}
+		if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofUncertain {
+			t.Fatalf("status = %q, want uncertain despite genuine cleanup", reply.Status)
+		}
+		h.Close()
+	})
+
+	t.Run("no full coverage on this platform", func(t *testing.T) {
+		origCoverage := drainProofFullCoverage
+		drainProofFullCoverage = false
+		defer func() { drainProofFullCoverage = origCoverage }()
+
+		ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+		if _, err := h.Wait(ctx); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
+		if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofUncertain {
+			t.Fatalf("status = %q, want uncertain without full coverage despite genuine cleanup", reply.Status)
+		}
+		h.Close()
+	})
+}
+
+// is finding #4: a reply already decoded from buffered bytes must still
+// never be trusted once ctx is done. afterDrainProofDecode fires right
+// there, deterministically, instead of racing scheduling.
+func TestRequestDrainProof_CancellationAfterReadFailsClosed(t *testing.T) {
+	origGrace := drainProofGrace
+	drainProofGrace = 2 * time.Second
+	defer func() { drainProofGrace = origGrace }()
+
+	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+	if _, err := h.Wait(ctx); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	// Reach genuine Drained first, so the cancellation below races a
+	// real affirmative reply, not a pending one.
+	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
+	if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofDrained {
+		t.Fatalf("never reached drained before testing the cancellation race: %+v", reply)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	afterDrainProofDecode = reqCancel
+	defer func() { afterDrainProofDecode = nil }()
+	if _, err := RequestDrainProof(reqCtx, dir, req); err == nil {
+		t.Fatal("expected an error when ctx is canceled immediately after a reply decodes, even though it decoded Drained")
+	}
+	h.Close()
 }

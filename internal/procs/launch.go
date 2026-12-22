@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"syscall"
@@ -135,16 +136,18 @@ type launchSpec struct {
 	Dir       string
 }
 type launchRequest struct {
-	Probe, Agent      launchSpec
-	Timeout           time.Duration
-	IdentityReadFault bool
-	ReadyGatePath     string
-	GroupGatePath     string
-	GroupLookupFault  syscall.Errno
-	FencedDir         string
-	FencedPermit      ownership.Record
-	SubreaperFault    bool
-	DrainProofGrace   time.Duration
+	Probe, Agent           launchSpec
+	Timeout                time.Duration
+	IdentityReadFault      bool
+	ReadyGatePath          string
+	GroupGatePath          string
+	GroupLookupFault       syscall.Errno
+	FencedDir              string
+	FencedPermit           ownership.Record
+	SubreaperFault         bool
+	DrainProofGrace        time.Duration
+	OwnershipRunningFault  bool
+	DrainProofFullCoverage bool
 }
 
 // Test injection is copied into the private launch request before re-exec.
@@ -154,6 +157,7 @@ var launchReadyGatePath string
 var launchGroupGatePath string
 var launchGroupLookupFault syscall.Errno
 var launchSubreaperFault bool
+var launchOwnershipRunningFault bool
 var beforeLaunchAuthorization func()
 
 // The authorization decision is serialized by mu. The successful context
@@ -331,7 +335,7 @@ func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permi
 			h.exitReply, h.exitOK = reply, true
 		}
 	}()
-	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit, SubreaperFault: launchSubreaperFault, DrainProofGrace: drainProofGrace}
+	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit, SubreaperFault: launchSubreaperFault, DrainProofGrace: drainProofGrace, OwnershipRunningFault: launchOwnershipRunningFault, DrainProofFullCoverage: drainProofFullCoverage}
 	go func() {
 		_ = json.NewEncoder(configW).Encode(req)
 		_ = configW.Close()
@@ -433,7 +437,7 @@ func runLaunchParent() int {
 		_ = enc.Encode(launchReply{Kind: "probe-error", Error: "subreaper: injected failure"})
 		return 1
 	}
-	drainSrv, stopDrainProof := startDrainProofServer(req.FencedDir, req.FencedPermit)
+	drainSrv, stopDrainProof := startDrainProofServer(req.FencedDir, req.FencedPermit, req.DrainProofFullCoverage)
 	defer stopDrainProof()
 	probe := commandFromSpec(req.Probe)
 	if err := probe.Start(); err != nil {
@@ -479,6 +483,11 @@ func runLaunchParent() int {
 		startErr = ownership.Launch(context.Background(), req.FencedDir, req.FencedPermit, func() (int, error) {
 			if err := agent.Start(); err != nil {
 				return 0, err
+			}
+			if req.OwnershipRunningFault {
+				// Test-only: simulate ownership.Launch's post-spawn
+				// Running-phase write failing despite a genuine spawn.
+				_ = os.Remove(filepath.Join(req.FencedDir, "ownership.json"))
 			}
 			return agent.Process.Pid, nil
 		})
@@ -545,7 +554,7 @@ func runLaunchParent() int {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	drainSrv.setAgent(Identity{PID: pid, StartTime: start, GroupID: group})
+	drainSrv.setAgent(Identity{PID: pid, StartTime: start, GroupID: group}, startErr != nil)
 	if startErr != nil {
 		_ = enc.Encode(launchReply{Kind: "agent-error", PID: pid, Error: "ownership registration: " + startErr.Error()})
 	} else {
