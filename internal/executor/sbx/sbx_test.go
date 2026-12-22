@@ -297,7 +297,7 @@ func TestRunSandboxLifecycle(t *testing.T) {
 	if len(argv) != 6 {
 		t.Fatalf("calls: %v", argv)
 	}
-	want := [][]string{{"ls", "-q"}, {"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"}, nil /* the agent check, asserted below */, {"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"}, {"exec", "onrise-run-1-attempt-1", "claude", "-p", "--output-format", "stream-json", "--verbose"}, {"rm", "--force", "onrise-run-1-attempt-1"}}
+	want := [][]string{{"ls", "-q"}, {"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"}, nil /* the agent check, asserted below */, {"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"}, {"exec", "onrise-run-1-attempt-1", "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "claude", "-p", "--output-format", "stream-json", "--verbose"}, {"rm", "--force", "onrise-run-1-attempt-1"}}
 	for i := range want {
 		if want[i] == nil {
 			continue
@@ -320,5 +320,116 @@ func TestRunSandboxLifecycle(t *testing.T) {
 	}
 	if n := len(calls(t, log)); n != before {
 		t.Fatalf("invalid ID called sbx %d times", n-before)
+	}
+}
+
+// findAgentCall returns the first logged "exec" call whose argv contains
+// an exact token match for agent ("claude" or "codex"), or nil if none
+// did. It is scoped to "exec" calls so the "run claude ..."/"run codex
+// ..." sandbox-creation call, whose second argument is the same agent
+// name, is never mistaken for the agent launch itself.
+func findAgentCall(argv [][]string, agent string) []string {
+	for _, args := range argv {
+		if len(args) == 0 || args[0] != "exec" {
+			continue
+		}
+		for _, a := range args[1:] {
+			if a == agent {
+				return args
+			}
+		}
+	}
+	return nil
+}
+
+func TestAgentStartDropsGitHubTokens(t *testing.T) {
+	wantEnvPrefix := []string{"env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN"}
+
+	t.Run("claude", func(t *testing.T) {
+		log, _ := fake(t)
+		store := newAttemptStore(t, "run-nogh-claude", "attempt-claude")
+		e, err := New(nil, store, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Run(context.Background(), core.StepInput{RunID: "run-nogh-claude", StepID: "run_agent", AttemptID: "attempt-claude", WorkDir: t.TempDir()}); err != nil {
+			t.Fatal(err)
+		}
+		call := findAgentCall(calls(t, log), "claude")
+		if call == nil {
+			t.Fatal("no logged call started claude")
+		}
+		idx := -1
+		for i, a := range call {
+			if a == "claude" {
+				idx = i
+				break
+			}
+		}
+		if idx < len(wantEnvPrefix) || strings.Join(call[idx-len(wantEnvPrefix):idx], "|") != strings.Join(wantEnvPrefix, "|") {
+			t.Fatalf("claude call = %v, want %v immediately before \"claude\"", call, wantEnvPrefix)
+		}
+	})
+
+	t.Run("codex", func(t *testing.T) {
+		log, _ := fake(t)
+		t.Setenv("CODEX_HOME", "/guest/codex")
+		store := newAttemptStore(t, "run-nogh-codex", "attempt-codex")
+		e, err := New(nil, store, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := core.StepInput{RunID: "run-nogh-codex", StepID: "run_agent", AttemptID: "attempt-codex", WorkDir: t.TempDir(), Args: []string{"codex"}}
+		if _, err := e.Run(context.Background(), input); err != nil {
+			t.Fatal(err)
+		}
+		call := findAgentCall(calls(t, log), "codex")
+		if call == nil {
+			t.Fatal("no logged call started codex")
+		}
+		if len(call) < 3 || call[1] != "-e" || call[2] != "CODEX_HOME=/guest/codex" {
+			t.Fatalf("codex call = %v, want -e CODEX_HOME=/guest/codex at indices 1-2", call)
+		}
+		idx := -1
+		for i, a := range call {
+			if a == "codex" {
+				idx = i
+				break
+			}
+		}
+		if idx < len(wantEnvPrefix) || strings.Join(call[idx-len(wantEnvPrefix):idx], "|") != strings.Join(wantEnvPrefix, "|") {
+			t.Fatalf("codex call = %v, want %v immediately before \"codex\"", call, wantEnvPrefix)
+		}
+	})
+}
+
+// TestFakeSbxRejectsExecFlagAfterSandboxName locks in the fixture's
+// position rule for sbx flags, directly against the built fake binary,
+// so a later regression in the fixture itself is caught rather than
+// only in production code.
+func TestFakeSbxRejectsExecFlagAfterSandboxName(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "sbx")
+	out, err := exec.Command("go", "build", "-o", bin, "./testdata/fakesbx").CombinedOutput() //nolint:gosec // fixed test fixture build
+	if err != nil {
+		t.Fatalf("build fake: %v: %s", err, out)
+	}
+	run := func(args ...string) int {
+		cmd := exec.Command(bin, args...) //nolint:gosec // fixed test fixture binary
+		cmd.Env = append(os.Environ(), "FAKE_SBX_LOG="+filepath.Join(dir, "calls.jsonl"))
+		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				return exitErr.ExitCode()
+			}
+			t.Fatalf("run fake sbx: %v", err)
+		}
+		return 0
+	}
+	if code := run("exec", "onrise-test", "-e", "CODEX_HOME=x", "codex", "exec", "--json", "-C", "/tmp"); code != 127 {
+		t.Fatalf("flag after name: exit %d, want 127", code)
+	}
+	if code := run("exec", "-e", "CODEX_HOME=x", "onrise-test", "codex", "exec", "--json", "-C", "/tmp"); code != 0 {
+		t.Fatalf("flag before name: exit %d, want 0", code)
 	}
 }

@@ -41,8 +41,13 @@ func newAttemptStore(t *testing.T, runID, attemptID string) core.Store {
 
 func agentCallStarted(argv [][]string) bool {
 	for _, args := range argv {
-		if len(args) > 2 && args[0] == "exec" && (args[2] == "claude" || args[2] == "codex") {
-			return true
+		if len(args) == 0 || args[0] != "exec" {
+			continue
+		}
+		for _, a := range args[1:] {
+			if a == "claude" || a == "codex" {
+				return true
+			}
 		}
 	}
 	return false

@@ -191,6 +191,35 @@ func TestRealAgentWrapperRefusesToClaimAnExistingName(t *testing.T) {
 	}
 }
 
+// TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe proves
+// the wrapper's exec substitution keeps every flag before the sandbox
+// name and every token between the name and the agent binary (the
+// "env -u GH_TOKEN -u GITHUB_TOKEN" prefix that drops both GitHub
+// variables), instead of collapsing the whole call to "exec <name> sh -c
+// <probe>" the way it did before the name could be preceded by a flag.
+func TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe(t *testing.T) {
+	wrapperBin, fakeTarget, stateFile, logFile := buildWrapperFixture(t)
+
+	name := "onrise-test-probe"
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "run", "claude", t.TempDir(), "--detach", "--name", name, "--skills", "off"); err != nil {
+		t.Fatalf("run: %v: %s", err, out)
+	}
+
+	probeEnv := []string{"REALSBX_PROBE_SCRIPT=probe-body"}
+	out, err := runWrapperFixtureWithEnv(t, wrapperBin, fakeTarget, stateFile, logFile, probeEnv,
+		"exec", "-e", "CODEX_HOME=/guest/codex", name, "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "codex", "exec", "--json", "-C", "/work")
+	if err != nil {
+		t.Fatalf("exec: %v: %s", err, out)
+	}
+	want := "exec -e CODEX_HOME=/guest/codex " + name + " env -u GH_TOKEN -u GITHUB_TOKEN sh -c probe-body"
+	if !logContains(t, logFile, want) {
+		t.Fatalf("fake target log = %q, want to contain %q", mustReadLog(t, logFile), want)
+	}
+	if logContains(t, logFile, "exec "+name+" sh -c probe-body") {
+		t.Fatal("wrapper collapsed the whole call, dropping flags and the env prefix")
+	}
+}
+
 func runCallCount(t *testing.T, logFile string) int {
 	t.Helper()
 	return strings.Count(mustReadLog(t, logFile), "run claude")

@@ -176,11 +176,11 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 			return core.StepResult{}, err
 		}
 	}
-	argv := []string{"exec", name}
+	var argv []string
 	if agent == "codex" {
-		argv = append(argv, "-e", "CODEX_HOME="+os.Getenv("CODEX_HOME"), "codex", "exec", "--json", "-C", input.WorkDir)
+		argv = []string{"exec", "-e", "CODEX_HOME=" + os.Getenv("CODEX_HOME"), name, "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "codex", "exec", "--json", "-C", input.WorkDir}
 	} else {
-		argv = append(argv, "claude", "-p", "--output-format", "stream-json", "--verbose")
+		argv = []string{"exec", name, "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "claude", "-p", "--output-format", "stream-json", "--verbose"}
 	}
 	if input.Prompt != "" {
 		argv = append(argv, input.Prompt)

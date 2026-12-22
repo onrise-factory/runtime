@@ -20,8 +20,15 @@ func shQuote(s string) string {
 // real sbx binary on PATH, for the real sbx.Executor to drive
 // unmodified. Every command but these two passes through to realSbx
 // unchanged:
-//   - "exec <name> claude ..." (starting the agent) becomes
-//     "exec <name> sh <probePath>": the probe never reads CLI args.
+//   - "exec <name> ... claude ..." (starting the agent) becomes
+//     "exec <name> <everything between the name and the exact "claude"
+//     token> sh <probePath>": the probe never reads CLI args, but a
+//     prefix such as "env -u GH_TOKEN -u GITHUB_TOKEN" between the name
+//     and "claude" survives into the substituted call. The scan starts
+//     only after the sandbox name, so a sandbox named "claude" never
+//     matches on its own name. A subshell does the scan so a caller
+//     whose command has no "claude" token falls through to the plain
+//     passthrough below with "$@" untouched.
 //   - "ls -q" (sbx.New's startup sweep, which deletes every "onrise-*"
 //     name it can see) is filtered to names starting with ownPrefix.
 //     realSbx's own output is captured first, so a failing real ls
@@ -34,9 +41,25 @@ func buildSbxWrapper(realSbx, probePath, ownPrefix string) string {
 	b.WriteString("real=" + shQuote(realSbx) + "\n")
 	b.WriteString("probe=" + shQuote(probePath) + "\n")
 	b.WriteString("prefix=" + shQuote(ownPrefix) + "\n")
-	b.WriteString(`if [ "$1" = "exec" ] && [ "$3" = "claude" ]; then` + "\n")
+	b.WriteString(`if [ "$1" = "exec" ]; then` + "\n")
 	b.WriteString("\tname=\"$2\"\n")
-	b.WriteString("\texec \"$real\" exec \"$name\" sh \"$probe\"\n")
+	b.WriteString("\tcmdprefix=$(\n")
+	b.WriteString("\t\tshift 2\n")
+	b.WriteString("\t\tout=\"\"\n")
+	b.WriteString("\t\twhile [ $# -gt 0 ]; do\n")
+	b.WriteString("\t\t\tif [ \"$1\" = \"claude\" ]; then\n")
+	b.WriteString("\t\t\t\tprintf '%s' \"$out\"\n")
+	b.WriteString("\t\t\t\texit 0\n")
+	b.WriteString("\t\t\tfi\n")
+	b.WriteString("\t\t\tout=\"$out $1\"\n")
+	b.WriteString("\t\t\tshift\n")
+	b.WriteString("\t\tdone\n")
+	b.WriteString("\t\texit 1\n")
+	b.WriteString("\t)\n")
+	b.WriteString("\tfound=$?\n")
+	b.WriteString("\tif [ \"$found\" -eq 0 ]; then\n")
+	b.WriteString("\t\texec \"$real\" exec \"$name\" $cmdprefix sh \"$probe\"\n")
+	b.WriteString("\tfi\n")
 	b.WriteString("fi\n")
 	b.WriteString(`if [ "$1" = "ls" ] && [ "$2" = "-q" ] && [ $# -eq 2 ]; then` + "\n")
 	b.WriteString("\tout=$(\"$real\" ls -q)\n")
@@ -100,9 +123,9 @@ func TestBuildSbxWrapper(t *testing.T) {
 		want string
 	}{
 		{
-			"rewrites exec claude to the probe",
-			[]string{"exec", "onrise-isolation-l2-abc1", "claude", "-p", "--output-format", "stream-json", "--verbose", "hello"},
-			"argv:exec onrise-isolation-l2-abc1 sh " + probePath,
+			"rewrites exec claude to the probe, keeping the env prefix",
+			[]string{"exec", "onrise-isolation-l2-abc1", "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "claude", "-p", "--output-format", "stream-json", "--verbose", "hello"},
+			"argv:exec onrise-isolation-l2-abc1 env -u GH_TOKEN -u GITHUB_TOKEN sh " + probePath,
 		},
 		{"filters foreign sandboxes from ls -q", []string{"ls", "-q"}, "onrise-isolation-l2-abc1"},
 		{"passes rm through unchanged", []string{"rm", "--force", "onrise-isolation-l2-abc1"}, "argv:rm --force onrise-isolation-l2-abc1"},

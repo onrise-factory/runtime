@@ -56,7 +56,27 @@ func main() {
 			_ = os.WriteFile(filepath.Join(os.Args[3], "written-by-guest"), []byte("ok"), 0o600)
 		}
 	case "exec":
-		if len(os.Args) > 3 && os.Args[3] == "sh" {
+		// Resolve the sandbox name by skipping any flag (and its value)
+		// placed before it, the way the real sbx does: "-e CODEX_HOME=x"
+		// is consumed here, generically, as "a flag token starting with
+		// '-' plus the value token after it."
+		rest := os.Args[2:]
+		i := 0
+		for i < len(rest) && strings.HasPrefix(rest[i], "-") {
+			i += 2
+		}
+		if i >= len(rest) {
+			os.Exit(127)
+		}
+		cmdArgs := rest[i+1:]
+		// The real sbx takes the first token after the name as the
+		// command to run. A flag there (such as "-e" placed after the
+		// name instead of before it) is not a valid command and exits
+		// 127, the way "executable file \"-e\" not found" does for real.
+		if len(cmdArgs) == 0 || strings.HasPrefix(cmdArgs[0], "-") {
+			os.Exit(127)
+		}
+		if cmdArgs[0] == "sh" {
 			switch os.Getenv("FAKE_SBX_SSH_CHECK") {
 			case "reachable":
 				_, _ = os.Stdout.Write([]byte("REACHABLE\n"))

@@ -219,20 +219,35 @@ func main() {
 		}
 		forward(args)
 	case "exec":
-		if len(args) < 2 {
+		// Resolve the sandbox name by skipping any flag (and its value)
+		// placed before it, such as "-e CODEX_HOME=x": today's
+		// args[1] == name breaks the moment a flag precedes the name.
+		rest := args[1:]
+		i := 0
+		for i < len(rest) && strings.HasPrefix(rest[i], "-") {
+			i += 2
+		}
+		if i >= len(rest) {
 			reject("exec without a sandbox name")
 		}
-		name := args[1]
+		name := rest[i]
 		if !loadNames(state)[name] {
 			reject("exec on a sandbox this test did not create")
 		}
-		for _, a := range args[2:] {
+		for j, a := range rest[i+1:] {
 			if a == "claude" || a == "codex" {
 				probe := os.Getenv("REALSBX_PROBE_SCRIPT")
 				if probe == "" {
 					reject("agent launch with no probe script configured")
 				}
-				forward([]string{"exec", name, "sh", "-c", probe})
+				// Forward everything up to (not including) the matched
+				// agent token, so flags before the name and any prefix
+				// between the name and the agent (such as the "env -u"
+				// that drops GH_TOKEN/GITHUB_TOKEN) survive into the
+				// substituted probe call.
+				forwardArgs := append([]string{"exec"}, rest[:i+1+j]...)
+				forwardArgs = append(forwardArgs, "sh", "-c", probe)
+				forward(forwardArgs)
 				return
 			}
 		}
