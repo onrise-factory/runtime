@@ -9,6 +9,46 @@ permissions:
   contents: read
 
 jobs:
+  validate-macos-k2:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'validation/100-macos-k2-guard' &&
+      github.event.pull_request.base.ref == 'fix/100-harness-process-identity'
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Validate reviewed K2 cell ten times
+        env:
+          CGO_ENABLED: 0
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = smd-mbp
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          printf 'runner.name=%s os=%s arch=%s sha=%s\n' "$RUNNER_NAME" "$(uname -s)" "$(uname -m)" "$(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          evidence_dir=$(mktemp -d "$RUNNER_TEMP/onrise-k2.XXXXXX")
+          subtest='TestRecoveryMatrix_KillAtEveryPointThenFreshResume/stub-missing-marker/K2'
+          for i in {1..10}; do
+            log="$evidence_dir/run-$i.json"
+            if ! go test -json -p 1 -count=1 -run '^TestRecoveryMatrix_KillAtEveryPointThenFreshResume$/^stub-missing-marker$/^K2$' ./spike/harness/stub > "$log"; then
+              cat "$log"
+              exit 1
+            fi
+            jq -se --arg test "$subtest" '
+              ([.[] | select(.Test == $test and .Action == "run")] | length) == 1 and
+              ([.[] | select(.Test == $test and .Action == "pass")] | length) == 1 and
+              ([.[] | select(.Test == $test and .Action == "output" and (.Output | contains("I5: ok=true")))] | length) >= 1 and
+              ([.[] | select(.Action == "fail")] | length) == 0
+            ' "$log" || { cat "$log"; exit 1; }
+            printf 'K2 run %d/10 passed with I5=true\n' "$i"
+          done
+
   test:
     strategy:
       fail-fast: false
@@ -92,7 +132,7 @@ jobs:
           done
 
   darwin-version:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref != 'validation/100-macos-k2-guard')) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,7 +171,7 @@ jobs:
             shell-command: dash
           - os: macos-latest
             shell-command: /bin/sh
-    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref != 'validation/100-macos-k2-guard'))) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install prerelease
