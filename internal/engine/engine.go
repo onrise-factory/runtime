@@ -51,6 +51,22 @@ const runAgentCheckName = "run_agent"
 // run to resume.
 var ErrNoMatchingWait = errors.New("engine: no matching wait for this run, gate and attempt")
 
+// ErrManagedProofRequired means bindManagedAttempt was asked to bind an
+// attempt as managed with no generation to bind (the zero value).
+// ownership.Record's own contract is that a writable record alone can
+// never prove cleanup; a zero generation is treated the same way, as
+// missing proof, not as a legacy attempt -- and fails closed rather than
+// falling back silently.
+var ErrManagedProofRequired = errors.New("engine: managed attempt binding requires a non-zero generation")
+
+// ErrManagedAttemptConflict means engine_attempts already has a row for
+// the attempt ID bindManagedAttempt was given, managed or not. A managed
+// binding, once persisted, is never replaced, downgraded or rebound to a
+// different generation -- matching internal/ownership's own Record
+// contract that a record is never silently replaced -- and a legacy row
+// is never silently promoted to managed behind its caller's back either.
+var ErrManagedAttemptConflict = errors.New("engine: attempt already has an engine_attempts row")
+
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
 // point, and always (via its deferred signal) once the workflow function
@@ -148,6 +164,19 @@ type attemptRow struct {
 	DecisionApprover string
 	DecisionApproved bool
 	Delivered        bool
+
+	// Managed and Generation are Factory #100 Gate 2's first approved
+	// slice: an explicit marker and ownership generation binding
+	// (internal/ownership's own Record.Generation, reused rather than
+	// reinvented) persisted atomically with this row, before launch.
+	// Both are always their zero value for every row Start or Recover
+	// writes today -- nothing in this package sets them yet (inactive,
+	// opt-in only; see bindManagedAttempt). A non-zero Generation only
+	// ever appears once Managed is true: bindManagedAttempt never binds
+	// one without the other, and neither is ever cleared or replaced
+	// once bound (ErrManagedAttemptConflict).
+	Managed    bool
+	Generation uint64
 }
 
 // Open builds (but does not Launch) an Engine sharing home's onrise.db

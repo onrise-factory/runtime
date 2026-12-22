@@ -100,6 +100,35 @@ func BaseCommitForAttemptForTest(ctx context.Context, e *Engine, attemptID strin
 	return row.BaseCommit, nil
 }
 
+// BindManagedAttemptForTest calls this package's own bindManagedAttempt
+// directly, so a test can exercise Factory #100 Gate 2's first approved
+// slice -- an explicit managed marker and generation binding, persisted
+// atomically with this attempt's own engine_attempts row -- without any
+// production code path (Start, Recover) ever calling it, since none
+// does yet.
+func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, attempt core.Attempt, generation uint64) error {
+	return e.bindManagedAttempt(ctx, attemptRow{
+		AttemptID:  string(attempt.ID),
+		RunID:      runID,
+		Gate:       "",
+		BaseCommit: attempt.BaseCommit,
+		WorkDir:    e.workDir(runID),
+	}, generation)
+}
+
+// ManagedAttemptForTest returns the managed marker and generation this
+// package's own bookkeeping holds for attemptID, read back the same way
+// loadAttemptRow does for production code -- letting a test verify a
+// managed binding without reaching into this package's unexported
+// attemptRow fields itself.
+func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (managed bool, generation uint64, err error) {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		return false, 0, err
+	}
+	return row.Managed, row.Generation, nil
+}
+
 // CountApprovalNotificationsForTest counts the rows DBOS's own
 // "notifications" table (in the same shared onrise.db file, AC7) holds
 // for attemptID's approval topic — the ground truth for how many

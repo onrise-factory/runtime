@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -55,18 +56,67 @@ func ensureEngineTables(db *sql.DB) error {
 		decided           INTEGER NOT NULL DEFAULT 0,
 		decision_approver TEXT NOT NULL DEFAULT '',
 		decision_approved INTEGER NOT NULL DEFAULT 0,
-		delivered         INTEGER NOT NULL DEFAULT 0
+		delivered         INTEGER NOT NULL DEFAULT 0,
+		managed           INTEGER NOT NULL DEFAULT 0,
+		generation        INTEGER NOT NULL DEFAULT 0
 	)`)
 	if err != nil {
 		return fmt.Errorf("engine: create engine_attempts table: %w", err)
 	}
+	// Factory #100 Gate 2: additive columns for an onrise.db an older
+	// binary created, before the managed marker and generation binding
+	// existed. CREATE TABLE IF NOT EXISTS above never adds a column to
+	// an already-existing table, so a pre-existing engine_attempts table
+	// needs these two added explicitly here; "duplicate column name"
+	// means a fresh table (or one already migrated by an earlier Open
+	// call) already has them, and is left untouched. ADD COLUMN with a
+	// constant DEFAULT backfills every existing row with managed=0,
+	// generation=0 -- its column default -- never rewriting or otherwise
+	// touching any other column: legacy rows are unchanged.
+	for _, alter := range []string{
+		`ALTER TABLE engine_attempts ADD COLUMN managed INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE engine_attempts ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := db.Exec(alter); err != nil && !isDuplicateColumnErr(err) {
+			return fmt.Errorf("engine: migrate engine_attempts table: %w", err)
+		}
+	}
 	return nil
 }
 
+func isDuplicateColumnErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "duplicate column name")
+}
+
+func isUniqueConstraintErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+// saveAttemptRow writes row's legacy (unmanaged) bookkeeping: an insert
+// for a fresh attempt ID, or -- guarded by the WHERE clause -- an update
+// of the same legacy fields for one that already exists, but only while
+// that existing row is still unmanaged. If attempt_id already names a
+// managed row (bindManagedAttempt bound one), the WHERE's condition is
+// false and the UPDATE branch changes nothing: this never downgrades or
+// clears a managed attempt's marker or generation, even if it were ever
+// called again for the same attempt ID. No production or test code path
+// does that today -- Start always calls this for a fresh attempt ID --
+// but the guard is the same "never silently replaced" contract
+// bindManagedAttempt enforces from the other direction.
 func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
 	_, err := e.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered)
-		 VALUES (?, ?, ?, ?, ?, 0, '', 0, 0)`,
+		`INSERT INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered)
+		 VALUES (?, ?, ?, ?, ?, 0, '', 0, 0)
+		 ON CONFLICT(attempt_id) DO UPDATE SET
+		   run_id = excluded.run_id,
+		   gate = excluded.gate,
+		   base_commit = excluded.base_commit,
+		   work_dir = excluded.work_dir,
+		   decided = excluded.decided,
+		   decision_approver = excluded.decision_approver,
+		   decision_approved = excluded.decision_approved,
+		   delivered = excluded.delivered
+		 WHERE engine_attempts.managed = 0`,
 		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir,
 	)
 	if err != nil {
@@ -75,11 +125,55 @@ func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
 	return nil
 }
 
+// bindManagedAttempt persists row's bookkeeping together with an
+// explicit managed marker and generation binding, in the single insert
+// that creates its engine_attempts row -- atomic with this attempt's own
+// intent the same way the rest of that row already is: a crash either
+// lands this whole row, managed marker and generation included, or
+// lands nothing for this attempt at all. This is Factory #100 Gate 2's
+// first approved slice: opt-in and test-only. Nothing in this package
+// calls it yet -- Start and Recover remain exactly as before, and this
+// never touches DBOS, Launch, or any live workflow.
+//
+// generation must be the attempt's own, externally minted, non-zero
+// ownership generation (internal/ownership's Record.Generation, read
+// back from whatever reserved it): callers never invent one here, and
+// a zero generation is refused as missing proof (ErrManagedProofRequired),
+// never silently treated as "not managed." A row already present for
+// row.AttemptID -- managed or legacy -- is left untouched and reported
+// as ErrManagedAttemptConflict: this call either creates the one durable
+// managed binding for an attempt, or changes nothing.
+func (e *Engine) bindManagedAttempt(ctx context.Context, row attemptRow, generation uint64) error {
+	if generation == 0 {
+		return fmt.Errorf("%w: attempt %s", ErrManagedProofRequired, row.AttemptID)
+	}
+	result, err := e.db.ExecContext(ctx,
+		`INSERT INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, managed, generation, decided, decision_approver, decision_approved, delivered)
+		 VALUES (?, ?, ?, ?, ?, 1, ?, 0, '', 0, 0)
+		 ON CONFLICT(attempt_id) DO NOTHING`,
+		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir, generation,
+	)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, row.AttemptID)
+		}
+		return fmt.Errorf("engine: bind managed attempt %s: %w", row.AttemptID, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("engine: bind managed attempt %s: %w", row.AttemptID, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, row.AttemptID)
+	}
+	return nil
+}
+
 func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptRow, error) {
 	row := attemptRow{AttemptID: attemptID}
 	err := e.db.QueryRowContext(ctx,
-		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered FROM engine_attempts WHERE attempt_id = ?`, attemptID,
-	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered)
+		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation FROM engine_attempts WHERE attempt_id = ?`, attemptID,
+	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation)
 	if err != nil {
 		if isNoRows(err) {
 			return attemptRow{}, err
@@ -130,7 +224,7 @@ func (e *Engine) reserveDecision(ctx context.Context, attemptID, approver string
 }
 
 func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
-	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered FROM engine_attempts`)
+	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation FROM engine_attempts`)
 	if err != nil {
 		return nil, fmt.Errorf("engine: list attempts: %w", err)
 	}
@@ -139,7 +233,7 @@ func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
 	var out []attemptRow
 	for rows.Next() {
 		var row attemptRow
-		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered); err != nil {
+		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation); err != nil {
 			return nil, fmt.Errorf("engine: scan attempt row: %w", err)
 		}
 		out = append(out, row)
