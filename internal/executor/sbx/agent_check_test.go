@@ -153,7 +153,7 @@ func TestAgentCheckScript(t *testing.T) {
 		need[name] = path
 	}
 
-	script := strings.Replace(agentCheckScript, "/run/ssh-agent.sock", filepath.Join(t.TempDir(), "no-such-agent.sock"), 1)
+	script := strings.ReplaceAll(agentCheckScript, "/run/ssh-agent.sock", filepath.Join(t.TempDir(), "no-such-agent.sock"))
 
 	writeFakeSocat := func(t *testing.T, dir, body string) {
 		t.Helper()
@@ -233,23 +233,33 @@ func TestAgentCheckScriptProbesDistinctSockets(t *testing.T) {
 	}{
 		{name: "second socket replies", secondBody: "printf '\\000\\000\\000\\005\\014\\000\\000\\000\\000'\nexit 0", want: "REACHABLE"},
 		{name: "second socket fails", secondBody: "exit 7", want: "UNCLEAR"},
+		{name: "both sockets clean", secondBody: "exit 0", want: "NONE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sock1Path := filepath.Join(t.TempDir(), "first.sock")
+			// A short directory, not t.TempDir(), which nests the test name
+			// into the path and can exceed the roughly 104-byte UNIX socket
+			// path limit on macOS.
+			sockDir, err := os.MkdirTemp("", "sbxssh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+			sock1Path := filepath.Join(sockDir, "first.sock")
 			l1, err := net.Listen("unix", sock1Path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = l1.Close() }()
 
-			sock2Path := filepath.Join(t.TempDir(), "second.sock")
+			sock2Path := filepath.Join(sockDir, "second.sock")
 			l2, err := net.Listen("unix", sock2Path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = l2.Close() }()
 
-			script := strings.Replace(agentCheckScript, "/run/ssh-agent.sock", sock1Path, 1)
+			script := strings.ReplaceAll(agentCheckScript, "/run/ssh-agent.sock", sock1Path)
 
 			dir := t.TempDir()
 			for name, path := range need {

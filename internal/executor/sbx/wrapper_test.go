@@ -99,6 +99,19 @@ func TestRealAgentWrapperFailsClosed(t *testing.T) {
 		t.Fatalf("recorded names after run = %v", names)
 	}
 
+	// A second run with the name this test has already recorded must be
+	// refused and not forwarded, even though the fake target's own list
+	// is empty.
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "run", "claude", t.TempDir(), "--detach", "--name", "onrise-test-x", "--skills", "off"); err == nil {
+		t.Fatalf("run with an already-recorded name should have been rejected: %s", out)
+	}
+	if names := recordedNames(t, stateFile); len(names) != 1 || names[0] != "onrise-test-x" {
+		t.Fatalf("recorded names after refused run = %v, want unchanged", names)
+	}
+	if runCallCount(t, logFile) != 1 {
+		t.Fatalf("a refused run must not be forwarded: log = %q", mustReadLog(t, logFile))
+	}
+
 	// A successful rm must forget the name: ls -q (and sbx.New's sweep)
 	// must not keep seeing an already-removed sandbox, and a second rm of
 	// the same name must now be rejected rather than forwarded.
@@ -176,6 +189,11 @@ func TestRealAgentWrapperRefusesToClaimAnExistingName(t *testing.T) {
 	if logContains(t, logFile, "run claude") {
 		t.Fatalf("a refused run must not be forwarded: log = %q", mustReadLog(t, logFile))
 	}
+}
+
+func runCallCount(t *testing.T, logFile string) int {
+	t.Helper()
+	return strings.Count(mustReadLog(t, logFile), "run claude")
 }
 
 func mustReadLog(t *testing.T, logFile string) string {
