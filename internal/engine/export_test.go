@@ -18,6 +18,14 @@ func ClosedForTest(e *Engine) bool {
 	return e.closed
 }
 
+func ProbeBackingForTest(e *Engine) error {
+	if err := e.db.Ping(); err != nil {
+		return err
+	}
+	_, err := e.logFile.Stat()
+	return err
+}
+
 // SetShutdownTimeoutForTest overrides the timeout Close's single call to
 // the underlying DBOS Shutdown is bounded by, letting a test force the
 // "work still pending" path (a blocked step outliving the timeout)

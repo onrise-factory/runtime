@@ -66,13 +66,13 @@ var ErrManagedAttemptUnproven = errors.New("engine: managed attempt replay requi
 // ErrManagedAttemptGenerationMismatch means AdmitManagedAttempt's generation didn't match the attempt's bound one.
 var ErrManagedAttemptGenerationMismatch = errors.New("engine: admission generation does not match the attempt's bound generation")
 
-// ErrShutdownIncomplete means Close's call to the underlying DBOS Shutdown
-// reported pending work -- an in-flight step, the queue runner or a
-// background job did not stop within the shutdown timeout. Close leaves
+// ErrShutdownIncomplete means Close could not drain active work within its
+// timeout, or DBOS Shutdown reported pending work. Close leaves
 // the backing *sql.DB and log file handles open rather than close them
 // out from under that still-running execution: the caller can retry
 // Close once the pending work actually finishes (see Close's doc).
 var ErrShutdownIncomplete = errors.New("engine: dbos shutdown incomplete, execution still active")
+var ErrEngineClosing = errors.New("engine: closing")
 
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
@@ -94,6 +94,7 @@ type Engine struct {
 	home  string
 
 	db      *sql.DB
+	logFile *os.File
 	ctx     tdbos.Context
 	cleanup func() error
 
@@ -101,8 +102,14 @@ type Engine struct {
 	// the same underlying tdbos.Shutdown/db.Close), and closed tracks
 	// whether the backing handles have actually been released yet --
 	// see Close's doc for why a timed-out Shutdown must leave both false.
-	closeMu sync.Mutex
-	closed  bool
+	closeMu      sync.Mutex
+	closed       bool
+	stepsMu      sync.Mutex
+	activeSteps  map[string]chan struct{}
+	stepsClosing bool
+	startsMu     sync.Mutex
+	activeStarts map[chan struct{}]struct{}
+	closing      bool
 
 	// shutdownTimeout bounds each Close's single wait on tdbos.Shutdown.
 	// Defaulted in Open; a test can lower it (SetShutdownTimeoutForTest)
@@ -198,36 +205,55 @@ type attemptRow struct {
 // root, via internal/store/sqlite.Open). exec runs each attempt's one
 // step.
 func Open(_ context.Context, home string, store core.Store, exec core.Executor, opts ...Option) (*Engine, error) {
+	executorID := string(core.NewAttemptID())
+	owner, acquired, err := tryExecutorLock(home, executorID)
+	if err != nil {
+		return nil, fmt.Errorf("engine: acquire executor ownership: %w", err)
+	}
+	if !acquired {
+		return nil, errors.New("engine: executor ID collision")
+	}
 	dbPath := filepath.Join(home, "onrise.db")
 	db, err := openSQLiteSystemDB(dbPath)
 	if err != nil {
+		_ = unlockExecutor(owner)
 		return nil, err
 	}
 
 	if err := ensureEngineTables(db); err != nil {
 		_ = db.Close()
+		_ = unlockExecutor(owner)
 		return nil, err
 	}
 
 	logFile, err := os.OpenFile(filepath.Join(home, "engine.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // home is a caller-controlled ONRISE_HOME-shaped directory, never external input
 	if err != nil {
 		_ = db.Close()
+		_ = unlockExecutor(owner)
 		return nil, fmt.Errorf("engine: opening engine.log: %w", err)
 	}
 	logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
 	dctx, err := tdbos.NewContext(context.Background(), tdbos.Config{
 		AppName:        appName,
+		ExecutorID:     executorID,
 		SQLiteSystemDB: db,
 		Logger:         logger,
 	})
 	if err != nil {
 		_ = logFile.Close()
 		_ = db.Close()
+		_ = unlockExecutor(owner)
 		return nil, fmt.Errorf("engine: dbos.NewContext: %w", err)
 	}
+	if dctx.GetExecutorID() != executorID {
+		_ = logFile.Close()
+		_ = db.Close()
+		_ = unlockExecutor(owner)
+		return nil, errors.New("engine: DBOS executor ID overridden; ownership cannot be proven")
+	}
 
-	e := &Engine{store: store, exec: exec, home: home, db: db, ctx: dctx, shutdownTimeout: defaultShutdownTimeout}
+	e := &Engine{store: store, exec: exec, home: home, db: db, logFile: logFile, ctx: dctx, shutdownTimeout: defaultShutdownTimeout, activeSteps: make(map[string]chan struct{}), activeStarts: make(map[chan struct{}]struct{})}
 	for _, opt := range opts {
 		opt(e)
 	}
@@ -244,6 +270,38 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 		if timeout <= 0 {
 			timeout = defaultShutdownTimeout
 		}
+		// A DBOS shutdown cancels workflows before waiting for their step
+		// checkpoints. Let active steps finish their durable RunAsStep first.
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		e.startsMu.Lock()
+		e.closing = true
+		pendingStarts := make([]<-chan struct{}, 0, len(e.activeStarts))
+		for done := range e.activeStarts {
+			pendingStarts = append(pendingStarts, done)
+		}
+		e.startsMu.Unlock()
+		for _, done := range pendingStarts {
+			select {
+			case <-done:
+			case <-deadline.C:
+				return ErrShutdownIncomplete
+			}
+		}
+		e.stepsMu.Lock()
+		e.stepsClosing = true
+		pendingSteps := make([]<-chan struct{}, 0, len(e.activeSteps))
+		for _, done := range e.activeSteps {
+			pendingSteps = append(pendingSteps, done)
+		}
+		e.stepsMu.Unlock()
+		for _, done := range pendingSteps {
+			select {
+			case <-done:
+			case <-deadline.C:
+				return ErrShutdownIncomplete
+			}
+		}
 		if err := tdbos.Shutdown(dctx, timeout); err != nil {
 			// DBOS reports work still pending -- an in-flight step, the
 			// queue runner or a background job did not stop within
@@ -259,10 +317,9 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 			// than silently no-oping.
 			return fmt.Errorf("%w: %v", ErrShutdownIncomplete, err)
 		}
+		closeErr := errors.Join(logFile.Close(), db.Close(), unlockExecutor(owner))
 		e.closed = true
-		_ = logFile.Close()
-		_ = db.Close()
-		return nil
+		return closeErr
 	}
 	return e, nil
 }
@@ -288,8 +345,8 @@ func (e *Engine) Close() error {
 	return e.cleanup()
 }
 
-// ensureLaunched calls tdbos.Context.Launch exactly once per Engine,
-// replaying every PENDING workflow for this process's ApplicationVersion.
+// ensureLaunched calls tdbos.Context.Launch exactly once per Engine, then
+// recovers PENDING workflows whose prior executor is no longer active.
 // Start, WaitForEvent and Recover all need this to have happened before
 // RunWorkflow/Recv can do anything useful, but Launch itself must run at
 // most once (research.md's own finding: a second Launch on an
@@ -306,8 +363,52 @@ func (e *Engine) ensureLaunched() error {
 			}
 		}
 		e.launchErr = e.ctx.Launch()
+		if e.launchErr == nil {
+			e.launchErr = e.recoverInactiveExecutors()
+		}
 	})
 	return e.launchErr
+}
+
+// DBOS Launch only auto-recovers this engine's unique executor ID. Claim each
+// older executor before explicitly recovering its workflows; an active peer
+// retains its lock through Close, so its PENDING rows are left untouched.
+func (e *Engine) recoverInactiveExecutors() error {
+	rows, err := e.db.Query("SELECT DISTINCT executor_id FROM workflow_status WHERE status = 'PENDING' AND executor_id IS NOT NULL AND executor_id <> ?", e.ctx.GetExecutorID())
+	if err != nil {
+		return fmt.Errorf("engine: list pending executors: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		owner, acquired, err := tryExecutorLock(e.home, id)
+		if err != nil {
+			return err
+		}
+		if !acquired {
+			continue
+		}
+		_, err = tdbos.RecoverWorkflows[attemptResult](e.ctx, []string{id})
+		closeErr := unlockExecutor(owner)
+		if err != nil || closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
+	}
+	return nil
 }
 
 // Start begins a new run: it records this package's own attempt
@@ -322,6 +423,20 @@ func (e *Engine) ensureLaunched() error {
 // state — never blocking on an approval that may arrive in a much later
 // process.
 func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, gate string) error {
+	e.startsMu.Lock()
+	if e.closing {
+		e.startsMu.Unlock()
+		return ErrEngineClosing
+	}
+	startDone := make(chan struct{})
+	e.activeStarts[startDone] = struct{}{}
+	e.startsMu.Unlock()
+	defer func() {
+		e.startsMu.Lock()
+		delete(e.activeStarts, startDone)
+		close(startDone)
+		e.startsMu.Unlock()
+	}()
 	attemptID := string(attempt.ID)
 
 	// Store's attempt intent is written FIRST, this package's own
@@ -605,9 +720,8 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 	})
 }
 
-// Recover is called once at process startup, before serving any request:
-// it Launches DBOS (replaying every PENDING workflow for this process's
-// ApplicationVersion) and then starts a fresh workflow, with the same
+// Recover is called at process startup, before serving requests. It Launches
+// DBOS, claims inactive executors' PENDING workflows, and starts a fresh workflow, with the same
 // WithWorkflowID dedup Start itself uses, for any attempt this package's
 // own bookkeeping still has a row for but that has no DBOS workflow at
 // all — the case where Start (or a prior Recover) recorded intent but was
@@ -616,6 +730,9 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 // second (AC4).
 func (e *Engine) Recover(ctx context.Context) error {
 	if err := e.ensureLaunched(); err != nil {
+		return err
+	}
+	if err := e.recoverInactiveExecutors(); err != nil {
 		return err
 	}
 
