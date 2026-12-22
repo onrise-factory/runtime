@@ -1119,11 +1119,39 @@ func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing
 		t.Fatal(err)
 	}
 	if spy.resets != 1 {
+		logHelperCustodyRecoverDiagnostics(t, home, "attempt1", dir, h.PID())
 		t.Fatalf("resets = %d, want 1 (cleanup is now genuinely verified)", spy.resets)
 	}
 	if getRecoveryRun(t, p).State != core.RunRunning {
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
 	}
+}
+
+// logHelperCustodyRecoverDiagnostics logs, read-only, which of
+// Recover's own evidence disagreed once this test is already failing:
+// the step file's Reason, the launch's ownership record, and the raw
+// group signal still observable for the leader's pgid. Never affects
+// pass/fail; only explains a CI-only failure not reproduced locally.
+func logHelperCustodyRecoverDiagnostics(t *testing.T, home, attempt, launchDir string, leaderPID int) {
+	t.Helper()
+	if step, err := readStep(home, "run1", attempt); err == nil {
+		t.Logf("diagnostic: step status=%q reason=%q", step.Status, step.Reason)
+	} else {
+		t.Logf("diagnostic: readStep error: %v", err)
+	}
+	if lock, err := ownership.Acquire(context.Background(), launchDir); err == nil {
+		record, readErr := lock.Read()
+		_ = lock.Close()
+		if readErr == nil {
+			t.Logf("diagnostic: ownership record phase=%q helper_pid=%d helper_start=%d agent_pid=%d agent_start=%d",
+				record.Phase, record.HelperPID, record.HelperStart, record.AgentPID, record.AgentStart)
+		} else {
+			t.Logf("diagnostic: ownership read error: %v", readErr)
+		}
+	} else {
+		t.Logf("diagnostic: ownership acquire error: %v", err)
+	}
+	t.Logf("diagnostic: kill(-%d, 0) = %v (ESRCH means the group this process can still see is empty)", leaderPID, syscall.Kill(-leaderPID, 0))
 }
 
 // cleanupHoldHelperOnce builds, once per test binary run, procs' own
