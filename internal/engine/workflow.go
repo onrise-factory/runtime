@@ -97,14 +97,16 @@ func isUniqueConstraintErr(err error) bool {
 // of the same legacy fields for one that already exists, but only while
 // that existing row is still unmanaged. If attempt_id already names a
 // managed row (bindManagedAttempt bound one), the WHERE's condition is
-// false and the UPDATE branch changes nothing: this never downgrades or
-// clears a managed attempt's marker or generation, even if it were ever
-// called again for the same attempt ID. No production or test code path
-// does that today -- Start always calls this for a fresh attempt ID --
-// but the guard is the same "never silently replaced" contract
-// bindManagedAttempt enforces from the other direction.
-func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
-	_, err := e.db.ExecContext(ctx,
+// false and the UPDATE branch changes nothing, reported back as
+// touched=false: this never downgrades or clears a managed attempt's
+// marker or generation, no matter how many times it is called for the
+// same attempt ID, and never errors doing so -- callers that must treat
+// a guarded no-op as a conflict (Start) check touched themselves; a
+// caller that only ever means "write my own legacy fields, and leave a
+// managed row alone if there is one" (the harness shim's intent-only
+// write) can ignore it.
+func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) (touched bool, err error) {
+	result, err := e.db.ExecContext(ctx,
 		`INSERT INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered)
 		 VALUES (?, ?, ?, ?, ?, 0, '', 0, 0)
 		 ON CONFLICT(attempt_id) DO UPDATE SET
@@ -120,9 +122,13 @@ func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) error {
 		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir,
 	)
 	if err != nil {
-		return fmt.Errorf("engine: save attempt %s: %w", row.AttemptID, err)
+		return false, fmt.Errorf("engine: save attempt %s: %w", row.AttemptID, err)
 	}
-	return nil
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("engine: save attempt %s: %w", row.AttemptID, err)
+	}
+	return n != 0, nil
 }
 
 // bindManagedAttempt persists row's bookkeeping together with an
@@ -266,6 +272,19 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 			return attemptResult{Done: true}, nil
 		}
 		return attemptResult{}, fmt.Errorf("engine: workflow for attempt %s: %w", input.AttemptID, err)
+	}
+
+	if row.Managed {
+		// Factory #100 Gate 2: this package has no ownership-proof check
+		// yet to admit a managed attempt into running or resuming its
+		// step (ErrManagedAttemptUnproven) -- fail closed here, before
+		// ever reaching RunAsStep, on every path that can invoke this
+		// function: a fresh RunWorkflow, DBOS's own PENDING replay on
+		// Launch (restart or still-queued), or Recover's own "missing
+		// workflow" restart. Binding (bindManagedAttempt) is a
+		// prerequisite only; wiring an actual proof check is separate,
+		// in-progress work.
+		return attemptResult{}, fmt.Errorf("%w: attempt %s", ErrManagedAttemptUnproven, input.AttemptID)
 	}
 
 	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {

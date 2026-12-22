@@ -67,6 +67,18 @@ var ErrManagedProofRequired = errors.New("engine: managed attempt binding requir
 // is never silently promoted to managed behind its caller's back either.
 var ErrManagedAttemptConflict = errors.New("engine: attempt already has an engine_attempts row")
 
+// ErrManagedAttemptUnproven means a managed attempt's workflow was asked
+// to run or resume its step with no ownership-proof check yet wired in
+// to admit it. Factory #100 Gate 2's binding (bindManagedAttempt) is, for
+// now, a fail-closed prerequisite only -- no production caller sets
+// Managed yet, and no replay-admission check exists yet either (that
+// wiring is separate, in-progress work) -- so until one does, this
+// package never lets a managed attempt's workflow run or resume past
+// this point, on any call path: a fresh RunWorkflow, DBOS's own PENDING
+// replay on Launch (a restart or a still-queued workflow), or Recover's
+// explicit "missing workflow" restart.
+var ErrManagedAttemptUnproven = errors.New("engine: managed attempt replay requires an ownership-proof check this package does not yet perform")
+
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
 // point, and always (via its deferred signal) once the workflow function
@@ -296,8 +308,16 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	}
-	if err := e.saveAttemptRow(ctx, row); err != nil {
+	touched, err := e.saveAttemptRow(ctx, row)
+	if err != nil {
 		return err
+	}
+	if !touched {
+		// saveAttemptRow's WHERE guard prevented the write: attemptID
+		// already names a managed row. Start's legacy path must stop
+		// here, not continue on to RunWorkflow against a row it never
+		// actually touched.
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, attemptID)
 	}
 	if e.onIntentRecorded != nil {
 		if err := e.onIntentRecorded(runID, attemptID); err != nil {
@@ -551,6 +571,15 @@ func (e *Engine) Recover(ctx context.Context) error {
 		if _, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID); err != nil {
 			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
 				return err
+			}
+			if row.Managed {
+				// Factory #100 Gate 2: a managed attempt's DBOS workflow
+				// is never (re)started here without the ownership-proof
+				// check this package does not yet perform
+				// (ErrManagedAttemptUnproven) -- Recover leaves it
+				// exactly as found, neither started nor reconciled,
+				// rather than guessing it is safe to replay.
+				continue
 			}
 			if err := e.ensureRunning(ctx, row.RunID); err != nil {
 				return err
