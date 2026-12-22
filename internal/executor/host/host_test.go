@@ -18,7 +18,6 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
-	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
@@ -26,30 +25,7 @@ import (
 // TestMain.
 var fakeClaudeBin, fakeCodexBin string
 
-// testMinter is the one ownership.DispatchMinter this test binary ever
-// gets: this package never links internal/engine, so nothing else in
-// this binary has claimed ownership.Bootstrap's single grant before
-// TestMain does. Individual tests reuse this same Minter -- exactly as
-// internal/engine's own process-lifetime Minter is reused across every
-// real attempt -- to simulate a genuinely admitted dispatch's proof.
-var (
-	testMinter   ownership.DispatchMinter
-	testMinterOK bool
-)
-
-// managedCtx returns ctx stamped with testMinter's dispatch proof for
-// attemptID at generation, simulating exactly what internal/engine's
-// own trusted dispatch stamps for a real, admitted managed attempt.
-func managedCtx(t *testing.T, ctx context.Context, attemptID string, generation uint64) context.Context {
-	t.Helper()
-	if !testMinterOK {
-		t.Fatal("test binary never obtained its own DispatchMinter from ownership.Bootstrap")
-	}
-	return testMinter.Grant(ctx, attemptID, generation)
-}
-
 func TestMain(m *testing.M) {
-	testMinter, testMinterOK = ownership.Bootstrap()
 	// os.Exit does not run deferred calls, so cleanup must happen
 	// explicitly, before exiting, on every path -- not via defer.
 	dir, err := os.MkdirTemp("", "fakeclaude")

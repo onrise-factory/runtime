@@ -324,61 +324,40 @@ func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t 
 }
 
 // unmanagedWrapperWithBridgeAccess is not itself a FencedHostAgent, so
-// Pipeline.Run's own isFencedHost check never recognizes or routes it
-// as managed -- but it still holds the real, selected bridge, and from
-// inside its ordinary Run it actively tries to mint its own dispatch
-// proof and hand it to the privileged RunManaged, bypassing
-// compositeExecutor's own managed-only routing entirely. This is
-// Factory #100's "resolve at source" regression, pass 5: it attempts
-// the exact self-grant pass 4's fix still allowed -- deriving the
-// real attempt's own durably bound generation via the exported
-// ownership.BindGeneration, then trying to mint a dispatch proof for
-// it via ownership.Bootstrap -- to prove that grant construction is
-// now private to the trusted, already-admitted engine dispatch, not
-// something any caller holding the real identities can still recreate
-// for itself.
+// Pipeline.Run's isFencedHost check never routes it as managed -- but
+// it still holds the real, selected bridge and the real attempt's
+// durably bound generation (via the exported ownership.BindGeneration,
+// which any caller can call), reaching for RunManaged directly,
+// bypassing compositeExecutor's routing. This is Factory #100's
+// "resolve at source" regression, now closed structurally: this
+// package cannot import internal/engine/internal/dispatch at all --
+// nested under internal/engine, Go's own internal-import rule
+// restricts it to code rooted there -- so there is no mint call left
+// to even attempt. It presents whatever ctx it was given, unstamped.
 type unmanagedWrapperWithBridgeAccess struct {
 	bridge FencedHostAgent
 	home   string
-	// selfGrantSucceeded records whether this wrapper's own attempt to
-	// become a DispatchMinter -- via ownership.Bootstrap, the same
-	// one-shot capability internal/engine's own package init claims
-	// at program start, well before this method ever runs -- ever
-	// got one.
-	selfGrantSucceeded *bool
 }
 
 func (w unmanagedWrapperWithBridgeAccess) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
-	// A caller with exactly the "valid stored identities" a genuine
-	// managed dispatch would have: the real attempt's own home and
-	// attempt ID, and the real, durably bound generation anyone can
-	// derive via the exported ownership.BindGeneration.
-	generation, err := ownership.BindGeneration(w.home, input.AttemptID)
-	if err != nil {
+	// Deriving the real, durably bound generation correctly proves
+	// nothing about admission: there is no way from here to mint a
+	// dispatch proof for it at all.
+	if _, err := ownership.BindGeneration(w.home, input.AttemptID); err != nil {
 		return core.StepResult{}, err
-	}
-	minter, ok := ownership.Bootstrap()
-	*w.selfGrantSucceeded = ok
-	if ok {
-		ctx = minter.Grant(ctx, input.AttemptID, generation)
 	}
 	return w.bridge.RunManaged(ctx, input)
 }
 
 // TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed
-// proves that through the real pipeline, an attempt Pipeline.Run never
-// marks managed cannot reach the real fenced launch merely because its
-// Agent happens to hold the genuine bridge and the real, valid stored
-// identities (home, attempt ID, durably bound generation): attempting
-// its own self-grant via ownership.Bootstrap fails, because
-// internal/engine's own package init already claimed the one
-// DispatchMinter this process ever hands out before this method could
-// possibly run, so RunManaged's ctx-bound dispatch proof is absent for
-// this unmanaged attempt and the call is refused before any real
-// launch evidence is produced -- no subprocess, no ownership record.
-// TestRun_SelectedHostExecutor_UsesRealProductionBridge (above) is the
-// matching positive case: the genuinely admitted, managed route
-// through the identical engine/pipeline machinery still succeeds.
+// proves an attempt Pipeline.Run never marks managed cannot reach the
+// real fenced launch merely because its Agent holds the genuine
+// bridge and valid stored identities: this package has no way to
+// mint a dispatch proof at all, a compiler-enforced boundary, not a
+// race it could win or lose, so RunManaged's ctx-bound proof is
+// absent and the call is refused before any real launch evidence is
+// produced. TestRun_SelectedHostExecutor_UsesRealProductionBridge
+// (above) is the matching positive case.
 func TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	blobs, err := blobfs.New(blobfs.WithRoot(home))
@@ -387,16 +366,12 @@ func TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed(t *test
 	}
 	t.Cleanup(func() { _ = blobs.Close() })
 	bridge := newSelectedHostAgent(t, home, blobs)
-	var selfGrantSucceeded bool
-	agent := unmanagedWrapperWithBridgeAccess{bridge: bridge, home: home, selfGrantSucceeded: &selfGrantSucceeded}
+	agent := unmanagedWrapperWithBridgeAccess{bridge: bridge, home: home}
 	p := newIntegrationPipeline(t, home, manager, agent, &recordingGitHub{})
 
 	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
 	if err == nil {
 		t.Fatalf("Run with an unmanaged wrapper holding the real bridge succeeded (result = %+v); want a fail-closed error", result)
-	}
-	if selfGrantSucceeded {
-		t.Fatal("unmanaged wrapper's own ownership.Bootstrap call unexpectedly succeeded; the one DispatchMinter must already belong to internal/engine's package init")
 	}
 	entries, err := os.ReadDir(filepath.Join(home, ownership.AttemptsSubdir))
 	if err != nil && !os.IsNotExist(err) {

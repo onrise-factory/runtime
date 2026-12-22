@@ -12,27 +12,8 @@ import (
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 
 	"github.com/onrise-factory/runtime/internal/core"
-	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/engine/internal/dispatch"
 )
-
-// dispatchMinter and dispatchMinterOK are claimed once, at package
-// init time -- before any Agent, Executor, or other runtime code in
-// the binary can possibly run -- via ownership.Bootstrap's one-shot
-// capability. Nothing outside this package ever sees dispatchMinter
-// itself; runAttempt's own trusted dispatch is the only caller of its
-// Grant method, via admitAndStampDispatch below. If dispatchMinterOK
-// is ever false (meaning some other package's init won the race
-// first, which an unmodified this-repo binary never does), stamping
-// is skipped entirely and the managed fenced path fails closed at
-// host.Executor.RunManaged instead of running unverified.
-var (
-	dispatchMinter   ownership.DispatchMinter
-	dispatchMinterOK bool
-)
-
-func init() {
-	dispatchMinter, dispatchMinterOK = ownership.Bootstrap()
-}
 
 // attemptInput is the workflow's checkpointed input: just the attempt ID.
 // Everything else the workflow needs is loaded from this package's own
@@ -192,8 +173,7 @@ func (e *Engine) isAttemptAdmittedNow(attemptID string) bool {
 // admittedGeneration returns the exact generation attemptID was
 // admitted at, and whether it is currently admitted at all -- the
 // same, single source of truth isAttemptAdmittedNow checks, read back
-// as the value a trusted dispatch stamps into ctx via
-// dispatchMinter.Grant.
+// as the value a trusted dispatch stamps into ctx via dispatch.Grant.
 func (e *Engine) admittedGeneration(attemptID string) (uint64, bool) {
 	value, ok := e.admitted.Load(attemptID)
 	if !ok {
@@ -365,19 +345,16 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 				return core.StepResult{}, err
 			}
 		}
-		// Stamp genuine, just-verified admission into stepCtx, read back
-		// only through ownership.ManagedDispatchGeneration: this is the
-		// one point, in this package's own trusted dispatch, where
-		// "managed and admitted" has actually been checked fresh for
-		// this exact attempt, rather than assumed from a caller's own
-		// claim or a durable value anyone could independently derive.
-		// dispatchMinter.Grant is reachable only through the one
-		// DispatchMinter this process ever hands out (see the package
-		// init above): no other caller, however it derives attemptID
-		// or generation, can mint a lookalike proof for itself.
-		if managed && dispatchMinterOK {
+		// Stamp genuine, just-verified admission into stepCtx, read
+		// back only through internal/engine/admission. dispatch.Grant
+		// lives in internal/engine/internal/dispatch, nested under
+		// this package: Go's own internal-import rule restricts that
+		// package to code rooted at internal/engine, so no other
+		// caller, however it derives attemptID, stepID or generation,
+		// can import it to mint a lookalike proof.
+		if managed {
 			if generation, ok := e.admittedGeneration(input.AttemptID); ok {
-				stepCtx = dispatchMinter.Grant(stepCtx, input.AttemptID, generation)
+				stepCtx = dispatch.Grant(stepCtx, input.AttemptID, runAgentCheckName, generation)
 			}
 		}
 		e.stepsMu.Lock()

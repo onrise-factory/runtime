@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/engine/admission"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
@@ -272,23 +273,23 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 }
 
 // RunManaged performs the real dynamic fenced launch for input's
-// attempt and step, but only when ctx itself carries genuine proof --
-// a stamp from ownership's single, sealed DispatchMinter -- that a
-// trusted engine dispatch, not this call's own caller, already
-// verified this exact attempt is really admitted, and at what
-// generation. It takes no generation (or any other claim) as a plain
-// argument: there is nothing a caller could present here, public data
-// or otherwise, that this method would accept as proof by itself. A
-// wrapper, embedding or alias around FencedHostAgent/Executor reaches
-// this same check through the same ctx it was handed -- it cannot
-// forge a better one, since minting a lookalike stamp requires a
-// DispatchMinter, and ownership.Bootstrap hands out at most one for
-// the life of the process; self-deriving the correct generation
-// (e.g. via ownership.BindGeneration, which anyone can call) is not
-// enough either: that proves the attempt's durable generation, never
-// that this call is the engine's own trusted dispatch.
+// attempt and step, but only when ctx itself carries genuine proof,
+// scoped to exactly this attempt and step, that a trusted engine
+// dispatch -- not this call's own caller -- already verified this
+// exact attempt is really admitted, and at what generation.
+// admission.ManagedDispatchGeneration is this package's only way to
+// read that proof; it can only ever be genuine, because minting it
+// lives in internal/engine/internal/dispatch, a package nested under
+// internal/engine that Go's own internal-import rule restricts to
+// code rooted there -- not this package, nor anything else outside
+// internal/engine's tree: a boundary the compiler enforces, not a
+// capability racing for first use. It takes no generation (or any
+// other claim) as a plain argument, and self-deriving the correct
+// one (e.g. via ownership.BindGeneration, which anyone can call)
+// proves only the attempt's durable generation, never that this call
+// is the engine's own trusted dispatch.
 func (e *Executor) RunManaged(ctx context.Context, input core.StepInput) (core.StepResult, error) {
-	generation, ok := ownership.ManagedDispatchGeneration(ctx, input.AttemptID)
+	generation, ok := admission.ManagedDispatchGeneration(ctx, input.AttemptID, input.StepID)
 	if !ok {
 		return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
 	}
