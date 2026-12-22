@@ -247,3 +247,55 @@ func TestFencedHomeRefusesLaunchWithoutAuthorization(t *testing.T) {
 		t.Fatalf("agent ran despite no matching authorization: %v", statErr)
 	}
 }
+
+// TestFencedHomeAdmissionGrantsNeverCollideOnASharedExecutor proves
+// AuthorizeManagedLaunch's grants are keyed per attempt+step, not held
+// in one shared pending slot: authorizing a second attempt's launch
+// must never overwrite, steal, or be blocked by a first attempt's still
+// unconsumed grant on the same Executor instance, and an unauthorized
+// or mismatched call must never consume (or be satisfied by) either.
+func TestFencedHomeAdmissionGrantsNeverCollideOnASharedExecutor(t *testing.T) {
+	home := t.TempDir()
+	blobs := newFakeBlobStore()
+	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
+	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)), host.WithFencedHome(home))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	genA, err := ownership.BindGeneration(home, "attempt-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	genB, err := ownership.BindGeneration(home, "attempt-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Authorize both attempts' launches on the same shared Executor
+	// before either one runs -- attempt-b's grant must not disturb
+	// attempt-a's still-pending one.
+	e.AuthorizeManagedLaunch("attempt-a", "0/run_agent", genA)
+	e.AuthorizeManagedLaunch("attempt-b", "0/run_agent", genB)
+
+	// A third, unauthorized attempt must be refused, and must not
+	// consume either real grant.
+	if _, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-c", StepID: "0/run_agent"}); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+		t.Fatalf("unauthorized attempt-c Run error = %v, want ErrUnauthorizedLaunch", err)
+	}
+
+	resultA, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"})
+	if err != nil || resultA.Status != core.StepSucceeded {
+		t.Fatalf("Run(attempt-a) = %+v, err %v; want its own grant to still be intact", resultA, err)
+	}
+	resultB, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"})
+	if err != nil || resultB.Status != core.StepSucceeded {
+		t.Fatalf("Run(attempt-b) = %+v, err %v; want attempt-a's consumption to leave its own grant untouched", resultB, err)
+	}
+
+	// Each grant is single-use: replaying either attempt's step again
+	// with no fresh AuthorizeManagedLaunch call must be refused, never
+	// silently reuse the grant the first Run already consumed.
+	if _, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"}); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+		t.Fatalf("replayed attempt-a Run error = %v, want ErrUnauthorizedLaunch (grant already consumed)", err)
+	}
+}

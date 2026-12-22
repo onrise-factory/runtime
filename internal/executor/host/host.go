@@ -85,7 +85,7 @@ type Executor struct {
 	fencedHomeSet    bool
 
 	admissionMu sync.Mutex
-	admission   *launchAdmission
+	admissions  map[admissionKey]uint64
 }
 
 type fencedLaunch struct {
@@ -94,40 +94,50 @@ type fencedLaunch struct {
 	probe  func() *exec.Cmd
 }
 
-// launchAdmission is a single-use grant for exactly one upcoming Run
-// call: the attempt, step and generation a caller has positively
-// vouched for, immediately before that one call reaches the real
-// fenced launch. Run consumes it -- match or not -- so a stale grant
-// never covers a different, later call.
-type launchAdmission struct {
-	attemptID  string
-	stepID     string
-	generation uint64
+// admissionKey identifies one real fenced launch: a specific attempt's
+// specific step. Two concurrent launches on the same shared Executor
+// never collide here, because each has its own distinct key -- unlike a
+// single shared pending-grant field, which one launch's authorization
+// would silently overwrite another's.
+type admissionKey struct {
+	attemptID string
+	stepID    string
 }
 
 // AuthorizeManagedLaunch grants exactly the next Run call for
 // attemptID/stepID permission to perform the real fenced launch, for
 // generation (whatever the caller already durably bound, e.g. via
 // ownership.BindGeneration). It is the only way in: Run's own fenced
-// dispatch below refuses outright without a matching, same-call grant
-// on this exact Executor instance -- no matter what shape or wrapping
-// the caller reaches that call through. Call it immediately before the
-// one Run call it authorizes; it never survives past that call.
+// dispatch below refuses outright without a matching grant, keyed to
+// this exact attempt and step, on this exact Executor instance -- no
+// matter what shape or wrapping the caller reaches that call through,
+// and independent of any other attempt/step concurrently authorized on
+// the same shared instance. Call it immediately before the one Run call
+// it authorizes; takeAdmission below consumes it, so it never survives
+// past that call.
 func (e *Executor) AuthorizeManagedLaunch(attemptID, stepID string, generation uint64) {
 	e.admissionMu.Lock()
 	defer e.admissionMu.Unlock()
-	e.admission = &launchAdmission{attemptID: attemptID, stepID: stepID, generation: generation}
+	if e.admissions == nil {
+		e.admissions = make(map[admissionKey]uint64)
+	}
+	e.admissions[admissionKey{attemptID: attemptID, stepID: stepID}] = generation
 }
 
-// takeAdmission consumes and returns this Executor's current grant, if
-// any -- always clearing it, so a mismatched or unmatched grant can
-// never linger to cover a later call.
-func (e *Executor) takeAdmission() *launchAdmission {
+// takeAdmission consumes and returns this attempt/step's grant, if any
+// -- always removing it under the same lock as the lookup, so a
+// mismatched or already-consumed grant can never linger to cover a
+// later call, and a concurrent launch for a different attempt or step
+// never observes or disturbs this one's entry.
+func (e *Executor) takeAdmission(attemptID, stepID string) (uint64, bool) {
 	e.admissionMu.Lock()
 	defer e.admissionMu.Unlock()
-	grant := e.admission
-	e.admission = nil
-	return grant
+	key := admissionKey{attemptID: attemptID, stepID: stepID}
+	generation, ok := e.admissions[key]
+	if ok {
+		delete(e.admissions, key)
+	}
+	return generation, ok
 }
 
 // ErrFencedStartup identifies a failed or unverified opt-in launch.
@@ -338,15 +348,18 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		// launch without a grant minted for this exact attempt, step
 		// and instance by AuthorizeManagedLaunch -- never a claimed
 		// capability, never inferred from how the caller got here.
-		grant := e.takeAdmission()
-		if grant == nil || grant.attemptID != input.AttemptID || grant.stepID != input.StepID {
+		// Keyed by attempt+step, so a concurrent launch for a different
+		// attempt or step on this same shared Executor can never take,
+		// overwrite or be blocked by this one's grant.
+		generation, ok := e.takeAdmission(input.AttemptID, input.StepID)
+		if !ok {
 			return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
 		}
 		fenced, err = e.deriveFencedLaunch(input, claudePath)
 		if err != nil {
 			return core.StepResult{}, err
 		}
-		if fenced.permit.Generation != grant.generation {
+		if fenced.permit.Generation != generation {
 			return core.StepResult{}, fmt.Errorf("%w: launch generation does not match the authorized grant", ErrUnauthorizedLaunch)
 		}
 	}

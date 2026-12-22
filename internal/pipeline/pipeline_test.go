@@ -292,6 +292,37 @@ func TestRun_SelectedHostExecutor_UsesRealProductionBridge(t *testing.T) {
 	}
 }
 
+// TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision
+// proves the production wiring that calls AuthorizeManagedLaunch inside
+// compositeExecutor.Run passes each attempt's own identity: reusing one
+// FencedHostAgent (and so one shared *host.Executor) across two
+// separate Pipeline.Run attempts must authorize and admit each one on
+// its own terms, never let the first attempt's authorization collide
+// with, starve, or be satisfied by the second's.
+func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := newSelectedHostAgent(t, home, blobs)
+	p := newIntegrationPipeline(t, home, manager, agent, &recordingGitHub{})
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+
+	first, err := p.Run(context.Background(), load, "run1", "HEAD")
+	if err != nil || first.Run.State != core.RunSucceeded {
+		t.Fatalf("first Run = %+v, err %v", first, err)
+	}
+	second, err := p.Run(context.Background(), load, "run2", "HEAD")
+	if err != nil || second.Run.State != core.RunSucceeded {
+		t.Fatalf("second Run = %+v, err %v; want the shared FencedHostAgent/*host.Executor to admit this distinct attempt too", second, err)
+	}
+	if first.Attempt.ID == second.Attempt.ID {
+		t.Fatalf("two Run calls produced the same attempt ID %q", first.Attempt.ID)
+	}
+}
+
 // wrappedFencedHost disguises a real fenced *host.Executor behind the
 // plain core.Executor interface -- exactly the shape the removed
 // pipeline.HostAgent bridge and this package's own former
