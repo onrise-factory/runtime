@@ -12,10 +12,9 @@ import (
 
 // TestRunStopsOnApplyingGitHubSecret proves checkGithubSecret stops the
 // run, with no agent started and the sandbox removed, whenever a stored
-// sbx GitHub secret applies to it — whether the secret is scoped to the
-// sandbox, scoped globally, or a custom secret targeting github.com —
-// and that it does not stop the run for a registry secret, a secret
-// scoped to a different sandbox, or no secret at all.
+// GitHub secret applies — sandbox-scoped, global, or a custom secret
+// targeting github.com — and leaves it running for a registry secret, a
+// secret scoped elsewhere, or none at all.
 func TestRunStopsOnApplyingGitHubSecret(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -102,9 +101,7 @@ func TestRunStopsOnApplyingGitHubSecret(t *testing.T) {
 }
 
 // TestGithubSecretCheckUnclear proves every way the check can fail to
-// get a clear answer — in either scope — stops the run the same way an
-// applying secret does, but with Unclear set and no secret-specific
-// text in the error.
+// get a clear answer, in either scope, stops the run with Unclear set.
 func TestGithubSecretCheckUnclear(t *testing.T) {
 	modes := []string{"nonzero", "badjson", "missingfield", "nullfield", "incomplete-notype", "incomplete-noname", "incomplete-notargets"}
 	for _, mode := range modes {
@@ -172,10 +169,8 @@ func TestGithubSecretCheckUnclear(t *testing.T) {
 	})
 }
 
-// TestCancelDuringGithubSecretCheck mirrors TestCancelDuringAgentCheck:
-// cancelling the context while the sandbox-scoped secret ls call hangs
-// must stop the run with StepCancelled, never start the agent, and
-// still remove the sandbox.
+// TestCancelDuringGithubSecretCheck mirrors TestCancelDuringAgentCheck,
+// for the sandbox-scoped secret ls call instead of the SSH agent check.
 func TestCancelDuringGithubSecretCheck(t *testing.T) {
 	log, _ := fake(t)
 	t.Setenv("FAKE_SBX_SECRET_SANDBOX", "hang")

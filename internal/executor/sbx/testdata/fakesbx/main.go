@@ -56,10 +56,8 @@ func main() {
 			_ = os.WriteFile(filepath.Join(os.Args[3], "written-by-guest"), []byte("ok"), 0o600)
 		}
 	case "exec":
-		// Resolve the sandbox name by skipping any flag (and its value)
-		// placed before it, the way the real sbx does: "-e CODEX_HOME=x"
-		// is consumed here, generically, as "a flag token starting with
-		// '-' plus the value token after it."
+		// Resolve the name by skipping any flag+value before it, the way
+		// the real sbx does ("-e CODEX_HOME=x" before the name).
 		rest := os.Args[2:]
 		i := 0
 		for i < len(rest) && strings.HasPrefix(rest[i], "-") {
@@ -69,10 +67,8 @@ func main() {
 			os.Exit(127)
 		}
 		cmdArgs := rest[i+1:]
-		// The real sbx takes the first token after the name as the
-		// command to run. A flag there (such as "-e" placed after the
-		// name instead of before it) is not a valid command and exits
-		// 127, the way "executable file \"-e\" not found" does for real.
+		// A flag right after the name (e.g. "-e" placed too late) is not
+		// a valid command for the real sbx, and exits 127.
 		if len(cmdArgs) == 0 || strings.HasPrefix(cmdArgs[0], "-") {
 			os.Exit(127)
 		}
@@ -115,12 +111,9 @@ func main() {
 }
 
 // writeSecretListing answers a "secret ls" call per the mode named by
-// FAKE_SBX_SECRET_SANDBOX (for a "--sandbox <name>" call) or
-// FAKE_SBX_SECRET_GLOBAL (for a "--global" call). When
-// FAKE_SBX_SECRET_SANDBOX_NAME is also set, the sandbox-scoped mode
-// answers only a "--sandbox" call naming that exact sandbox, so a test
-// can prove a secret scoped to another sandbox is never returned for
-// this one.
+// FAKE_SBX_SECRET_SANDBOX ("--sandbox <name>") or FAKE_SBX_SECRET_GLOBAL
+// ("--global"). If FAKE_SBX_SECRET_SANDBOX_NAME is also set, the
+// sandbox-scoped mode only answers a call naming that exact sandbox.
 func writeSecretListing(args []string) {
 	isGlobal := false
 	queriedName := ""

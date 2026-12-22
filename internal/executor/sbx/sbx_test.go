@@ -356,9 +356,27 @@ func findAgentCall(argv [][]string, agent string) []string {
 	return nil
 }
 
-func TestAgentStartDropsGitHubTokens(t *testing.T) {
-	wantEnvPrefix := []string{"env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN"}
+// wantEnvPrefix is the "env -u GH_TOKEN -u GITHUB_TOKEN" prefix every
+// agent-launch call must carry immediately before the agent binary.
+var wantEnvPrefix = []string{"env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN"}
 
+// assertPrefixBeforeToken fails unless call contains an exact match for
+// token with prefix immediately before it.
+func assertPrefixBeforeToken(t *testing.T, call []string, token string, prefix []string) {
+	t.Helper()
+	idx := -1
+	for i, a := range call {
+		if a == token {
+			idx = i
+			break
+		}
+	}
+	if idx < len(prefix) || strings.Join(call[idx-len(prefix):idx], "|") != strings.Join(prefix, "|") {
+		t.Fatalf("call = %v, want %v immediately before %q", call, prefix, token)
+	}
+}
+
+func TestAgentStartDropsGitHubTokens(t *testing.T) {
 	t.Run("claude", func(t *testing.T) {
 		log, _ := fake(t)
 		store := newAttemptStore(t, "run-nogh-claude", "attempt-claude")
@@ -373,16 +391,7 @@ func TestAgentStartDropsGitHubTokens(t *testing.T) {
 		if call == nil {
 			t.Fatal("no logged call started claude")
 		}
-		idx := -1
-		for i, a := range call {
-			if a == "claude" {
-				idx = i
-				break
-			}
-		}
-		if idx < len(wantEnvPrefix) || strings.Join(call[idx-len(wantEnvPrefix):idx], "|") != strings.Join(wantEnvPrefix, "|") {
-			t.Fatalf("claude call = %v, want %v immediately before \"claude\"", call, wantEnvPrefix)
-		}
+		assertPrefixBeforeToken(t, call, "claude", wantEnvPrefix)
 	})
 
 	t.Run("codex", func(t *testing.T) {
@@ -404,16 +413,7 @@ func TestAgentStartDropsGitHubTokens(t *testing.T) {
 		if len(call) < 3 || call[1] != "-e" || call[2] != "CODEX_HOME=/guest/codex" {
 			t.Fatalf("codex call = %v, want -e CODEX_HOME=/guest/codex at indices 1-2", call)
 		}
-		idx := -1
-		for i, a := range call {
-			if a == "codex" {
-				idx = i
-				break
-			}
-		}
-		if idx < len(wantEnvPrefix) || strings.Join(call[idx-len(wantEnvPrefix):idx], "|") != strings.Join(wantEnvPrefix, "|") {
-			t.Fatalf("codex call = %v, want %v immediately before \"codex\"", call, wantEnvPrefix)
-		}
+		assertPrefixBeforeToken(t, call, "codex", wantEnvPrefix)
 	})
 }
 

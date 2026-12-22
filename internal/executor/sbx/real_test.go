@@ -411,12 +411,9 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 }
 
 // githubTokenProbeScript, run inside a sandbox, reports in one JSON line
-// whether GH_TOKEN and GITHUB_TOKEN are set (present, regardless of
-// value — the issue is about absence, not an empty value) in itself, in
-// a sh -c it starts, and in a bash -lc it starts (false when bash is
-// missing), plus whatever CODEX_HOME it saw (empty when sbx never set
-// one). It needs no embedded value, unlike probeScriptTemplate, so it is
-// a plain constant rather than a %-escaped template.
+// whether GH_TOKEN and GITHUB_TOKEN are present (regardless of value) in
+// itself, in a sh -c it starts, and in a bash -lc it starts, plus
+// whatever CODEX_HOME it saw.
 //nolint:gosec // a probe script that checks whether two env vars are set, not a credential
 const githubTokenProbeScript = `set -u
 present() {
@@ -468,11 +465,9 @@ func parseGithubTokenProbeResult(t *testing.T, transcript []byte) githubTokenPro
 }
 
 // TestRealSbx_NoGitHubToken proves, against the real sbx, that a level 2
-// sandbox the executor creates never exposes GH_TOKEN or GITHUB_TOKEN to
-// the agent — for Claude Code and for Codex, in the agent itself and in
-// a sh -c and a bash -lc it starts — and that Run refuses to start the
-// agent at all, leaving the sandbox removed, when sbx already has a
-// stored GitHub secret that applies to the sandbox it is about to use.
+// sandbox never exposes GH_TOKEN or GITHUB_TOKEN to the agent, for
+// Claude Code and Codex, and that Run refuses to start the agent at all
+// when sbx already has a stored GitHub secret that applies.
 func TestRealSbx_NoGitHubToken(t *testing.T) {
 	realPath := requireRealSbx(t)
 	wrapperDir := buildRealAgentWrapper(t)
@@ -485,22 +480,16 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 	t.Setenv("REALSBX_PATH", realPath)
 	t.Setenv("REALSBX_STATE", stateFile)
 	t.Setenv("REALSBX_PROBE_SCRIPT", githubTokenProbeScript)
-	// Put the wrapper directory first, but keep the rest of the original
-	// PATH after it: the wrapper forwards to REALSBX_PATH directly, but
-	// the sandbox commands it forwards still need the rest of the
-	// host's PATH.
+	// The wrapper forwards to REALSBX_PATH; the rest of the host's PATH
+	// stays available for the sandbox commands it forwards.
 	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	suffix := randomHex(t, 4)
 	work := t.TempDir()
 
 	// Positive control: a sandbox created directly (not through
-	// Executor, which always strips both variables via "env -u"), so it
-	// keeps whatever sbx puts there by default. Bypassing the wrapper's
-	// exec substitution here (the "run" call never contains "claude"/
-	// "codex" as a later argument, so it forwards unchanged) and calling
-	// exec directly lets the control probe run without the "env -u"
-	// prefix at all.
+	// Executor, which always strips both variables), so it keeps
+	// whatever sbx puts there by default.
 	ctrlName := "onrise-test-ghctrl-" + suffix
 	runSbx := func(args ...string) ([]byte, error) {
 		cmd := exec.Command("sbx", args...) //nolint:gosec // PATH-resolved to the test wrapper, fixed argv
@@ -599,10 +588,8 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 	}
 
 	// Part 2: a stored GitHub secret that applies to the next sandbox
-	// name must stop Run before the agent starts. Skip this part
-	// outright if the machine already has a global secret that would
-	// apply on its own, so this test's own result isn't mistaken for
-	// one it caused.
+	// name must stop Run before the agent starts. Skip if the machine
+	// already has a global secret that would apply on its own.
 	globalOut, err := runSbx("secret", "ls", "--global", "--json")
 	if err != nil {
 		t.Fatalf("list global secrets: %v: %s", err, globalOut)
@@ -639,9 +626,8 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// An obviously fake value: it never appears in any error this test
-	// checks, and the secret itself is removed, scoped to this one
-	// sandbox name, before the test ends.
+	// An obviously fake value, scoped to this one sandbox and removed
+	// before the test ends.
 	const fakeSecretValue = "onrise-test-fake-github-pat-do-not-use-1234567890"
 	secretRemoved := false
 	removeSecret := func() {

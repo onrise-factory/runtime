@@ -138,17 +138,7 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	if len(call) < 3 || call[1] != "-e" || call[2] != "CODEX_HOME=/guest/codex" {
 		t.Fatalf("codex call = %v, want -e CODEX_HOME=/guest/codex at indices 1-2", call)
 	}
-	idx := -1
-	for i, a := range call {
-		if a == "codex" {
-			idx = i
-			break
-		}
-	}
-	wantEnvPrefix := []string{"env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN"}
-	if idx < len(wantEnvPrefix) || strings.Join(call[idx-len(wantEnvPrefix):idx], "|") != strings.Join(wantEnvPrefix, "|") {
-		t.Fatalf("codex call = %v, want %v immediately before \"codex\"", call, wantEnvPrefix)
-	}
+	assertPrefixBeforeToken(t, call, "codex", wantEnvPrefix)
 	if strings.Contains(strings.Join(all[1], " "), credential) {
 		t.Fatal("credential path passed to sbx")
 	}

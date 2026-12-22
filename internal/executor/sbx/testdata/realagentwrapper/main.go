@@ -219,9 +219,8 @@ func main() {
 		}
 		forward(args)
 	case "exec":
-		// Resolve the sandbox name by skipping any flag (and its value)
-		// placed before it, such as "-e CODEX_HOME=x": today's
-		// args[1] == name breaks the moment a flag precedes the name.
+		// Resolve the name by skipping any flag+value before it (such as
+		// "-e CODEX_HOME=x"): args[1] alone breaks once a flag precedes it.
 		rest := args[1:]
 		i := 0
 		for i < len(rest) && strings.HasPrefix(rest[i], "-") {
@@ -240,11 +239,9 @@ func main() {
 				if probe == "" {
 					reject("agent launch with no probe script configured")
 				}
-				// Forward everything up to (not including) the matched
-				// agent token, so flags before the name and any prefix
-				// between the name and the agent (such as the "env -u"
-				// that drops GH_TOKEN/GITHUB_TOKEN) survive into the
-				// substituted probe call.
+				// Keep everything up to the matched agent token, so flags
+				// before the name and the "env -u" prefix between the
+				// name and the agent survive into the substituted call.
 				forwardArgs := append([]string{"exec"}, rest[:i+1+j]...)
 				forwardArgs = append(forwardArgs, "sh", "-c", probe)
 				forward(forwardArgs)
@@ -253,10 +250,8 @@ func main() {
 		}
 		forward(args)
 	case "secret":
-		// Forward only a read-only listing, for a sandbox this test
-		// created or the global scope; every other secret subcommand
-		// (set, set-custom, rm, ...) is refused, so a test that needs
-		// one calls the real sbx binary directly instead.
+		// Forward only a read-only listing, scoped or global; every
+		// other secret subcommand is refused.
 		if len(args) == 5 && args[1] == "ls" && args[2] == "--sandbox" && args[4] == "--json" {
 			name := args[3]
 			if !loadNames(state)[name] {

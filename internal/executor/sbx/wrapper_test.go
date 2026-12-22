@@ -192,11 +192,10 @@ func TestRealAgentWrapperRefusesToClaimAnExistingName(t *testing.T) {
 }
 
 // TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe proves
-// the wrapper's exec substitution keeps every flag before the sandbox
-// name and every token between the name and the agent binary (the
-// "env -u GH_TOKEN -u GITHUB_TOKEN" prefix that drops both GitHub
-// variables), instead of collapsing the whole call to "exec <name> sh -c
-// <probe>" the way it did before the name could be preceded by a flag.
+// the wrapper's exec substitution keeps every flag before the name and
+// every token up to the agent binary (the "env -u GH_TOKEN -u
+// GITHUB_TOKEN" prefix), instead of collapsing the call to "exec <name>
+// sh -c <probe>".
 func TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe(t *testing.T) {
 	wrapperBin, fakeTarget, stateFile, logFile := buildWrapperFixture(t)
 
