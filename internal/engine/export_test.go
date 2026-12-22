@@ -133,10 +133,9 @@ func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (ma
 }
 
 // AttemptWorkflowStatusForTest returns attemptID's current DBOS
-// workflow status directly -- letting a test assert a managed
-// attempt's replay actually left it WorkflowStatusSuspended
-// (recoverable), never WorkflowStatusError (terminal), rather than
-// inferring it only from Store-side or executor-call-count side
+// workflow status directly -- letting a test assert exactly what a
+// managed attempt's denied replay left DBOS's own status as, rather
+// than inferring it only from Store-side or executor-call-count side
 // effects that a different failure could coincidentally also produce.
 func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowStatusType, error) {
 	handle, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, attemptID)

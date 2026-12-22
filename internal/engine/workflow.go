@@ -35,13 +35,6 @@ type approvalDecision struct {
 	Approved bool   `json:"approved"`
 }
 
-// managedProofDecision is the payload managedProofTopic would carry.
-// Nothing in this package sends one yet: it exists only so a future
-// ownership-proof admission check (Factory #100 Gate 2's own, separate
-// and in-progress activation work) has a type to Recv into once it
-// exists, the same way approvalDecision already does for approvalTopic.
-type managedProofDecision struct{}
-
 // ensureEngineTables creates this package's own bookkeeping table in the
 // shared onrise.db file, independent of (and never conflicting with)
 // either DBOS's own dbos_*-prefixed system tables or the Store's
@@ -201,6 +194,26 @@ func (e *Engine) isAttemptManagedNow(attemptID string) (bool, error) {
 	return managed, nil
 }
 
+// denyManagedAttempt marks runID as needing reconciliation (idempotently,
+// via markNeedsReconcile) and returns ErrManagedAttemptUnproven, for a
+// managed attempt this package has no ownership-proof check yet to admit
+// past this point. Unlike an earlier, abandoned attempt at this guard --
+// a durable Recv parked on a topic nothing could ever send on, posing as
+// a recoverable, non-terminal wait -- this is an honest terminal DBOS
+// outcome paired with an explicit, Store-visible signal: a caller must
+// observe core.RunNeedsReconcile, never RunSucceeded/RunFailed, here,
+// regardless of what DBOS's own status says. Resuming this same DBOS
+// workflow once real proof exists is out of scope for this package (a
+// reported safe split): the activation branch that supplies that proof
+// re-executes such an attempt via DBOS's own ForkWorkflow/RewindWorkflow
+// instead.
+func (e *Engine) denyManagedAttempt(ctx context.Context, runID, attemptID string) error {
+	if err := e.markNeedsReconcile(ctx, runID); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: attempt %s", ErrManagedAttemptUnproven, attemptID)
+}
+
 func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptRow, error) {
 	row := attemptRow{AttemptID: attemptID}
 	err := e.db.QueryRowContext(ctx,
@@ -300,31 +313,21 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		return attemptResult{}, fmt.Errorf("engine: workflow for attempt %s: %w", input.AttemptID, err)
 	}
 
-	// Note what this deliberately does NOT do: it never checks whether
-	// the attempt is managed ahead of RunAsStep or the approval Recv
-	// below, and never inserts a step before either of them. Both are
+	// RunAsStep and the approval Recv below always run completely
+	// unconditionally, never preceded by a new DBOS primitive: both are
 	// DBOS steps whose step index is assigned purely by call order
-	// within this function (dbos v1.11.0); any attempt reaching
+	// within this function (dbos v1.11.0), and any attempt reaching
 	// runAttempt with Managed=true already has a DBOS workflow (Start
 	// and Recover's own "missing workflow" branch both refuse to start
-	// one fresh for a managed row), which can only mean it was started
-	// while still unmanaged, so RunAsStep's step and -- once a gate is
-	// reached -- the approval Recv's step are always already durably
-	// recorded before Managed is ever set. Inserting any new DBOS
-	// primitive ahead of either would collide with that recording on
-	// replay and error the workflow out exactly as a plain Go error
-	// here would (verified empirically: an earlier pass of this guard
-	// tried exactly that and the replayed workflow's own DBOS status
-	// came back ERROR, not a non-terminal one). Both run completely
-	// unconditionally, below, preserving the recorded step order; the
-	// managed marker is instead checked fresh (isAttemptManagedNow, not
-	// this function's own possibly-stale row.Managed -- Managed can be
-	// set after this execution already loaded its row but before it
-	// reaches one of these points) at the plain-Go decision points that
-	// follow each of
-	// them -- never-before-claimed step positions for every path this
-	// function takes, safe to park a managed attempt at via
-	// parkUnproven.
+	// one fresh for a managed row) -- which can only mean it was started
+	// while still unmanaged, so whichever of these two steps it already
+	// reached is always already durably recorded before Managed is ever
+	// set. Inserting a new primitive ahead of either would collide with
+	// that recording on replay and error the workflow out (verified
+	// empirically against an earlier, abandoned attempt at this guard).
+	// The managed marker is instead checked fresh (isAttemptManagedNow,
+	// never this function's own possibly-stale row.Managed) at every
+	// point below that could run live work or finalize the run.
 	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {
 		// RunAsStep's own ctx is tied to the DBOS workflow's context, not
 		// to a per-step cancellation this package controls directly
@@ -334,6 +337,17 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		// can find it.
 		stepCtx, endStepExec := e.beginStepExec(input.AttemptID)
 		defer endStepExec()
+		// This closure is DBOS's only caller of the real e.exec.Run, and
+		// only runs at all when this step has no checkpoint yet -- a
+		// crash before that checkpoint lands, on an attempt later marked
+		// managed, would otherwise let it run the real executor unproven
+		// on replay (the gap row.Managed captured above cannot catch,
+		// since it predates any checkpoint ever existing).
+		if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
+			return core.StepResult{}, merr
+		} else if managed {
+			return core.StepResult{}, e.denyManagedAttempt(context.Background(), row.RunID, input.AttemptID)
+		}
 		return e.runStep(stepCtx, row)
 	})
 	if err != nil {
@@ -344,7 +358,7 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
 			return attemptResult{}, merr
 		} else if managed {
-			return attemptResult{}, e.parkUnproven(ctx, input.AttemptID)
+			return attemptResult{}, e.denyManagedAttempt(context.Background(), row.RunID, input.AttemptID)
 		}
 		if err := e.finishRun(context.Background(), row, core.RunFailed); err != nil {
 			return attemptResult{}, err
@@ -356,7 +370,7 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
 			return attemptResult{}, merr
 		} else if managed {
-			return attemptResult{}, e.parkUnproven(ctx, input.AttemptID)
+			return attemptResult{}, e.denyManagedAttempt(context.Background(), row.RunID, input.AttemptID)
 		}
 		if err := e.finishRun(context.Background(), row, core.RunSucceeded); err != nil {
 			return attemptResult{}, err
@@ -382,18 +396,16 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 	}
 
 	// Re-read Managed now, not row.Managed captured when this execution
-	// started: Send can deliver a decision to this same, still-live,
-	// still-unrestarted execution's Recv, and Managed may have been set
-	// after this execution's own row was loaded but before Send ever
-	// ran (Send does not check Managed itself -- a gap tracked
-	// separately, not fixed here; see this task's own report) -- a
-	// decision actually arriving for a managed attempt must never be
-	// acted on without proof, whether this is a stale local snapshot or
-	// a fresh replay's own freshly-loaded row.
+	// started: a decision reaching this Recv can only have come through
+	// Send (which now refuses upfront for a managed attempt, before ever
+	// reserving one -- see engine.go) or Recover's own redelivery of a
+	// decision reserved earlier, before this attempt was marked managed.
+	// Either way, a decision actually arriving here for a managed
+	// attempt must never be acted on without proof.
 	if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
 		return attemptResult{}, merr
 	} else if managed {
-		return attemptResult{}, e.parkUnproven(ctx, input.AttemptID)
+		return attemptResult{}, e.denyManagedAttempt(context.Background(), row.RunID, input.AttemptID)
 	}
 
 	final := core.RunSucceeded
@@ -404,31 +416,6 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		return attemptResult{}, err
 	}
 	return attemptResult{Done: true}, nil
-}
-
-// parkUnproven durably parks a managed attempt's workflow at exactly
-// this call's position, rather than ever erroring it to a terminal
-// WorkflowStatusError: Factory #100 Gate 2 has no ownership-proof check
-// yet to admit a managed attempt past runAttempt's step-failure,
-// no-gate-success, or decision-received point, whichever one reached
-// this call. Each is always the first time its own execution path
-// claims a DBOS step at this position -- none of them claims a further
-// step past here in the unmanaged code this attempt started under, so
-// this Recv call never collides with an already-recorded step from the
-// attempt's time as a legacy workflow (see runAttempt's own note on
-// this). Parking here leaves DBOS's own status WorkflowStatusSuspended
-// (reportIfTerminal already treats that as not terminal), and Cancel
-// still interrupts it exactly as it does the approval wait's own Recv.
-func (e *Engine) parkUnproven(ctx tdbos.Context, attemptID string) error {
-	if _, err := tdbos.Recv[managedProofDecision](ctx, managedProofTopic, approvalRecvTimeout); err != nil {
-		return err
-	}
-	// Recv returning without error would mean something sent an
-	// admission decision on this topic -- nothing in this package does
-	// that yet, so this is unreachable today. It exists only so a
-	// future admission check has somewhere safe to resume into, rather
-	// than this package ever assuming no sender can exist.
-	return fmt.Errorf("%w: attempt %s", ErrManagedAttemptUnproven, attemptID)
 }
 
 // runStep runs row's one step: resetting its worktree to the recorded

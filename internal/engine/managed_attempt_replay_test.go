@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,40 @@ func TestStart_AttemptAlreadyManaged_FailsClosedBeforeRunWorkflow(t *testing.T) 
 	}
 	if n := exec.calls.Load(); n != 0 {
 		t.Fatalf("executor calls = %d, want 0 (RunWorkflow must never be reached)", n)
+	}
+}
+
+// TestRunAttempt_ManagedBeforeFirstDispatch_NeverRunsUncheckpointedStep
+// proves issue 1: a managed attempt's very first dispatch, before its
+// one step has ever been checkpointed, must never let RunAsStep's
+// closure -- the only code that calls the real e.exec.Run -- actually
+// run it unproven. SetIntentRecordedHookForTest fires the instant
+// Start's own bookkeeping lands but before RunWorkflow is ever called,
+// simulating Gate 2's own, separate activation work marking this
+// attempt managed in that exact gap, so runAttempt's first-ever
+// execution sees Managed=true with nothing checkpointed yet -- the
+// race row.Managed captured at load time cannot catch, since it
+// predates any checkpoint existing at all.
+func TestRunAttempt_ManagedBeforeFirstDispatch_NeverRunsUncheckpointedStep(t *testing.T) {
+	exec := &countedExecutor{}
+	eng, store := newTestEngine(t, exec)
+	run := createRun(t, store, "managed-before-first-dispatch")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	engine.SetIntentRecordedHookForTest(eng, func(_, attemptID string) error {
+		return engine.MarkManagedForTest(context.Background(), eng, attemptID, 33)
+	})
+
+	err := eng.Start(context.Background(), run.ID, attempt, "")
+	if !errors.Is(err, engine.ErrManagedAttemptUnproven) {
+		t.Fatalf("Start on a first-dispatch-managed attempt: err = %v, want ErrManagedAttemptUnproven", err)
+	}
+	if n := exec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (uncheckpointed step must never run unproven)", n)
+	}
+	got := getRun(t, store, run.ID)
+	if got.State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", got.State, core.RunNeedsReconcile)
 	}
 }
 
@@ -280,14 +315,14 @@ func TestWaitForEvent_ManagedAttemptMidFlight_TimesOutRatherThanReportingDone(t 
 	}
 }
 
-// TestSend_ManagedAttemptMidFlight_DeliveredDecisionNeverFinalizesRun
-// proves "no unauthorized replay or signals" directly: Send does not
-// itself check row.Managed (a gap tracked separately, not fixed here --
-// see this task's own report), so a decision can still reach the
-// blocked approval Recv; runAttempt's own guard, not Send, is what must
-// stop it from being acted on. Delivering one must never finalize the
-// run or re-run the step.
-func TestSend_ManagedAttemptMidFlight_DeliveredDecisionNeverFinalizesRun(t *testing.T) {
+// TestSend_ManagedAttemptMidFlight_RefusesBeforeReservingDecision proves
+// issue 3: Send must refuse a managed attempt's decision before ever
+// reserving it, not accept it and quietly fail to finalize the run.
+// Refusing before reserveDecision ever runs leaves Decided/Delivered
+// both false, preserving this exact decision for a correct, later Send
+// once this attempt is no longer managed-and-unproven -- a reservation
+// made now could never be undone to make room for that.
+func TestSend_ManagedAttemptMidFlight_RefusesBeforeReservingDecision(t *testing.T) {
 	root := t.TempDir()
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
 	if err != nil {
@@ -311,19 +346,76 @@ func TestSend_ManagedAttemptMidFlight_DeliveredDecisionNeverFinalizesRun(t *test
 		t.Fatalf("MarkManagedForTest: %v", err)
 	}
 
-	if err := eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true); err != nil {
-		t.Fatalf("Send: %v", err)
+	err = eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true)
+	if !errors.Is(err, engine.ErrManagedAttemptUnproven) {
+		t.Fatalf("Send on a managed attempt: err = %v, want ErrManagedAttemptUnproven", err)
 	}
-
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	if _, _, decided, derr := engine.DecidedDecisionForTest(context.Background(), eng, string(attempt.ID)); derr != nil {
+		t.Fatalf("DecidedDecisionForTest: %v", derr)
+	} else if decided {
+		t.Fatal("decision was reserved despite Send's managed guard refusing it")
 	}
 	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
-		t.Fatalf("run state after Send to a managed attempt = %q, want unchanged %q (never finalized)", got, core.RunWaitingApproval)
+		t.Fatalf("run state after Send to a managed attempt = %q, want unchanged %q", got, core.RunWaitingApproval)
 	}
 	if n := exec.calls.Load(); n != 1 {
 		t.Fatalf("executor calls after Send = %d, want 1 (step never re-run)", n)
+	}
+}
+
+// TestSend_ConcurrentOnManagedAttempt_BothRefuseNothingReserved proves
+// issue 3's guard handles races: two concurrent Sends for the same
+// managed, mid-flight attempt each read their own fresh row (Send never
+// caches one across calls) and both refuse before either ever reaches
+// reserveDecision -- neither wins a reservation the other should have
+// been denied too.
+func TestSend_ConcurrentOnManagedAttempt_BothRefuseNothingReserved(t *testing.T) {
+	root := t.TempDir()
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	run := createRun(t, store, "send-managed-concurrent")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	exec := &countedExecutor{}
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	if err := eng.Start(context.Background(), run.ID, attempt, "g1"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := engine.MarkManagedForTest(context.Background(), eng, string(attempt.ID), 44); err != nil {
+		t.Fatalf("MarkManagedForTest: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, serr := range errs {
+		if !errors.Is(serr, engine.ErrManagedAttemptUnproven) {
+			t.Fatalf("Send[%d]: err = %v, want ErrManagedAttemptUnproven", i, serr)
+		}
+	}
+	if _, _, decided, derr := engine.DecidedDecisionForTest(context.Background(), eng, string(attempt.ID)); derr != nil {
+		t.Fatalf("DecidedDecisionForTest: %v", derr)
+	} else if decided {
+		t.Fatal("decision was reserved despite both concurrent Sends being refused")
+	}
+	if n := exec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls = %d, want 1 (step never re-run)", n)
 	}
 }
 
