@@ -181,7 +181,9 @@ func TestCancelDuringGithubSecretCheck(t *testing.T) {
 	e := newExecutor(t, "run-ghsecret-cancel", "attempt-1")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	time.AfterFunc(200*time.Millisecond, cancel)
+	go cancelAfterCall(log, func(args []string) bool {
+		return len(args) > 1 && args[0] == "secret" && args[1] == "ls"
+	}, cancel)
 	start := time.Now()
 	result, err := e.Run(ctx, core.StepInput{RunID: "run-ghsecret-cancel", StepID: "run_agent", AttemptID: "attempt-1", WorkDir: t.TempDir()})
 	if time.Since(start) > 30*time.Second {

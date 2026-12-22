@@ -144,12 +144,15 @@ func TestCancelTimeoutAndSweep(t *testing.T) {
 			if len(callList) != 2 || strings.Join(callList[1], " ") != "rm --force onrise-old" {
 				t.Fatalf("sweep: %v", callList)
 			}
+			runCtx := ctx
 			if tc.timeout {
 				e.SetStepTimeout(100 * time.Millisecond)
+			} else {
+				var cancel context.CancelFunc
+				runCtx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				go cancelAfterCall(log, agentExecStarted, cancel)
 			}
-			runCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			time.AfterFunc(150*time.Millisecond, cancel)
 			start := time.Now()
 			result, err := e.Run(runCtx, core.StepInput{RunID: "run-stop", StepID: "run_agent", AttemptID: "attempt-stop", WorkDir: t.TempDir()})
 			if time.Since(start) > 30*time.Second {
@@ -260,6 +263,49 @@ func calls(t *testing.T, path string) [][]string {
 		result = append(result, args)
 	}
 	return result
+}
+
+// readCalls reads the fake sbx call log like calls, but without a *testing.T,
+// so a goroutine other than the test's own may poll it.
+func readCalls(path string) [][]string {
+	data, err := os.ReadFile(path) //nolint:gosec // test-owned call log under t.TempDir()
+	if err != nil {
+		return nil
+	}
+	var result [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var args []string
+		if json.Unmarshal([]byte(line), &args) == nil {
+			result = append(result, args)
+		}
+	}
+	return result
+}
+
+// agentExecStarted reports whether args is the agent's own exec call
+// (distinct from an earlier check's own "exec ... sh" probe).
+func agentExecStarted(args []string) bool {
+	return len(args) > 2 && args[0] == "exec" && args[2] != "sh"
+}
+
+// cancelAfterCall cancels once the fake sbx log records a call matching
+// want, so a slow setup under load can never make a fixed-delay cancel
+// land before, instead of during, the call it is meant to interrupt. It
+// gives up after 25s, inside this package's own 30s cleanup bound.
+func cancelAfterCall(log string, want func(args []string) bool, cancel context.CancelFunc) {
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, args := range readCalls(log) {
+			if want(args) {
+				cancel()
+				return
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func TestRunSandboxLifecycle(t *testing.T) {
