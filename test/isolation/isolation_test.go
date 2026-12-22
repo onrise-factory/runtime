@@ -3,6 +3,8 @@ package isolation
 import (
 	"errors"
 	"flag"
+	"os"
+	"strconv"
 	"testing"
 )
 
@@ -89,6 +91,20 @@ func TestRunAndRecordLevel_ErrorBecomesFailRowInsteadOfAborting(t *testing.T) {
 // table, and writes test/isolation/matrix.md once every level has been
 // attempted — including when a level was skipped, or a check failed.
 func TestIsolation(t *testing.T) {
+	// All commits made by this test, including pipeline subprocess commits,
+	// use the caller's Git settings except for signing.
+	count := 0
+	if value, ok := os.LookupEnv("GIT_CONFIG_COUNT"); ok {
+		var err error
+		count, err = strconv.Atoi(value)
+		if err != nil || count < 0 {
+			t.Fatalf("invalid GIT_CONFIG_COUNT %q", value)
+		}
+	}
+	t.Setenv("GIT_CONFIG_KEY_"+strconv.Itoa(count), "commit.gpgsign")
+	t.Setenv("GIT_CONFIG_VALUE_"+strconv.Itoa(count), "false")
+	t.Setenv("GIT_CONFIG_COUNT", strconv.Itoa(count+1))
+
 	required, err := parseRequireLevels(*requireLevelsFlag)
 	if err != nil {
 		t.Fatalf("-require-levels: %v", err)
