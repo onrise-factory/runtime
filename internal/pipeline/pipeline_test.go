@@ -227,7 +227,7 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	}
 }
 
-// hostManagedAgent embeds *host.Executor concretely so ManagedFencingHome stays visible to pipeline.Run's check.
+// hostManagedAgent embeds *host.Executor concretely so FencedHome stays visible to pipeline.Run's check.
 type hostManagedAgent struct{ *host.Executor }
 
 func (a hostManagedAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
@@ -235,7 +235,7 @@ func (a hostManagedAgent) Run(ctx context.Context, input core.StepInput, _ func(
 }
 
 // TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes proves a real
-// WithManagedFencing host.Executor self-admits, completes, and really fenced -- not a stub.
+// WithFencedHome host.Executor self-admits, completes, and really fenced -- not a stub.
 func TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	launcher := filepath.Join(t.TempDir(), "claude")
@@ -249,7 +249,7 @@ func TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = blobs.Close() })
-	agent := host.New(blobs, host.WithClaudePath(launcher), host.WithManagedFencing(home))
+	agent := host.New(blobs, host.WithClaudePath(launcher), host.WithFencedHome(home))
 	p := newIntegrationPipeline(t, home, manager, hostManagedAgent{agent}, &recordingGitHub{})
 
 	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")

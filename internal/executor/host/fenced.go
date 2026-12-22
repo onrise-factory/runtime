@@ -9,27 +9,27 @@ import (
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
-	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // runFenced owns the caller ends of the launch pipes. The dedicated parent
 // owns the child, and the single Run call below owns its whole lifecycle.
-// dir, permit and probe come from either WithFencedLaunch's one fixed
-// launch or WithManagedFencing's per-call derivation; runFenced itself
-// does not care which.
-func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, dir string, permit ownership.Record, probeFn func() *exec.Cmd) (core.StepResult, error) {
-	if dir == "" || probeFn == nil {
+// fenced is this call's own dir/permit/probe -- either e.fenced (fixed at
+// construction, WithFencedLaunch) or this call's own deriveFencedLaunch
+// result (WithFencedHome) -- never read from e directly, so a fresh
+// per-attempt derivation can never be confused with another call's.
+func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, fenced *fencedLaunch) (core.StepResult, error) {
+	if fenced.dir == "" || fenced.probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: missing trusted launch configuration", ErrFencedStartup)
 	}
-	probe := probeFn()
+	probe := fenced.probe()
 	if probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: nil trusted probe", ErrFencedStartup)
 	}
 	// LaunchFenced rejects attached streams. It constructs its own pipe pairs
 	// and returns the caller ends only after the prepared command is frozen.
 	cmd.Stdin = nil
-	h, startErr := procs.LaunchFenced(ctx, probe, cmd, dir, permit)
+	h, startErr := procs.LaunchFenced(ctx, probe, cmd, fenced.dir, fenced.permit)
 	if h == nil {
 		return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, startErr)
 	}

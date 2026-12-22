@@ -42,7 +42,7 @@ type Agent interface {
 // managedFencedAgent is implemented by executor/host.Executor; checking it
 // via this interface avoids importing internal/executor/host here.
 type managedFencedAgent interface {
-	ManagedFencingHome() string
+	FencedHome() string
 }
 
 type Options struct {
@@ -120,14 +120,19 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
 	attemptID := string(attempt.ID)
-	// Bind the generation before Open, so the engine and the host launch read back this same value.
+	// Bind the generation before Open, so the engine and the host launch
+	// read back this same value instead of minting independent ones.
 	generation, err := ownership.BindGeneration(p.options.Home, attemptID)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: bind attempt generation: %w", err)
 	}
-	// Managed admission is offered only when Options.Agent proves itself the real default host launcher for this home.
+	// Factory #100's activation: managed admission is offered only when
+	// Options.Agent proves itself the real default host launcher
+	// (host.WithFencedHome) for this exact home -- never a test double
+	// or another sandbox level -- so every other agent keeps the legacy
+	// unmanaged path, never parked on admission it cannot supply.
 	var opts []engine.Option
-	if mf, ok := p.options.Agent.(managedFencedAgent); ok && mf.ManagedFencingHome() == p.options.Home {
+	if mf, ok := p.options.Agent.(managedFencedAgent); ok && mf.FencedHome() == p.options.Home {
 		opts = []engine.Option{engine.WithManagedGeneration(generation), engine.WithFreshLaunchAdmission()}
 	}
 	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, opts...)

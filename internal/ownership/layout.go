@@ -79,19 +79,6 @@ func LaunchDir(home, attempt, stepID string) (string, error) {
 	return filepath.Join(AttemptDir(home, attempt), LaunchesSubdir, id), nil
 }
 
-// EnsureLaunchDir creates and durably syncs LaunchDir's directory, which
-// Reserve's own Acquire requires to already exist.
-func EnsureLaunchDir(home, attempt, stepID string) (string, error) {
-	dir, err := LaunchDir(home, attempt, stepID)
-	if err != nil {
-		return "", err
-	}
-	if err := ensureGenerationDir(home, dir); err != nil {
-		return "", fmt.Errorf("ownership: prepare launch directory: %w", err)
-	}
-	return dir, nil
-}
-
 // BindGeneration durably mints attempt's own generation, once, the
 // first time it is called for that attempt, and returns the same
 // value on every later call -- Factory #100 Gate 2's own requirement
@@ -124,7 +111,7 @@ func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err
 		return 0, false, errors.New("ownership: invalid attempt id")
 	}
 	dir := AttemptDir(home, attempt)
-	if err := ensureGenerationDir(home, dir); err != nil {
+	if err := EnsureDir(home, dir); err != nil {
 		return 0, false, fmt.Errorf("ownership: prepare attempt directory: %w", err)
 	}
 	path := GenerationFile(home, attempt)
@@ -175,27 +162,25 @@ func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err
 	return minted, true, nil
 }
 
-// ensureGenerationDir is os.MkdirAll(dir, 0o700), plus fsyncing every
-// directory level between home (assumed already durable) and dir,
-// inclusive of dir's own parent. It resyncs every level on every call,
-// never skipping one just because the directory already exists: a
-// retry that only synced newly-created directories would silently skip
-// retrying that confirmation forever.
-func ensureGenerationDir(home, dir string) error {
-	attemptsDir := filepath.Join(home, AttemptsSubdir)
-	if err := rejectSymlink(attemptsDir); err != nil {
-		return err
-	}
-	if err := rejectSymlink(dir); err != nil {
+// EnsureDir is os.MkdirAll(dir, 0o700), plus guarding every directory
+// level between home (assumed already durable) and dir, inclusive, against
+// a symlink -- both before and after creation, so a level an attacker
+// replaces mid-call is still caught -- and fsyncing every one of those
+// levels once created. It resyncs every level on every call, never
+// skipping one just because the directory already exists: a retry that
+// only synced newly-created directories would silently skip retrying
+// that confirmation forever. Exported so every caller that must create a
+// trusted path under home before authorizing anything there -- the
+// host executor's own per-launch directory included -- shares this one
+// audited implementation instead of its own ad hoc MkdirAll.
+func EnsureDir(home, dir string) error {
+	if err := rejectSymlinkChain(home, dir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
 		return err
 	}
-	if err := rejectSymlink(attemptsDir); err != nil {
-		return err
-	}
-	if err := rejectSymlink(dir); err != nil {
+	if err := rejectSymlinkChain(home, dir); err != nil {
 		return err
 	}
 	for cur := dir; cur != home; {
@@ -209,6 +194,24 @@ func ensureGenerationDir(home, dir string) error {
 		cur = parent
 	}
 	return nil
+}
+
+// rejectSymlinkChain calls rejectSymlink for dir and every directory
+// level above it up to and including home.
+func rejectSymlinkChain(home, dir string) error {
+	for cur := dir; ; {
+		if err := rejectSymlink(cur); err != nil {
+			return err
+		}
+		if cur == home {
+			return nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
 }
 
 func rejectSymlink(path string) error {
