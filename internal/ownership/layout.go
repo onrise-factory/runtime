@@ -3,8 +3,13 @@
 package ownership
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -67,4 +72,99 @@ func LaunchDir(home, attempt, stepID string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(AttemptDir(home, attempt), LaunchesSubdir, id), nil
+}
+
+// BindGeneration durably mints attempt's own generation, once, the
+// first time it is called for that attempt, and returns the same
+// value on every later call -- Factory #100 Gate 2's own requirement
+// that a managed attempt's engine-side binding and its later real host
+// launch agree on one generation, never two independently minted
+// ones. It targets the same GenerationFile host.Executor's own launch
+// path mints and reads (host's own attemptGeneration), so the two
+// packages' independent callers still agree on one value without
+// either reaching into the other's package. The file is created with
+// O_EXCL so two racing first callers for the same brand-new attempt
+// still agree on exactly one generation: the loser's O_EXCL fails and
+// it reads back whatever the winner wrote instead of minting its own.
+// The file, then its parent directory, are fsynced before this mint is
+// ever handed back: close alone is not enough for a value callers bind
+// other durable state to -- an unsynced file can lose its contents on
+// a crash, and even a synced file's O_CREAT|O_EXCL directory entry can
+// still vanish if the directory itself is never synced, letting a
+// later restart see no marker and mint a second, different
+// generation over evidence that already exists (the same crash
+// matching host's own attemptGeneration guards against).
+func BindGeneration(home, attempt string) (uint64, error) {
+	dir := AttemptDir(home, attempt)
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return 0, fmt.Errorf("ownership: prepare attempt directory: %w", err)
+	}
+	path := GenerationFile(home, attempt)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err == nil {
+		generation, genErr := newGeneration()
+		if genErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("ownership: mint generation: %w", genErr)
+		}
+		if _, writeErr := f.WriteString(strconv.FormatUint(generation, 10)); writeErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("ownership: persist generation: %w", writeErr)
+		}
+		if syncErr := f.Sync(); syncErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("ownership: sync generation: %w", syncErr)
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("ownership: persist generation: %w", closeErr)
+		}
+		if syncErr := syncDir(dir); syncErr != nil {
+			return 0, fmt.Errorf("ownership: sync attempt directory: %w", syncErr)
+		}
+		return generation, nil
+	}
+	if !os.IsExist(err) {
+		return 0, fmt.Errorf("ownership: open generation file: %w", err)
+	}
+	data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
+	if readErr != nil {
+		return 0, fmt.Errorf("ownership: read generation: %w", readErr)
+	}
+	generation, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if parseErr != nil || generation == 0 {
+		return 0, fmt.Errorf("ownership: corrupt generation file %s", path)
+	}
+	return generation, nil
+}
+
+// syncDir fsyncs dir itself, so a directory entry created in it (the
+// generation marker's O_CREAT|O_EXCL above) is as durable against a
+// crash as the file's own fsynced contents, not only readable until
+// the next one.
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}
+
+// newGeneration mints an unpredictable, non-zero generation value: 0 is
+// reserved by valid(Record) to mean "no generation", so a 1-in-2^64
+// collision there is retried rather than ever minted.
+func newGeneration() (uint64, error) {
+	for {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, fmt.Errorf("ownership: read random generation: %w", err)
+		}
+		if generation := binary.BigEndian.Uint64(buf[:]); generation != 0 {
+			return generation, nil
+		}
+	}
 }

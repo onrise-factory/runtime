@@ -95,6 +95,14 @@ type Engine struct {
 	prelaunchCheck  func() error
 	onLaunchAttempt func()
 
+	// managedGeneration, if set, supplies a durable, externally minted,
+	// non-zero generation for one attempt (never invented here:
+	// internal/ownership.BindGeneration, the same value host's own real
+	// launch later reads back). Start binds Managed and this generation
+	// atomically with its own bookkeeping row when set, instead of its
+	// legacy write, before dispatching to DBOS: see WithManagedGenerationProvider.
+	managedGeneration func(ctx context.Context, runID string, attempt core.Attempt) (uint64, error)
+
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
 
@@ -119,6 +127,24 @@ type Option func(*Engine)
 // cached by the Engine's launchOnce, so this Engine cannot retry it.
 func WithPrelaunchCheck(check func() error) Option {
 	return func(e *Engine) { e.prelaunchCheck = check }
+}
+
+// WithManagedGenerationProvider installs provider: Factory #100 Gate
+// 2's production activation of bindManagedAttempt, previously test-only
+// (BindManagedAttemptForTest, no production caller). When set, Start
+// calls provider for the attempt it is about to start and binds
+// Managed and that generation atomically with its own bookkeeping row
+// (bindManagedAttempt), instead of its legacy write, before this
+// package ever dispatches to DBOS -- a zero generation (missing proof)
+// or any other provider error fails Start closed, strictly before
+// ensureLaunched ever runs. provider must return the attempt's own
+// durable, externally minted generation (internal/ownership.BindGeneration);
+// it is never minted here, so this package and host's own later real
+// launch agree on one value without either reinventing the other's
+// minting logic. A nil provider (the default) leaves Start's existing,
+// unmanaged path unchanged.
+func WithManagedGenerationProvider(provider func(ctx context.Context, runID string, attempt core.Attempt) (uint64, error)) Option {
+	return func(e *Engine) { e.managedGeneration = provider }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -293,9 +319,22 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	}
-	touched, err := e.saveAttemptRow(ctx, row)
-	if err != nil {
-		return err
+	touched := false
+	if e.managedGeneration != nil {
+		generation, genErr := e.managedGeneration(ctx, runID, attempt)
+		if genErr != nil {
+			return genErr
+		}
+		if err := e.bindManagedAttempt(ctx, row, generation); err != nil {
+			return err
+		}
+		touched = true
+	} else {
+		var err error
+		touched, err = e.saveAttemptRow(ctx, row)
+		if err != nil {
+			return err
+		}
 	}
 	if !touched {
 		// saveAttemptRow's WHERE guard prevented the write: attemptID
