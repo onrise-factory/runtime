@@ -446,9 +446,24 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 		return fmt.Errorf("group %d has no valid leader identity", pgid)
 	}
 	deadline := time.Now().Add(timeout)
+	// signaled becomes true only once a signal has actually been sent to a
+	// verified leader. Until then, the leader going missing is exactly the
+	// no-verified-signal case above (first's own lookup) and must keep
+	// that same one-shot, no-retry, fail-closed-immediately behavior --
+	// bounded observation (observeGroupAbsence) is authorized only by a
+	// signal this call actually sent, never merely by having once seen a
+	// valid leader identity.
+	signaled := false
 	for {
 		leader, lookupErr := procs.DefaultLookup(pgid)
 		if errors.Is(lookupErr, procs.ErrProcessNotFound) {
+			if !signaled {
+				alive, probeErr := processGroupLiveness(pgid)
+				if probeErr == nil && !alive {
+					return nil
+				}
+				return fmt.Errorf("group %d has live or unknown members but its leader exited before any signal was sent", pgid)
+			}
 			return observeGroupAbsence(pgid, deadline)
 		}
 		if lookupErr != nil {
@@ -460,6 +475,7 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 		if err := killPID(-pgid); err != nil {
 			return wrapKillErr(err, pgid, "group")
 		}
+		signaled = true
 		if time.Now().After(deadline) {
 			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
 		}
@@ -467,14 +483,14 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 	}
 }
 
-// observeGroupAbsence is reached only once the leader has had its identity
-// verified for at least one signal and a later procs.DefaultLookup then
-// reports it gone. From here it never signals again, and never looks the
-// leader up again either: having lost the one identity that authorized a
-// group-wide kill, it has no way to tell a reused pgid's new owner from
-// the original leader, so it only polls for confirmed absence -- not a new
-// deadline, the cleanup's original one -- and fails closed the instant a
-// reading cannot be trusted.
+// observeGroupAbsence is reached only once a signal has actually been sent
+// to a verified leader and a later procs.DefaultLookup then reports it
+// gone. From here it never signals again, and never looks the leader up
+// again either: having lost the one identity that authorized a group-wide
+// kill, it has no way to tell a reused pgid's new owner from the original
+// leader, so it only polls for confirmed absence -- not a new deadline,
+// the cleanup's original one -- and fails closed the instant a reading
+// cannot be trusted.
 func observeGroupAbsence(pgid int, deadline time.Time) error {
 	for {
 		alive, probeErr := processGroupLiveness(pgid)

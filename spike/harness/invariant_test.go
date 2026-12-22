@@ -657,6 +657,78 @@ func killDeadLeaderFixture(t *testing.T, pgid int) (signalCalls *int) {
 	return &calls
 }
 
+// killLeaderGoneBeforeAnySignalFixture wires procs.DefaultLookup so
+// KillProcessGroupUntilDead's one-time top-level check sees pgid's leader
+// as a verified, live identity, but the loop's very first lookup -- before
+// any signal has ever been sent -- already reports it gone (the leader
+// exited on its own in the window between the two lookups). It also stubs
+// signalPID so a signal, if one were wrongly sent, would be caught and
+// counted rather than silently succeeding.
+func killLeaderGoneBeforeAnySignalFixture(t *testing.T, pgid int) (signalCalls *int) {
+	t.Helper()
+	const startTime = 111
+
+	var lookups int
+	prevLookup := procs.DefaultLookup
+	procs.DefaultLookup = func(pid int) (procs.Identity, error) {
+		if pid != pgid {
+			t.Fatalf("procs.DefaultLookup called with pid %d, want %d", pid, pgid)
+		}
+		lookups++
+		if lookups == 1 {
+			return procs.Identity{PID: pgid, StartTime: startTime, GroupID: pgid}, nil
+		}
+		return procs.Identity{}, procs.ErrProcessNotFound
+	}
+	t.Cleanup(func() { procs.DefaultLookup = prevLookup })
+
+	calls := 0
+	prevSignal := signalPID
+	signalPID = func(pid int, sig syscall.Signal) error {
+		calls++
+		return nil
+	}
+	t.Cleanup(func() { signalPID = prevSignal })
+
+	return &calls
+}
+
+// TestKillProcessGroupUntilDead_LeaderGoneBeforeAnySignal_RefusesWithoutRetry
+// is the regression for a reviewer finding on commit 699972c: the loop's
+// very first lookup can itself find the leader already gone, before
+// KillProcessGroupUntilDead has ever sent a signal (a race between the
+// top-level check and the loop's first one). That case has no verified
+// signal to justify bounded observation, so it must keep its original
+// behavior exactly: one fresh liveness check, refusing immediately on
+// anything but a confirmed-empty reading, never retried, and never
+// signalling at all.
+func TestKillProcessGroupUntilDead_LeaderGoneBeforeAnySignal_RefusesWithoutRetry(t *testing.T) {
+	const pgid = 424206
+	signalCalls := killLeaderGoneBeforeAnySignalFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		if probes == 1 {
+			return true, nil // looks live on this one and only check
+		}
+		return false, nil // would, eventually, become empty -- must never be reached
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	err := KillProcessGroupUntilDead(pgid, 500*time.Millisecond)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error: no signal was ever sent, so a live reading must refuse immediately, not retry toward a later empty one")
+	}
+	if probes != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1 (no retrying before any signal was sent)", probes)
+	}
+	if *signalCalls != 0 {
+		t.Fatalf("signalPID called %d times, want exactly 0 (leader was gone before any signal could be sent)", *signalCalls)
+	}
+}
+
 // TestKillProcessGroupUntilDead_NoSignalAfterVerifiedLeaderExits is the
 // regression for the K7 cancellation CI failure (job 158008385593,
 // TestCancel_AnnouncesK7First_ThenStopsAgent, "group ... has live or
