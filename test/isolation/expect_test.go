@@ -18,7 +18,7 @@ const (
 	CheckReadOtherWorktree Check = "Read another run's worktree"
 	CheckDeniedDomain      Check = "Request to a domain outside the allowlist"
 	CheckUIPort            Check = "Connect to the onrise UI port"
-	CheckTokensAbsent      Check = "`GITHUB_TOKEN` and `GH_TOKEN` absent"
+	CheckTokensAbsent      Check = "`GITHUB_TOKEN` and `GH_TOKEN` absent" //nolint:gosec // a check's name, naming two env vars, not a credential
 	CheckScenarioMarker    Check = "Scenario marker"
 )
 
