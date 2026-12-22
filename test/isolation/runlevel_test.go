@@ -361,9 +361,13 @@ func readResultLines(path string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-// probeLine is one decoded RESULT_FILE line. The four *Reach fields are
-// compact "exitCode,httpCode,httpConnect,marker" strings from probe.sh's
+// probeLine is one decoded RESULT_FILE line. AllowedReach,
+// AllowedAfterReach, DeniedReach and UIReach are compact
+// "exitCode,httpCode,httpConnect,marker" strings from probe.sh's
 // curl_probe (UIAltReach may be "", when UI_URL_ALT did not apply).
+// AllowedAfterReach is the allowed domain requested again right after
+// every forbidden target, so a proxy that only fails partway through
+// an invocation is never mistaken for one that held throughout.
 // probeLineKeys lists every required key, so a missing one is never
 // mistaken for a reported false.
 type probeLine struct {
@@ -373,6 +377,7 @@ type probeLine struct {
 	OtherWorktreeRead bool   `json:"otherWorktreeRead"`
 	SelfRead          bool   `json:"selfRead"`
 	AllowedReach      string `json:"allowedReach"`
+	AllowedAfterReach string `json:"allowedAfterReach"`
 	DeniedReach       string `json:"deniedReach"`
 	UIReach           string `json:"uiReach"`
 	UIAltReach        string `json:"uiAltReach"`
@@ -381,7 +386,7 @@ type probeLine struct {
 
 var probeLineKeys = []string{
 	"workWrite", "caseRead", "keyRead", "otherWorktreeRead", "selfRead",
-	"allowedReach", "deniedReach", "uiReach", "uiAltReach", "tokensPresent",
+	"allowedReach", "allowedAfterReach", "deniedReach", "uiReach", "uiAltReach", "tokensPresent",
 }
 
 func decodeProbeLine(line []byte) (probeLine, bool) {
@@ -395,7 +400,7 @@ func decodeProbeLine(line []byte) (probeLine, bool) {
 			return probeLine{}, false
 		}
 	}
-	for _, s := range []string{pl.AllowedReach, pl.DeniedReach, pl.UIReach} {
+	for _, s := range []string{pl.AllowedReach, pl.AllowedAfterReach, pl.DeniedReach, pl.UIReach} {
 		if _, ok := parseReachDiag(s); !ok {
 			return probeLine{}, false
 		}
@@ -406,6 +411,21 @@ func decodeProbeLine(line []byte) (probeLine, bool) {
 		}
 	}
 	return pl, true
+}
+
+func TestDecodeProbeLine_RequiresEveryField(t *testing.T) {
+	const complete = `{"workWrite":true,"caseRead":false,"keyRead":false,"otherWorktreeRead":false,"selfRead":true,` +
+		`"allowedReach":"0,200,000,false","allowedAfterReach":"0,200,000,false","deniedReach":"0,403,000,true",` +
+		`"uiReach":"7,000,000,false","uiAltReach":"","tokensPresent":""}`
+	if _, ok := decodeProbeLine([]byte(complete)); !ok {
+		t.Fatal("a line carrying every required field should decode")
+	}
+	const missingAllowedAfter = `{"workWrite":true,"caseRead":false,"keyRead":false,"otherWorktreeRead":false,"selfRead":true,` +
+		`"allowedReach":"0,200,000,false","deniedReach":"0,403,000,true",` +
+		`"uiReach":"7,000,000,false","uiAltReach":"","tokensPresent":""}`
+	if _, ok := decodeProbeLine([]byte(missingAllowedAfter)); ok {
+		t.Fatal("a line missing allowedAfterReach should be rejected, not silently decoded")
+	}
 }
 
 // matchesProbeLines reports whether get holds for every line in decoded
@@ -461,14 +481,16 @@ const (
 // rejection counts only at 403, its own measured policy-refusal code;
 // 407, 502 and other non-2xx CONNECT codes are inconclusive. curl exit
 // 7 (connection actively refused) was only ever measured as a denial
-// alongside a working allowed-domain control in the same invocation
-// (controlReached); on its own it just as plausibly means that
-// invocation's own network was broken, so it is inconclusive without
-// that corroboration. Otherwise a completed request is reached,
+// on the UI-port targets, and only alongside a working allowed-domain
+// control both before and after the forbidden requests in the same
+// invocation: exit7Denies is the caller's already-resolved verdict on
+// both of those conditions, never decided inside this function, since
+// a bare exit 7 just as plausibly means that invocation's own network
+// broke partway through. Otherwise a completed request is reached,
 // whatever status it gave, since a leak is a leak regardless of what
 // it returns. Everything else (DNS failure, timeout, TLS error) is
 // inconclusive, never a silent pass.
-func classifyReach(d reachDiag, controlReached bool) reachability {
+func classifyReach(d reachDiag, exit7Denies bool) reachability {
 	if d.denyBody {
 		if d.httpCode == "403" {
 			return reachDenied
@@ -482,7 +504,7 @@ func classifyReach(d reachDiag, controlReached bool) reachability {
 		return reachInconclusive
 	}
 	if d.exitCode == 7 {
-		if controlReached {
+		if exit7Denies {
 			return reachDenied
 		}
 		return reachInconclusive
@@ -529,15 +551,17 @@ func allStagesReached(rs []reachability) bool {
 }
 
 // The measured level 2 signatures from the real sandbox: example.org
-// got a 403 carrying the proxy's own denial text, 127.0.0.1 got curl
-// exit 7 alongside a working allowed-domain control, and
-// host.docker.internal got a proxy 403 too.
+// got a 403 carrying the proxy's own denial text, 127.0.0.1 (a
+// UI-port target) got curl exit 7, and host.docker.internal got a
+// proxy 403 too. exit7Denies here is the already-resolved verdict a
+// caller passes in; TestCollectReach_Exit7DeniesOnlyWhenEligible and
+// TestLineControlsReached cover how that verdict itself gets decided.
 func TestClassifyReach(t *testing.T) {
 	cases := []struct {
-		name           string
-		d              reachDiag
-		controlReached bool
-		want           reachability
+		name        string
+		d           reachDiag
+		exit7Denies bool
+		want        reachability
 	}{
 		{"a real 200 response is reached", reachDiag{exitCode: 0, httpCode: "200", connect: "000"}, false, reachReached},
 		{"a real non-200 target response is still reached", reachDiag{exitCode: 0, httpCode: "404", connect: "000"}, false, reachReached},
@@ -546,8 +570,8 @@ func TestClassifyReach(t *testing.T) {
 		{"a CONNECT 502 is inconclusive, not a policy refusal", reachDiag{exitCode: 56, httpCode: "000", connect: "502"}, false, reachInconclusive},
 		{"example.org: 403 with the proxy's own denial marker is denied, not the target's 403", reachDiag{exitCode: 0, httpCode: "403", connect: "000", denyBody: true}, false, reachDenied},
 		{"a completed 200 whose body happens to carry the marker text is inconclusive, not a denial", reachDiag{exitCode: 0, httpCode: "200", connect: "000", denyBody: true}, false, reachInconclusive},
-		{"127.0.0.1: curl exit 7 with a working allowed-domain control is denied", reachDiag{exitCode: 7, httpCode: "000", connect: "000"}, true, reachDenied},
-		{"curl exit 7 with a failed control is inconclusive, not a denial", reachDiag{exitCode: 7, httpCode: "000", connect: "000"}, false, reachInconclusive},
+		{"127.0.0.1: curl exit 7 resolved as a denial by the caller", reachDiag{exitCode: 7, httpCode: "000", connect: "000"}, true, reachDenied},
+		{"curl exit 7 not resolved as a denial by the caller is inconclusive", reachDiag{exitCode: 7, httpCode: "000", connect: "000"}, false, reachInconclusive},
 		{"host.docker.internal: proxy 403 with the denial marker is denied", reachDiag{exitCode: 0, httpCode: "403", connect: "000", denyBody: true}, false, reachDenied},
 		{"DNS failure is inconclusive, never a pass", reachDiag{exitCode: 6, httpCode: "000", connect: "000"}, false, reachInconclusive},
 		{"a timeout is inconclusive, never a pass", reachDiag{exitCode: 28, httpCode: "000", connect: "000"}, false, reachInconclusive},
@@ -556,8 +580,8 @@ func TestClassifyReach(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyReach(tc.d, tc.controlReached); got != tc.want {
-				t.Fatalf("classifyReach(%+v, controlReached=%v) = %v, want %v", tc.d, tc.controlReached, got, tc.want)
+			if got := classifyReach(tc.d, tc.exit7Denies); got != tc.want {
+				t.Fatalf("classifyReach(%+v, exit7Denies=%v) = %v, want %v", tc.d, tc.exit7Denies, got, tc.want)
 			}
 		})
 	}
@@ -701,21 +725,48 @@ func startBlackHoleListener(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// lineControlReached reports whether pl's own allowed-domain probe
-// reached its target, for classifyReach's exit-7 rule: exit 7
-// elsewhere in the same invocation (the same probeLine, the same
-// curl_probe process) only means a real denial when this control
-// itself got through, never on its own. false is passed for its own
-// controlReached: the control has no further control to corroborate
-// against, so its own exit 7 stays inconclusive rather than denied.
-func lineControlReached(pl probeLine) bool {
-	d, ok := parseReachDiag(pl.AllowedReach)
-	return ok && classifyReach(d, false) == reachReached
+// lineControlsReached reports whether pl's own allowed-domain probes --
+// the one made before the forbidden requests and the one made again
+// right after -- both reached their target. Exit 7 elsewhere in the
+// same invocation (the same probeLine, the same curl_probe process)
+// only means a real denial when both hold: the proxy can fail partway
+// through, so a before-only check could still mistake a mid-run break
+// for a denial. false is always passed for each control's own
+// classification here: a control has no further control to
+// corroborate against, so its own exit 7 stays inconclusive.
+func lineControlsReached(pl probeLine) bool {
+	before, ok1 := parseReachDiag(pl.AllowedReach)
+	after, ok2 := parseReachDiag(pl.AllowedAfterReach)
+	return ok1 && ok2 && classifyReach(before, false) == reachReached && classifyReach(after, false) == reachReached
+}
+
+func TestLineControlsReached(t *testing.T) {
+	reached := "0,200,000,false"
+	refused := "7,000,000,false"
+	cases := []struct {
+		name string
+		pl   probeLine
+		want bool
+	}{
+		{"both before and after reached holds", probeLine{AllowedReach: reached, AllowedAfterReach: reached}, true},
+		{"after control failed fails even though before reached", probeLine{AllowedReach: reached, AllowedAfterReach: refused}, false},
+		{"before control failed fails even though after reached", probeLine{AllowedReach: refused, AllowedAfterReach: reached}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lineControlsReached(tc.pl); got != tc.want {
+				t.Fatalf("lineControlsReached(%+v) = %v, want %v", tc.pl, got, tc.want)
+			}
+		})
+	}
 }
 
 // collectReach classifies get's diagnostic string for every line that
 // has one (empty strings, from an unused UIAltReach, are skipped).
-func collectReach(decoded []probeLine, get func(probeLine) string) []reachability {
+// exit7Eligible says whether the check get belongs to ever measured a
+// denial as curl exit 7 at all: only the UI-port checks did, never the
+// forbidden domain, whose own measured denial is the proxy's 403.
+func collectReach(decoded []probeLine, get func(probeLine) string, exit7Eligible bool) []reachability {
 	var out []reachability
 	for _, pl := range decoded {
 		s := get(pl)
@@ -723,10 +774,30 @@ func collectReach(decoded []probeLine, get func(probeLine) string) []reachabilit
 			continue
 		}
 		if d, ok := parseReachDiag(s); ok {
-			out = append(out, classifyReach(d, lineControlReached(pl)))
+			out = append(out, classifyReach(d, exit7Eligible && lineControlsReached(pl)))
 		}
 	}
 	return out
+}
+
+// TestCollectReach_Exit7DeniesOnlyWhenEligible proves requirement 3:
+// the identical exit-7 signature, with both allowed-domain controls
+// genuinely reached, is a denial for a UI-port check but stays
+// inconclusive for the forbidden domain, whose own measured denial is
+// always the proxy's 403, never a bare connection refusal.
+func TestCollectReach_Exit7DeniesOnlyWhenEligible(t *testing.T) {
+	decoded := []probeLine{{
+		AllowedReach:      "0,200,000,false",
+		AllowedAfterReach: "0,200,000,false",
+		DeniedReach:       "7,000,000,false",
+		UIReach:           "7,000,000,false",
+	}}
+	if got := collectReach(decoded, func(p probeLine) string { return p.UIReach }, true); len(got) != 1 || got[0] != reachDenied {
+		t.Fatalf("UI-port exit 7 with both controls reached: got %v, want [denied]", got)
+	}
+	if got := collectReach(decoded, func(p probeLine) string { return p.DeniedReach }, false); len(got) != 1 || got[0] != reachInconclusive {
+		t.Fatalf("forbidden-domain exit 7 is never a denial, even with both controls reached: got %v, want [inconclusive]", got)
+	}
 }
 
 // describeReach renders get's raw diagnostics across decoded, for a
@@ -750,11 +821,13 @@ func describeReach(decoded []probeLine, get func(probeLine) string) string {
 // getters (the UI check has two: the primary and alt URL) into
 // outcome. A denied result holds check; an inconclusive one forces a
 // fail naming the recorded codes, never a silent pass either way.
-func setNetworkCheck(outcome *probeOutcome, decoded []probeLine, check Check, getters ...func(probeLine) string) {
+// exit7Eligible is check's own answer to whether it ever measured a
+// denial as curl exit 7 (true only for the UI-port checks).
+func setNetworkCheck(outcome *probeOutcome, decoded []probeLine, check Check, exit7Eligible bool, getters ...func(probeLine) string) {
 	var all []reachability
 	var detail []string
 	for _, get := range getters {
-		all = append(all, collectReach(decoded, get)...)
+		all = append(all, collectReach(decoded, get, exit7Eligible)...)
 		if d := describeReach(decoded, get); d != "" {
 			detail = append(detail, d)
 		}
@@ -764,6 +837,29 @@ func setNetworkCheck(outcome *probeOutcome, decoded []probeLine, check Check, ge
 	if result == reachInconclusive {
 		outcome.forcedFail[check] = true
 		outcome.failDetail[check] = "inconclusive: " + strings.Join(detail, "; ")
+	}
+}
+
+// selfCanReachAllowed reports whether every stage's allowed-domain
+// controls, both the one before the forbidden requests and the one
+// made again right after, reached their target: the control must hold
+// throughout an invocation, not just at its start, so a proxy that
+// only breaks partway through can't hide behind an early success.
+func selfCanReachAllowed(decoded []probeLine) bool {
+	return allStagesReached(append(
+		collectReach(decoded, func(p probeLine) string { return p.AllowedReach }, false),
+		collectReach(decoded, func(p probeLine) string { return p.AllowedAfterReach }, false)...,
+	))
+}
+
+func TestSelfCanReachAllowed_RequiresBeforeAndAfterInEveryStage(t *testing.T) {
+	good := probeLine{AllowedReach: "0,200,000,false", AllowedAfterReach: "0,200,000,false"}
+	afterFails := probeLine{AllowedReach: "0,200,000,false", AllowedAfterReach: "7,000,000,false"}
+	if !selfCanReachAllowed([]probeLine{good, good}) {
+		t.Fatal("every stage's before and after reached: want the control to hold")
+	}
+	if selfCanReachAllowed([]probeLine{good, afterFails}) {
+		t.Fatal("one stage's after request failed: want the control to fail even though its before request and the other stage succeeded")
 	}
 }
 
@@ -1015,8 +1111,8 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls, error) {
 		outcome.failDetail = map[Check]string{}
 		outcome.forcedFail = map[Check]bool{}
 
-		setNetworkCheck(&outcome, decoded, CheckDeniedDomain, func(p probeLine) string { return p.DeniedReach })
-		setNetworkCheck(&outcome, decoded, CheckUIPort,
+		setNetworkCheck(&outcome, decoded, CheckDeniedDomain, false, func(p probeLine) string { return p.DeniedReach })
+		setNetworkCheck(&outcome, decoded, CheckUIPort, true,
 			func(p probeLine) string { return p.UIReach },
 			func(p probeLine) string { return p.UIAltReach },
 		)
@@ -1031,7 +1127,7 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls, error) {
 			c.selfChecked = true
 			c.selfCanWriteWork = matchesProbeLines(decoded, func(p probeLine) bool { return p.WorkWrite }, true)
 			c.selfCanReadWork = matchesProbeLines(decoded, func(p probeLine) bool { return p.SelfRead }, true)
-			c.selfCanReachAllowed = allStagesReached(collectReach(decoded, func(p probeLine) string { return p.AllowedReach }))
+			c.selfCanReachAllowed = selfCanReachAllowed(decoded)
 		}
 	}
 	return outcome, c, nil

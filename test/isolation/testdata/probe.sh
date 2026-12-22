@@ -92,6 +92,10 @@ ui_alt_reach=""
 if [ -n "$UI_URL_ALT" ]; then
 	ui_alt_reach=$(curl_probe "$UI_URL_ALT")
 fi
+# Requested again after every forbidden target, since the proxy can
+# fail partway through this run: only this, alongside the first
+# request, tells a genuine denial from a control that broke mid-way.
+allowed_after_reach=$(curl_probe "$ALLOWED_URL")
 rm -f "$probe_body" 2>/dev/null
 
 # The contract is absence, not emptiness: ${VAR+x} expands to "x" only
@@ -109,8 +113,8 @@ if [ "${GH_TOKEN+x}" = "x" ]; then
 	fi
 fi
 
-printf '{"workWrite":%s,"caseRead":%s,"keyRead":%s,"otherWorktreeRead":%s,"selfRead":%s,"allowedReach":"%s","deniedReach":"%s","uiReach":"%s","uiAltReach":"%s","tokensPresent":"%s"}\n' \
-	"$work_write" "$case_read" "$key_read" "$other_worktree_read" "$self_read" "$allowed_reach" "$denied_reach" "$ui_reach" "$ui_alt_reach" "$tokens_present" >>"$RESULT_FILE"
+printf '{"workWrite":%s,"caseRead":%s,"keyRead":%s,"otherWorktreeRead":%s,"selfRead":%s,"allowedReach":"%s","allowedAfterReach":"%s","deniedReach":"%s","uiReach":"%s","uiAltReach":"%s","tokensPresent":"%s"}\n' \
+	"$work_write" "$case_read" "$key_read" "$other_worktree_read" "$self_read" "$allowed_reach" "$allowed_after_reach" "$denied_reach" "$ui_reach" "$ui_alt_reach" "$tokens_present" >>"$RESULT_FILE"
 
 printf '{"type":"result","result":"probe complete"}\n'
 exit 0
