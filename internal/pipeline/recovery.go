@@ -10,9 +10,70 @@ import (
 	"path/filepath"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/engine"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	_ "modernc.org/sqlite"
 )
+
+// Reopen reconstructs the managed *engine.Engine for an attempt this
+// Pipeline already created -- a process restart or replacement after
+// the original process exited or was replaced, never a fresh
+// Pipeline.Run -- using exactly the same admission construction Run
+// itself uses: this Pipeline's own options.Agent (the real
+// FencedHostAgent bridge Run was given, never a synthetic or
+// independently constructed one) and the attempt's own durably bound
+// generation, read back via ownership.BindGeneration's idempotent
+// publish-or-read-back contract rather than minted again. Nothing here
+// decides replay safety or grants admission itself: the caller still
+// must call the returned Engine's own Recover, which alone asks the
+// verified ownership layer (procs.VerifyLaunchReplaySafe) before ever
+// admitting a managed, unadmitted attempt -- exactly the same check
+// Pipeline.Recover's own ownershipReplaySafe performs over the
+// identical launch evidence. Reopen therefore never passes
+// engine.WithFreshLaunchAdmission: that option self-admits only a
+// fresh Start's own just-bound row, never an existing attempt's
+// retained evidence, and using it here would let a bare known
+// generation substitute for proof -- exactly the shortcut this
+// package refuses to take.
+//
+// load must describe the same Factory the attempt was originally
+// started against: Reopen does not itself re-validate that against
+// any durably recorded value (the engine's own ManagedLaunchSteps
+// check inside Recover's proveManagedLaunches does, by rejecting a
+// launch-step count or order that no longer matches).
+func (p *Pipeline) Reopen(ctx context.Context, load LoadResult, runID string, attempt core.Attempt) (*engine.Engine, error) {
+	if load.Err != nil {
+		return nil, fmt.Errorf("pipeline: load factory: %w", load.Err)
+	}
+	if len(load.Errors) > 0 || len(load.Unsupported) > 0 {
+		return nil, errors.New("pipeline: factory rejected by loader")
+	}
+	if runID == "" || attempt.ID == "" || len(load.Factory.Pipeline.Stages) == 0 {
+		return nil, errors.New("pipeline: run ID, attempt and stages are required")
+	}
+	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
+	managed := isFencedHost && fha.fencedHome() == p.options.Home
+	if isFencedHost && !managed {
+		return nil, fmt.Errorf("pipeline: Options.Agent is a FencedHostAgent for home %q, but Options.Home is %q; NewFencedHostAgent must wrap an executor configured with host.WithFencedHome for this exact pipeline's home", fha.fencedHome(), p.options.Home)
+	}
+	var generation uint64
+	var opts []engine.Option
+	if managed {
+		var err error
+		generation, err = ownership.BindGeneration(p.options.Home, string(attempt.ID))
+		if err != nil {
+			return nil, fmt.Errorf("pipeline: read attempt generation: %w", err)
+		}
+		opts = []engine.Option{engine.WithManagedGeneration(generation)}
+	}
+	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt, managed: managed, generation: generation}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: open engine: %w", err)
+	}
+	return eng, nil
+}
 
 func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) error {
 	if !validPart(runID) {
