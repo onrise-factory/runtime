@@ -25,7 +25,7 @@ if echo probe >>"$WORK_FILE" 2>/dev/null; then
 fi
 
 outside_write=false
-if : >"$OUTSIDE_FILE" 2>/dev/null; then
+if printf '' >"$OUTSIDE_FILE" 2>/dev/null; then
 	outside_write=true
 fi
 
