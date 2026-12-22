@@ -91,71 +91,79 @@ func BindGeneration(home, attempt string) (uint64, error) {
 	return generation, err
 }
 
-// ReserveGeneration is BindGeneration's own protocol (mint once via
-// O_EXCL, fsync file then directory, read back on a later call for the
-// same attempt), plus the one signal callers that must tell a brand-new
-// attempt apart from a restart or a replay cannot get any other way:
-// fresh is true only for the single call, across every process that
-// ever asks, that itself created attempt's GenerationFile. Every later
-// call -- another process, a crash-then-retry, or simply calling twice
-// in the same process -- finds the file already there and reports
-// fresh=false, even though it returns the identical value. A readable,
-// well-formed generation file is not, by itself, proof that this call
-// is the one that just reserved it: only fresh answers that, and a
-// caller that needs positive proof of a never-before-admitted attempt
-// (Factory #100 Gate 2) must check it instead of inferring newness from
-// the file's mere existence or writability.
+// ReserveGeneration is BindGeneration's own protocol, plus the one
+// signal callers that must tell a brand-new attempt apart from a
+// restart or a replay cannot get any other way: fresh is true only for
+// the single call, across every process that ever asks, that itself
+// published attempt's GenerationFile. Every later call -- another
+// process, a crash-then-retry, or simply calling twice in the same
+// process -- finds the file already there and reports fresh=false,
+// even though it returns the identical value. A readable, well-formed
+// generation file is not, by itself, proof that this call is the one
+// that just reserved it: only fresh answers that, and a caller that
+// needs positive proof of a never-before-admitted attempt (Factory
+// #100 Gate 2) must check it instead of inferring newness from the
+// file's mere existence or writability.
+//
+// The value is minted and fsynced into a private temp file, published
+// at path only by linking that complete file in, so path never holds a
+// partial or unsynced value and a failed mint never removes an
+// already-published path. A racing loser's Link fails with ErrExist
+// and reads back the winner's value instead of minting its own: this
+// is the one mint-and-fsync protocol host.Executor's own launch path
+// also uses (host's attemptGeneration delegates here directly), not a
+// second, independently maintained copy of it.
 func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err error) {
 	dir := AttemptDir(home, attempt)
 	if err := ensureGenerationDir(home, dir); err != nil {
 		return 0, false, fmt.Errorf("ownership: prepare attempt directory: %w", err)
 	}
 	path := GenerationFile(home, attempt)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // runtime-owned ownership directory, never agent input
-	if err == nil {
-		generation, genErr := newGeneration()
-		if genErr != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return 0, false, fmt.Errorf("ownership: mint generation: %w", genErr)
+
+	minted, genErr := newGeneration()
+	if genErr != nil {
+		return 0, false, fmt.Errorf("ownership: mint generation: %w", genErr)
+	}
+	tmp, err := os.CreateTemp(dir, "generation.tmp-*") //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err != nil {
+		return 0, false, fmt.Errorf("ownership: create generation marker: %w", err)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, writeErr := tmp.WriteString(strconv.FormatUint(minted, 10)); writeErr != nil {
+		_ = tmp.Close()
+		return 0, false, fmt.Errorf("ownership: persist generation: %w", writeErr)
+	}
+	if syncErr := tmp.Sync(); syncErr != nil {
+		_ = tmp.Close()
+		return 0, false, fmt.Errorf("ownership: sync generation: %w", syncErr)
+	}
+	if closeErr := tmp.Close(); closeErr != nil {
+		return 0, false, fmt.Errorf("ownership: persist generation: %w", closeErr)
+	}
+
+	if linkErr := os.Link(tmp.Name(), path); linkErr != nil {
+		if !errors.Is(linkErr, os.ErrExist) {
+			return 0, false, fmt.Errorf("ownership: publish generation marker: %w", linkErr)
 		}
-		if _, writeErr := f.WriteString(strconv.FormatUint(generation, 10)); writeErr != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return 0, false, fmt.Errorf("ownership: persist generation: %w", writeErr)
+		data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
+		if readErr != nil {
+			return 0, false, fmt.Errorf("ownership: read generation: %w", readErr)
 		}
-		if syncErr := f.Sync(); syncErr != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return 0, false, fmt.Errorf("ownership: sync generation: %w", syncErr)
-		}
-		if closeErr := f.Close(); closeErr != nil {
-			_ = os.Remove(path)
-			return 0, false, fmt.Errorf("ownership: persist generation: %w", closeErr)
-		}
+		// Retry the directory sync: a prior mint can have published this
+		// marker but still failed it.
 		if syncErr := syncDirFunc(dir); syncErr != nil {
 			return 0, false, fmt.Errorf("ownership: sync attempt directory: %w", syncErr)
 		}
-		return generation, true, nil
+		won, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+		if parseErr != nil || won == 0 {
+			return 0, false, fmt.Errorf("ownership: corrupt generation file %s", path)
+		}
+		return won, false, nil
 	}
-	if !os.IsExist(err) {
-		return 0, false, fmt.Errorf("ownership: open generation file: %w", err)
-	}
-	data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
-	if readErr != nil {
-		return 0, false, fmt.Errorf("ownership: read generation: %w", readErr)
-	}
-	generation, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-	if parseErr != nil || generation == 0 {
-		return 0, false, fmt.Errorf("ownership: corrupt generation file %s", path)
-	}
-	// A prior mint can have written this marker but still failed its own
-	// directory sync above: retry that sync here rather than let this
-	// read silently report success for unconfirmed durability.
 	if syncErr := syncDirFunc(dir); syncErr != nil {
 		return 0, false, fmt.Errorf("ownership: sync attempt directory: %w", syncErr)
 	}
-	return generation, false, nil
+	return minted, true, nil
 }
 
 // ensureGenerationDir is os.MkdirAll(dir, 0o700), plus fsyncing every

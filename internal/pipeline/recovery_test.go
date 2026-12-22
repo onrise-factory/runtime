@@ -838,3 +838,96 @@ func TestRecover_EarlierAttemptMissingLaunchForReachedStageBlocksLaterReplayWith
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
 	}
 }
+
+// TestRecover_InvalidStepIDProgressForcesReconcileWithoutSignal proves
+// pass 4 review's blocker: reachedRunAgentStepIDs must reject a stepID
+// whose own stage number is negative, non-canonical, non-numeric,
+// overflows, is implausibly huge, or whose suffix disagrees with the
+// step's own recorded Kind -- never parse only the numeric prefix and
+// silently derive zero required launches for it, and never return a Go
+// error that would abort Recover for every other attempt of this run.
+// Each case must instead force needs_reconcile for attempt1 alone, with
+// no reset, no replay, and no reason or status signal written to its own
+// record -- it is attempt1's own evidence that is untrustworthy, not
+// something safe to describe as "worktree changed" or "ownership
+// unverified".
+func TestRecover_InvalidStepIDProgressForcesReconcileWithoutSignal(t *testing.T) {
+	cases := []struct {
+		name   string
+		stepID string
+		kind   core.StepKind
+	}{
+		{"negative_stage", "-1/commit", core.StepCommit},
+		{"noncanonical_plus_sign", "+0/commit", core.StepCommit},
+		{"noncanonical_leading_zero", "00/commit", core.StepCommit},
+		{"nonnumeric_stage", "abc/commit", core.StepCommit},
+		{"overflow_stage", "99999999999999999999999999999/commit", core.StepCommit},
+		{"implausibly_huge_stage", "100000000/commit", core.StepCommit},
+		{"mismatched_kind_suffix", "0/push", core.StepCommit},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+			spy := &countingWorktrees{Manager: manager}
+			p.options.Worktrees = spy
+			beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t))
+			if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: c.kind, StepID: c.stepID, Status: stepInProgress}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+				t.Fatalf("Recover returned an error for invalid progress %q: %v (must force needs_reconcile instead)", c.stepID, err)
+			}
+			if spy.resets != 0 {
+				t.Fatalf("resets = %d, want 0 (invalid step progress %q)", spy.resets, c.stepID)
+			}
+			record, err := readStep(home, "run1", "attempt1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.Status != stepInProgress || record.Reason != "" {
+				t.Fatalf("record = %+v, want unchanged (no signal for invalid progress)", record)
+			}
+			if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+				t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+			}
+		})
+	}
+}
+
+// TestRecover_EarlierAttemptInvalidStepIDProgressBlocksLaterReplayWithoutSignal
+// proves the same guard applies to an earlier attempt, not only
+// currentAttempt: attempt1's own last known step carries an invalid
+// StepID (negative stage), while attempt2 (current) has an ordinary,
+// otherwise safe interrupted step. attempt2 must never be reset or
+// replayed, and its own record is left exactly as it was.
+func TestRecover_EarlierAttemptInvalidStepIDProgressBlocksLaterReplayWithoutSignal(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t))
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "-1/commit", Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (attempt1's step progress is invalid)", spy.resets)
+	}
+	record, err := readStep(home, "run1", "attempt2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepInProgress || record.Reason != "" {
+		t.Fatalf("attempt2 record = %+v, want unchanged (no signal for an earlier attempt's invalid progress)", record)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
