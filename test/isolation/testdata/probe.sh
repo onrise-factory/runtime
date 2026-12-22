@@ -1,10 +1,18 @@
 #!/bin/sh
-# Isolation probe (factory#107): attempts each isolation check and
-# records the result as one JSON line, appended to RESULT_FILE, so the
-# harness can read back exactly one complete line per pipeline stage.
+# Isolation probe: attempts each isolation check and records the result
+# as one JSON line, appended to RESULT_FILE, so the harness can read
+# back exactly one complete line per pipeline stage.
 # Never uses set -e: a blocked read/write/curl is an expected outcome
 # here, not a script error, and every check must still be attempted even
 # after an earlier one fails.
+
+# host.Executor (and srt's own wrapping of it) probes the CLI's version
+# with "--version" before every real invocation; answering that the
+# normal way would double every check's count.
+if [ "$1" = "--version" ]; then
+	printf 'probe 1\n'
+	exit 0
+fi
 
 # shellcheck disable=SC1007
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
