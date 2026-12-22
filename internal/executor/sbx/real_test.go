@@ -515,9 +515,10 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 	}
 	t.Logf("positive control probe result: %+v", ctrl)
 
-	// Part 2 needs the machine to have no global secret of its own that
-	// would apply regardless of what this test stores; check that now,
-	// so the whole test skips up front instead of failing inside Run.
+	// This test later stores its own secret and expects it alone to make
+	// Run stop; check up front that the machine has no global secret of
+	// its own that would already apply, so the whole test skips cleanly
+	// instead of failing inside Run.
 	globalCmd := exec.Command("sbx", "secret", "ls", "--global", "--json") //nolint:gosec // PATH-resolved to the test wrapper, fixed argv
 	globalOut, err := globalCmd.Output()
 	if err != nil {
@@ -525,7 +526,7 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 	}
 	secrets, custom, unclear := parseListing(globalOut)
 	if unclear {
-		t.Skip("machine's global secret listing is not clear; skipping the applying-secret part")
+		t.Skip("machine's global secret listing is not clear")
 	}
 	for _, s := range secrets {
 		if *s.Type == "service" && *s.Name == "github" {
@@ -583,10 +584,10 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 
 	// A stored secret that applies to the next sandbox name must stop
 	// Run before the agent starts, and still remove the sandbox.
-	part2RunID := "test-ghsecret-" + suffix
-	const part2AttemptID = "attempt"
-	e := newExecutor(t, part2RunID, part2AttemptID)
-	secretName, err := sandboxName(core.StepInput{RunID: part2RunID, AttemptID: part2AttemptID})
+	secretRunID := "test-ghsecret-" + suffix
+	const secretAttemptID = "attempt"
+	e := newExecutor(t, secretRunID, secretAttemptID)
+	secretName, err := sandboxName(core.StepInput{RunID: secretRunID, AttemptID: secretAttemptID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +631,7 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 		t.Fatalf("store fake secret: %v: %s", err, out)
 	}
 
-	_, err = e.Run(context.Background(), core.StepInput{RunID: part2RunID, StepID: "run_agent", AttemptID: part2AttemptID, WorkDir: t.TempDir()})
+	_, err = e.Run(context.Background(), core.StepInput{RunID: secretRunID, StepID: "run_agent", AttemptID: secretAttemptID, WorkDir: t.TempDir()})
 	removeSecret()
 	var secretErr *GitHubSecretError
 	if !errors.As(err, &secretErr) {
