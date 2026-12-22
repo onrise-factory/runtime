@@ -150,7 +150,7 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 		t.Fatalf("Recover: %v", err)
 	}
 
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		run := getRecoveryRun(t, restarted)
 		if run.State == core.RunSucceeded {
