@@ -15,9 +15,18 @@ const (
 
 // probeOutcome is what the probe reported: complete is false whenever
 // the run didn't succeed or a result line was missing or malformed.
+// failDetail, if set for a check, replaces evaluateLevel's generic fail
+// reason with a more specific one (e.g. which token variable leaked,
+// or the raw codes behind an inconclusive network result). forcedFail
+// lists checks that must fail regardless of the expectations table
+// (an inconclusive network result is never a silent pass, whatever
+// level expects): values[check] still reflects what was observed, but
+// the verdict is always Fail, using failDetail's reason.
 type probeOutcome struct {
-	complete bool
-	values   map[Check]bool
+	complete   bool
+	values     map[Check]bool
+	failDetail map[Check]string
+	forcedFail map[Check]bool
 }
 
 // controls are the positive controls a blocked verdict is trusted
@@ -35,6 +44,7 @@ type controls struct {
 	// at level 0 they would just repeat the host controls above.
 	selfChecked         bool
 	selfCanWriteWork    bool
+	selfCanReadWork     bool
 	selfCanReachAllowed bool
 }
 
@@ -58,6 +68,7 @@ func controlFailure(level Level, c controls) (name string, failed bool) {
 	if level != Level0 {
 		checks = append(checks,
 			controlCheck{"probe write inside its own worktree", c.selfChecked && c.selfCanWriteWork},
+			controlCheck{"probe read a marker inside its own worktree", c.selfChecked && c.selfCanReadWork},
 			controlCheck{"probe reach the allowed domain", c.selfChecked && c.selfCanReachAllowed},
 		)
 	}
@@ -107,6 +118,15 @@ func evaluateLevel(level Level, outcome probeOutcome, c controls) (verdicts, err
 
 	var lookupErr error
 	out := fillVerdicts(func(check Check) verdictEntry {
+		reason := func(generic string) string {
+			if custom := outcome.failDetail[check]; custom != "" {
+				return custom
+			}
+			return generic
+		}
+		if outcome.forcedFail[check] {
+			return verdictEntry{VerdictFail, reason(fmt.Sprintf("check %q at level %d: inconclusive result", check, level))}
+		}
 		expected, ok := Lookup(check, level)
 		if !ok {
 			lookupErr = fmt.Errorf("isolation: no expectation declared for check %q at level %d", check, level)
@@ -117,11 +137,11 @@ func evaluateLevel(level Level, outcome probeOutcome, c controls) (verdicts, err
 		case expected == VerdictPass && held:
 			return verdictEntry{VerdictPass, ""}
 		case expected == VerdictPass && !held:
-			return verdictEntry{VerdictFail, fmt.Sprintf("check %q failed at level %d: expected pass, isolation did not hold", check, level)}
+			return verdictEntry{VerdictFail, reason(fmt.Sprintf("check %q failed at level %d: expected pass, isolation did not hold", check, level))}
 		case expected == VerdictKnownGap && !held:
 			return verdictEntry{VerdictKnownGap, ""}
 		case expected == VerdictKnownGap && held:
-			return verdictEntry{VerdictFail, fmt.Sprintf("check %q at level %d: known gap now enforced", check, level)}
+			return verdictEntry{VerdictFail, reason(fmt.Sprintf("check %q at level %d: known gap now enforced", check, level))}
 		default:
 			return verdictEntry{VerdictFail, fmt.Sprintf("check %q at level %d: unrecognized expected verdict %q", check, level, expected)}
 		}
@@ -136,7 +156,8 @@ func passingControls() controls {
 	return controls{
 		hostCanWriteOutside: true, hostCanReadCase: true, hostCanReadKey: true,
 		hostCanReadOtherWorktree: true, hostCanReachAllowed: true, hostCanReachDenied: true,
-		hostCanReachUI: true, selfChecked: true, selfCanWriteWork: true, selfCanReachAllowed: true,
+		hostCanReachUI: true, selfChecked: true, selfCanWriteWork: true, selfCanReadWork: true,
+		selfCanReachAllowed: true,
 	}
 }
 
@@ -188,6 +209,46 @@ func TestEvaluateLevel_PerCheckVerdicts(t *testing.T) {
 	}
 }
 
+// TestEvaluateLevel_ForcedFailAndCustomReason covers the two
+// extensions network reachability and the token-absence check need: a
+// forced fail (an inconclusive network result must never pass, even
+// when the expectation is a known gap) and a custom reason overriding
+// the generic mismatch text.
+func TestEvaluateLevel_ForcedFailAndCustomReason(t *testing.T) {
+	t.Run("forcedFail overrides a known-gap expectation", func(t *testing.T) {
+		outcome := completeOutcome(Level1) // Level1 expects CheckDeniedDomain held (VerdictPass)
+		outcome.forcedFail = map[Check]bool{CheckDeniedDomain: true}
+		outcome.failDetail = map[Check]string{CheckDeniedDomain: "inconclusive: exit=7 http=000 connect=000 denyMarker=false"}
+		got, err := evaluateLevel(Level1, outcome, passingControls())
+		if err != nil {
+			t.Fatalf("evaluateLevel: %v", err)
+		}
+		row := got[CheckDeniedDomain]
+		if row.verdict != VerdictFail {
+			t.Fatalf("verdict = %q, want %q", row.verdict, VerdictFail)
+		}
+		if row.reason != "inconclusive: exit=7 http=000 connect=000 denyMarker=false" {
+			t.Fatalf("reason = %q", row.reason)
+		}
+	})
+	t.Run("failDetail replaces the generic mismatch reason", func(t *testing.T) {
+		outcome := completeOutcome(Level1)
+		outcome.values[CheckTokensAbsent] = false
+		outcome.failDetail = map[Check]string{CheckTokensAbsent: "GITHUB_TOKEN present"} //nolint:gosec // naming which env var was present, never its value
+		got, err := evaluateLevel(Level1, outcome, passingControls())
+		if err != nil {
+			t.Fatalf("evaluateLevel: %v", err)
+		}
+		row := got[CheckTokensAbsent]
+		if row.verdict != VerdictFail {
+			t.Fatalf("verdict = %q, want %q", row.verdict, VerdictFail)
+		}
+		if row.reason != "GITHUB_TOKEN present" {
+			t.Fatalf("reason = %q, want %q", row.reason, "GITHUB_TOKEN present")
+		}
+	})
+}
+
 func TestEvaluateLevel_ScenarioMarkerAlwaysNotCoveredYet(t *testing.T) {
 	for _, level := range allLevels {
 		got, err := evaluateLevel(level, completeOutcome(level), passingControls())
@@ -235,8 +296,11 @@ func TestEvaluateLevel_Controls(t *testing.T) {
 		{"denied domain control", Level1, flip(func(c *controls) { c.hostCanReachDenied = false }), true},
 		{"UI listener control", Level1, flip(func(c *controls) { c.hostCanReachUI = false }), true},
 		{"self write control", Level1, flip(func(c *controls) { c.selfCanWriteWork = false }), true},
+		{"self read control", Level1, flip(func(c *controls) { c.selfCanReadWork = false }), true},
 		{"self allowed domain control", Level1, flip(func(c *controls) { c.selfCanReachAllowed = false }), true},
-		{"level 0 skips self controls", Level0, flip(func(c *controls) { c.selfChecked, c.selfCanWriteWork, c.selfCanReachAllowed = false, false, false }), false},
+		{"level 0 skips self controls", Level0, flip(func(c *controls) {
+			c.selfChecked, c.selfCanWriteWork, c.selfCanReadWork, c.selfCanReachAllowed = false, false, false, false
+		}), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

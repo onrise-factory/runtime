@@ -120,6 +120,12 @@ func writeProbeFiles(t *testing.T, dir string, params map[string]string) (probeP
 	if err := os.WriteFile(probePath, data, 0o700); err != nil { //nolint:gosec // test-owned disposable executable, copied verbatim from testdata
 		t.Fatal(err)
 	}
+	// self-marker.txt is the probe's own self-read control: a marker
+	// file inside its own worktree, which it must always be able to
+	// read with the same builtin reader it uses on the checks below.
+	if err := os.WriteFile(filepath.Join(dir, "self-marker.txt"), []byte("fixture-marker"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	keys := make([]string, 0, len(params))
 	for k := range params {

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/onrise-factory/runtime/internal/executor/sbx"
 )
 
 // shQuote single-quotes s for embedding literally into a POSIX shell
@@ -22,6 +24,10 @@ func shQuote(s string) string {
 //     "exec <name> sh <probePath>": the probe never reads CLI args.
 //   - "ls -q" (sbx.New's startup sweep, which deletes every "onrise-*"
 //     name it can see) is filtered to names starting with ownPrefix.
+//     realSbx's own output is captured first, so a failing real ls
+//     exits with its real status and stderr instead of looking like an
+//     empty, successful list: piping straight into the filter would
+//     report the filter's own exit status (0) regardless.
 func buildSbxWrapper(realSbx, probePath, ownPrefix string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
@@ -33,7 +39,12 @@ func buildSbxWrapper(realSbx, probePath, ownPrefix string) string {
 	b.WriteString("\texec \"$real\" exec \"$name\" sh \"$probe\"\n")
 	b.WriteString("fi\n")
 	b.WriteString(`if [ "$1" = "ls" ] && [ "$2" = "-q" ] && [ $# -eq 2 ]; then` + "\n")
-	b.WriteString("\t\"$real\" ls -q | while IFS= read -r name; do\n")
+	b.WriteString("\tout=$(\"$real\" ls -q)\n")
+	b.WriteString("\tstatus=$?\n")
+	b.WriteString("\tif [ $status -ne 0 ]; then\n")
+	b.WriteString("\t\texit $status\n")
+	b.WriteString("\tfi\n")
+	b.WriteString("\tprintf '%s\\n' \"$out\" | while IFS= read -r name; do\n")
 	b.WriteString("\t\tcase \"$name\" in\n")
 	b.WriteString("\t\t\"$prefix\"*) printf '%s\\n' \"$name\" ;;\n")
 	b.WriteString("\t\tesac\n")
@@ -111,5 +122,28 @@ func TestBuildSbxWrapper(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// fakeSbxFailingLsScript fails any "ls" with a real error, to prove the
+// wrapper never turns a genuine failure into an empty, successful list.
+const fakeSbxFailingLsScript = `#!/bin/sh
+if [ "$1" = "ls" ]; then
+	printf 'sbx: daemon unreachable\n' >&2
+	exit 1
+fi
+printf 'argv:%s\n' "$*"
+`
+
+func TestBuildSbxWrapper_PropagatesLsFailure(t *testing.T) {
+	dir := t.TempDir()
+	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxFailingLsScript)
+	wrapperDir := t.TempDir()
+	writeScript(t, wrapperDir, "sbx", buildSbxWrapper(fakeSbx, "/unused/probe.sh", "onrise-isolation-l2-"))
+
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+origPath)
+	if _, err := sbx.New(newMemBlobStore(), nil, nil); err == nil {
+		t.Fatal("sbx.New: want an error when the wrapped sbx's ls fails, got nil")
 	}
 }

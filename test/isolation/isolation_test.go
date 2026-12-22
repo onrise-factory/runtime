@@ -1,6 +1,7 @@
 package isolation
 
 import (
+	"errors"
 	"flag"
 	"testing"
 )
@@ -34,6 +35,59 @@ func setLevel(rowData map[Check]*Row, level Level, verdict Verdict, reason strin
 	}
 }
 
+// runAndRecordLevel runs level via run, then writes the resulting
+// verdicts into rowData -- or, on any error from run or from
+// evaluateLevel (a pipeline failure, a construction error, or a failed
+// control), a fail row carrying that error's text, so the other
+// levels still run and the matrix still gets written. It returns the
+// error instead of calling t.Errorf itself, so a unit test can invoke
+// it directly with a stub run and a real *testing.T, asserting on the
+// returned error and rowData without that act of testing marking the
+// calling test itself failed.
+func runAndRecordLevel(t *testing.T, level Level, rowData map[Check]*Row, run func(*testing.T, Level) (probeOutcome, controls, error)) error {
+	t.Helper()
+	outcome, c, err := run(t, level)
+	if err != nil {
+		setLevel(rowData, level, VerdictFail, err.Error())
+		return err
+	}
+	verdicts, err := evaluateLevel(level, outcome, c)
+	if err != nil {
+		setLevel(rowData, level, VerdictFail, err.Error())
+		return err
+	}
+	for _, check := range nonMarkerChecks() {
+		v := verdicts[check]
+		rowData[check].Cells[level] = v.verdict
+		rowData[check].Reasons[level] = v.reason
+	}
+	return nil
+}
+
+func TestRunAndRecordLevel_ErrorBecomesFailRowInsteadOfAborting(t *testing.T) {
+	rowData := newRowData()
+	stubErr := errors.New("pipe.Run: boom")
+	stub := func(*testing.T, Level) (probeOutcome, controls, error) {
+		return probeOutcome{}, controls{}, stubErr
+	}
+
+	err := runAndRecordLevel(t, Level1, rowData, stub)
+	if !errors.Is(err, stubErr) {
+		t.Fatalf("runAndRecordLevel: got error %v, want %v", err, stubErr)
+	}
+	for _, check := range nonMarkerChecks() {
+		if v := rowData[check].Cells[Level1]; v != VerdictFail {
+			t.Fatalf("check %q at level 1: cell = %v, want VerdictFail", check, v)
+		}
+		if got := rowData[check].Reasons[Level1]; got != stubErr.Error() {
+			t.Fatalf("check %q at level 1: reason = %q, want %q", check, got, stubErr.Error())
+		}
+	}
+	if v := rowData[CheckScenarioMarker].Cells[Level1]; v != VerdictNotCoveredYet {
+		t.Fatalf("scenario marker row was changed: %v", v)
+	}
+}
+
 // TestIsolation runs the same probe and sample factory at sandbox levels
 // 0, 1 and 2, evaluates each level's result against the expectations
 // table, and writes test/isolation/matrix.md once every level has been
@@ -48,26 +102,20 @@ func TestIsolation(t *testing.T) {
 	skipped := make(map[Level]string)
 
 	for _, level := range allLevels {
-		ok, reason := detectBackend(t, level, t.TempDir())
-		if !ok {
-			skipped[level] = reason
-			setLevel(rowData, level, VerdictSkipped, reason)
+		available, skip, reason := detectBackend(t, level, t.TempDir())
+		if !available {
+			if skip {
+				skipped[level] = reason
+				setLevel(rowData, level, VerdictSkipped, reason)
+			} else {
+				setLevel(rowData, level, VerdictFail, reason)
+				t.Errorf("level %d: detectBackend: %s", level, reason)
+			}
 			continue
 		}
 
-		outcome, c := runLevel(t, level)
-		verdicts, err := evaluateLevel(level, outcome, c)
-		if err != nil {
-			// A failed control never aborts the suite early: it becomes
-			// a fail row and the remaining levels still run.
+		if err := runAndRecordLevel(t, level, rowData, runLevel); err != nil {
 			t.Errorf("level %d: %v", level, err)
-			setLevel(rowData, level, VerdictFail, err.Error())
-			continue
-		}
-		for _, check := range nonMarkerChecks() {
-			v := verdicts[check]
-			rowData[check].Cells[level] = v.verdict
-			rowData[check].Reasons[level] = v.reason
 		}
 	}
 

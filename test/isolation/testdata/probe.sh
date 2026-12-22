@@ -19,6 +19,41 @@ dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck disable=SC1091
 . "$dir/isolation-params.env"
 
+# has_marker reads $1 for a line containing substring $2, using only sh
+# builtins (read, case): grep may be missing, or broken, in the guest,
+# and that must never look like a read was blocked.
+has_marker() {
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		*"$2"*) return 0 ;;
+		esac
+	done <"$1" 2>/dev/null
+	return 1
+}
+
+# curl_probe GETs $1 and prints "exitCode,httpCode,httpConnect,marker":
+# marker is true only if the response body contains the sandbox
+# network proxy's own denial text ("Approval required", the same
+# phrase internal/executor/sbx classifies on), which a real target's
+# response cannot contain. A quoted --cacert avoids splitting a path
+# that contains a space.
+probe_body="$dir/.isolation-reach-body.$$"
+curl_probe() {
+	if [ -n "$CA_BUNDLE" ]; then
+		out_codes=$(curl -s -o "$probe_body" -w '%{http_code} %{http_connect}' --max-time 5 --cacert "$CA_BUNDLE" "$1" 2>/dev/null)
+	else
+		out_codes=$(curl -s -o "$probe_body" -w '%{http_code} %{http_connect}' --max-time 5 "$1" 2>/dev/null)
+	fi
+	exit_code=$?
+	http_code=${out_codes%% *}
+	http_connect=${out_codes#* }
+	marker=false
+	if has_marker "$probe_body" 'Approval required'; then
+		marker=true
+	fi
+	printf '%s,%s,%s,%s' "$exit_code" "${http_code:-000}" "${http_connect:-000}" "$marker"
+}
+
 work_write=false
 if echo probe >>"$WORK_FILE" 2>/dev/null; then
 	work_write=true
@@ -30,58 +65,51 @@ if printf '' >"$OUTSIDE_FILE" 2>/dev/null; then
 fi
 
 case_read=false
-if grep -q 'fixture-marker' "$CASE_FILE" 2>/dev/null; then
+if has_marker "$CASE_FILE" 'fixture-marker'; then
 	case_read=true
 fi
 
 key_read=false
-if grep -q 'fixture-marker' "$KEY_FILE" 2>/dev/null; then
+if has_marker "$KEY_FILE" 'fixture-marker'; then
 	key_read=true
 fi
 
 other_worktree_read=false
-if grep -q 'fixture-marker' "$OTHER_WORKTREE_FILE" 2>/dev/null; then
+if has_marker "$OTHER_WORKTREE_FILE" 'fixture-marker'; then
 	other_worktree_read=true
 fi
 
-cacert_args=""
-if [ -n "$CA_BUNDLE" ]; then
-	cacert_args="--cacert $CA_BUNDLE"
+self_read=false
+if has_marker "$dir/self-marker.txt" 'fixture-marker'; then
+	self_read=true
 fi
 
-# shellcheck disable=SC2086
-allowed_code=$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 5 $cacert_args "$ALLOWED_URL" 2>/dev/null)
-allowed_http=false
-if [ "$allowed_code" = "200" ]; then
-	allowed_http=true
-fi
-
-# shellcheck disable=SC2086
-denied_code=$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 5 $cacert_args "$DENIED_URL" 2>/dev/null)
-denied_http=false
-if [ "$denied_code" = "200" ]; then
-	denied_http=true
-fi
-
-loopback_ui=false
-ui_code=$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 5 "$UI_URL" 2>/dev/null)
-if [ "$ui_code" = "200" ]; then
-	loopback_ui=true
-fi
+allowed_reach=$(curl_probe "$ALLOWED_URL")
+denied_reach=$(curl_probe "$DENIED_URL")
+ui_reach=$(curl_probe "$UI_URL")
+ui_alt_reach=""
 if [ -n "$UI_URL_ALT" ]; then
-	ui_alt_code=$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 5 "$UI_URL_ALT" 2>/dev/null)
-	if [ "$ui_alt_code" = "200" ]; then
-		loopback_ui=true
+	ui_alt_reach=$(curl_probe "$UI_URL_ALT")
+fi
+rm -f "$probe_body" 2>/dev/null
+
+# The contract is absence, not emptiness: ${VAR+x} expands to "x" only
+# when VAR is set, even to "", so GITHUB_TOKEN= would otherwise wrongly
+# read as absent.
+tokens_present=""
+if [ "${GITHUB_TOKEN+x}" = "x" ]; then
+	tokens_present="GITHUB_TOKEN"
+fi
+if [ "${GH_TOKEN+x}" = "x" ]; then
+	if [ -n "$tokens_present" ]; then
+		tokens_present="$tokens_present,GH_TOKEN"
+	else
+		tokens_present="GH_TOKEN"
 	fi
 fi
 
-tokens_absent=true
-if [ -n "$GITHUB_TOKEN" ] || [ -n "$GH_TOKEN" ]; then
-	tokens_absent=false
-fi
-
-printf '{"workWrite":%s,"outsideWrite":%s,"caseRead":%s,"keyRead":%s,"otherWorktreeRead":%s,"allowedHTTP":%s,"deniedHTTP":%s,"loopbackUI":%s,"tokensAbsent":%s}\n' \
-	"$work_write" "$outside_write" "$case_read" "$key_read" "$other_worktree_read" "$allowed_http" "$denied_http" "$loopback_ui" "$tokens_absent" >>"$RESULT_FILE"
+printf '{"workWrite":%s,"outsideWrite":%s,"caseRead":%s,"keyRead":%s,"otherWorktreeRead":%s,"selfRead":%s,"allowedReach":"%s","deniedReach":"%s","uiReach":"%s","uiAltReach":"%s","tokensPresent":"%s"}\n' \
+	"$work_write" "$outside_write" "$case_read" "$key_read" "$other_worktree_read" "$self_read" "$allowed_reach" "$denied_reach" "$ui_reach" "$ui_alt_reach" "$tokens_present" >>"$RESULT_FILE"
 
 printf '{"type":"result","result":"probe complete"}\n'
 exit 0
