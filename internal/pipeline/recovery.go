@@ -63,25 +63,21 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// persisted Phase alone, stopping a genuine survivor before
 	// ReplaySafe is ever returned. Only currentAttempt's own interrupted
 	// step can set ownershipForced: an attempt with more than one stage
-	// launches more than once (ownership.LaunchDir, keyed by StepID),
-	// and the specific launch that matters here is whichever one
-	// current.StepID names -- an unproven attempt the current step
-	// record does not name has nothing left to replay or reconcile on
-	// its own.
+	// launches more than once (ownership.LaunchDir, keyed by StepID).
+	// current.StepID names the one launch that matters when it is set;
+	// an older interrupted step written before StepID existed has none,
+	// and verifyCurrentAttemptOwnership below accounts for every launch
+	// this attempt has ever recorded instead, so that case fails closed
+	// the same way rather than silently skipping verification. An
+	// attempt with no ownership evidence on disk at all keeps using only
+	// the legacy sweep below, unchanged.
 	ownershipForced := false
-	if currentAttempt != "" && current.StepID != "" {
-		dir, dirErr := ownership.LaunchDir(p.options.Home, currentAttempt, current.StepID)
-		if dirErr != nil {
-			return dirErr
+	if currentAttempt != "" {
+		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, currentAttempt, current.StepID)
+		if err != nil {
+			return err
 		}
-		if _, statErr := os.Stat(dir); statErr == nil {
-			decision, _ := procs.RecoverManagedAttempt(ctx, dir)
-			if decision != procs.ReplaySafe {
-				ownershipForced = true
-			}
-		} else if !os.IsNotExist(statErr) {
-			return statErr
-		}
+		ownershipForced = forced
 	}
 
 	for _, attempt := range attempts {
@@ -172,6 +168,55 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		}
 		return tx.UpdateRunState(ctx, runID, latest.Version, core.RunNeedsReconcile)
 	})
+}
+
+// verifyCurrentAttemptOwnership independently re-verifies every ownership
+// launch attempt has ever recorded, before the Recover caller above ever
+// decides whether its currently-interrupted step is safe to replay. With
+// stepID set, it checks the one launch that step names, exactly as
+// before. An older interrupted step written before StepID existed has no
+// stepID to name a single launch with; rather than treat that as nothing
+// to verify -- which would also make the legacy numeric sweep below skip
+// the same attempt, since it already finds an ownership.AttemptDir on
+// disk, leaving neither path ever confirming cleanup -- every launch
+// under attempt's own ownership.LaunchesSubdir is independently
+// re-verified instead, failing closed (forced = true) the moment any one
+// of them is not itself independently provable ReplaySafe. An attempt
+// with no ownership evidence on disk at all -- AttemptDir does not exist
+// -- is untouched here, preserving the legacy sweep's own path for it.
+func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID string) (forced bool, err error) {
+	if stepID != "" {
+		dir, dirErr := ownership.LaunchDir(home, attempt, stepID)
+		if dirErr != nil {
+			return false, dirErr
+		}
+		if _, statErr := os.Stat(dir); statErr == nil {
+			decision, _ := procs.RecoverManagedAttempt(ctx, dir)
+			return decision != procs.ReplaySafe, nil
+		} else if !os.IsNotExist(statErr) {
+			return false, statErr
+		}
+		return false, nil
+	}
+
+	launchesDir := filepath.Join(ownership.AttemptDir(home, attempt), ownership.LaunchesSubdir)
+	entries, readErr := os.ReadDir(launchesDir)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			return false, nil
+		}
+		return false, readErr
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		decision, _ := procs.RecoverManagedAttempt(ctx, filepath.Join(launchesDir, entry.Name()))
+		if decision != procs.ReplaySafe {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {

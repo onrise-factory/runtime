@@ -111,15 +111,32 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 			_ = os.Remove(path)
 			return 0, fmt.Errorf("host: mint ownership generation: %w", genErr)
 		}
-		_, writeErr := f.WriteString(strconv.FormatUint(generation, 10))
-		closeErr := f.Close()
-		if writeErr != nil {
+		if _, writeErr := f.WriteString(strconv.FormatUint(generation, 10)); writeErr != nil {
+			_ = f.Close()
 			_ = os.Remove(path)
 			return 0, fmt.Errorf("host: persist ownership generation: %w", writeErr)
 		}
-		if closeErr != nil {
+		// fsync the file, then the directory entry that names it, before
+		// this mint is ever handed back as the one generation this
+		// attempt's whole lifetime binds to -- the same value the
+		// separate engine activation worker durably records for its own
+		// generation-bound replay. Close alone guarantees neither: on a
+		// crash, an unsynced file can lose its contents, and even a
+		// fully-synced file's O_CREAT|O_EXCL directory entry can still
+		// vanish if the directory itself is never synced, making a later
+		// restart see no marker at all and mint a second, different
+		// generation over evidence that already exists.
+		if syncErr := f.Sync(); syncErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("host: sync ownership generation: %w", syncErr)
+		}
+		if closeErr := f.Close(); closeErr != nil {
 			_ = os.Remove(path)
 			return 0, fmt.Errorf("host: persist ownership generation: %w", closeErr)
+		}
+		if syncErr := syncDir(dir); syncErr != nil {
+			return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
 		}
 		return generation, nil
 	}
@@ -135,6 +152,19 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 		return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
 	}
 	return generation, nil
+}
+
+// syncDir fsyncs dir itself, so a directory entry created in it (the
+// generation marker's O_CREAT|O_EXCL above) is as durable against a crash
+// as the file's own fsynced contents, not only readable until the next
+// one.
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
 
 // newOwnershipGeneration mints a fresh, non-zero generation:

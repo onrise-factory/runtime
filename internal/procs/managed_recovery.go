@@ -114,5 +114,22 @@ func stopSurvivingGroup(ctx context.Context, id Identity) error {
 	if groupIsEmpty(id.GroupID) {
 		return nil
 	}
+	// id.PID was independently confirmed dead above (FindStale/StopIdentity
+	// found no live match for it): the signal about to go to id.GroupID is
+	// authorized only by that numeric pgid still appearing non-empty, not
+	// by any live process this function has verified. Because this
+	// package always starts its own group leader with GroupID == PID, the
+	// only way the OS can hand that same numeric id to a brand-new,
+	// unrelated group is by reusing id.PID itself as a live process's own
+	// PID -- so re-checking id.PID immediately before signalling, the
+	// same way StopIdentity re-checks immediately before its own signal,
+	// is what rules that out. Finding it alive again, for any start time,
+	// means the numeric match is no longer proof of ownership: reconcile
+	// instead of signalling a stranger's group.
+	if _, lookupErr := DefaultLookup(id.PID); lookupErr == nil {
+		return fmt.Errorf("%w: pid %d for attempt leader appears reused; refusing to signal group %d", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
+	} else if !errors.Is(lookupErr, ErrProcessNotFound) {
+		return lookupErr
+	}
 	return stopGroup(ctx, id.GroupID, StopOptions{})
 }

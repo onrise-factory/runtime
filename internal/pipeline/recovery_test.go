@@ -489,6 +489,49 @@ func TestRecover_ManagedAttemptNeverLaunchedReplaysNormally(t *testing.T) {
 	}
 }
 
+// TestRecover_ManagedAttemptMissingStepIDStillVerifiesEveryLaunch proves an
+// interrupted step record written before StepID existed -- the legacy,
+// pre-Factory-#100-Gate-2 shape -- does not silently bypass both ownership
+// verification (which keys off StepID) and the legacy numeric sweep (which
+// skips any attempt that already has ownership evidence on disk). With no
+// StepID to name one specific launch, Recover must still find and verify
+// every launch this attempt's own ownership.AttemptDir has ever recorded,
+// exactly as it would with StepID set: a live helper here must still block
+// replay and leave both processes alone.
+func TestRecover_ManagedAttemptMissingStepIDStillVerifiesEveryLaunch(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: "", Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	helper, agent := liveProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, "attempt1", helper, agent)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (no replay without proof for a legacy-recorded step)", spy.resets)
+	}
+	if !procs.IsAlive(helper.PID) {
+		t.Fatal("live helper was signalled")
+	}
+	if !procs.IsAlive(agent.PID) {
+		t.Fatal("recorded process was signalled while its helper is still alive")
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepNeedsReconcile {
+		t.Fatalf("step status = %s, want %s", record.Status, stepNeedsReconcile)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
 // leaderExitsLeavingDescendant starts a group leader that backgrounds one
 // child and exits immediately, leaving that child alive as an orphaned
 // member of the leader's own pgid -- the group a crashed agent leaves
