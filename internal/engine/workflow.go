@@ -15,6 +15,25 @@ import (
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
+// dispatchMinter and dispatchMinterOK are claimed once, at package
+// init time -- before any Agent, Executor, or other runtime code in
+// the binary can possibly run -- via ownership.Bootstrap's one-shot
+// capability. Nothing outside this package ever sees dispatchMinter
+// itself; runAttempt's own trusted dispatch is the only caller of its
+// Grant method, via admitAndStampDispatch below. If dispatchMinterOK
+// is ever false (meaning some other package's init won the race
+// first, which an unmodified this-repo binary never does), stamping
+// is skipped entirely and the managed fenced path fails closed at
+// host.Executor.RunManaged instead of running unverified.
+var (
+	dispatchMinter   ownership.DispatchMinter
+	dispatchMinterOK bool
+)
+
+func init() {
+	dispatchMinter, dispatchMinterOK = ownership.Bootstrap()
+}
+
 // attemptInput is the workflow's checkpointed input: just the attempt ID.
 // Everything else the workflow needs is loaded from this package's own
 // attemptRow bookkeeping, so the same input works whether this is a fresh
@@ -174,7 +193,7 @@ func (e *Engine) isAttemptAdmittedNow(attemptID string) bool {
 // admitted at, and whether it is currently admitted at all -- the
 // same, single source of truth isAttemptAdmittedNow checks, read back
 // as the value a trusted dispatch stamps into ctx via
-// ownership.GrantManagedDispatch.
+// dispatchMinter.Grant.
 func (e *Engine) admittedGeneration(attemptID string) (uint64, bool) {
 	value, ok := e.admitted.Load(attemptID)
 	if !ok {
@@ -352,9 +371,13 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		// "managed and admitted" has actually been checked fresh for
 		// this exact attempt, rather than assumed from a caller's own
 		// claim or a durable value anyone could independently derive.
-		if managed {
+		// dispatchMinter.Grant is reachable only through the one
+		// DispatchMinter this process ever hands out (see the package
+		// init above): no other caller, however it derives attemptID
+		// or generation, can mint a lookalike proof for itself.
+		if managed && dispatchMinterOK {
 			if generation, ok := e.admittedGeneration(input.AttemptID); ok {
-				stepCtx = ownership.GrantManagedDispatch(stepCtx, input.AttemptID, generation)
+				stepCtx = dispatchMinter.Grant(stepCtx, input.AttemptID, generation)
 			}
 		}
 		e.stepsMu.Lock()

@@ -75,13 +75,14 @@ func (a FencedHostAgent) Run(ctx context.Context, input core.StepInput, _ func(p
 
 // RunManaged invokes the real fenced launch directly. It passes no
 // generation or other claim of its own: exec.RunManaged accepts
-// nothing but ctx's own dispatch proof (ownership.GrantManagedDispatch),
-// stamped only by internal/engine's trusted dispatch for an attempt it
-// has itself just verified is admitted. A wrapper, embedding or alias
-// around FencedHostAgent reaching this same method gets exactly the
-// same ctx-bound answer: there is no separate authority here for it to
-// inherit, forge, or that compositeExecutor's own managed decision
-// could mistakenly grant it.
+// nothing but ctx's own dispatch proof, stamped only by
+// internal/engine's trusted dispatch -- via the single, sealed
+// ownership.DispatchMinter that process ever obtains -- for an
+// attempt it has itself just verified is admitted. A wrapper,
+// embedding or alias around FencedHostAgent reaching this same method
+// gets exactly the same ctx-bound answer: there is no separate
+// authority here for it to inherit, forge, or that compositeExecutor's
+// own managed decision could mistakenly grant it.
 func (a FencedHostAgent) RunManaged(ctx context.Context, input core.StepInput) (core.StepResult, error) {
 	if a.exec == nil {
 		return core.StepResult{}, errors.New("pipeline: FencedHostAgent has a nil executor")

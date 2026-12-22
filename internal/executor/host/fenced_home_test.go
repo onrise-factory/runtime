@@ -31,7 +31,7 @@ func TestFencedHomeRejectsMissingAttemptOrStepID(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "argv")
 			e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
 			input.WorkDir = t.TempDir()
-			ctx := ownership.GrantManagedDispatch(context.Background(), input.AttemptID, 1)
+			ctx := managedCtx(t, context.Background(), input.AttemptID, 1)
 			_, err := e.RunManaged(ctx, input)
 			if !errors.Is(err, host.ErrFencedStartup) {
 				t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
@@ -53,7 +53,7 @@ func TestFencedHomeEmptyNeverDowngradesToUnfenced(t *testing.T) {
 	// RunManaged, the trusted entry point itself, must still fail
 	// closed: an empty home is a configuration bug, never something a
 	// genuine dispatch proof can paper over.
-	ctx := ownership.GrantManagedDispatch(context.Background(), "a", 1)
+	ctx := managedCtx(t, context.Background(), "a", 1)
 	_, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
 	if !errors.Is(err, host.ErrFencedStartup) {
 		t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
@@ -85,7 +85,7 @@ func TestFencedHomeRejectsSymlinkedLaunchDir(t *testing.T) {
 	// generation is never checked: deriveFencedLaunch fails first, same
 	// as a real caller's -- there is no real value to derive here
 	// either.
-	ctx := ownership.GrantManagedDispatch(context.Background(), "a", 1)
+	ctx := managedCtx(t, context.Background(), "a", 1)
 	_, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
 	if !errors.Is(err, host.ErrFencedStartup) {
 		t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
@@ -124,9 +124,9 @@ func TestFencedHomeDerivesDistinctDirsSharingOneGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	managedCtx := ownership.GrantManagedDispatch(ctx, "shared-attempt", generation)
+	grantedCtx := managedCtx(t, ctx, "shared-attempt", generation)
 	for _, step := range []string{"0/run_agent", "1/run_agent"} {
-		result, err := e.RunManaged(managedCtx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"})
+		result, err := e.RunManaged(grantedCtx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"})
 		if err != nil || result.Status != core.StepSucceeded {
 			t.Fatalf("RunManaged(%s): result=%+v err=%v", step, result, err)
 		}
@@ -180,7 +180,7 @@ func TestFencedHomeLeaderExitCleansSurvivingDescendant(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	result, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "leader-exit", generation), input)
+	result, err := e.RunManaged(managedCtx(t, ctx, "leader-exit", generation), input)
 	if err != nil || result.Status != core.StepFailed {
 		t.Fatalf("direct exit: %+v %v", result, err)
 	}
@@ -270,11 +270,11 @@ func TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor(t *t
 		t.Fatalf("unauthorized attempt-c Run error = %v, want ErrUnauthorizedLaunch", err)
 	}
 
-	resultA, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "attempt-a", genA), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"})
+	resultA, err := e.RunManaged(managedCtx(t, ctx, "attempt-a", genA), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"})
 	if err != nil || resultA.Status != core.StepSucceeded {
 		t.Fatalf("RunManaged(attempt-a) = %+v, err %v", resultA, err)
 	}
-	resultB, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "attempt-b", genB), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"})
+	resultB, err := e.RunManaged(managedCtx(t, ctx, "attempt-b", genB), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"})
 	if err != nil || resultB.Status != core.StepSucceeded {
 		t.Fatalf("RunManaged(attempt-b) = %+v, err %v; want attempt-a's call to leave this one unaffected", resultB, err)
 	}
@@ -282,7 +282,7 @@ func TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor(t *t
 	// A call bearing attempt-a's genuine dispatch proof must never
 	// authorize a launch for attempt-b: misusing a real proof for
 	// another attempt is refused exactly like no proof at all.
-	if _, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "attempt-a", genA), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"}); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+	if _, err := e.RunManaged(managedCtx(t, ctx, "attempt-a", genA), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"}); !errors.Is(err, host.ErrUnauthorizedLaunch) {
 		t.Fatalf("attempt-a's proof used for attempt-b error = %v, want ErrUnauthorizedLaunch", err)
 	}
 }
@@ -305,7 +305,7 @@ func TestFencedHomeRunManagedEarlyErrorLeavesNoStaleAuthorityForLaterCall(t *tes
 	defer cancel()
 	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}
 
-	if _, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "a", 1), input); !errors.Is(err, host.ErrClaudeNotFound) {
+	if _, err := e.RunManaged(managedCtx(t, ctx, "a", 1), input); !errors.Is(err, host.ErrClaudeNotFound) {
 		t.Fatalf("RunManaged early error = %v, want ErrClaudeNotFound", err)
 	}
 
@@ -334,8 +334,8 @@ func TestFencedHomeRunManagedCancellationLeavesNoStaleAuthority(t *testing.T) {
 
 	cancelledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	managedCancelledCtx := ownership.GrantManagedDispatch(cancelledCtx, "cancelled-attempt", generation)
-	if _, err := e.RunManaged(managedCancelledCtx, input); err == nil {
+	grantedCancelledCtx := managedCtx(t, cancelledCtx, "cancelled-attempt", generation)
+	if _, err := e.RunManaged(grantedCancelledCtx, input); err == nil {
 		t.Fatal("RunManaged with an already-cancelled context unexpectedly succeeded")
 	}
 

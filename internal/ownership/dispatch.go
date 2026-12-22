@@ -1,10 +1,13 @@
 package ownership
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // dispatchKey is unexported: no package can construct a value of this
 // type except this one, so nothing outside ownership can present a
-// matching key to context.WithValue or context.Value. GrantManagedDispatch
+// matching key to context.WithValue or context.Value. DispatchMinter.Grant
 // and ManagedDispatchGeneration are the only way in or out.
 type dispatchKey struct{}
 
@@ -18,15 +21,40 @@ type dispatchProof struct {
 	generation uint64
 }
 
-// GrantManagedDispatch returns a context carrying proof that attemptID
-// is being dispatched at generation. Call this only from a trusted
-// dispatch path that has itself just verified real, current admission
-// for this exact attempt and generation -- internal/engine's own
-// runAttempt, immediately before it calls runStep, is the one sanctioned
-// caller. It is not a capability for any other caller to mint for
-// itself: ManagedDispatchGeneration is the read-only, verifying
-// counterpart every other package should use instead.
-func GrantManagedDispatch(ctx context.Context, attemptID string, generation uint64) context.Context {
+var minterOnce sync.Once
+
+// DispatchMinter is the sealed capability required to mint managed-
+// dispatch proof: its only field is unexported, so no package can
+// construct one by writing a struct literal -- Bootstrap is the only
+// source, and it succeeds for at most one caller for the life of the
+// process.
+type DispatchMinter struct{ _ struct{} }
+
+// Bootstrap grants the one DispatchMinter this process will ever hand
+// out, exactly once: the first caller gets ok=true and a usable
+// Minter; every later call, from anywhere, gets ok=false and a
+// useless zero value. internal/engine's own package init is the
+// intended, and in a correctly linked binary the only possible, first
+// caller: Go runs every imported package's init() functions, in
+// dependency order, before any of the program's own runtime code --
+// including any Agent implementation's Run method, however it is
+// reached -- ever executes. A caller that only tries Bootstrap from
+// inside a Run method is structurally too late: every package's init
+// has already finished by then, so the one Minter is already spent
+// (by internal/engine, in a binary that links it, or otherwise by
+// nobody at all -- never by that caller).
+func Bootstrap() (DispatchMinter, bool) {
+	won := false
+	minterOnce.Do(func() { won = true })
+	return DispatchMinter{}, won
+}
+
+// Grant returns a context carrying proof that attemptID is being
+// dispatched at generation. It is a method on DispatchMinter, not a
+// free function: calling it requires already holding the one Minter
+// Bootstrap ever hands out, so a caller with no Minter has no way to
+// mint proof for itself, however it derives attemptID or generation.
+func (DispatchMinter) Grant(ctx context.Context, attemptID string, generation uint64) context.Context {
 	return context.WithValue(ctx, dispatchKey{}, dispatchProof{attemptID: attemptID, generation: generation})
 }
 
