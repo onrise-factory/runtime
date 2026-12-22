@@ -146,6 +146,9 @@ type Engine struct {
 	// agree on one generation, never two independently minted ones).
 	managedGeneration uint64
 
+	// freshLaunchAdmission self-admits only the row Start just bound; Recover ignores it.
+	freshLaunchAdmission bool
+
 	// ownershipRecover decides whether a managed, unadmitted attempt's
 	// launch evidence proves it is safe to replay. Defaulted to the real
 	// ownership.Recover in Open; always that function in production, so
@@ -181,6 +184,11 @@ func WithPrelaunchCheck(check func() error) Option {
 // (the default) leaves Start's unmanaged path unchanged.
 func WithManagedGeneration(generation uint64) Option {
 	return func(e *Engine) { e.managedGeneration = generation }
+}
+
+// WithFreshLaunchAdmission opts a managed Engine into self-admitting a brand-new attempt before DBOS dispatch.
+func WithFreshLaunchAdmission() Option {
+	return func(e *Engine) { e.freshLaunchAdmission = true }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -669,6 +677,10 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		}
 		if err := e.bindManagedAttempt(ctx, row, e.managedGeneration); err != nil {
 			return err
+		}
+		// An existing row would have hit ErrManagedAttemptConflict above.
+		if e.freshLaunchAdmission {
+			e.admitted.Store(attemptID, e.managedGeneration)
 		}
 	} else {
 		touched, err := e.saveAttemptRow(ctx, row)

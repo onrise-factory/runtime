@@ -15,6 +15,7 @@ import (
 	blobfs "github.com/onrise-factory/runtime/internal/blob/fs"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/executor"
 	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/ownership"
@@ -224,6 +225,206 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	}
 	if gitTest(t, bare, "rev-parse", "refs/heads/onrise/run1") != gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD") {
 		t.Fatal("fake agent commit not pushed")
+	}
+}
+
+// newSelectedHostAgent runs the real production entry point --
+// executor.Select(0, ...), exactly as a real caller would pick the
+// host sandbox level -- then wraps its own result with this package's
+// one sanctioned bridge, NewFencedHostAgent. No test ever constructs
+// host.New or host.WithFencedHome directly for this: the fake claude
+// launcher goes on PATH, the only lever Select itself exposes.
+func newSelectedHostAgent(t *testing.T, home string, blobs core.BlobStore) FencedHostAgent {
+	t.Helper()
+	launcherDir := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
+		"echo changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
+	if err := os.WriteFile(filepath.Join(launcherDir, "claude"), []byte(script), 0o700); err != nil { //nolint:gosec // this temporary launcher must be executable and contains no credential
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", launcherDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	selected, err := executor.Select(0, blobs, home)
+	if err != nil {
+		t.Fatalf("executor.Select(0): %v", err)
+	}
+	hostExec, ok := selected.(*host.Executor)
+	if !ok {
+		t.Fatalf("executor.Select(0) returned %T, want *host.Executor", selected)
+	}
+	agent, err := NewFencedHostAgent(hostExec)
+	if err != nil {
+		t.Fatalf("NewFencedHostAgent: %v", err)
+	}
+	return agent
+}
+
+// TestRun_SelectedHostExecutor_UsesRealProductionBridge proves the real
+// production path end to end: executor.Select(0, ...)'s own result,
+// wrapped only with NewFencedHostAgent, self-admits, completes, and
+// really fenced -- not a stub, and not a test-only bridge.
+func TestRun_SelectedHostExecutor_UsesRealProductionBridge(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := newSelectedHostAgent(t, home, blobs)
+	p := newIntegrationPipeline(t, home, manager, agent, &recordingGitHub{})
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunSucceeded {
+		t.Fatalf("result = %+v, err %v", result, err)
+	}
+
+	dir, err := ownership.LaunchDir(home, string(result.Attempt.ID), "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ownership.Acquire on the real fenced launch's directory: %v", err)
+	}
+	defer func() { _ = lock.Close() }()
+	rec, err := lock.Read()
+	if err != nil || rec.Generation == 0 || rec.AgentPID <= 0 || rec.Phase != ownership.RunningPhase {
+		t.Fatalf("ownership record = %+v, err %v, want a bound generation, a real agent PID, phase=%q (the default host launch never fenced)", rec, err, ownership.RunningPhase)
+	}
+}
+
+// TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision
+// proves the production wiring that calls FencedHostAgent.RunManaged
+// inside compositeExecutor.Run passes each attempt's own identity and
+// generation directly: reusing one FencedHostAgent (and so one shared
+// *host.Executor) across two separate Pipeline.Run attempts must admit
+// each one on its own terms, with no state for the first attempt's
+// call to collide with, starve, or be satisfied by the second's.
+func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := newSelectedHostAgent(t, home, blobs)
+	p := newIntegrationPipeline(t, home, manager, agent, &recordingGitHub{})
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+
+	first, err := p.Run(context.Background(), load, "run1", "HEAD")
+	if err != nil || first.Run.State != core.RunSucceeded {
+		t.Fatalf("first Run = %+v, err %v", first, err)
+	}
+	second, err := p.Run(context.Background(), load, "run2", "HEAD")
+	if err != nil || second.Run.State != core.RunSucceeded {
+		t.Fatalf("second Run = %+v, err %v; want the shared FencedHostAgent/*host.Executor to admit this distinct attempt too", second, err)
+	}
+	if first.Attempt.ID == second.Attempt.ID {
+		t.Fatalf("two Run calls produced the same attempt ID %q", first.Attempt.ID)
+	}
+}
+
+// wrappedFencedHost disguises a real fenced *host.Executor behind the
+// plain core.Executor interface -- exactly the shape the removed
+// pipeline.HostAgent bridge and this package's own former
+// executorAdapter test helper both had. Pipeline.Run must refuse to run
+// it rather than silently reach the real fenced launch unmanaged.
+type wrappedFencedHost struct{ core.Executor }
+
+func (a wrappedFencedHost) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	return a.Executor.Run(ctx, input)
+}
+
+// TestRun_WrappedFencedHostExecutor_FailsClosedInsteadOfRunningUnmanaged
+// proves a real fenced host, reachable only by wrapping, is refused
+// outright: Pipeline.Run never silently lets a genuinely fenced launch
+// run under an engine it never told to self-admit it.
+func TestRun_WrappedFencedHostExecutor_FailsClosedInsteadOfRunningUnmanaged(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := newSelectedHostAgent(t, home, blobs)
+	p := newIntegrationPipeline(t, home, manager, wrappedFencedHost{agent.exec}, &recordingGitHub{})
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err == nil {
+		t.Fatalf("Run with a wrapped fenced host agent succeeded (result = %+v); want a fail-closed error", result)
+	}
+}
+
+// lookalikeFencedAgent claims a matching FencedHome string without
+// being backed by any real fenced host executor at all. Admission must
+// depend on the real executor's own concrete identity, never on a
+// claimed, duck-typed method any unrelated type could also implement.
+type lookalikeFencedAgent struct{ home string }
+
+func (a lookalikeFencedAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	if err := os.WriteFile(filepath.Join(input.WorkDir, "change.txt"), []byte("changed"), 0o600); err != nil {
+		return core.StepResult{}, err
+	}
+	return core.StepResult{Status: core.StepSucceeded}, nil
+}
+func (a lookalikeFencedAgent) FencedHome() string { return a.home }
+
+// TestRun_LookalikeFencedHomeAgent_RunsUnmanagedNeverAdmitted proves a
+// lookalike never gets fresh-launch admission and never trips the
+// fail-closed guard either: it performs no real fenced launch, so
+// running it through the ordinary unmanaged path is exactly correct,
+// and genuine non-host agents must keep working.
+func TestRun_LookalikeFencedHomeAgent_RunsUnmanagedNeverAdmitted(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	p := newIntegrationPipeline(t, home, manager, lookalikeFencedAgent{home: home}, &recordingGitHub{})
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunSucceeded {
+		t.Fatalf("result = %+v, err %v", result, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(ownership.AttemptDir(home, string(result.Attempt.ID)), ownership.LaunchesSubdir)); !os.IsNotExist(statErr) {
+		t.Fatalf("lookalike agent produced real fenced launch evidence (stat err = %v); it never performed a real fenced launch", statErr)
+	}
+}
+
+// TestNewFencedHostAgent_RejectsNilExecutor proves the bridge refuses a
+// nil *host.Executor at construction, rather than let a zero-value or
+// typed-nil wrapper panic later on Run or fencedHome.
+func TestNewFencedHostAgent_RejectsNilExecutor(t *testing.T) {
+	if _, err := NewFencedHostAgent(nil); err == nil {
+		t.Fatal("NewFencedHostAgent(nil) succeeded; want an error")
+	}
+	var zero FencedHostAgent
+	if got := zero.fencedHome(); got != "" {
+		t.Fatalf("zero-value FencedHostAgent.fencedHome() = %q, want \"\" (never panic)", got)
+	}
+	if _, err := zero.Run(context.Background(), core.StepInput{}, nil); err == nil {
+		t.Fatal("zero-value FencedHostAgent.Run succeeded; want an error, never a panic")
+	}
+}
+
+// TestRun_FencedHostAgentWrongHome_FailsClosedBeforeWorktreeCreation
+// proves a FencedHostAgent built for one home, used in a pipeline whose
+// Options.Home is a different one, is refused explicitly and early --
+// before Run creates any run row or worktree -- rather than silently
+// falling back to the unmanaged path in the wrong home.
+func TestRun_FencedHostAgentWrongHome_FailsClosedBeforeWorktreeCreation(t *testing.T) {
+	pipelineHome := t.TempDir()
+	otherHome := t.TempDir()
+	blobs, err := blobfs.New(blobfs.WithRoot(otherHome))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := newSelectedHostAgent(t, otherHome, blobs)
+	spy := &worktreeSpy{}
+	p := &Pipeline{options: Options{Home: pipelineHome, Worktrees: spy, Agent: agent}}
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err == nil {
+		t.Fatalf("Run with a wrong-home FencedHostAgent succeeded (result = %+v); want a fail-closed error", result)
+	}
+	if spy.creates != 0 {
+		t.Fatalf("Worktrees.Create called %d times; want 0, the mismatch must be refused before any worktree is created", spy.creates)
 	}
 }
 

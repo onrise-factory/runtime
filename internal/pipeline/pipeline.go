@@ -10,6 +10,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/engine"
+	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
@@ -37,6 +38,64 @@ type GitHub interface {
 
 type Agent interface {
 	Run(context.Context, core.StepInput, func(procs.Identity)) (core.StepResult, error)
+}
+
+// FencedHostAgent is the only sanctioned production bridge from a
+// selected *host.Executor (executor.Select(0, ...) always returns one)
+// into Options.Agent. Admission is never decided by this type's shape
+// or by detecting it through a wrapper, and never by any state stored
+// on exec: its ordinary Run (used for every unmanaged and non-host
+// caller) never performs the real fenced launch at all, and
+// RunManaged below -- called only by compositeExecutor, only for a
+// managed attempt, passing the generation directly -- is the single
+// trusted path in. No embedding, aliasing or opaque delegation around
+// FencedHostAgent can forge that call, and none needs detecting:
+// without it, exec's own Run refuses the real fenced launch outright,
+// whatever shape the caller used to reach that call. Identity
+// reporting is not wired through yet (the K2 I5 gap, tracked
+// separately).
+type FencedHostAgent struct{ exec *host.Executor }
+
+// NewFencedHostAgent wraps exec for use as Options.Agent. It rejects a
+// nil exec immediately rather than let a later call panic or silently
+// no-op.
+func NewFencedHostAgent(exec *host.Executor) (FencedHostAgent, error) {
+	if exec == nil {
+		return FencedHostAgent{}, errors.New("pipeline: NewFencedHostAgent requires a non-nil *host.Executor")
+	}
+	return FencedHostAgent{exec: exec}, nil
+}
+
+func (a FencedHostAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	if a.exec == nil {
+		return core.StepResult{}, errors.New("pipeline: FencedHostAgent has a nil executor")
+	}
+	return a.exec.Run(ctx, input)
+}
+
+// RunManaged invokes the real fenced launch directly, passing
+// generation as this one call's own authority rather than anything
+// stored on exec. compositeExecutor is the only caller, and only for
+// an attempt it has already decided is managed: a wrapper, embedding
+// or alias around FencedHostAgent never reaches this method, since Go
+// method sets do not expose it through core.Executor or Agent, and
+// FencedHostAgent.Run itself never grants the same authority.
+func (a FencedHostAgent) RunManaged(ctx context.Context, input core.StepInput, generation uint64) (core.StepResult, error) {
+	if a.exec == nil {
+		return core.StepResult{}, errors.New("pipeline: FencedHostAgent has a nil executor")
+	}
+	return a.exec.RunManaged(ctx, input, generation)
+}
+
+// fencedHome reports the wrapped executor's own FencedHome, never a
+// claimed or duck-typed string, and never panics on a nil or zero-value
+// FencedHostAgent: empty when exec is nil or was never configured with
+// host.WithFencedHome.
+func (a FencedHostAgent) fencedHome() string {
+	if a.exec == nil {
+		return ""
+	}
+	return a.exec.FencedHome()
 }
 
 type Options struct {
@@ -103,6 +162,21 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	if runID == "" || baseRef == "" || len(load.Factory.Pipeline.Stages) == 0 {
 		return RunResult{}, errors.New("pipeline: run ID, base ref and stages are required")
 	}
+	// Factory #100's activation: managed admission is offered only when
+	// Options.Agent is this package's own FencedHostAgent, wrapping the
+	// real default host launcher (host.WithFencedHome) for this exact
+	// home -- never a wrapped, lookalike, or other-sandbox-level agent
+	// -- so every other agent keeps the legacy unmanaged path, never
+	// parked on admission it cannot supply. A caller that explicitly
+	// constructed FencedHostAgent but for the wrong home, or wrapping a
+	// nil or unconfigured executor, has a real configuration bug: fail
+	// closed here, before any run or worktree exists, rather than
+	// silently falling back to the unmanaged path for it.
+	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
+	managed := isFencedHost && fha.fencedHome() == p.options.Home
+	if isFencedHost && !managed {
+		return RunResult{}, fmt.Errorf("pipeline: Options.Agent is a FencedHostAgent for home %q, but Options.Home is %q; NewFencedHostAgent must wrap an executor configured with host.WithFencedHome for this exact pipeline's home", fha.fencedHome(), p.options.Home)
+	}
 	run := core.Run{ID: runID, Factory: load.Factory.Name, State: core.RunQueued, CreatedAt: time.Now().UTC(), Version: 1}
 	if err := p.options.Store.WithTx(ctx, func(tx core.StoreTx) error { return tx.CreateRun(ctx, run) }); err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: create run: %w", err)
@@ -112,21 +186,19 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 		return RunResult{}, fmt.Errorf("pipeline: create worktree: %w", err)
 	}
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
-	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
 	attemptID := string(attempt.ID)
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithPrelaunchCheck(func() error {
-		// Factory #100 Gate 2: bind this attempt's own generation,
-		// durably, before DBOS ever launches its workflow. This only
-		// mints and persists the value (ownership.BindGeneration is
-		// never itself a replay or a signal); the engine's own
-		// managed-attempt binding and the host's later real launch, once
-		// activated, read this same file back instead of minting an
-		// independent one. A failure here -- including ctx already being
-		// cancelled -- leaves ensureLaunched's launchOnce holding the
-		// error, so DBOS's own Launch never runs and nothing executes.
-		_, err := ownership.BindGeneration(p.options.Home, attemptID)
-		return err
-	}))
+	// Bind the generation before Open, so the engine and the host launch
+	// read back this same value instead of minting independent ones.
+	generation, err := ownership.BindGeneration(p.options.Home, attemptID)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: bind attempt generation: %w", err)
+	}
+	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt, managed: managed, generation: generation}
+	var opts []engine.Option
+	if managed {
+		opts = []engine.Option{engine.WithManagedGeneration(generation), engine.WithFreshLaunchAdmission()}
+	}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, opts...)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}
