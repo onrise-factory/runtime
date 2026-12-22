@@ -2,10 +2,10 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/ownership"
@@ -57,12 +57,69 @@ func reserveAndLaunch(t *testing.T, home, attemptID, stepID string, helper procs
 	return dir
 }
 
-// TestRecover_VerifiedDeadLeader_AllowsResetAndStopsSurvivingAgent proves
-// blocker #3's safe-replay half: a managed launch whose recorded helper
-// is independently confirmed dead is replay-safe -- the interrupted step
-// resets exactly as the legacy StepReplaySafe path always did -- and its
-// still-running agent process (an "owned survivor") is stopped first.
-func TestRecover_VerifiedDeadLeader_AllowsResetAndStopsSurvivingAgent(t *testing.T) {
+// reserveAndFailSpawn durably records a launch that crossed into
+// ownership.Launching under helper, but whose spawn never actually
+// produced a process (standing in for a real exec failure): the record
+// is left at Phase Launching with AgentPID still zero, never reaching
+// RunningPhase.
+func reserveAndFailSpawn(t *testing.T, home, attemptID, stepID string, helper procs.Identity) string {
+	t.Helper()
+	dir, err := ownership.LaunchDir(home, attemptID, stepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.EnsureDir(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	record := ownership.Record{Attempt: filepath.Base(dir), Generation: 7, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	if err := ownership.Reserve(context.Background(), dir, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.Launch(context.Background(), dir, record, func() (int, error) { return 0, errors.New("spawn failed") }); err == nil {
+		t.Fatal("ownership.Launch: want spawn error, got nil")
+	}
+	return dir
+}
+
+// TestRecover_VerifiedDeadLeaderSpawnNeverSucceeded_AllowsReset proves
+// blocker #2/#3's narrowed safe-replay case: a managed launch whose
+// recorded helper is independently confirmed dead, and whose record
+// proves no agent was ever actually spawned (AgentPID still zero), is
+// replay-safe -- the interrupted step resets exactly as the legacy
+// StepReplaySafe path always did.
+func TestRecover_VerifiedDeadLeaderSpawnNeverSucceeded_AllowsReset(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	helper := deadProcess(t)
+	reserveAndFailSpawn(t, home, "attempt1", "0/run_agent", helper)
+
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (dead leader, no agent ever spawned, must allow replay)", spy.resets)
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil || record.Status != stepResetDone {
+		t.Fatalf("record=%+v err=%v", record, err)
+	}
+}
+
+// TestRecover_VerifiedDeadLeaderWithRecordedAgent_NeverResetsAndParksNeedsReconcile
+// proves blocker #2's fix: a managed launch whose recorded helper is
+// confirmed dead but whose record proves an agent WAS spawned must never
+// be treated as safe to replay, and must never be signalled, because
+// Record carries no durable start time for the agent itself -- any
+// identity built from a fresh lookup at that PID would describe
+// whichever process currently occupies it, not provably the original
+// agent. The attempt stays parked at needs_reconcile and the still-alive
+// process is left completely untouched.
+func TestRecover_VerifiedDeadLeaderWithRecordedAgent_NeverResetsAndParksNeedsReconcile(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
@@ -82,19 +139,19 @@ func TestRecover_VerifiedDeadLeader_AllowsResetAndStopsSurvivingAgent(t *testing
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.resets != 1 {
-		t.Fatalf("resets = %d, want 1 (dead leader must still allow replay)", spy.resets)
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (a recorded agent, unverifiable, must never be replayed)", spy.resets)
 	}
+	if !procs.IsAlive(agentHandle.Identity().PID) {
+		t.Fatal("agent process was signalled despite having no verifiable original identity")
+	}
+	run := getRecoveryRun(t, p)
 	record, err := readStep(home, "run1", "attempt1")
-	if err != nil || record.Status != stepResetDone {
-		t.Fatalf("record=%+v err=%v", record, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && procs.IsAlive(agentHandle.Identity().PID) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if procs.IsAlive(agentHandle.Identity().PID) {
-		t.Fatal("surviving agent process was not stopped")
+	if run.State != core.RunNeedsReconcile || record.Status != stepNeedsReconcile {
+		t.Fatalf("run=%+v record=%+v", run, record)
 	}
 }
 

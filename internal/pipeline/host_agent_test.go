@@ -11,22 +11,23 @@ import (
 	blobfs "github.com/onrise-factory/runtime/internal/blob/fs"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
-	"github.com/onrise-factory/runtime/internal/executor"
+	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
 )
 
-// TestRun_WithProductionHostAgentBridge_ActivatesRealFencedLaunch proves
-// the missing production wiring blocker #2 names: executor.Select,
-// before this, was only ever called from test code. Here it selects the
-// real level-0 host executor, and NewHostAgent (non-test code) bridges it
-// into Options.Agent, so a Run through it reaches the real fenced launch
-// path -- durable ownership evidence appears at the LaunchDir derived
-// from the correct RunID/StepID/AttemptID this package's own
-// compositeExecutor built -- while still succeeding end-to-end, matching
-// Options.Agent's existing contract for every other, hand-written Agent
-// this package already accepts.
-func TestRun_WithProductionHostAgentBridge_ActivatesRealFencedLaunch(t *testing.T) {
+// TestRun_WithHostAgentBridge_LeavesFencedLaunchEvidence proves
+// NewHostAgent correctly bridges an already-selected core.Executor into
+// Options.Agent: a Run through it forwards the RunID/StepID/AttemptID
+// this package's own compositeExecutor built, unchanged, so a host
+// Executor opted into the real fenced launch (host.WithFencedHome) still
+// reaches it and leaves durable ownership evidence at the LaunchDir
+// derived from those exact IDs. The Executor is constructed directly,
+// not through executor.Select: Select's own level-0 default is not yet
+// fenced (Factory #100's next atomic activation), so this test exercises
+// the bridge and the opt-in option on their own, independent of that
+// still-deferred default.
+func TestRun_WithHostAgentBridge_LeavesFencedLaunchEvidence(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	binary := filepath.Join(t.TempDir(), "fakeagent")
 	cmd := exec.Command("go", "build", "-o", binary, "../testkit/fakeagent/cmd/fakeagent") //nolint:gosec // binary is a path in this test's temp directory
@@ -51,10 +52,7 @@ func TestRun_WithProductionHostAgentBridge_ActivatesRealFencedLaunch(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = blobs.Close() })
-	selected, err := executor.Select(0, blobs, home)
-	if err != nil {
-		t.Fatalf("executor.Select: %v", err)
-	}
+	selected := host.New(blobs, host.WithFencedHome(home))
 	agent := NewHostAgent(selected)
 	gh := &recordingGitHub{}
 	p := newIntegrationPipeline(t, home, manager, agent, gh)

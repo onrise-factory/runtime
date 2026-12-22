@@ -52,17 +52,21 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if current.Status == stepResetDone {
 		return nil
 	}
-	// A managed launch's own durable ownership evidence, inspected
-	// before any survivor sweep, worktree reset or replay below: the
-	// identities.json sweep that follows never sees anything for a real
-	// fenced host launch (nothing populates it there), so it alone is
-	// not enough to protect a live leader or verify a dead one.
+	// Every attempt's own durable ownership evidence, inspected before
+	// any survivor sweep, worktree reset or replay below -- not just the
+	// current one: the identities.json sweep that follows never sees
+	// anything for a real fenced host launch (nothing populates it
+	// there), so it alone is not enough to protect a live leader or
+	// verify a dead one, and an earlier attempt's own unresolved launch
+	// evidence is exactly as disqualifying as the current attempt's.
 	replaySafe := true
-	if currentAttempt != "" {
-		var err error
-		replaySafe, err = ownershipReplaySafe(ctx, p.options.Home, currentAttempt)
+	for _, attempt := range attempts {
+		safe, err := ownershipReplaySafe(ctx, p.options.Home, attempt)
 		if err != nil {
 			return err
+		}
+		if !safe {
+			replaySafe = false
 		}
 	}
 	for _, attempt := range attempts {
