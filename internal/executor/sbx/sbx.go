@@ -17,6 +17,23 @@ import (
 )
 
 var validID = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// sbxEnv returns the environment for a subprocess started by this package,
+// with SSH_AUTH_SOCK dropped so Docker Sandboxes never forwards an SSH agent.
+// Every other variable, including SSH_AUTH_SOCK_GATEWAY and SSH_AGENT_PID,
+// passes through unfiltered.
+func sbxEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "SSH_AUTH_SOCK=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 var ErrDependency = errors.New("sbx dependency unavailable")
 var ErrNetworkDenied = errors.New("sbx network denied")
 
@@ -61,6 +78,7 @@ func New(blobs core.BlobStore, store core.Store, hosts []string) (*Executor, err
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "ls", "-q") //nolint:gosec // resolved sbx binary
+	cmd.Env = sbxEnv()
 	output, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -92,11 +110,28 @@ func sandboxName(input core.StepInput) (string, error) {
 func (e *Executor) command(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, e.path, args...) //nolint:gosec // trusted sbx path and separately supplied arguments
 	cmd.Stdin = nil
+	cmd.Env = sbxEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return classify(args[0], err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// commandOutput runs a sbx command whose stdout is meaningful, such as the
+// agent-forwarding check, and returns it trimmed. Unlike command, it never
+// includes the subprocess's output in a returned error: a failed check may
+// print a socket path, and that text must not reach a log or an error
+// message.
+func (e *Executor) commandOutput(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, e.path, args...) //nolint:gosec // trusted sbx path and separately supplied arguments
+	cmd.Stdin = nil
+	cmd.Env = sbxEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.StepResult, err error) {
@@ -128,6 +163,12 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 	if err := e.store.WithTx(context.Background(), func(tx core.StoreTx) error {
 		return tx.SetSandboxStartedAt(context.Background(), input.AttemptID, started)
 	}); err != nil {
+		return core.StepResult{}, err
+	}
+	if err := e.checkNoAgent(ctx, name); err != nil {
+		if ctx.Err() != nil {
+			return core.StepResult{Status: core.StepCancelled}, ctx.Err()
+		}
 		return core.StepResult{}, err
 	}
 	for _, host := range e.hosts {
@@ -164,6 +205,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 func (e *Executor) stream(ctx context.Context, input core.StepInput, args []string) error {
 	cmd := exec.CommandContext(ctx, e.path, args...) //nolint:gosec // trusted sbx path and separate argv
 	cmd.Stdin = nil
+	cmd.Env = sbxEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
