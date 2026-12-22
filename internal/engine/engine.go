@@ -45,6 +45,9 @@ const approvalRecvTimeout = 100 * 365 * 24 * time.Hour
 // step this engine runs per attempt.
 const runAgentCheckName = "run_agent"
 
+// defaultShutdownTimeout bounds Close's one call to tdbos.Shutdown.
+const defaultShutdownTimeout = 10 * time.Second
+
 // ErrNoMatchingWait is returned by Send when runID is not currently
 // waiting for approval at gate under attemptID — including a run that has
 // already been cancelled or reached a terminal state. It never causes the
@@ -62,6 +65,14 @@ var ErrManagedAttemptUnproven = errors.New("engine: managed attempt replay requi
 
 // ErrManagedAttemptGenerationMismatch means AdmitManagedAttempt's generation didn't match the attempt's bound one.
 var ErrManagedAttemptGenerationMismatch = errors.New("engine: admission generation does not match the attempt's bound generation")
+
+// ErrShutdownIncomplete means Close's call to the underlying DBOS Shutdown
+// reported pending work -- an in-flight step, the queue runner or a
+// background job did not stop within the shutdown timeout. Close leaves
+// the backing *sql.DB and log file handles open rather than close them
+// out from under that still-running execution: the caller can retry
+// Close once the pending work actually finishes (see Close's doc).
+var ErrShutdownIncomplete = errors.New("engine: dbos shutdown incomplete, execution still active")
 
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
@@ -84,7 +95,19 @@ type Engine struct {
 
 	db      *sql.DB
 	ctx     tdbos.Context
-	cleanup func()
+	cleanup func() error
+
+	// closeMu serializes Close (so two competing callers never both race
+	// the same underlying tdbos.Shutdown/db.Close), and closed tracks
+	// whether the backing handles have actually been released yet --
+	// see Close's doc for why a timed-out Shutdown must leave both false.
+	closeMu sync.Mutex
+	closed  bool
+
+	// shutdownTimeout bounds each Close's single wait on tdbos.Shutdown.
+	// Defaulted in Open; a test can lower it (SetShutdownTimeoutForTest)
+	// to exercise the "still active" path without a real multi-second wait.
+	shutdownTimeout time.Duration
 
 	launchOnce      sync.Once
 	launchErr       error
@@ -204,28 +227,65 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 		return nil, fmt.Errorf("engine: dbos.NewContext: %w", err)
 	}
 
-	e := &Engine{store: store, exec: exec, home: home, db: db, ctx: dctx}
+	e := &Engine{store: store, exec: exec, home: home, db: db, ctx: dctx, shutdownTimeout: defaultShutdownTimeout}
 	for _, opt := range opts {
 		opt(e)
 	}
 	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
 
-	e.cleanup = func() {
-		_ = tdbos.Shutdown(dctx, 10*time.Second)
+	e.cleanup = func() error {
+		e.closeMu.Lock()
+		defer e.closeMu.Unlock()
+		if e.closed {
+			return nil
+		}
+		timeout := e.shutdownTimeout
+		if timeout <= 0 {
+			timeout = defaultShutdownTimeout
+		}
+		if err := tdbos.Shutdown(dctx, timeout); err != nil {
+			// DBOS reports work still pending -- an in-flight step, the
+			// queue runner or a background job did not stop within
+			// timeout. Closing db/logFile now would sever the shared
+			// SQLite handle out from under that still-running execution
+			// (corrupting whatever it is mid-write on) and would free
+			// this home for a second engine to open and start its own
+			// recovery pass racing the first (competing replay). Leave
+			// both handles open and report it instead: the caller can
+			// retry Close once the pending work actually finishes --
+			// tdbos.Shutdown itself resets its one-shot guard on a
+			// timeout, so the retry re-attempts the full sequence rather
+			// than silently no-oping.
+			return fmt.Errorf("%w: %v", ErrShutdownIncomplete, err)
+		}
+		e.closed = true
 		_ = logFile.Close()
 		_ = db.Close()
+		return nil
 	}
 	return e, nil
 }
 
-// Close shuts down the underlying DBOS Context and releases the *sql.DB
-// handle Open opened. Must be called before the process exits.
+// Close shuts down the underlying DBOS Context, bounded by
+// shutdownTimeout, and releases the *sql.DB and log file handles Open
+// opened -- but only once that shutdown actually completes with nothing
+// pending. If DBOS reports an in-flight step, the queue runner or a
+// background job still running when the timeout expires, Close leaves
+// both handles open and returns ErrShutdownIncomplete rather than
+// closing them out from under still-active execution: closing early
+// would risk corrupting whatever that execution is mid-write on, and
+// would free this engine's home for a second one to open and start a
+// competing recovery pass while the first is still running. Close is
+// safe to retry: each call bounds its own wait and a prior timeout
+// leaves the Engine exactly as able to retry as it was before the
+// call, so callers should keep retrying until it returns nil. Must be
+// called (and eventually succeed) before the process exits.
 func (e *Engine) Close() error {
-	if e.cleanup != nil {
-		e.cleanup()
+	if e.cleanup == nil {
+		return nil
 	}
-	return nil
+	return e.cleanup()
 }
 
 // ensureLaunched calls tdbos.Context.Launch exactly once per Engine,
