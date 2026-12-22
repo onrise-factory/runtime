@@ -117,3 +117,64 @@ func Recover(ctx context.Context, dir string) (Decision, error) {
 	}
 	return FencedDecision, nil
 }
+
+// RecoverAuthorized reports the record Recover itself refused to fence
+// because it crossed launch authorization (Launching, running or
+// complete): not a decision, only the identity-bearing evidence a
+// caller needs to seek independent proof of cleanup elsewhere (see
+// FenceDrained). It returns ErrTransition, never the retained record,
+// for a phase Recover already handles itself (missing, malformed,
+// Reserved or Fenced) -- callers use Recover for those. Lock
+// contention fails exactly as Recover's own Acquire would, so a live
+// leader is never distinguishable from one this call simply could not
+// reach in time.
+func RecoverAuthorized(ctx context.Context, dir string) (Record, error) {
+	l, err := Acquire(ctx, dir)
+	if err != nil {
+		return Record{}, err
+	}
+	defer func() { _ = l.Close() }()
+	r, err := l.Read()
+	if err != nil {
+		return Record{}, err
+	}
+	if r.Phase != Launching && r.Phase != RunningPhase && r.Phase != Complete {
+		return Record{}, ErrTransition
+	}
+	return r, nil
+}
+
+// FenceDrained durably fences a record that crossed launch authorization,
+// given the caller's own independently obtained proof -- never re-derived
+// or re-checked here -- that its exact agent finished draining (see
+// procs.RequestDrainProof). proven must be the identical record
+// RecoverAuthorized returned for this same proof; this function reloads
+// the directory's current record and refuses (ErrTransition) unless it
+// still names the same launch (sameLaunch) with the same agent and is
+// still in a crossed-authorization phase, so proof obtained for one
+// launch can never fence a different one this directory came to hold in
+// between. A record already Fenced -- by this call, by Recover, or by a
+// concurrent racing caller with its own proof -- is reported back as
+// FencedDecision without being rewritten.
+func FenceDrained(ctx context.Context, dir string, proven Record) (Decision, error) {
+	l, err := Acquire(ctx, dir)
+	if err != nil {
+		return Reconcile, err
+	}
+	defer func() { _ = l.Close() }()
+	r, err := l.Read()
+	if err != nil {
+		return Reconcile, fmt.Errorf("%w: re-inspect retained evidence for %q: %w", ErrReconciliationRequired, dir, err)
+	}
+	if r.Phase == Fenced {
+		return FencedDecision, nil
+	}
+	if (r.Phase != RunningPhase && r.Phase != Complete) || !sameLaunch(r, proven) || r.AgentPID != proven.AgentPID {
+		return Reconcile, ErrTransition
+	}
+	r.Phase = Fenced
+	if err := l.write(r); err != nil {
+		return Reconcile, err
+	}
+	return FencedDecision, nil
+}
