@@ -161,10 +161,22 @@ func (e *Engine) isAttemptAdmittedNow(attemptID string) bool {
 // admissionPollInterval is plain polling, not a DBOS primitive.
 const admissionPollInterval = 20 * time.Millisecond
 
-// awaitAdmission marks runID needs_reconcile, then blocks until admitted or ctx is cancelled.
+// awaitAdmission marks runID needs_reconcile, then blocks until admitted
+// or ctx is cancelled. This, not Recover's own loop, is where a managed
+// attempt's step closure actually re-parks on every replay -- a fresh
+// Start, DBOS's own automatic resume of a still-PENDING workflow on
+// Launch, or Recover's redelivery pass all land here -- so
+// recoveryAdmissionCheck is called from here, once, before the poll
+// loop starts: the one place that covers every one of those re-entries
+// without duplicating the check at each of them.
 func (e *Engine) awaitAdmission(ctx context.Context, runID, attemptID string) error {
 	if err := e.markNeedsReconcile(context.Background(), runID); err != nil {
 		return err
+	}
+	if e.recoveryAdmissionCheck != nil && !e.isAttemptAdmittedNow(attemptID) {
+		if err := e.recoveryAdmissionCheck(ctx, attemptID); err != nil {
+			return err
+		}
 	}
 	for {
 		if e.isAttemptAdmittedNow(attemptID) {

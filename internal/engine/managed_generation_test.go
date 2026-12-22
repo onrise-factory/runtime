@@ -149,3 +149,100 @@ func TestStart_WithManagedGenerationProviderZeroFailsClosedBeforeLaunch(t *testi
 		t.Fatalf("executor calls = %d, want 0", got)
 	}
 }
+
+// TestRecover_RecoveryAdmissionCheckAdmitsAutomaticallyBeforeParking
+// proves Factory #100 Gate 2's recovery-path admission is Recover's own
+// automatic behavior, not a manually-invoked bridge: WithRecoveryAdmissionCheck
+// installs the check once, at engine.Open, and Recover alone -- with no
+// test code ever calling AdmitManagedAttempt itself -- dispatches the
+// real step once that check's own independent verification admits it.
+func TestRecover_RecoveryAdmissionCheckAdmitsAutomaticallyBeforeParking(t *testing.T) {
+	ctx := context.Background()
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "recover-auto-admit")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	first, err := engine.Open(ctx, root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatalf("engine.Open (first): %v", err)
+	}
+	if err := engine.BindManagedAttemptForTest(ctx, first, run.ID, attempt, 9); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close (first): %v", err)
+	}
+
+	exec2 := &countedExecutor{}
+	var second *engine.Engine
+	var checkedAttempt string
+	second, err = engine.Open(ctx, root, store, exec2, engine.WithRecoveryAdmissionCheck(func(ctx context.Context, attemptID string) error {
+		checkedAttempt = attemptID
+		return second.AdmitManagedAttempt(ctx, attemptID, 9)
+	}))
+	if err != nil {
+		t.Fatalf("engine.Open (second): %v", err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+
+	if err := second.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if checkedAttempt != string(attempt.ID) {
+		t.Fatalf("recovery admission check ran for %q, want %q", checkedAttempt, attempt.ID)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+	if n := exec2.calls.Load(); n != 1 {
+		t.Fatalf("executor calls = %d, want 1 (dispatched and actually ran)", n)
+	}
+	if !engine.AttemptAdmittedForTest(second, string(attempt.ID)) {
+		t.Fatal("attempt was not admitted via the automatic recovery admission check")
+	}
+}
+
+// TestRecover_RecoveryAdmissionCheckUnresolvedStaysParkedNoSignal proves
+// the check's own "unresolved verdict" contract (ReconcileManagedAdmission:
+// nil error, nothing admitted) still leaves Recover parking the attempt
+// exactly as with no check installed at all: a check that runs but
+// cannot prove safety must never be treated as if it had.
+func TestRecover_RecoveryAdmissionCheckUnresolvedStaysParkedNoSignal(t *testing.T) {
+	ctx := context.Background()
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "recover-auto-admit-unresolved")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	first, err := engine.Open(ctx, root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatalf("engine.Open (first): %v", err)
+	}
+	if err := engine.BindManagedAttemptForTest(ctx, first, run.ID, attempt, 9); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close (first): %v", err)
+	}
+
+	exec2 := &countedExecutor{}
+	checked := false
+	second, err := engine.Open(ctx, root, store, exec2, engine.WithRecoveryAdmissionCheck(func(context.Context, string) error {
+		checked = true
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("engine.Open (second): %v", err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+
+	if err := second.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if !checked {
+		t.Fatal("recovery admission check was never invoked")
+	}
+	if n := exec2.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (never dispatched without proof)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q (no signal on an unresolved verdict)", got, core.RunNeedsReconcile)
+	}
+}

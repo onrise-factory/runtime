@@ -30,8 +30,11 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if err := p.options.Store.WithTx(ctx, func(tx core.StoreTx) error { var err error; run, err = tx.GetRun(ctx, runID); return err }); err != nil {
 		return err
 	}
-	if run.State.IsTerminal() || run.State == core.RunNeedsReconcile {
+	if run.State.IsTerminal() {
 		return nil
+	}
+	if run.State == core.RunNeedsReconcile {
+		return p.reconcileManagedEngine(ctx, load, runID)
 	}
 	attempts, err := p.attempts(ctx, runID)
 	if err != nil {
@@ -267,6 +270,69 @@ func (p *Pipeline) ReconcileManagedAdmission(ctx context.Context, eng *engine.En
 		return err
 	}
 	return eng.AdmitManagedAttempt(ctx, attemptID, generation)
+}
+
+// reconcileManagedEngine is Recover's own automatic activation of
+// ReconcileManagedAdmission, for the one case Recover's legacy,
+// file-based bookkeeping alone can never resolve: a run already sitting
+// at RunNeedsReconcile because the engine itself parked a managed
+// attempt awaiting admission (Engine's own awaitAdmission, reached by a
+// fresh Start, by Recover's missing-workflow branch, or by DBOS's own
+// automatic replay of a mid-flight workflow on Launch), not because
+// Recover's own sweep below just flagged it. It finds runID's most
+// recent ownership-governed attempt, if any -- an attempt with no
+// ownership evidence at all is the legacy sweep's own concern, left
+// untouched, exactly the no-op this function replaces -- and opens an
+// Engine wired with WithRecoveryAdmissionCheck bound to this same
+// package's own ReconcileManagedAdmission, so whichever of those
+// re-entries Recover's own call below reaches is admitted automatically
+// once independently proven safe, with no caller ever invoking
+// AdmitManagedAttempt by hand.
+func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, runID string) error {
+	attempts, err := p.attempts(ctx, runID)
+	if err != nil {
+		return err
+	}
+	var attemptID string
+	for i := len(attempts) - 1; i >= 0; i-- {
+		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempts[i])); statErr == nil {
+			attemptID = attempts[i]
+			break
+		}
+	}
+	if attemptID == "" {
+		return nil
+	}
+
+	var eng *engine.Engine
+	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: core.Attempt{ID: core.AttemptID(attemptID)}}
+	eng, err = engine.Open(ctx, p.options.Home, p.options.Store, exec,
+		engine.WithManagedGenerationProvider(func(_ context.Context, _ string, attempt core.Attempt) (uint64, bool, error) {
+			return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
+		}),
+		engine.WithRecoveryAdmissionCheck(func(ctx context.Context, attemptID string) error {
+			return p.ReconcileManagedAdmission(ctx, eng, attemptID, "")
+		}),
+	)
+	if err != nil {
+		return fmt.Errorf("pipeline: open engine for recovery: %w", err)
+	}
+	defer func() { _ = eng.Close() }()
+	if err := eng.Recover(ctx); err != nil {
+		return err
+	}
+	// Recover's own ensureLaunched kicks off DBOS's replay of this
+	// attempt's workflow asynchronously; closing eng before that replay
+	// reaches a checkpoint would abandon it mid-flight. WaitForEvent is
+	// this package's own documented wait for exactly that event, bounded
+	// rather than indefinite; its own timeout is not itself a failure of
+	// recovery -- the attempt can legitimately still be parked, e.g. on
+	// an unresolved admission verdict -- so only a different error fails
+	// this call closed.
+	if err := eng.WaitForEvent(ctx, runID, attemptID); err != nil && !errors.Is(err, engine.ErrWaitForEventTimeout) {
+		return err
+	}
+	return nil
 }
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {

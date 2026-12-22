@@ -63,6 +63,13 @@ var ErrManagedAttemptUnproven = errors.New("engine: managed attempt replay requi
 // ErrManagedAttemptGenerationMismatch means AdmitManagedAttempt's generation didn't match the attempt's bound one.
 var ErrManagedAttemptGenerationMismatch = errors.New("engine: admission generation does not match the attempt's bound generation")
 
+// ErrWaitForEventTimeout means WaitForEvent's own bound elapsed before a
+// durable checkpoint arrived -- not itself a failure: the attempt may
+// legitimately still be parked (an unresolved admission verdict), so a
+// caller recovering on this attempt's behalf treats this one error as
+// "not yet settled", never as a reason to fail its own call closed.
+var ErrWaitForEventTimeout = errors.New("engine: timed out waiting for a durable checkpoint")
+
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
 // point, and always (via its deferred signal) once the workflow function
@@ -103,6 +110,14 @@ type Engine struct {
 	// can park waiting on an admission nothing in this process would
 	// otherwise ever grant. See WithManagedGenerationProvider.
 	managedGeneration func(ctx context.Context, runID string, attempt core.Attempt) (generation uint64, fresh bool, err error)
+
+	// recoveryAdmissionCheck, if set, is called by Recover for every
+	// managed attempt it finds not yet admitted in this process, strictly
+	// before markNeedsReconcile and strictly before any DBOS dispatch --
+	// Factory #100 Gate 2's recovery-path admission, wired automatically
+	// into Recover's own flow rather than left as a bridge only a test
+	// or operator calls by hand. See WithRecoveryAdmissionCheck.
+	recoveryAdmissionCheck func(ctx context.Context, attemptID string) error
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
@@ -164,6 +179,31 @@ func WithPrelaunchCheck(check func() error) Option {
 // existing, unmanaged path unchanged.
 func WithManagedGenerationProvider(provider func(ctx context.Context, runID string, attempt core.Attempt) (generation uint64, fresh bool, err error)) Option {
 	return func(e *Engine) { e.managedGeneration = provider }
+}
+
+// WithRecoveryAdmissionCheck installs check: Factory #100 Gate 2's
+// production activation of the recovery-path admission seam
+// (previously reachable only by a caller invoking AdmitManagedAttempt
+// itself, with no production caller). It fires at both places a
+// managed, unadmitted attempt can be found parked after a restart:
+// Recover's own loop, for an attempt whose workflow was never even
+// dispatched to DBOS before a crash, strictly before deciding whether
+// to mark it needs_reconcile and strictly before any DBOS dispatch for
+// it; and awaitAdmission, for an attempt already mid-flight whose
+// workflow DBOS's own Launch replays automatically -- the one place
+// that re-entry (and a fresh Start's own park, and Recover's
+// redelivery pass) all land, so wiring it there alone covers every
+// one of them without duplicating the check at each. check must itself perform
+// (or delegate to) independent verification and call AdmitManagedAttempt
+// only once that verification proves the attempt replay-safe -- a nil
+// result does not by itself mean admitted, since Recover still checks
+// isAttemptAdmittedNow afterward and parks exactly as it already does
+// when check is nil, if nothing actually admitted it. Only a non-nil
+// error -- a genuine failure of verification itself, not merely an
+// unresolved verdict -- fails Recover closed. A nil check (the default)
+// leaves Recover's existing, unmanaged behavior unchanged.
+func WithRecoveryAdmissionCheck(check func(ctx context.Context, attemptID string) error) Option {
+	return func(e *Engine) { e.recoveryAdmissionCheck = check }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -425,7 +465,7 @@ func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID strin
 		// a terminal state yet within this bound; the caller (or a later
 		// WaitForEvent/Recover call) can observe the run's eventual state
 		// through core.Store instead of this call blocking indefinitely.
-		return fmt.Errorf("engine: wait for event on run %s attempt %s: timed out waiting for a durable checkpoint", runID, attemptID)
+		return fmt.Errorf("engine: wait for event on run %s attempt %s: %w", runID, attemptID, ErrWaitForEventTimeout)
 	}
 }
 
@@ -644,10 +684,17 @@ func (e *Engine) Recover(ctx context.Context) error {
 				return err
 			}
 			if row.Managed && !e.isAttemptAdmittedNow(row.AttemptID) {
-				if err := e.markNeedsReconcile(ctx, row.RunID); err != nil {
-					return err
+				if e.recoveryAdmissionCheck != nil {
+					if err := e.recoveryAdmissionCheck(ctx, row.AttemptID); err != nil {
+						return err
+					}
 				}
-				continue
+				if !e.isAttemptAdmittedNow(row.AttemptID) {
+					if err := e.markNeedsReconcile(ctx, row.RunID); err != nil {
+						return err
+					}
+					continue
+				}
 			}
 			if err := e.ensureRunning(ctx, row.RunID); err != nil {
 				return err

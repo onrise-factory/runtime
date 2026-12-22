@@ -134,3 +134,66 @@ func TestReconcileManagedAdmission_LiveSurvivorLeavesUnadmitted(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestRecover_AutomaticallyAdmitsParkedAttemptOnRealRestart proves
+// Factory #100's Definition of Done directly: a real pipeline restart,
+// driven by Pipeline.Recover alone -- no test code ever calls
+// ReconcileManagedAdmission or AdmitManagedAttempt itself -- admits a
+// managed attempt that parked awaiting admission before the restart,
+// once its own independent ownership verification (a dead helper, no
+// live survivor) proves it replay-safe, and lets the parked step
+// actually complete.
+func TestRecover_AutomaticallyAdmitsParkedAttemptOnRealRestart(t *testing.T) {
+	const attemptID = "attempt1"
+	p, home, _ := recoveryFixture(t, core.RunRunning, attemptID)
+	first := parkManagedAttemptForTest(t, home, p.options.Store, "run1", attemptID, 1)
+	beginRunningOwnership(t, home, attemptID, deadProcess(t), deadProcess(t))
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for getRecoveryRun(t, p).State == core.RunNeedsReconcile {
+		if time.Now().After(deadline) {
+			t.Fatal("parked attempt never resumed via automatic Pipeline.Recover admission")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := getRecoveryRun(t, p).State; got != core.RunSucceeded {
+		t.Fatalf("run state = %q, want RunSucceeded", got)
+	}
+}
+
+// TestRecover_UnverifiedParkedAttemptStaysReconcileOnRealRestart proves
+// the fail-closed half of the same automatic wiring: a live helper
+// (attempt1's own dedicated launch parent, so it may still be
+// mid-cleanup on its own) means Pipeline.Recover's own automatic check
+// never admits, and the restart leaves the run exactly where it was.
+func TestRecover_UnverifiedParkedAttemptStaysReconcileOnRealRestart(t *testing.T) {
+	const attemptID = "attempt1"
+	p, home, _ := recoveryFixture(t, core.RunRunning, attemptID)
+	first := parkManagedAttemptForTest(t, home, p.options.Store, "run1", attemptID, 1)
+	helper, survivor := liveProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, attemptID, helper, survivor)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if !procs.IsAlive(helper.PID) || !procs.IsAlive(survivor.PID) {
+		t.Fatal("a live helper's own process tree must never be signalled by recovery")
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got := getRecoveryRun(t, p).State; got != core.RunNeedsReconcile {
+			t.Fatalf("run state = %q, want RunNeedsReconcile (still parked)", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
