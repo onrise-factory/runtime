@@ -411,7 +411,7 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		if err := killPID(-pgid); err != nil {
-			return err
+			return wrapKillErr(err, pgid, "group")
 		}
 		if !ProcessGroupAlive(pgid) {
 			return nil
@@ -459,14 +459,14 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 		for {
 			if isGroup {
 				if err := killPID(-e.PID); err != nil {
-					return err
+					return wrapKillErr(err, e.PID, e.Role)
 				}
 				if !ProcessGroupAlive(e.PID) {
 					break
 				}
 			} else {
 				if err := killPID(e.PID); err != nil {
-					return err
+					return wrapKillErr(err, e.PID, e.Role)
 				}
 				if !ProcessAlive(e.PID) {
 					break
@@ -479,6 +479,25 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 		}
 	}
 	return nil
+}
+
+// wrapKillErr names the pid and role a signal failure -- already
+// filtered for ESRCH ("no such process") by the caller -- tried to
+// reach, so a failure such as EPERM says which of procs.json's possibly
+// several recorded entries it came from instead of surfacing a bare
+// "operation not permitted" with no way to tell which PID, or whether it
+// was a lone process or a process group, triggered it. EPERM here is
+// exactly the documented residual risk of signaling a PID the OS has
+// since reused for an unrelated process or process group (see
+// KillLeftoverProcesses and spike/harness/stub's cleanupLeftoverProcesses):
+// this only annotates that failure for diagnosis, it never suppresses or
+// retries it -- the caller still fails closed, propagating err unchanged
+// apart from this context.
+func wrapKillErr(err error, pid int, role string) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("signaling pid %d (role=%q): %w", pid, role, err)
 }
 
 // killPID sends SIGKILL to pid (negative to target a process group),

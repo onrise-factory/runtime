@@ -2,11 +2,13 @@ package harness
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -532,6 +534,38 @@ func TestRecordCommits_EmptyHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
 func TestValidHome_RejectsRelative(t *testing.T) {
 	if err := RecordCommits("relative/path", "base", "result"); err == nil {
 		t.Fatal("RecordCommits(\"relative/path\", ...) = nil error, want an error rejecting the relative home")
+	}
+}
+
+// TestWrapKillErr_NilPassesThrough confirms the diagnostic wrapper added
+// for KillLeftoverProcesses/KillProcessGroupUntilDead never turns a nil
+// error (the ESRCH-tolerant, no-op success case every caller already
+// filters for) into a non-nil one.
+func TestWrapKillErr_NilPassesThrough(t *testing.T) {
+	if err := wrapKillErr(nil, 4242, "agent"); err != nil {
+		t.Fatalf("wrapKillErr(nil, ...) = %v, want nil", err)
+	}
+}
+
+// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError is a fixture-only
+// (no real signal sent) regression for the stub-missing-marker/K2 "Resume
+// (fresh instance): operation not permitted" failure: a bare EPERM from
+// KillLeftoverProcesses gave no way to tell which recorded pid or role it
+// came from. wrapKillErr must add that context while still satisfying
+// errors.Is against the original syscall error, so callers that check for
+// a specific cause (none do today, but none must be prevented from doing
+// so) are not broken, and the failure must still propagate -- never be
+// swallowed -- so an uncertain cleanup still fails closed.
+func TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError(t *testing.T) {
+	err := wrapKillErr(syscall.EPERM, 4242, "agent")
+	if err == nil {
+		t.Fatal("wrapKillErr(syscall.EPERM, ...) = nil, want a non-nil error")
+	}
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("wrapKillErr(%v) does not wrap the underlying error via errors.Is: %v", syscall.EPERM, err)
+	}
+	if !containsAll(err.Error(), "4242", "agent", "operation not permitted") {
+		t.Errorf("wrapKillErr message %q missing pid, role or the underlying error text", err.Error())
 	}
 }
 

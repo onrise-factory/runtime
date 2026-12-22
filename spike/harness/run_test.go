@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -278,6 +279,93 @@ func TestRunRestartTrackingStatus_ExitsZeroWithoutStatus_FailsI4(t *testing.T) {
 	}
 	if latencyMS != 0 {
 		t.Errorf("latencyMS = %d, want 0: latency must come only from a real reported status, never synthesized from the exit", latencyMS)
+	}
+}
+
+// TestBoundedBuffer_DiscardsPastLimit_KeepsPrefix is a pure, isolated
+// (no process, no signal) test of boundedBuffer's own discard behavior:
+// capturing a child's stderr for diagnostics must never grow unbounded
+// from a process this package does not control the output of.
+func TestBoundedBuffer_DiscardsPastLimit_KeepsPrefix(t *testing.T) {
+	b := &boundedBuffer{limit: 5}
+	n, err := b.Write([]byte("hello world"))
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if n != len("hello world") {
+		t.Errorf("Write returned n=%d, want %d (io.Writer must report every byte accepted even when it discards the data)", n, len("hello world"))
+	}
+	if got := b.String(); got != "hello" {
+		t.Errorf("String() = %q, want %q", got, "hello")
+	}
+}
+
+func TestStderrSuffix_EmptyBufferYieldsEmptyString(t *testing.T) {
+	if got := stderrSuffix(&boundedBuffer{limit: 64}); got != "" {
+		t.Errorf("stderrSuffix(empty) = %q, want \"\" so a failure with no captured stderr reads exactly as before this diagnostic existed", got)
+	}
+}
+
+// TestNewAnnouncingChild_CapturesStderr_ReportedOnFailure is the
+// regression for spike/cmd/recovery's own runChild comment ("the
+// parent's captured stderr") that was never actually true: startChild
+// left cmd.Stderr unset, so a runtime-under-test child's one-line
+// "recovery: ..."/"engine-harness: ..." diagnostic on failure -- the
+// only clue to why it failed -- was silently discarded, leaving CI
+// failures like "child (action start) failed: exit status 1" with
+// nothing to trace. Uses a plain shell script, not a real harness
+// child, so this is a fixture rather than a live kill-point run.
+func TestNewAnnouncingChild_CapturesStderr_ReportedOnFailure(t *testing.T) {
+	ap, stderr, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", "echo boom-diagnostic 1>&2; exit 7"})
+	if err != nil {
+		t.Fatalf("newAnnouncingChild: %v", err)
+	}
+	// The script never writes to fd 3, so it closes the moment the
+	// process exits; draining to EOF here mirrors what every real
+	// caller (runChildKilledAt, runChildToCompletion,
+	// runRestartTrackingStatus) does before calling Wait.
+	for {
+		_, ok, err := ap.Events.Next()
+		if err != nil {
+			t.Fatalf("reading announcements: %v", err)
+		}
+		if !ok {
+			break
+		}
+	}
+	if err := ap.Wait(); err == nil {
+		t.Fatal("ap.Wait() = nil, want the script's exit status 7")
+	}
+	if got := stderr.String(); got != "boom-diagnostic" {
+		t.Errorf("stderr.String() = %q, want %q: newAnnouncingChild must capture the child's stderr for diagnosis", got, "boom-diagnostic")
+	}
+}
+
+// TestRunChildToCompletion_UnknownEngine_ErrorIncludesChildStderr is an
+// end-to-end regression (the real recovery binary, not a shell script)
+// for the same gap: a child that fails before ever announcing a kill
+// point (e.g. an unrecognized -engine flag) used to surface only
+// "child (action start) failed: exit status 2", discarding the
+// "recovery: unknown engine ..." line the child actually printed.
+func TestRunChildToCompletion_UnknownEngine_ErrorIncludesChildStderr(t *testing.T) {
+	home := t.TempDir()
+	f := childFlags{
+		engine:      "no-such-engine",
+		home:        home,
+		worktree:    filepath.Join(home, "worktree"),
+		githubAddr:  "http://127.0.0.1:0",
+		agentBinary: testAgentBinary,
+		action:      "start",
+		runID:       "r1",
+		step:        "K1",
+		attemptID:   "a1",
+	}
+	err := runChildToCompletion(context.Background(), testRecoveryBinary, f)
+	if err == nil {
+		t.Fatal("runChildToCompletion with an unknown engine = nil error, want a failure")
+	}
+	if !strings.Contains(err.Error(), "unknown engine") {
+		t.Errorf("runChildToCompletion error = %q, want it to include the child's own \"unknown engine\" stderr diagnostic", err.Error())
 	}
 }
 

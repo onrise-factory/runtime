@@ -2,12 +2,14 @@ package stub
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -427,5 +429,37 @@ func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
 			names[i] = e.Name()
 		}
 		t.Errorf("recordIntent/recordCommits left %d entries in the working directory, want none: %v", len(entries), names)
+	}
+}
+
+// TestWrapKillErr_NilPassesThrough confirms the diagnostic wrapper added
+// to killGroup/cleanupLeftoverProcesses never turns a nil error (the
+// ESRCH-tolerant, no-op success case killGroup already filters for) into
+// a non-nil one.
+func TestWrapKillErr_NilPassesThrough(t *testing.T) {
+	if err := wrapKillErr(nil, 4242); err != nil {
+		t.Fatalf("wrapKillErr(nil, ...) = %v, want nil", err)
+	}
+}
+
+// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError is a fixture-only
+// (no real signal sent) regression for the stub-missing-marker/K2
+// "Resume (fresh instance): operation not permitted" CI failure: a bare
+// EPERM out of cleanupLeftoverProcesses gave no way to tell which
+// recorded pgid it came from. wrapKillErr must add that context while
+// still satisfying errors.Is against the original syscall error, and
+// must still propagate the failure -- never swallow it -- so an
+// uncertain cleanup still fails closed instead of silently continuing
+// Resume as though the leftover process were confirmed gone.
+func TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError(t *testing.T) {
+	err := wrapKillErr(syscall.EPERM, 4242)
+	if err == nil {
+		t.Fatal("wrapKillErr(syscall.EPERM, ...) = nil, want a non-nil error")
+	}
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("wrapKillErr(%v) does not wrap the underlying error via errors.Is: %v", syscall.EPERM, err)
+	}
+	if !strings.Contains(err.Error(), "4242") || !strings.Contains(err.Error(), "operation not permitted") {
+		t.Errorf("wrapKillErr message %q missing pgid or the underlying error text", err.Error())
 	}
 }

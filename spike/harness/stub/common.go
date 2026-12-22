@@ -374,9 +374,26 @@ func killGroup(pgid int) error {
 	}
 	err := syscall.Kill(-pgid, syscall.SIGKILL)
 	if err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
+		return wrapKillErr(err, pgid)
 	}
 	return nil
+}
+
+// wrapKillErr names the process group a signal failure -- already
+// filtered for ESRCH by the caller -- tried to reach, so a failure such
+// as EPERM says which recorded pgid it came from instead of surfacing a
+// bare "operation not permitted" with nothing to tell it apart from any
+// other agent entry procs.json might hold. EPERM here is exactly the
+// documented residual risk cleanupLeftoverProcesses already calls out:
+// signaling a PID the OS has since reused for an unrelated process
+// group. This only annotates that failure; it never suppresses or
+// retries it, so the caller still fails closed, propagating err
+// unchanged apart from this context.
+func wrapKillErr(err error, pgid int) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("signaling process group %d: %w", pgid, err)
 }
 
 // killGroupUntilDead sends SIGKILL to pgid's process group and keeps
@@ -429,7 +446,7 @@ func cleanupLeftoverProcesses(env *harness.Env) error {
 			continue
 		}
 		if err := killGroupUntilDead(p.PID, 5*time.Second); err != nil {
-			return err
+			return fmt.Errorf("cleanupLeftoverProcesses: role=%s: %w", p.Role, err)
 		}
 	}
 	return nil

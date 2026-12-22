@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"hash/fnv"
@@ -124,8 +125,58 @@ func (f childFlags) args() []string {
 	return args
 }
 
-func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingProcess, error) {
-	cmd := exec.CommandContext(ctx, binary, f.args()...) //nolint:gosec // binary is the harness-built recovery binary; args are harness-controlled flags, never external input
+// maxCapturedChildStderrBytes bounds how much of a runtime-under-test
+// child's stderr this package retains for diagnostics: enough for the
+// one-line "recovery: ..."/"engine-harness: ..." diagnostic its own
+// child mode writes on a known failure (see spike/cmd/recovery/main.go's
+// runChild and internal/engine's runHarnessChild), never unbounded
+// output from a process a harness run does not otherwise inspect.
+const maxCapturedChildStderrBytes = 4096
+
+// boundedBuffer retains at most limit bytes written to it, silently
+// discarding the rest, so capturing a child's stderr for diagnostics can
+// never grow unbounded from a process this package does not control the
+// output of. Write always reports having written every byte it was
+// given (matching io.Writer's contract for a sink that may legitimately
+// discard), so a child whose stderr exceeds limit is never treated as a
+// broken pipe because of this.
+type boundedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := b.limit - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			p = p[:room]
+		}
+		b.buf.Write(p)
+	}
+	return n, nil
+}
+
+func (b *boundedBuffer) String() string { return strings.TrimSpace(b.buf.String()) }
+
+// stderrSuffix formats stderr's captured bytes for appending to an error
+// message, or "" if nothing was captured, so a failure with no stderr
+// output reads exactly as it did before this diagnostic existed.
+func stderrSuffix(stderr *boundedBuffer) string {
+	s := stderr.String()
+	if s == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (child stderr: %s)", s)
+}
+
+// newAnnouncingChild starts binary with args wired through the fd-3/fd-4
+// announcing protocol (StartAnnouncingProcess), capturing its stderr,
+// bounded, for diagnostics if it fails. It is the one seam startChild
+// goes through, kept separate so it can be driven directly, against an
+// arbitrary binary and argument list, without needing a full childFlags
+// value.
+func newAnnouncingChild(ctx context.Context, binary string, args []string) (*AnnouncingProcess, *boundedBuffer, error) {
+	cmd := exec.CommandContext(ctx, binary, args...) //nolint:gosec // binary/args are harness-controlled, never external input
 	// Its own process group (pgid == its own PID), distinct from this test
 	// process's group, so that a harness-level failure elsewhere in this
 	// file can safely SIGKILL that whole group (KillProcessGroupUntilDead)
@@ -135,7 +186,14 @@ func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingPr
 	// one process, by design, so a real SIGKILL's inability to reach an
 	// already-spawned child stays exactly what I5 exercises.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	return StartAnnouncingProcess(cmd)
+	stderr := &boundedBuffer{limit: maxCapturedChildStderrBytes}
+	cmd.Stderr = stderr
+	ap, err := StartAnnouncingProcess(cmd)
+	return ap, stderr, err
+}
+
+func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingProcess, *boundedBuffer, error) {
+	return newAnnouncingChild(ctx, binary, f.args())
 }
 
 // killChildAndWait guarantees ap's child is dead before returning, by
@@ -172,7 +230,7 @@ func killChildAndWait(ap *AnnouncingProcess) {
 // this function's own total running time (restart and invariant checks
 // never happen here, let alone belong in that bound).
 func runChildKilledAt(ctx context.Context, binary string, f childFlags, target KillPoint) (killAt, killConfirmedAt time.Time, err error) {
-	ap, err := startChild(ctx, binary, f)
+	ap, stderr, err := startChild(ctx, binary, f)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}
@@ -212,7 +270,7 @@ func runChildKilledAt(ctx context.Context, binary string, f childFlags, target K
 	killConfirmedAt = time.Now()
 
 	if !killed {
-		return time.Time{}, time.Time{}, fmt.Errorf("child (action %s) exited before ever announcing %s", f.action, target)
+		return time.Time{}, time.Time{}, fmt.Errorf("child (action %s) exited before ever announcing %s%s", f.action, target, stderrSuffix(stderr))
 	}
 	return killAt, killConfirmedAt, nil
 }
@@ -222,7 +280,7 @@ func runChildKilledAt(ctx context.Context, binary string, f childFlags, target K
 // normal exit -- used to drive a run to waiting_approval before a second,
 // killed child exercises K6/K7.
 func runChildToCompletion(ctx context.Context, binary string, f childFlags) error {
-	ap, err := startChild(ctx, binary, f)
+	ap, stderr, err := startChild(ctx, binary, f)
 	if err != nil {
 		return err
 	}
@@ -244,7 +302,7 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 		}
 	}
 	if err := ap.Wait(); err != nil {
-		return fmt.Errorf("child (action %s) failed: %w", f.action, err)
+		return fmt.Errorf("child (action %s) failed: %w%s", f.action, err, stderrSuffix(stderr))
 	}
 	return nil
 }
@@ -260,7 +318,7 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 // in every production caller; tests needing a bound shorter than the
 // real 30s recovery window pass their own.
 func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, killAt time.Time, i4Timeout time.Duration) (latencyMS int64, i4ok bool, i4detail string, err error) {
-	ap, err := startChild(ctx, binary, f)
+	ap, stderr, err := startChild(ctx, binary, f)
 	if err != nil {
 		return 0, false, "", err
 	}
@@ -334,11 +392,16 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 		<-i4Done
 		return 0, false, "", fmt.Errorf("reading announcements during restart (action %s): %w", f.action, readerErr)
 	}
-	// A restart's exit code is deliberately not turned into a status:
-	// whether this restart recovered is exactly what CheckI4 decides
-	// from whatever real statuses the resumed process itself reported
-	// on fd 3, nothing more.
-	_ = ap.Wait()
+	// A restart's exit code is deliberately not turned into a status, and
+	// never changes i4ok: whether this restart recovered is exactly what
+	// CheckI4 decides from whatever real statuses the resumed process
+	// itself reported on fd 3, nothing more. waitErr is kept only to
+	// enrich i4detail below when no status ever arrived, so an I4 timeout
+	// caused by the resumed process dying immediately -- e.g. the
+	// documented EPERM residual risk of KillLeftoverProcesses/
+	// cleanupLeftoverProcesses signaling a reused PID -- is traceable
+	// instead of reading identically to one still genuinely in progress.
+	waitErr := ap.Wait()
 	<-i4Done
 
 	// No status line ever means I4 cannot tell whether this restart
@@ -348,7 +411,11 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 	// from the moment the process happened to exit would claim recovery
 	// was observed when it never was.
 	if !sawStatus {
-		return 0, i4OkLocal, i4DetailLocal, nil
+		detail := i4DetailLocal
+		if waitErr != nil {
+			detail = fmt.Sprintf("%s; child (action %s) exited: %v%s", detail, f.action, waitErr, stderrSuffix(stderr))
+		}
+		return 0, i4OkLocal, detail, nil
 	}
 	return firstStatusAt.Sub(killAt).Milliseconds(), i4OkLocal, i4DetailLocal, nil
 }
