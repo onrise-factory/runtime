@@ -69,7 +69,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// attempt's reset/replay exactly as the current attempt's own would,
 	// before either ever happens (pass 2 review, blocker 3).
 	ownershipForced := false
-	earlierOwnershipUnverified := false
+	forcedWithoutSignal := false
 	for _, attempt := range attempts {
 		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempt)); statErr != nil {
 			continue // no ownership evidence: the legacy sweep below handles this attempt
@@ -81,12 +81,24 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		// 3 review): a non-agent current step (e.g. commit) still
 		// requires its own stage's run_agent evidence, and this is
 		// computed per attempt, guarding an earlier attempt exactly as
-		// the current one.
+		// the current one. A StepID that fails its own sanity check
+		// (pass 4 review) is untrustworthy progress, not merely an
+		// unreached stage: it forces reconciliation directly, without
+		// ever deriving a (possibly empty, possibly unbounded) required
+		// set from it, and without aborting Recover for this run's
+		// other attempts.
 		var reached []string
 		if step, ok := steps[attempt]; ok {
-			reached, err = reachedRunAgentStepIDs(step.StepID, step.Kind)
-			if err != nil {
-				return err
+			var valid bool
+			reached, valid = reachedRunAgentStepIDs(step.StepID, step.Kind)
+			if !valid {
+				// Untrustworthy progress is never attributed to
+				// currentAttempt's own record either, even when it is
+				// the one carrying it: no reason or status signal is
+				// written for it, exactly like an earlier attempt's own
+				// unverified cleanup.
+				forcedWithoutSignal = true
+				continue
 			}
 		}
 		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attempt, reached)
@@ -99,7 +111,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if attempt == currentAttempt {
 			ownershipForced = true
 		} else {
-			earlierOwnershipUnverified = true
+			forcedWithoutSignal = true
 		}
 	}
 
@@ -144,8 +156,9 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if run.State == core.RunBlocked || currentAttempt == "" {
 		return nil
 	}
-	if earlierOwnershipUnverified {
-		// An earlier attempt's own cleanup is still unproven: never reset
+	if forcedWithoutSignal {
+		// An earlier attempt's own cleanup is still unproven, or some
+		// attempt's own recorded progress is untrustworthy: never reset
 		// or replay currentAttempt's step while that is true, and never
 		// attribute the cause to currentAttempt's own record -- it is
 		// left exactly as it was, with no reason or status signal written
@@ -287,6 +300,15 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt string, re
 	return false, nil
 }
 
+// maxReachedStage bounds the stage number reachedRunAgentStepIDs ever
+// derives a required-launch set from. Real factories have at most a
+// handful of stages; this is a generous but fixed ceiling, so a
+// corrupted or tampered on-disk StepID claiming an implausibly large
+// stage is rejected as invalid progress outright (pass 4 review)
+// instead of enumerating, and allocating a slice for, that many
+// required launch IDs.
+const maxReachedStage = 10_000
+
 // reachedRunAgentStepIDs derives, from stepID and kind alone -- an
 // attempt's own last known interrupted step, never from what evidence
 // happens to list -- every run_agent StepID ("<stage>/run_agent") the
@@ -295,20 +317,32 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt string, re
 // so stepID's own stage number alone proves every earlier stage's
 // run_agent already ran, and stepID's own stage's run_agent too, once
 // kind is itself run_agent or comes after it in stageSteps' fixed order.
-// A pre-Gate-2 record with no StepID returns nil: there is nothing to
-// derive, and the legacy "verify only what evidence actually lists"
-// behavior is preserved for it unchanged.
-func reachedRunAgentStepIDs(stepID string, kind core.StepKind) ([]string, error) {
+//
+// ok is false, with reached always nil, for a stepID this package does
+// not trust enough to derive anything from at all: a stage number that
+// is negative, not in canonical decimal form (no sign, no leading
+// zeros), fails to parse (including overflow), exceeds maxReachedStage,
+// or whose suffix after "/" disagrees with kind -- the step record's own
+// two fields are inconsistent, not merely unreached. The caller must
+// treat ok==false as untrustworthy progress forcing reconciliation
+// directly, never as "nothing reached" (which would wrongly derive an
+// empty, vacuously-satisfied required set) and never as an error to
+// propagate out of Recover for this run's other attempts.
+//
+// A pre-Gate-2 record with no StepID returns (nil, true): there is
+// nothing to derive, and the legacy "verify only what evidence actually
+// lists" behavior is preserved for it unchanged.
+func reachedRunAgentStepIDs(stepID string, kind core.StepKind) (reached []string, ok bool) {
 	if stepID == "" {
-		return nil, nil
+		return nil, true
 	}
-	stageStr, _, ok := strings.Cut(stepID, "/")
-	if !ok {
-		return nil, fmt.Errorf("pipeline: malformed step ID %q", stepID)
+	stageStr, suffix, cut := strings.Cut(stepID, "/")
+	if !cut || suffix != string(kind) {
+		return nil, false
 	}
 	stage, err := strconv.Atoi(stageStr)
-	if err != nil {
-		return nil, fmt.Errorf("pipeline: malformed step ID %q: %w", stepID, err)
+	if err != nil || stage < 0 || stage > maxReachedStage || strconv.Itoa(stage) != stageStr {
+		return nil, false
 	}
 	last := stage - 1
 	if stepAtOrAfterRunAgent(kind) {
@@ -318,7 +352,7 @@ func reachedRunAgentStepIDs(stepID string, kind core.StepKind) ([]string, error)
 	for i := 0; i <= last; i++ {
 		out = append(out, strconv.Itoa(i)+"/"+string(core.StepRunAgent))
 	}
-	return out, nil
+	return out, true
 }
 
 // stepAtOrAfterRunAgent reports whether kind comes at or after run_agent
