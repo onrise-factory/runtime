@@ -6,10 +6,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
+	blobfs "github.com/onrise-factory/runtime/internal/blob/fs"
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
+	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
 // deadProcess starts and immediately stops a real process, so its PID is
@@ -182,6 +186,68 @@ func TestRecover_LiveLeader_NeverResetsAndParksNeedsReconcile(t *testing.T) {
 	}
 	if !procs.IsAlive(helperHandle.Identity().PID) {
 		t.Fatal("live leader was signalled despite being protected")
+	}
+	run := getRecoveryRun(t, p)
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != core.RunNeedsReconcile || record.Status != stepNeedsReconcile {
+		t.Fatalf("run=%+v record=%+v", run, record)
+	}
+}
+
+// TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile
+// proves the gap a stage's eventual git commit can never catch:
+// writeStep (executor.go) durably marks a RunAgent step in_progress
+// before that step's real fenced launch ever runs, so a crash in
+// exactly that gap -- before ownership.Reserve -- leaves no launch
+// directory at all for a managed attempt's latest reached stage.
+// Recover must deny replay, never treat that missing directory as an
+// unreached, safe-to-replay one.
+func TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile(t *testing.T) {
+	ctx := context.Background()
+	home, _, manager := repoFixture(t)
+	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blobs.Close() }()
+	p, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: newSelectedHostAgent(t, home, blobs), GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	base := gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD")
+	if err := store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run1", Factory: "demo", State: core.RunQueued, CreatedAt: time.Now(), Version: 1}); err != nil {
+			return err
+		}
+		if err := tx.RecordAttemptIntent(ctx, "run1", core.Attempt{ID: "attempt1", BaseCommit: base, StartedAt: time.Now()}); err != nil {
+			return err
+		}
+		return tx.UpdateRunState(ctx, "run1", 1, core.RunRunning)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// No ownership.Reserve ever ran for "write"/RunAgent: the exact
+	// crash gap between writeStep and the real fenced launch.
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+	if err := p.Recover(ctx, load, "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (an in_progress RunAgent step with no launch evidence at all must never be replayed)", spy.resets)
 	}
 	run := getRecoveryRun(t, p)
 	record, err := readStep(home, "run1", "attempt1")

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/engine"
@@ -160,6 +161,34 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		}
 		if !safe {
 			replaySafe = false
+		}
+	}
+	// writeStep (executor.go) durably marks a RunAgent step in_progress
+	// before that step's real fenced launch ever runs, so for a managed
+	// attempt a crash in exactly that gap leaves no launch directory for
+	// the loop above to find at all -- the missing-latest-launch case a
+	// stage's eventual git commit, made only once it finishes, can never
+	// catch. Deny replay unless that exact stage's launch independently
+	// fences. An unmanaged Agent never reaches ownership.Reserve at all,
+	// so this never applies to it.
+	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
+	managed := isFencedHost && fha.fencedHome() == p.options.Home
+	if managed && current.Kind == core.StepRunAgent && current.Status == stepInProgress {
+		idx := stageIndexByName(load.Factory.Pipeline.Stages, current.Stage)
+		if idx < 0 {
+			replaySafe = false
+		} else {
+			dir, err := ownership.LaunchDir(p.options.Home, currentAttempt, strconv.Itoa(idx)+"/"+string(current.Kind))
+			if err != nil {
+				return err
+			}
+			safe, err := reconcileLaunch(ctx, dir)
+			if err != nil {
+				return err
+			}
+			if !safe {
+				replaySafe = false
+			}
 		}
 	}
 	for _, attempt := range attempts {
