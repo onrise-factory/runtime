@@ -83,24 +83,12 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	return ReplaySafe, nil
 }
 
-// stopSurvivingGroup stops whatever of id's group still remains,
-// independently re-verified rather than assumed from a persisted record.
-// id.PID being dead does not by itself mean id's group is empty: this
-// package's agent is always its own group leader (GroupID == PID), but a
-// descendant that leader spawned before dying is orphaned, not removed
-// -- it keeps the leader's pgid for as long as it runs. StopIdentity is
-// tried first, exactly as every other caller in this package already
-// uses it, for the case its own re-check actually protects: id.PID still
-// alive, possibly under a changed group or a since-reused PID.
-// groupIsEmpty is then the single authoritative check for what StopIdentity
-// cannot cover -- id.PID already gone -- using stopGroup, the same
-// signal-then-confirm-empty primitive StopIdentity itself ultimately
-// calls, never new signal logic. This still cannot rule out the one
-// residual case no pgid-keyed check in this package can: the OS reusing
-// id.PID for an unrelated new group leader within the same restart
-// window, a pre-existing limit of signalling by pgid at all (see this
-// file's own package doc on a setsid descendant leaving the group), not
-// one this function introduces.
+// stopSurvivingGroup stops id's group only while id.PID itself is still
+// verified alive: FindStale finds it, then StopIdentity re-checks PID,
+// start time and GroupID together immediately before signalling -- the
+// exact live process this package started, never a guess. Once id.PID is
+// confirmed dead, this deliberately stops: see errDeadLeaderGroup below
+// for why no numeric fallback replaces it.
 func stopSurvivingGroup(ctx context.Context, id Identity) error {
 	stale, err := FindStale([]Identity{id}, DefaultLookup)
 	if err != nil {
@@ -114,26 +102,25 @@ func stopSurvivingGroup(ctx context.Context, id Identity) error {
 	if groupIsEmpty(id.GroupID) {
 		return nil
 	}
-	// id.PID was independently confirmed dead above, but a bare re-check
-	// of its liveness immediately before this signal cannot by itself
-	// establish continuity through the signal: a userspace check and a
-	// userspace syscall are never fully atomic, the same residual gap
-	// StopIdentity's own doc already lives with. What this applies
-	// instead is the one standard of authority this package already
-	// trusts everywhere else -- PID together with GroupID, the exact
-	// pair that makes a process its own group's leader here (GroupID ==
-	// PID). A live process whose own GroupID differs from id.GroupID is
-	// not a target kill(-id.GroupID, ...) can ever reach, so finding one
-	// changes nothing. Only a live process that IS the leader of this
-	// exact same-numbered group is refused: the OS has already handed
-	// this numeric slot to a new, unrelated leader, so the match is no
-	// longer proof of this attempt's own ownership.
-	if live, lookupErr := DefaultLookup(id.PID); lookupErr == nil {
-		if live.GroupID == id.GroupID {
-			return fmt.Errorf("%w: pid %d is now a live leader of group %d; refusing to signal it", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
-		}
-	} else if !errors.Is(lookupErr, ErrProcessNotFound) {
-		return lookupErr
-	}
-	return stopGroup(ctx, id.GroupID, StopOptions{})
+	return errDeadLeaderGroup(id)
+}
+
+// errDeadLeaderGroup reports that id's leader is confirmed dead but its
+// group is not empty, with no stable way left to prove who those members
+// now are. A live-or-dead recheck of id.PID, however close to a signal,
+// can never settle it: the OS can have handed id.PID to an unrelated
+// process that became a new, same-numbered group leader and *itself*
+// already exited too, leaving that stranger's own children -- never this
+// attempt's -- as the only thing a numeric pgid probe can find at this
+// exact number. No PID or PGID check distinguishes that from the
+// harmless case where nothing was ever reused. Proving it needs authority
+// that survives independent of any such number -- a dedicated cgroup per
+// launch (membership fixed regardless of PID reuse), or the dedicated
+// helper retaining a pidfd across its own exit -- and this package has
+// neither: the helper is itself already confirmed dead by the time
+// RecoverManagedAttempt ever reaches this call (its own ErrLiveHelper
+// check above refuses to run at all while the helper is alive). Until one
+// exists, fail closed rather than risk signalling a stranger's group.
+func errDeadLeaderGroup(id Identity) error {
+	return fmt.Errorf("%w: attempt leader %d is dead and group %d cannot be attributed without PID/PGID reuse risk; no stable authority to signal it", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
 }

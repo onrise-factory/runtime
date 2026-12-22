@@ -646,13 +646,15 @@ func leaderExitsLeavingDescendant(t *testing.T) (leader procs.Identity, descenda
 	return leader, pid
 }
 
-// TestRecover_ManagedAttemptDeadLeaderLiveDescendantStoppedBeforeReplay
-// is the other shape of "stop verified survivors before replay": the
-// crash kills the agent leader itself, not just its helper, but a
-// descendant the agent spawned survives it. Checking only whether the
-// recorded leader PID is still alive would wrongly call this safe to
-// replay with the descendant still running.
-func TestRecover_ManagedAttemptDeadLeaderLiveDescendantStoppedBeforeReplay(t *testing.T) {
+// TestRecover_ManagedAttemptDeadLeaderLiveDescendantIsReconcileRequired is
+// the other shape of leader-exit proof: the crash kills the agent leader
+// itself, not just its helper, but a descendant it spawned survives. A
+// numeric pgid recheck can never tell this real, harmless case apart from
+// one where the OS has reused the leader's PID for an unrelated, already-
+// exited process (procs.RecoverManagedAttempt's own doc), so Recover must
+// move to needs_reconcile with no signal sent rather than guess -- this
+// real descendant stays alive as proof.
+func TestRecover_ManagedAttemptDeadLeaderLiveDescendantIsReconcileRequired(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
@@ -671,13 +673,13 @@ func TestRecover_ManagedAttemptDeadLeaderLiveDescendantStoppedBeforeReplay(t *te
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.resets != 1 {
-		t.Fatalf("resets = %d, want 1 (verified-clean attempt still replays)", spy.resets)
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (no stable authority to prove cleanup)", spy.resets)
 	}
-	if procs.IsAlive(descendantPID) {
-		t.Fatal("descendant orphaned by its dead leader survived recovery")
+	if !procs.IsAlive(descendantPID) {
+		t.Fatal("descendant was signalled with no stable authority over its group")
 	}
-	if getRecoveryRun(t, p).State != core.RunRunning {
-		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
 	}
 }

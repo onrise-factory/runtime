@@ -100,7 +100,7 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 // its own.
 func attemptGeneration(root, attempt string) (uint64, error) {
 	dir := ownership.AttemptDir(root, attempt)
-	if err := ensureOwnershipDir(dir); err != nil {
+	if err := ensureOwnershipDir(root, dir); err != nil {
 		return 0, fmt.Errorf("host: prepare ownership directory: %w", err)
 	}
 	path := ownership.GenerationFile(root, attempt)
@@ -156,32 +156,27 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 	return generation, nil
 }
 
-// ensureOwnershipDir is os.MkdirAll(dir, 0o700), plus fsyncing the parent
-// of every directory this call actually creates, shallowest first: each
-// is a new entry that must survive a crash too, not just the generation
-// file inside it. A directory that already existed is left unsynced.
-func ensureOwnershipDir(dir string) error {
-	var created []string
-	for cur := dir; ; {
-		if _, err := os.Stat(cur); err == nil {
-			break
-		} else if !os.IsNotExist(err) {
+// ensureOwnershipDir is os.MkdirAll(dir, 0o700), plus fsyncing every
+// directory level between root (assumed already durable) and dir,
+// inclusive of dir's own parent. It resyncs every level on every call,
+// never skipping one just because os.Stat already finds it: MkdirAll
+// itself can have already created a level on an earlier call whose
+// return from this exact loop then failed, and a retry that only synced
+// newly-created directories would silently skip retrying that
+// confirmation forever.
+func ensureOwnershipDir(root, dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return err
+	}
+	for cur := dir; cur != root; {
+		parent := filepath.Dir(cur)
+		if err := syncDirFunc(parent); err != nil {
 			return err
 		}
-		created = append(created, cur)
-		parent := filepath.Dir(cur)
 		if parent == cur {
 			break
 		}
 		cur = parent
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
-		return err
-	}
-	for i := len(created) - 1; i >= 0; i-- {
-		if err := syncDirFunc(filepath.Dir(created[i])); err != nil {
-			return err
-		}
 	}
 	return nil
 }

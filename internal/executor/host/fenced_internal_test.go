@@ -126,3 +126,40 @@ func TestAttemptGeneration_ParentDirectorySyncFailureAbortsBeforeWriting(t *test
 		t.Fatal("generation marker must not be written when directory preparation failed")
 	}
 }
+
+// TestAttemptGeneration_RetryAfterParentSyncFailureStillSyncsExistingDir
+// proves a retry does not skip the parent sync just because an earlier
+// call's MkdirAll already created the directory on disk: the injected
+// failure targets root on every call, including a second one made after
+// the attempt directory already exists, and both must still fail.
+func TestAttemptGeneration_RetryAfterParentSyncFailureStillSyncsExistingDir(t *testing.T) {
+	root := t.TempDir()
+	original := syncDirFunc
+	t.Cleanup(func() { syncDirFunc = original })
+	calls := 0
+	syncDirFunc = func(d string) error {
+		if d == root {
+			calls++
+			return errors.New("injected parent sync failure")
+		}
+		return original(d)
+	}
+
+	if _, err := attemptGeneration(root, "attempt-existing"); err == nil {
+		t.Fatal("want an error on the first call")
+	}
+	if _, err := os.Stat(ownership.AttemptDir(root, "attempt-existing")); err != nil {
+		t.Fatalf("directory must already exist on disk after MkdirAll: %v", err)
+	}
+	if _, err := attemptGeneration(root, "attempt-existing"); err == nil {
+		t.Fatal("retry must still fail: the parent sync must not be skipped just because the directory already exists")
+	}
+	if calls < 2 {
+		t.Fatalf("syncDirFunc(root) was called %d times, want at least 2", calls)
+	}
+
+	syncDirFunc = original
+	if _, err := attemptGeneration(root, "attempt-existing"); err != nil {
+		t.Fatalf("retry after a fixed sync failed: %v", err)
+	}
+}
