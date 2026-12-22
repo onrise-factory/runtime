@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/onrise-factory/runtime/internal/ownership"
-	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // ownershipReplaySafe inspects attemptID's own durable launch evidence --
@@ -27,10 +26,18 @@ import (
 // A launch whose own record proves it never crossed authorization
 // (ownership.Recover's FencedDecision, covering both an already-fenced
 // record and a Reserved one it fences on the spot) is safe. One that did
-// cross it is safe only when verifiedDeadLeader's own, narrower proof
-// holds (see its doc): a live or unverifiable helper, or any launch that
-// actually produced a running agent, fails closed -- (false, nil), never
-// a guess, never a signal.
+// cross authorization -- Launching, running or complete -- always fails
+// closed, (false, nil): never a guess, never a signal. A crash between
+// ownership.Launch's spawn callback returning a PID and that PID being
+// durably written can leave a live agent this package has no provable
+// identity for yet (Record carries no start time for the agent itself,
+// so a fresh lookup at a recorded or candidate PID cannot tell that
+// agent apart from an unrelated process that later reused the same
+// PID); resetting or signalling on a guess there is exactly the unsafe
+// shortcut this package refuses to take. Proving cleanup for an
+// authorized launch requires persisting the agent's own original
+// identity at launch time, not guessing it, and is tracked separately
+// (the K2 I5 gap) rather than attempted here.
 func ownershipReplaySafe(ctx context.Context, home, attemptID string) (bool, error) {
 	dir := filepath.Join(ownership.AttemptDir(home, attemptID), ownership.LaunchesSubdir)
 	entries, err := os.ReadDir(dir)
@@ -59,59 +66,17 @@ func ownershipReplaySafe(ctx context.Context, home, attemptID string) (bool, err
 // ownership.Recover already durably fences a never-launched record and
 // reports that decision; any error it returns -- a malformed record, one
 // whose phase proves the launch crossed authorization, or this call's own
-// inability to acquire the lock at all -- falls through to an
-// independent liveness check instead of being treated as fatal, since a
-// live leader holding that same lock is exactly what a bounded Acquire
-// timeout there looks like.
+// inability to acquire the lock at all (exactly what a live leader
+// holding that same lock looks like, within Acquire's own bounded wait)
+// -- is treated the same way: not safe, and not propagated as a fatal
+// error, since the caller's own response to "not safe" is to park the
+// run at needs_reconcile rather than guess. This package deliberately
+// does not attempt any further liveness check or signal for a launch
+// that crossed authorization; see ownershipReplaySafe's doc for why.
 func reconcileLaunch(ctx context.Context, launchDir string) (bool, error) {
 	decision, err := ownership.Recover(ctx, launchDir)
-	if err == nil {
-		return decision == ownership.FencedDecision, nil
-	}
-	return verifiedDeadLeader(ctx, launchDir)
-}
-
-// verifiedDeadLeader reports true only when the launch's own dedicated
-// parent helper -- HelperPID/HelperStart, the one process fenced.go's
-// runFenced makes responsible for the agent child's whole lifecycle,
-// including reaping it -- is independently confirmed dead by a fresh
-// procs.DefaultLookup (gone, or its PID reused by an unrelated process),
-// AND the record proves no agent was ever actually spawned (AgentPID <=
-// 0: the launch durably recorded Launching, but ownership.Launch's own
-// spawn callback never returned a PID, e.g. the exec itself failed). A
-// live or unverifiable helper, or any failure to acquire the lock or
-// read the record, reports (false, nil): unproven, never a signal.
-//
-// Once a real AgentPID was recorded, this function never signals it
-// and reports (false, nil) regardless of how long the helper has been
-// dead: Record carries no start time for the agent itself, so the only
-// way to act on AgentPID here would be a fresh procs.DefaultLookup at
-// that PID -- which describes whatever process currently occupies it,
-// not provably the agent this launch spawned. A prior revision of this
-// function built a procs.Identity out of that fresh lookup and asked
-// procs.StopIdentity to stop it, which can kill an unrelated process
-// group that happens to have reused the PID. This never does that: an
-// agent-launched record is this package's own "safe fenced retry only
-// when proven never launched" boundary, deliberately short of proving
-// cleanup for a detached descendant that outlived its own process
-// group (the known K2 I5 gap) -- that requires persisting the agent's
-// own original identity, not guessing it, and is tracked separately.
-func verifiedDeadLeader(ctx context.Context, launchDir string) (bool, error) {
-	lock, err := ownership.Acquire(ctx, launchDir)
 	if err != nil {
 		return false, nil
 	}
-	defer func() { _ = lock.Close() }()
-	record, err := lock.Read()
-	if err != nil {
-		return false, nil
-	}
-	if live, lookupErr := procs.DefaultLookup(record.HelperPID); lookupErr == nil {
-		if live.StartTime == record.HelperStart {
-			return false, nil
-		}
-	} else if !errors.Is(lookupErr, procs.ErrProcessNotFound) {
-		return false, nil
-	}
-	return record.AgentPID <= 0, nil
+	return decision == ownership.FencedDecision, nil
 }
