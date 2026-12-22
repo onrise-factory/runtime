@@ -7,9 +7,12 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestChildrenOf_FindsRealLiveChild proves childrenOf's /proc scan finds
@@ -245,28 +248,76 @@ func TestReapAdoptedDescendants_ProcScanMissesRealChild_FailsClosedViaKernelChec
 
 // TestVerifyNoChildrenRemainKernel_ContextExpiresDuringCheck_FailsClosed
 // deterministically reproduces ctx expiring during the final kernel
-// check itself: waitidNoChildrenFn is overridden to sleep well past
-// ctx's own deadline before making the real waitid(P_ALL, ...) call,
-// which genuinely returns ECHILD (this test process has no children).
-// A genuine ECHILD is not, by itself, enough: it only proves the
+// check itself, with no sleep and no timing race: waitidNoChildrenFn is
+// overridden to cancel ctx itself, synchronously, immediately before
+// returning a hard-coded unix.ECHILD -- so ctx is guaranteed done by
+// the time verifyNoChildrenRemainKernel inspects it, every run, on any
+// host. A genuine ECHILD is not, by itself, enough: it only proves the
 // kernel had none at the instant the syscall ran, not that this
 // happened within ctx's bound, so verifyNoChildrenRemainKernel must
 // still fail closed as ErrCleanupUncertain rather than accept that
 // ECHILD as success just because the check itself succeeded.
+//
+// Because ErrCleanupUncertain also wraps this function's two other
+// failure branches (a real remaining child, or any other waitid
+// error), asserting it alone would equally pass if the override's
+// ECHILD were mishandled some other way, or never actually reached the
+// expired-ctx branch at all. called and sawCtxDone make the override's
+// own execution and the expired state it fed the production code both
+// explicit, not just inferred from the final error.
 func TestVerifyNoChildrenRemainKernel_ContextExpiresDuringCheck_FailsClosed(t *testing.T) {
 	orig := waitidNoChildrenFn
+	var called bool
+	var sawCtxDone bool
+	ctx, cancel := context.WithCancel(context.Background())
 	waitidNoChildrenFn = func() error {
-		time.Sleep(300 * time.Millisecond)
-		return orig()
+		called = true
+		cancel()
+		sawCtxDone = ctx.Err() != nil
+		return unix.ECHILD
+	}
+	defer func() {
+		waitidNoChildrenFn = orig
+		cancel()
+	}()
+
+	err := verifyNoChildrenRemainKernel(ctx)
+	if !called {
+		t.Fatalf("waitidNoChildrenFn was never called; this test exercises nothing")
+	}
+	if !sawCtxDone {
+		t.Fatalf("ctx was not yet done when the override ran; this test did not reach the intended expired-ctx state")
+	}
+	if !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("verifyNoChildrenRemainKernel = %v, want ErrCleanupUncertain (ctx expired during the kernel check, even though waitid itself reported ECHILD)", err)
+	}
+	if !strings.Contains(err.Error(), "not within ctx's deadline") {
+		t.Fatalf("verifyNoChildrenRemainKernel = %v, want it to specifically report the expired-ctx-after-ECHILD case, not one of this function's other two failure branches", err)
+	}
+}
+
+// TestVerifyNoChildrenRemainKernel_ECHILDWithinDeadline_ReturnsNilControl
+// is the positive control for the test above: the same hard-coded
+// unix.ECHILD, but with ctx left unexpired, must still return nil. This
+// proves the expired-ctx test's failure is specific to ctx actually
+// being done, not a standing false pass where the function fails
+// closed unconditionally regardless of ctx's state.
+func TestVerifyNoChildrenRemainKernel_ECHILDWithinDeadline_ReturnsNilControl(t *testing.T) {
+	orig := waitidNoChildrenFn
+	var called bool
+	waitidNoChildrenFn = func() error {
+		called = true
+		return unix.ECHILD
 	}
 	defer func() { waitidNoChildrenFn = orig }()
 
-	// 50ms is ample margin for the call above to still be pending when
-	// ctx expires, and 300ms guarantees the real waitid call -- and its
-	// genuine ECHILD -- lands well after that deadline has passed.
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := verifyNoChildrenRemainKernel(ctx); !errors.Is(err, ErrCleanupUncertain) {
-		t.Fatalf("verifyNoChildrenRemainKernel = %v, want ErrCleanupUncertain (ctx expired during the kernel check, even though waitid itself reported ECHILD)", err)
+	err := verifyNoChildrenRemainKernel(ctx)
+	if !called {
+		t.Fatalf("waitidNoChildrenFn was never called; this test exercises nothing")
+	}
+	if err != nil {
+		t.Fatalf("verifyNoChildrenRemainKernel = %v, want nil (a genuine ECHILD within an unexpired ctx is a clean success)", err)
 	}
 }
