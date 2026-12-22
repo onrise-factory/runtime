@@ -83,6 +83,9 @@ type Executor struct {
 	fenced           *fencedLaunch
 	fencedHome       string
 	fencedHomeSet    bool
+
+	admissionMu sync.Mutex
+	admission   *launchAdmission
 }
 
 type fencedLaunch struct {
@@ -91,8 +94,49 @@ type fencedLaunch struct {
 	probe  func() *exec.Cmd
 }
 
+// launchAdmission is a single-use grant for exactly one upcoming Run
+// call: the attempt, step and generation a caller has positively
+// vouched for, immediately before that one call reaches the real
+// fenced launch. Run consumes it -- match or not -- so a stale grant
+// never covers a different, later call.
+type launchAdmission struct {
+	attemptID  string
+	stepID     string
+	generation uint64
+}
+
+// AuthorizeManagedLaunch grants exactly the next Run call for
+// attemptID/stepID permission to perform the real fenced launch, for
+// generation (whatever the caller already durably bound, e.g. via
+// ownership.BindGeneration). It is the only way in: Run's own fenced
+// dispatch below refuses outright without a matching, same-call grant
+// on this exact Executor instance -- no matter what shape or wrapping
+// the caller reaches that call through. Call it immediately before the
+// one Run call it authorizes; it never survives past that call.
+func (e *Executor) AuthorizeManagedLaunch(attemptID, stepID string, generation uint64) {
+	e.admissionMu.Lock()
+	defer e.admissionMu.Unlock()
+	e.admission = &launchAdmission{attemptID: attemptID, stepID: stepID, generation: generation}
+}
+
+// takeAdmission consumes and returns this Executor's current grant, if
+// any -- always clearing it, so a mismatched or unmatched grant can
+// never linger to cover a later call.
+func (e *Executor) takeAdmission() *launchAdmission {
+	e.admissionMu.Lock()
+	defer e.admissionMu.Unlock()
+	grant := e.admission
+	e.admission = nil
+	return grant
+}
+
 // ErrFencedStartup identifies a failed or unverified opt-in launch.
 var ErrFencedStartup = errors.New("host: fenced startup failed")
+
+// ErrUnauthorizedLaunch means Run's fenced dispatch was reached for an
+// attempt/step with no matching AuthorizeManagedLaunch grant on this
+// exact Executor instance. It never falls back to an unfenced launch.
+var ErrUnauthorizedLaunch = errors.New("host: fenced launch has no trusted admission")
 
 // WithFencedLaunch is an internal, trusted-caller option. The permit,
 // directory and probe must come from the runtime, never from agent input.
@@ -289,9 +333,21 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		if e.fencedHome == "" {
 			return core.StepResult{}, fmt.Errorf("%w: fenced home must not be empty", ErrFencedStartup)
 		}
+		// The positive admission boundary: no wrapper, embedding or
+		// alias around this Executor can ever reach a real fenced
+		// launch without a grant minted for this exact attempt, step
+		// and instance by AuthorizeManagedLaunch -- never a claimed
+		// capability, never inferred from how the caller got here.
+		grant := e.takeAdmission()
+		if grant == nil || grant.attemptID != input.AttemptID || grant.stepID != input.StepID {
+			return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
+		}
 		fenced, err = e.deriveFencedLaunch(input, claudePath)
 		if err != nil {
 			return core.StepResult{}, err
+		}
+		if fenced.permit.Generation != grant.generation {
+			return core.StepResult{}, fmt.Errorf("%w: launch generation does not match the authorized grant", ErrUnauthorizedLaunch)
 		}
 	}
 	if fenced != nil {

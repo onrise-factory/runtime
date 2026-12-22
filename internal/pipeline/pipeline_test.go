@@ -251,7 +251,11 @@ func newSelectedHostAgent(t *testing.T, home string, blobs core.BlobStore) Fence
 	if !ok {
 		t.Fatalf("executor.Select(0) returned %T, want *host.Executor", selected)
 	}
-	return NewFencedHostAgent(hostExec)
+	agent, err := NewFencedHostAgent(hostExec)
+	if err != nil {
+		t.Fatalf("NewFencedHostAgent: %v", err)
+	}
+	return agent
 }
 
 // TestRun_SelectedHostExecutor_UsesRealProductionBridge proves the real
@@ -348,6 +352,48 @@ func TestRun_LookalikeFencedHomeAgent_RunsUnmanagedNeverAdmitted(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(ownership.AttemptDir(home, string(result.Attempt.ID)), ownership.LaunchesSubdir)); !os.IsNotExist(statErr) {
 		t.Fatalf("lookalike agent produced real fenced launch evidence (stat err = %v); it never performed a real fenced launch", statErr)
+	}
+}
+
+// TestNewFencedHostAgent_RejectsNilExecutor proves the bridge refuses a
+// nil *host.Executor at construction, rather than let a zero-value or
+// typed-nil wrapper panic later on Run or fencedHome.
+func TestNewFencedHostAgent_RejectsNilExecutor(t *testing.T) {
+	if _, err := NewFencedHostAgent(nil); err == nil {
+		t.Fatal("NewFencedHostAgent(nil) succeeded; want an error")
+	}
+	var zero FencedHostAgent
+	if got := zero.fencedHome(); got != "" {
+		t.Fatalf("zero-value FencedHostAgent.fencedHome() = %q, want \"\" (never panic)", got)
+	}
+	if _, err := zero.Run(context.Background(), core.StepInput{}, nil); err == nil {
+		t.Fatal("zero-value FencedHostAgent.Run succeeded; want an error, never a panic")
+	}
+}
+
+// TestRun_FencedHostAgentWrongHome_FailsClosedBeforeWorktreeCreation
+// proves a FencedHostAgent built for one home, used in a pipeline whose
+// Options.Home is a different one, is refused explicitly and early --
+// before Run creates any run row or worktree -- rather than silently
+// falling back to the unmanaged path in the wrong home.
+func TestRun_FencedHostAgentWrongHome_FailsClosedBeforeWorktreeCreation(t *testing.T) {
+	pipelineHome := t.TempDir()
+	otherHome := t.TempDir()
+	blobs, err := blobfs.New(blobfs.WithRoot(otherHome))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := newSelectedHostAgent(t, otherHome, blobs)
+	spy := &worktreeSpy{}
+	p := &Pipeline{options: Options{Home: pipelineHome, Worktrees: spy, Agent: agent}}
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err == nil {
+		t.Fatalf("Run with a wrong-home FencedHostAgent succeeded (result = %+v); want a fail-closed error", result)
+	}
+	if spy.creates != 0 {
+		t.Fatalf("Worktrees.Create called %d times; want 0, the mismatch must be refused before any worktree is created", spy.creates)
 	}
 }
 
