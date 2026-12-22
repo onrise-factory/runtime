@@ -106,3 +106,88 @@ func TestRunCommand_OutputLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRunCheck_RetrySequence(t *testing.T) {
+	now := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name, script                 string
+		max, wantAttempts, wantWaits int
+		passed                       bool
+	}{
+		{"pass", "exit 0", 2, 1, 0, true},
+		{"second pass", "test -e attempted && exit 0; touch attempted; exit 1", 2, 2, 1, true},
+		{"always fail", "exit 3", 2, 3, 2, false},
+		{"missing", "missing-check-command-xyz", 1, 2, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waits := 0
+			runner := New(WithClock(func() time.Time { return now }, func(ctx context.Context, d time.Duration) error {
+				waits++
+				if d != 3*time.Second {
+					t.Errorf("wait = %v", d)
+				}
+				return nil
+			}))
+			check := csfs.Check{Command: []string{tc.script}, CommandIsString: tc.name != "missing", RetriesMax: tc.max, RetriesBackoffSeconds: 3}
+			got, err := runner.RunCheck(context.Background(), check, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Passed != tc.passed || len(got.Attempts) != tc.wantAttempts || waits != tc.wantWaits {
+				t.Fatalf("result = %+v, waits=%d", got, waits)
+			}
+			for _, attempt := range got.Attempts {
+				if !attempt.StartTime.Equal(now) || attempt.Command.Argv[0] != tc.script {
+					t.Fatalf("attempt = %+v", attempt)
+				}
+			}
+		})
+	}
+}
+
+func TestRunCheck_WorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, working, want string }{{"root", "", root}, {"nested", "nested", filepath.Join(root, "nested")}} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := New().RunCheck(context.Background(), csfs.Check{Command: []string{"pwd"}, WorkingDirectory: tc.working}, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.Passed || strings.TrimSpace(got.Attempts[0].Stdout) != tc.want {
+				t.Fatalf("result = %+v", got)
+			}
+		})
+	}
+}
+
+func TestRunCheck_RejectWorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"../outside", outside, "link", "missing"} {
+		t.Run(path, func(t *testing.T) {
+			marker := filepath.Join(root, "started")
+			got, err := New().RunCheck(context.Background(), csfs.Check{Command: []string{"touch started"}, CommandIsString: true, WorkingDirectory: path}, root)
+			if !errors.Is(err, ErrWorkingDirectory) || len(got.Attempts) != 0 {
+				t.Fatalf("result=%+v, err=%v", got, err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("command started: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunCheck_CancelDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	runner := New(WithClock(nil, func(context.Context, time.Duration) error { cancel(); return nil }))
+	got, err := runner.RunCheck(ctx, csfs.Check{Command: []string{"exit 1"}, CommandIsString: true, RetriesMax: 2}, t.TempDir())
+	if !errors.Is(err, context.Canceled) || len(got.Attempts) != 1 || got.Passed {
+		t.Fatalf("result=%+v err=%v", got, err)
+	}
+}
