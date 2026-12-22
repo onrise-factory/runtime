@@ -294,10 +294,19 @@ func TestRunSandboxLifecycle(t *testing.T) {
 		t.Fatalf("status %s", got.Status)
 	}
 	argv := calls(t, log)
-	if len(argv) != 6 {
+	if len(argv) != 8 {
 		t.Fatalf("calls: %v", argv)
 	}
-	want := [][]string{{"ls", "-q"}, {"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"}, nil /* the agent check, asserted below */, {"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"}, {"exec", "onrise-run-1-attempt-1", "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "claude", "-p", "--output-format", "stream-json", "--verbose"}, {"rm", "--force", "onrise-run-1-attempt-1"}}
+	want := [][]string{
+		{"ls", "-q"},
+		{"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"},
+		nil, /* the agent check, asserted below */
+		{"secret", "ls", "--sandbox", "onrise-run-1-attempt-1", "--json"},
+		{"secret", "ls", "--global", "--json"},
+		{"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"},
+		{"exec", "onrise-run-1-attempt-1", "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "claude", "-p", "--output-format", "stream-json", "--verbose"},
+		{"rm", "--force", "onrise-run-1-attempt-1"},
+	}
 	for i := range want {
 		if want[i] == nil {
 			continue
@@ -309,6 +318,11 @@ func TestRunSandboxLifecycle(t *testing.T) {
 	check := argv[2]
 	if len(check) != 5 || check[0] != "exec" || check[1] != "onrise-run-1-attempt-1" || check[2] != "sh" || check[3] != "-c" {
 		t.Errorf("agent check call = %v", check)
+	}
+	for _, i := range []int{3, 4} {
+		if strings.Contains(strings.Join(argv[i], " "), "--service") {
+			t.Errorf("secret ls call %d used --service: %v", i, argv[i])
+		}
 	}
 	if _, err := os.Stat(filepath.Join(work, "written-by-guest")); err != nil {
 		t.Fatal(err)

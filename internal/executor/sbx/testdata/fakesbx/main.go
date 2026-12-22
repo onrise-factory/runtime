@@ -107,5 +107,70 @@ func main() {
 			_, _ = os.Stderr.Write([]byte("HTTP 403 Approval required: api.anthropic.com\n"))
 			os.Exit(1)
 		}
+	case "secret":
+		if len(os.Args) > 2 && os.Args[2] == "ls" {
+			writeSecretListing(os.Args[3:])
+		}
+	}
+}
+
+// writeSecretListing answers a "secret ls" call per the mode named by
+// FAKE_SBX_SECRET_SANDBOX (for a "--sandbox <name>" call) or
+// FAKE_SBX_SECRET_GLOBAL (for a "--global" call). When
+// FAKE_SBX_SECRET_SANDBOX_NAME is also set, the sandbox-scoped mode
+// answers only a "--sandbox" call naming that exact sandbox, so a test
+// can prove a secret scoped to another sandbox is never returned for
+// this one.
+func writeSecretListing(args []string) {
+	isGlobal := false
+	queriedName := ""
+	for i, a := range args {
+		if a == "--global" {
+			isGlobal = true
+		}
+		if a == "--sandbox" && i+1 < len(args) {
+			queriedName = args[i+1]
+		}
+	}
+	mode := os.Getenv("FAKE_SBX_SECRET_GLOBAL")
+	if !isGlobal {
+		mode = os.Getenv("FAKE_SBX_SECRET_SANDBOX")
+		if wantName := os.Getenv("FAKE_SBX_SECRET_SANDBOX_NAME"); wantName != "" && wantName != queriedName {
+			mode = ""
+		}
+	}
+	switch mode {
+	case "":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[],"custom_secrets":[]}`))
+	case "service":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[{"type":"service","name":"github"}],"custom_secrets":[]}`))
+	case "registry":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[{"type":"registry","name":"ghcr.io"}],"custom_secrets":[]}`))
+	case "badjson":
+		_, _ = os.Stdout.Write([]byte(`{not valid json`))
+	case "missingfield":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[]}`))
+	case "nullfield":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":null,"custom_secrets":[]}`))
+	case "incomplete-notype":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[{"name":"github"}],"custom_secrets":[]}`))
+	case "incomplete-noname":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[{"type":"service"}],"custom_secrets":[]}`))
+	case "incomplete-notargets":
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[],"custom_secrets":[{"env":"GH_FAKE"}]}`))
+	case "nonzero":
+		os.Exit(1)
+	case "hang":
+		time.Sleep(30 * time.Second)
+	default:
+		if target, ok := strings.CutPrefix(mode, "custom="); ok {
+			b, _ := json.Marshal(map[string]any{
+				"secrets":        []any{},
+				"custom_secrets": []any{map[string]any{"targets": []string{target}}},
+			})
+			_, _ = os.Stdout.Write(b)
+			return
+		}
+		_, _ = os.Stdout.Write([]byte(`{"secrets":[],"custom_secrets":[]}`))
 	}
 }

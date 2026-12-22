@@ -220,6 +220,47 @@ func TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe(t *testing.
 	}
 }
 
+// TestRealAgentWrapperForwardsSecretListingOnly proves the wrapper
+// forwards only the two read-only secret listing shapes the production
+// code uses, scoped to a sandbox this test created, and refuses every
+// other secret subcommand without forwarding it.
+func TestRealAgentWrapperForwardsSecretListingOnly(t *testing.T) {
+	wrapperBin, fakeTarget, stateFile, logFile := buildWrapperFixture(t)
+
+	name := "onrise-test-secret"
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "run", "claude", t.TempDir(), "--detach", "--name", name, "--skills", "off"); err != nil {
+		t.Fatalf("run: %v: %s", err, out)
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "ls", "--sandbox", name, "--json"); err != nil {
+		t.Fatalf("secret ls --sandbox: %v: %s", err, out)
+	}
+	if !logContains(t, logFile, "secret ls --sandbox "+name+" --json") {
+		t.Fatalf("sandbox-scoped secret ls was not forwarded: log = %q", mustReadLog(t, logFile))
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "ls", "--global", "--json"); err != nil {
+		t.Fatalf("secret ls --global: %v: %s", err, out)
+	}
+	if !logContains(t, logFile, "secret ls --global --json") {
+		t.Fatalf("global secret ls was not forwarded: log = %q", mustReadLog(t, logFile))
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "set-custom", "github", "--sandbox", name); err == nil {
+		t.Fatalf("secret set-custom should have been rejected: %s", out)
+	}
+	if logContains(t, logFile, "set-custom") {
+		t.Fatal("a refused secret subcommand must not be forwarded")
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "ls", "--sandbox", "someone-elses", "--json"); err == nil {
+		t.Fatalf("secret ls for a sandbox this test did not create should have been rejected: %s", out)
+	}
+	if logContains(t, logFile, "someone-elses") {
+		t.Fatal("a refused secret ls must not be forwarded")
+	}
+}
+
 func runCallCount(t *testing.T, logFile string) int {
 	t.Helper()
 	return strings.Count(mustReadLog(t, logFile), "run claude")

@@ -252,6 +252,24 @@ func main() {
 			}
 		}
 		forward(args)
+	case "secret":
+		// Forward only a read-only listing, for a sandbox this test
+		// created or the global scope; every other secret subcommand
+		// (set, set-custom, rm, ...) is refused, so a test that needs
+		// one calls the real sbx binary directly instead.
+		if len(args) == 5 && args[1] == "ls" && args[2] == "--sandbox" && args[4] == "--json" {
+			name := args[3]
+			if !loadNames(state)[name] {
+				reject("secret ls --sandbox for a sandbox this test did not create")
+			}
+			forward(args)
+			return
+		}
+		if len(args) == 4 && args[1] == "ls" && args[2] == "--global" && args[3] == "--json" {
+			forward(args)
+			return
+		}
+		reject(`secret: want exactly "secret ls --sandbox <name> --json" or "secret ls --global --json"`)
 	case "settings":
 		reject("settings command")
 	default:

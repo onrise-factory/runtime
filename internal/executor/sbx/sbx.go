@@ -171,6 +171,12 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 		}
 		return core.StepResult{}, err
 	}
+	if err := e.checkGithubSecret(ctx, name); err != nil {
+		if ctx.Err() != nil {
+			return core.StepResult{Status: core.StepCancelled}, ctx.Err()
+		}
+		return core.StepResult{}, err
+	}
 	for _, host := range e.hosts {
 		if err := e.command(ctx, "policy", "allow", "network", host, "--sandbox", name); err != nil {
 			return core.StepResult{}, err
