@@ -61,12 +61,6 @@ func TestRunCommand_FiltersTokens(t *testing.T) {
 	}
 }
 
-var _ = errors.Is
-var _ = os.Stat
-var _ = filepath.Join
-var _ = time.Second
-var _ = csfs.Check{}
-
 func TestRunCommand_TimeoutStopsChild(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "child")
@@ -75,7 +69,7 @@ func TestRunCommand_TimeoutStopsChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, readErr := os.ReadFile(marker)
+	data, readErr := os.ReadFile(marker) //nolint:gosec // marker is inside the test-owned temporary directory
 	if readErr != nil {
 		t.Fatalf("child did not start: %v", readErr)
 	}
@@ -210,7 +204,7 @@ func TestRunCommand_CancellationStopsChild(t *testing.T) {
 	var data []byte
 	for time.Now().Before(deadline) {
 		var err error
-		data, err = os.ReadFile(marker)
+		data, err = os.ReadFile(marker) //nolint:gosec // marker is inside the test-owned temporary directory
 		if err == nil {
 			break
 		}
