@@ -174,7 +174,7 @@ func TestRecoverManagedAttempt_TamperedCompleteWhileHelperAliveIsReconcileRequir
 // Complete claim must not let a genuinely live survivor through
 // unstopped. Independent re-verification, never the record's own
 // Phase, is what finds it and stops it before ReplaySafe.
-func TestRecoverManagedAttempt_TamperedCompleteWhileSurvivorAliveStopsSurvivorFirst(t *testing.T) {
+func TestRecoverManagedAttempt_TamperedCompleteWhileSurvivorAliveIsReconcileRequiredWithoutSignal(t *testing.T) {
 	dir := t.TempDir()
 	survivor := liveManagedRecoveryProcess(t)
 	helper := deadManagedRecoveryProcess(t)
@@ -182,14 +182,8 @@ func TestRecoverManagedAttempt_TamperedCompleteWhileSurvivorAliveStopsSurvivorFi
 	tamperRecordPhase(t, dir, ownership.Record{Attempt: filepath.Base(dir), Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime, AgentPID: survivor.PID, AgentStart: survivor.StartTime}, ownership.Complete)
 
 	decision, err := RecoverManagedAttempt(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision != ReplaySafe {
-		t.Fatalf("decision = %v, want ReplaySafe", decision)
-	}
-	if IsAlive(survivor.PID) {
-		t.Fatal("tampered Complete record let a genuinely live survivor through unstopped")
+	if decision != ReconcileRequired || !errors.Is(err, ErrLiveHelper) || !IsAlive(survivor.PID) {
+		t.Fatalf("decision=%v err=%v survivorAlive=%v, want ReconcileRequired/ErrLiveHelper/true", decision, err, IsAlive(survivor.PID))
 	}
 }
 

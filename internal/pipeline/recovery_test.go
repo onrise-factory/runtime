@@ -497,14 +497,9 @@ func TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile(t *testing.T
 	}
 }
 
-// TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay is Factory
-// #100's "verified cleanup before replay" half of leader-exit proof:
-// attempt1's dedicated launch parent has already died, but its agent
-// descendant survived it and is still running. Recover must independently
-// confirm that survivor by PID and start time -- never by trusting the
-// Running phase alone -- stop it, and only then allow the attempt to
-// replay like an ordinary interrupted step.
-func TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay(t *testing.T) {
+// TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles
+// proves a surviving agent is preserved (no check-then-kill) and reconciled.
+func TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
@@ -517,14 +512,34 @@ func TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay(t *testing.T)
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.resets != 1 {
-		t.Fatalf("resets = %d, want 1 (verified-clean attempt still replays)", spy.resets)
+	if run := getRecoveryRun(t, p); spy.resets != 0 || run.State != core.RunNeedsReconcile || !procs.IsAlive(survivor.PID) {
+		t.Fatalf("resets=%d state=%s survivorAlive=%v, want 0/needs_reconcile/true", spy.resets, run.State, procs.IsAlive(survivor.PID))
 	}
-	if procs.IsAlive(survivor.PID) {
-		t.Fatal("verified survivor was not stopped before replay")
+}
+
+// TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile proves
+// corrupt old-layout JSON reconciles instead of blocking attempt2's sweep.
+func TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
 	}
-	if getRecoveryRun(t, p).State != core.RunRunning {
-		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	beginRunningOwnershipAtAttemptDir(t, home, "attempt1", liveProcess(t), liveProcess(t))
+	recordPath := filepath.Join(ownership.AttemptDir(home, "attempt1"), "ownership.json")
+	if err := os.WriteFile(recordPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale := liveProcess(t)
+	recordIdentity(t, home, "attempt2", stale)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	run := getRecoveryRun(t, p)
+	if spy.resets != 0 || run.State != core.RunNeedsReconcile || procs.IsAlive(stale.PID) {
+		t.Fatalf("resets=%d state=%s staleAlive=%v, want 0/needs_reconcile/false", spy.resets, run.State, procs.IsAlive(stale.PID))
 	}
 }
 

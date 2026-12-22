@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/onrise-factory/runtime/internal/ownership"
@@ -29,6 +30,35 @@ func TestAttemptGeneration_NeverRemintsOverExistingEvidence(t *testing.T) {
 		}
 		if again != first {
 			t.Fatalf("attemptGeneration reminted %d over existing evidence %d", again, first)
+		}
+	}
+}
+
+// TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue regresses
+// the race a racing caller used to observe path before its content was
+// synced, and a failed writer could remint a disagreeing value.
+func TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue(t *testing.T) {
+	root := t.TempDir()
+	const n = 6
+	results, errs := make([]uint64, n), make([]error, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := range n {
+		go func(i int) { defer wg.Done(); results[i], errs[i] = attemptGeneration(root, "attempt-concurrent") }(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil || results[i] == 0 || results[i] != results[0] {
+			t.Fatalf("call %d: result=%d err=%v, want non-zero %d", i, results[i], err, results[0])
+		}
+	}
+	entries, err := os.ReadDir(ownership.AttemptDir(root, "attempt-concurrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Fatalf("losing mint's temp file %q not cleaned up", e.Name())
 		}
 	}
 }

@@ -90,66 +90,60 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 
 // attemptGeneration mints and durably persists a generation once per
 // attempt, at ownership.GenerationFile under its own ownership.AttemptDir,
-// reused by every later launch of the same attempt: Factory #100 Gate 2
-// binds one generation to an attempt's whole lifetime, never to each
-// individual launch inside it -- a launch's own nonce is what stays
-// unique per launch instead (newOwnershipNonce). The file is created
-// with O_EXCL so two racing first launches of the same brand-new
-// attempt still agree on exactly one generation: the loser's O_EXCL
-// fails and it reads back whatever the winner wrote instead of minting
-// its own.
+// reused by every later launch of the same attempt (Factory #100 Gate 2:
+// one generation per attempt lifetime, never per launch). The value is
+// minted and fsynced into a private temp file, published at path only by
+// linking that complete file in, so path never holds a partial or
+// unsynced value and a failed mint never removes an already-published
+// path. A racing loser's Link fails with ErrExist and reads back the
+// winner's value instead of minting its own.
 func attemptGeneration(root, attempt string) (uint64, error) {
 	dir := ownership.AttemptDir(root, attempt)
 	if err := ensureOwnershipDir(root, dir); err != nil {
 		return 0, fmt.Errorf("host: prepare ownership directory: %w", err)
 	}
 	path := ownership.GenerationFile(root, attempt)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // runtime-owned ownership directory, never agent input
-	if err == nil {
-		generation, genErr := newOwnershipGeneration()
-		if genErr != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return 0, fmt.Errorf("host: mint ownership generation: %w", genErr)
+
+	generation, genErr := newOwnershipGeneration()
+	if genErr != nil {
+		return 0, fmt.Errorf("host: mint ownership generation: %w", genErr)
+	}
+	tmp, err := os.CreateTemp(dir, "generation.tmp-*") //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err != nil {
+		return 0, fmt.Errorf("host: create ownership generation marker: %w", err)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, writeErr := tmp.WriteString(strconv.FormatUint(generation, 10)); writeErr != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("host: persist ownership generation: %w", writeErr)
+	}
+	if syncErr := tmp.Sync(); syncErr != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("host: sync ownership generation: %w", syncErr)
+	}
+	if closeErr := tmp.Close(); closeErr != nil {
+		return 0, fmt.Errorf("host: persist ownership generation: %w", closeErr)
+	}
+
+	if linkErr := os.Link(tmp.Name(), path); linkErr != nil {
+		if !errors.Is(linkErr, os.ErrExist) {
+			return 0, fmt.Errorf("host: publish ownership generation marker: %w", linkErr)
 		}
-		if _, writeErr := f.WriteString(strconv.FormatUint(generation, 10)); writeErr != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return 0, fmt.Errorf("host: persist ownership generation: %w", writeErr)
+		data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
+		if readErr != nil {
+			return 0, fmt.Errorf("host: read ownership generation marker: %w", readErr)
 		}
-		// fsync the file, then its directory entry, before this mint is
-		// handed back as the one generation this attempt's whole
-		// lifetime binds to: Close alone guarantees neither, and an
-		// unsynced directory entry can vanish on crash, letting a later
-		// restart remint a second generation over evidence that exists.
-		if syncErr := f.Sync(); syncErr != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return 0, fmt.Errorf("host: sync ownership generation: %w", syncErr)
-		}
-		if closeErr := f.Close(); closeErr != nil {
-			_ = os.Remove(path)
-			return 0, fmt.Errorf("host: persist ownership generation: %w", closeErr)
-		}
+		// Retry the directory sync: a prior mint can have published
+		// this marker but still failed it.
 		if syncErr := syncDirFunc(dir); syncErr != nil {
 			return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
 		}
-		return generation, nil
+		won, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+		if parseErr != nil || won == 0 {
+			return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
+		}
+		return won, nil
 	}
-	if !errors.Is(err, os.ErrExist) {
-		return 0, fmt.Errorf("host: open ownership generation marker: %w", err)
-	}
-	data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
-	if readErr != nil {
-		return 0, fmt.Errorf("host: read ownership generation marker: %w", readErr)
-	}
-	generation, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-	if parseErr != nil || generation == 0 {
-		return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
-	}
-	// A prior mint can have written this marker but still failed its own
-	// directory sync above: retry that sync here rather than let this
-	// read silently report success for unconfirmed durability.
 	if syncErr := syncDirFunc(dir); syncErr != nil {
 		return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
 	}

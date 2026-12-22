@@ -174,9 +174,11 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID string) (forced bool, err error) {
 	attemptDir := ownership.AttemptDir(home, attempt)
 
-	hasOldRecord, err := hasOwnershipRecord(ctx, attemptDir)
-	if err != nil {
-		return false, err
+	hasOldRecord, recordErr := hasOwnershipRecord(ctx, attemptDir)
+	if recordErr != nil {
+		// Never abort Recover on unreadable evidence: force
+		// reconciliation like an unproven launch, not an error.
+		return true, nil
 	}
 	if hasOldRecord {
 		decision, _ := procs.RecoverManagedAttempt(ctx, attemptDir)
@@ -220,7 +222,8 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID st
 // hasOwnershipRecord reports whether dir already holds an ownership
 // record (the pre-c794d75 layout's shape), as opposed to an AttemptDir
 // that exists only for its GenerationFile or does not exist at all. Any
-// other error propagates, never silently read as "no record".
+// other error, malformed evidence included, propagates, never read as
+// "no record".
 func hasOwnershipRecord(ctx context.Context, dir string) (bool, error) {
 	lock, err := ownership.Acquire(ctx, dir)
 	if err != nil {

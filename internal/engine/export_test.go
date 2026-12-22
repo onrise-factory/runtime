@@ -103,12 +103,7 @@ func BaseCommitForAttemptForTest(ctx context.Context, e *Engine, attemptID strin
 	return row.BaseCommit, nil
 }
 
-// BindManagedAttemptForTest calls this package's own bindManagedAttempt
-// directly, so a test can exercise Factory #100 Gate 2's first approved
-// slice -- an explicit managed marker and generation binding, persisted
-// atomically with this attempt's own engine_attempts row -- without any
-// production code path (Start, Recover) ever calling it, since none
-// does yet.
+// BindManagedAttemptForTest calls bindManagedAttempt directly.
 func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, attempt core.Attempt, generation uint64) error {
 	return e.bindManagedAttempt(ctx, attemptRow{
 		AttemptID:  string(attempt.ID),
@@ -119,11 +114,7 @@ func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, att
 	}, generation)
 }
 
-// ManagedAttemptForTest returns the managed marker and generation this
-// package's own bookkeeping holds for attemptID, read back the same way
-// loadAttemptRow does for production code -- letting a test verify a
-// managed binding without reaching into this package's unexported
-// attemptRow fields itself.
+// ManagedAttemptForTest returns the managed marker and generation for attemptID.
 func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (managed bool, generation uint64, err error) {
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
@@ -132,11 +123,7 @@ func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (ma
 	return row.Managed, row.Generation, nil
 }
 
-// AttemptWorkflowStatusForTest returns attemptID's current DBOS
-// workflow status directly -- letting a test assert exactly what a
-// managed attempt's denied replay left DBOS's own status as, rather
-// than inferring it only from Store-side or executor-call-count side
-// effects that a different failure could coincidentally also produce.
+// AttemptWorkflowStatusForTest returns attemptID's current DBOS workflow status directly.
 func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowStatusType, error) {
 	handle, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, attemptID)
 	if err != nil {
@@ -149,14 +136,7 @@ func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowSt
 	return st.Status, nil
 }
 
-// MarkManagedForTest force-sets attemptID's already-existing
-// engine_attempts row to managed with generation, bypassing
-// bindManagedAttempt's insert-only contract. It exists only to simulate
-// a managed attempt whose DBOS workflow was already started under the
-// legacy path before Factory #100 Gate 2's real activation (still
-// in-progress, separate work) ever creates one that way -- the
-// "restart/queued" replay scenario, as opposed to bindManagedAttempt's
-// own "missing workflow" scenario.
+// MarkManagedForTest force-sets attemptID's existing row to managed with generation.
 func MarkManagedForTest(ctx context.Context, e *Engine, attemptID string, generation uint64) error {
 	_, err := e.db.ExecContext(ctx, `UPDATE engine_attempts SET managed = 1, generation = ? WHERE attempt_id = ?`, generation, attemptID)
 	return err
