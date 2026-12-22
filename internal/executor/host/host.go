@@ -9,6 +9,8 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,6 +81,7 @@ type Executor struct {
 	settingsRoot     string
 	commandWrapper   func(string, []string) (string, []string)
 	fenced           *fencedLaunch
+	managedHome      string
 }
 
 type fencedLaunch struct {
@@ -90,10 +93,32 @@ type fencedLaunch struct {
 // ErrFencedStartup identifies a failed or unverified opt-in launch.
 var ErrFencedStartup = errors.New("host: fenced startup failed")
 
+// ErrUnmanagedAttempt means Run was asked to launch a step for an attempt
+// whose generation WithManagedFencing requires but that nothing durably
+// bound (ownership.BindGeneration) before this call. It never launches an
+// unmanaged agent process as a fallback.
+var ErrUnmanagedAttempt = errors.New("host: attempt has no durably bound generation")
+
 // WithFencedLaunch is an internal, trusted-caller option. The permit,
 // directory and probe must come from the runtime, never from agent input.
+// It fixes one launch's dir and permit for this Executor's whole
+// lifetime; WithManagedFencing is the default, per-call alternative that
+// production uses instead (Factory #100's activation).
 func WithFencedLaunch(dir string, permit ownership.Record, probe func() *exec.Cmd) Option {
 	return func(e *Executor) { e.fenced = &fencedLaunch{dir, permit, probe} }
+}
+
+// WithManagedFencing turns on the default, by-default managed host launch:
+// before every Run, the executor reads back input's attempt generation
+// (already durably bound by the pipeline before this Engine was opened --
+// see engine.WithManagedGeneration), reserves a fresh per-step launch
+// directory under home, and fences the real claude/codex process behind
+// the same verified probe-then-launch adapter WithFencedLaunch uses for a
+// single fixed launch. home is the runtime's own ONRISE_HOME-shaped
+// directory, never agent input. It is ignored when WithFencedLaunch (the
+// single fixed launch, test-only today) is also given.
+func WithManagedFencing(home string) Option {
+	return func(e *Executor) { e.managedHome = home }
 }
 
 // Option configures an Executor.
@@ -247,7 +272,14 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, err
 	}
 	if e.fenced != nil {
-		return e.runFenced(ctx, input, cmd, cliVersion)
+		return e.runFenced(ctx, input, cmd, cliVersion, e.fenced.dir, e.fenced.permit, e.fenced.probe)
+	}
+	if e.managedHome != "" {
+		dir, permit, probe, err := e.managedFencing(input, claudePath)
+		if err != nil {
+			return core.StepResult{}, err
+		}
+		return e.runFenced(ctx, input, cmd, cliVersion, dir, permit, probe)
 	}
 
 	// Plain os.Pipe() pairs, owned entirely by us, rather than
@@ -846,6 +878,50 @@ func (e *Executor) resolveClaudePath() (string, error) {
 		return "", fmt.Errorf("%w: run `onrise doctor`", ErrClaudeNotFound)
 	}
 	return path, nil
+}
+
+// managedFencing derives this one Run call's launch directory and permit
+// from input and e.managedHome, for WithManagedFencing's default path.
+// The generation must already be durably bound (ownership.BindGeneration,
+// called by the pipeline before Open) -- a fresh (never-before-seen)
+// generation here means this attempt was never admitted as managed, so
+// this fails closed rather than launching with a generation nobody else
+// durably agreed to.
+func (e *Executor) managedFencing(input core.StepInput, claudePath string) (string, ownership.Record, func() *exec.Cmd, error) {
+	generation, fresh, err := ownership.ReserveGeneration(e.managedHome, input.AttemptID)
+	if err != nil {
+		return "", ownership.Record{}, nil, fmt.Errorf("host: read attempt generation: %w", err)
+	}
+	if fresh {
+		return "", ownership.Record{}, nil, fmt.Errorf("%w: %s", ErrUnmanagedAttempt, input.AttemptID)
+	}
+	dir, err := ownership.EnsureLaunchDir(e.managedHome, input.AttemptID, input.StepID)
+	if err != nil {
+		return "", ownership.Record{}, nil, fmt.Errorf("host: prepare launch directory: %w", err)
+	}
+	nonce, err := newLaunchNonce()
+	if err != nil {
+		return "", ownership.Record{}, nil, fmt.Errorf("host: mint launch nonce: %w", err)
+	}
+	permit := ownership.Record{Attempt: input.AttemptID, Generation: generation, Nonce: nonce}
+	env := filterEnv(e.env)
+	probe := func() *exec.Cmd {
+		cmd := exec.Command(claudePath, e.cli.versionArgs()...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input
+		cmd.Env = env
+		return cmd
+	}
+	return dir, permit, probe, nil
+}
+
+// newLaunchNonce mints an unpredictable, printable nonce for one launch's
+// ownership.Record, distinguishing it from any other launch that ever
+// reuses the same attempt and generation (a restart of the same step).
+func newLaunchNonce() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
 }
 
 // lookPathInEnv looks up file against the PATH value found in env,

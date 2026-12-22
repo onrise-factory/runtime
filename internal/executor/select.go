@@ -18,7 +18,7 @@ import (
 func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
-		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
+		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs")), host.WithManagedFencing(home)), nil
 	case 1:
 		store, err := config.Load(config.WithHome(home))
 		if err != nil {

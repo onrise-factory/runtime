@@ -114,19 +114,20 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
 	attemptID := string(attempt.ID)
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithPrelaunchCheck(func() error {
-		// Factory #100 Gate 2: bind this attempt's own generation,
-		// durably, before DBOS ever launches its workflow. This only
-		// mints and persists the value (ownership.BindGeneration is
-		// never itself a replay or a signal); the engine's own
-		// managed-attempt binding and the host's later real launch, once
-		// activated, read this same file back instead of minting an
-		// independent one. A failure here -- including ctx already being
-		// cancelled -- leaves ensureLaunched's launchOnce holding the
-		// error, so DBOS's own Launch never runs and nothing executes.
-		_, err := ownership.BindGeneration(p.options.Home, attemptID)
-		return err
-	}))
+	// Factory #100 Gate 2 activation: bind this attempt's own generation,
+	// durably, before the engine is even opened -- never a replay or a
+	// signal, only minting and persisting the value. engine.Open's
+	// WithManagedGeneration option requires this to have already
+	// happened (engine.Start rejects a fresh generation outright), so
+	// Open's own managed-attempt binding and the default host launch's
+	// later fenced launch (host.WithManagedFencing) read this same file
+	// back instead of either one minting an independent value. A failure
+	// here leaves the run without an engine at all: nothing launches.
+	generation, err := ownership.BindGeneration(p.options.Home, attemptID)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: bind attempt generation: %w", err)
+	}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithManagedGeneration(generation))
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}

@@ -79,6 +79,21 @@ func LaunchDir(home, attempt, stepID string) (string, error) {
 	return filepath.Join(AttemptDir(home, attempt), LaunchesSubdir, id), nil
 }
 
+// EnsureLaunchDir creates and durably syncs LaunchDir's own directory for
+// one launch of attempt's stepID. Reserve's own Acquire requires the
+// directory to already exist, so the default managed host launch calls
+// this once per step immediately before Reserve.
+func EnsureLaunchDir(home, attempt, stepID string) (string, error) {
+	dir, err := LaunchDir(home, attempt, stepID)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureGenerationDir(home, dir); err != nil {
+		return "", fmt.Errorf("ownership: prepare launch directory: %w", err)
+	}
+	return dir, nil
+}
+
 // BindGeneration durably mints attempt's own generation, once, the
 // first time it is called for that attempt, and returns the same
 // value on every later call -- Factory #100 Gate 2's own requirement
