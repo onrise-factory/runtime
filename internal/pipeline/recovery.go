@@ -663,7 +663,17 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 	if err != nil {
 		return fmt.Errorf("pipeline: open engine for recovery: %w", err)
 	}
-	defer func() { _ = eng.Close() }()
+	// closeOwned is false once this call hands eng's Close off to the
+	// detached goroutine below (recoveryStepAwaitBound's own ceiling
+	// elapsed while the step was still genuinely executing): that
+	// goroutine, not this defer, becomes the one place Close ever runs
+	// for this eng, so it is never run twice and never run early.
+	closeOwned := true
+	defer func() {
+		if closeOwned {
+			_ = eng.Close()
+		}
+	}()
 	if err := eng.Recover(ctx); err != nil {
 		return err
 	}
@@ -708,7 +718,33 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 		awaitCtx, cancel := context.WithTimeout(context.Background(), recoveryStepAwaitBound)
 		defer cancel()
 		if awaitErr := eng.AwaitStepExecutionDone(awaitCtx, attemptID); awaitErr != nil {
-			return awaitErr
+			// recoveryStepAwaitBound's own ceiling elapsed, but that
+			// alone never proves the step itself is done -- a real step
+			// may legitimately still be running past it. Returning
+			// awaitErr here (the old behaviour) would still run the
+			// defer above and Close while it is: an interrupted step's
+			// result is never checkpointed, so the next recovery would
+			// replay (duplicate) it instead of resuming past it -- the
+			// exact bug the ceiling exists to bound, just past a longer
+			// horizon (pass 4 review, finding 2). Raising the ceiling
+			// again would only move that horizon, not remove it, so
+			// instead this call now returns without ever closing eng
+			// itself, and hands Close off to a goroutine that waits
+			// however long the step actually needs -- unbounded, since
+			// no bound here can ever be safe -- and closes only once
+			// AwaitStepExecutionDone's own done-channel genuinely
+			// confirms it: a detached, one-shot wait that always
+			// terminates (a step always eventually returns, successful
+			// or not) and runs exactly once, never left to race the
+			// defer above.
+			closeOwned = false
+			go func() { //nolint:gosec // deliberately context.Background(), not ctx: ctx may already be done, and this wait must outlive this call's own return
+				_ = eng.AwaitStepExecutionDone(context.Background(), attemptID)
+				_ = eng.Close()
+				if p.onDeferredRecoveryCloseForTest != nil {
+					p.onDeferredRecoveryCloseForTest()
+				}
+			}()
 		}
 		if !errors.Is(err, engine.ErrWaitForEventTimeout) {
 			// A genuine ctx cancellation, now safely past any active step:
@@ -726,7 +762,10 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 // step to reach a safe, durably-checkpointed stopping point before this
 // call's deferred Close runs -- generous for any real step, but never an
 // indefinite hang (pass 3 review, blocker 3: "no hangs").
-const recoveryStepAwaitBound = 30 * time.Second
+// A var, not a const, solely so a test can shrink it (restoring it
+// after) to exercise genuine expiry deterministically and fast, rather
+// than for 30 real seconds.
+var recoveryStepAwaitBound = 30 * time.Second
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {
 	dbURL := url.URL{Scheme: "file", Path: filepath.Join(p.options.Home, "onrise.db"), RawQuery: "mode=ro"}

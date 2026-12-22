@@ -53,7 +53,17 @@ type Options struct {
 	IssueNumber int
 }
 
-type Pipeline struct{ options Options }
+type Pipeline struct {
+	options Options
+
+	// onDeferredRecoveryCloseForTest, if set, is called once a detached
+	// reconcileManagedEngine goroutine (recoveryStepAwaitBound's own
+	// ceiling elapsed while a step was still genuinely executing) has
+	// actually closed its own Engine -- a determinism seam for a Close
+	// this package can no longer wait for synchronously (pass 4 review,
+	// finding 2). Always nil in production.
+	onDeferredRecoveryCloseForTest func()
+}
 
 type RunResult struct {
 	Run     core.Run

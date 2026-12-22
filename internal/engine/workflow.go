@@ -232,6 +232,40 @@ func (e *Engine) awaitRunScope(ctx context.Context, attemptID string) error {
 	return ctx.Err()
 }
 
+// enforceRunScopeAfterStep re-checks the exact guard awaitRunScope's own
+// embedded call (inside RunAsStep's closure, above) enforces on a step's
+// first-ever execution -- but RunAsStep only ever runs that closure
+// once: once a step is durably checkpointed successful, DBOS's own
+// replay (Launch, or this package's own Recover, either landing in a
+// process whose own WithRunScope may by then disagree) returns the
+// memoized result without ever invoking the closure again (RunAsStep's
+// own doc comment: unlike a workflow-cancelled step, a completed one's
+// outcome IS checkpointed). The row was foreign to this engine the
+// instant this call reads it, yet nothing downstream of RunAsStep ever
+// re-checked that -- runAttempt's own post-step effects
+// (ensureWaitingApproval/signalWaiter, finishRun,
+// recordApprovalAndFinish) ran unconditionally on every such re-entry,
+// managed or legacy alike, letting a replay in the wrong engine signal
+// or finish a run it was never scoped to touch (pass 4 review, finding
+// 1). Called fresh on every re-entry, strictly before any of those
+// effects, so a foreign replay parks here instead -- exactly as
+// awaitRunScope already parks a foreign row's own first execution, via
+// a freshly registered stepExecution so Cancel/Close can still find and
+// interrupt it (the one RunAsStep's own stepCtx, already unregistered
+// by endStepExec by the time this runs, no longer can). A no-op
+// whenever e.runScope agrees or is unset -- the one already-tested
+// same-run gated waitingApproval path -- so this never changes behavior
+// there, and never gives DBOS's own replay a reason to diverge, since
+// e.runScope is fixed for this Engine instance's whole lifetime.
+func (e *Engine) enforceRunScopeAfterStep(attemptID, runID string) error {
+	if e.runScope == "" || runID == e.runScope {
+		return nil
+	}
+	ctx, se := e.ensureStepExec(attemptID)
+	defer e.endStepExec(attemptID, se)
+	return e.awaitRunScope(ctx, attemptID)
+}
+
 // awaitAdmissionIfUnproven guards runAttempt's decision points: a no-op unless managed and unadmitted.
 func (e *Engine) awaitAdmissionIfUnproven(attemptID, runID string) error {
 	managed, err := e.isAttemptManagedNow(attemptID)
@@ -391,6 +425,12 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 	})
 	e.endStepExec(input.AttemptID, se)
 	if err != nil {
+		return attemptResult{}, err
+	}
+
+	// Re-enforced here, not only inside the closure above: see
+	// enforceRunScopeAfterStep (pass 4 review, finding 1).
+	if err := e.enforceRunScopeAfterStep(input.AttemptID, row.RunID); err != nil {
 		return attemptResult{}, err
 	}
 
