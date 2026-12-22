@@ -49,10 +49,13 @@ func randomHex(t *testing.T, n int) string {
 	return hex.EncodeToString(b)
 }
 
-// throwawayAgent starts a dedicated ssh-agent in a temporary directory,
-// generates a throwaway ed25519 key, loads it into that agent only, and
-// registers cleanup of the agent, the key and the temp directory. It never
-// touches the real user's own SSH_AUTH_SOCK or keys.
+// throwawayAgent starts a dedicated ssh-agent bound, with -a, to a socket
+// in a short directory from os.MkdirTemp rather than under t.TempDir():
+// t.TempDir() nests the test name into the path, which can exceed the
+// roughly 104-byte UNIX socket path limit on macOS. It generates a
+// throwaway ed25519 key, loads it into that agent only, and registers
+// cleanup of the agent, the key and the socket directory. It never touches
+// the real user's own SSH_AUTH_SOCK or keys.
 func throwawayAgent(t *testing.T) (sock, pubKey string) {
 	t.Helper()
 	agentPath, err := exec.LookPath("ssh-agent")
@@ -65,17 +68,20 @@ func throwawayAgent(t *testing.T) (sock, pubKey string) {
 	if _, err := exec.LookPath("ssh-add"); err != nil {
 		t.Skip("real sbx test needs ssh-add: missing")
 	}
-	dir := t.TempDir()
-	out, err := exec.Command(agentPath, "-s").Output() //nolint:gosec // fixed binary, no untrusted args
+	sockDir, err := os.MkdirTemp("", "sbxssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock = filepath.Join(sockDir, "a")
+	out, err := exec.Command(agentPath, "-a", sock, "-s").Output() //nolint:gosec // fixed binary, test-chosen socket path
 	if err != nil {
 		t.Fatalf("start throwaway ssh-agent: %v", err)
 	}
-	sockMatch := regexp.MustCompile(`SSH_AUTH_SOCK=([^;]+);`).FindSubmatch(out)
 	pidMatch := regexp.MustCompile(`SSH_AGENT_PID=(\d+);`).FindSubmatch(out)
-	if sockMatch == nil || pidMatch == nil {
+	if pidMatch == nil {
 		t.Fatalf("parse throwaway ssh-agent output: %q", out)
 	}
-	sock = string(sockMatch[1])
 	pid := string(pidMatch[1])
 	t.Cleanup(func() {
 		killCmd := exec.Command(agentPath, "-k") //nolint:gosec // fixed binary, no untrusted args
@@ -83,6 +89,7 @@ func throwawayAgent(t *testing.T) (sock, pubKey string) {
 		_ = killCmd.Run()
 	})
 
+	dir := t.TempDir()
 	keyPath := filepath.Join(dir, "id_ed25519")
 	if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath, "-C", "realsbxtest").CombinedOutput(); err != nil { //nolint:gosec // fixed args, test-owned temp path
 		t.Fatalf("generate throwaway key: %v: %s", err, out)
@@ -233,8 +240,7 @@ func parseProbeResult(t *testing.T, transcript []byte) probeResult {
 // agent with a loaded key. A positive control first proves the probe itself
 // can list and sign through a sandbox with forwarding left on, through both
 // the usual socket and the gateway relay, before the negative claude/codex
-// cases are trusted. The orchestrator runs this test and supplies its
-// output; this agent never runs it (testing.Short() skips it first).
+// cases are trusted.
 func TestRealSbx_NoAgentForwarded(t *testing.T) {
 	realPath := requireRealSbx(t)
 	sock, pubKey := throwawayAgent(t)
@@ -249,7 +255,11 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 	t.Setenv("REALSBX_PATH", realPath)
 	t.Setenv("REALSBX_STATE", stateFile)
 	t.Setenv("REALSBX_PROBE_SCRIPT", probeScript)
-	t.Setenv("PATH", wrapperDir)
+	// Put the wrapper directory first, but keep the rest of the original
+	// PATH after it: the wrapper forwards to REALSBX_PATH directly, but the
+	// sandbox commands it forwards (and the probe script running inside the
+	// sandbox) still need the rest of the host's PATH.
+	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// Set on the test process itself, and left set through every call
 	// below, including sbx.New and Executor.Run: the fix under test is
 	// sbxEnv() actively stripping a real, loaded agent reference from the
@@ -271,25 +281,32 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 	if out, err := runSbx("run", "claude", work, "--detach", "--name", ctrlName, "--skills", "off"); err != nil {
 		t.Fatalf("create control sandbox: %v: %s", err, out)
 	}
-	t.Cleanup(func() {
+	// Removed exactly once: on the success path below, or by this cleanup
+	// if the test fails first. A removal failure is always a test error.
+	ctrlRemoved := false
+	removeCtrl := func() {
+		if ctrlRemoved {
+			return
+		}
+		ctrlRemoved = true
 		if out, err := runSbx("rm", "--force", ctrlName); err != nil {
 			t.Errorf("remove control sandbox: %v: %s", err, out)
 		}
-	})
+	}
+	t.Cleanup(removeCtrl)
 	ctrlOut, err := runSbx("exec", ctrlName, "sh", "-c", probeScript)
 	if err != nil {
 		t.Fatalf("positive control probe: %v: %s", err, ctrlOut)
 	}
 	ctrl := parseProbeResult(t, ctrlOut)
-	if !ctrl.UsualApplicable || !ctrl.UsualListed || !ctrl.UsualSigned {
+	if !ctrl.UsualApplicable || !ctrl.UsualRaw || !ctrl.UsualListed || !ctrl.UsualSigned {
 		t.Fatalf("positive control: usual path did not list and sign: %+v", ctrl)
 	}
-	if !ctrl.GatewayRelayStarted || !ctrl.GatewayListed || !ctrl.GatewaySigned {
+	if !ctrl.GatewayRelayStarted || !ctrl.GatewayRaw || !ctrl.GatewayListed || !ctrl.GatewaySigned {
 		t.Fatalf("positive control: gateway path did not list and sign: %+v", ctrl)
 	}
-	if out, err := runSbx("rm", "--force", ctrlName); err != nil {
-		t.Fatalf("remove control sandbox: %v: %s", err, out)
-	}
+	t.Logf("positive control probe result: %+v", ctrl)
+	removeCtrl()
 
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
 	if err != nil {
@@ -331,10 +348,20 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 			if agent == "codex" {
 				input.Args = []string{"codex"}
 			}
-			if _, err := e.Run(ctx, input); err != nil {
+			stepResult, err := e.Run(ctx, input)
+			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
+			if stepResult.Status != core.StepSucceeded {
+				t.Fatalf("Run status = %s, want %s", stepResult.Status, core.StepSucceeded)
+			}
 			result := parseProbeResult(t, transcript.Bytes())
+			// Without this, a relay that never started would make listing
+			// and signing fail for the wrong reason, and the test would
+			// pass without having tested the gateway path at all.
+			if !result.GatewayRelayStarted {
+				t.Fatal("gateway relay never started: the gateway path was not exercised")
+			}
 			if result.UsualRaw || result.UsualListed || result.UsualSigned {
 				t.Fatalf("usual path reached the throwaway agent: %+v", result)
 			}
@@ -344,6 +371,7 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 			if result.SignatureFileExists {
 				t.Fatal("a signature file existed despite no agent being reachable")
 			}
+			t.Logf("%s probe result: %+v", agent, result)
 		})
 	}
 }

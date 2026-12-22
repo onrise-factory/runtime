@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 )
 
 func statePath() string {
@@ -63,12 +62,7 @@ func loadNames(path string) map[string]bool {
 	return names
 }
 
-func recordName(path, name string) {
-	names := loadNames(path)
-	if names[name] {
-		return
-	}
-	names[name] = true
+func writeNames(path string, names map[string]bool) {
 	list := make([]string, 0, len(names))
 	for n := range names {
 		list = append(list, n)
@@ -84,6 +78,28 @@ func recordName(path, name string) {
 	}
 }
 
+func recordName(path, name string) {
+	names := loadNames(path)
+	if names[name] {
+		return
+	}
+	names[name] = true
+	writeNames(path, names)
+}
+
+// forgetName removes name from the recorded set, called only after a "rm"
+// of it has been forwarded successfully. Without this, a later "ls -q"
+// would keep reporting the removed sandbox, and sbx.New's own sweep would
+// try to remove it a second time and fail.
+func forgetName(path, name string) {
+	names := loadNames(path)
+	if !names[name] {
+		return
+	}
+	delete(names, name)
+	writeNames(path, names)
+}
+
 func reject(reason string) {
 	fmt.Fprintf(os.Stderr, "realagentwrapper: refused: %s\n", reason)
 	os.Exit(1)
@@ -93,18 +109,6 @@ func flagValue(args []string, flag string) (string, bool) {
 	for i, a := range args {
 		if a == flag && i+1 < len(args) {
 			return args[i+1], true
-		}
-	}
-	return "", false
-}
-
-// positionalAfter returns the first argument in args that is not a flag
-// (does not start with "-"), used to find a sandbox name passed as a bare
-// positional argument, such as "rm --force <name>".
-func positionalAfter(args []string) (string, bool) {
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			return a, true
 		}
 	}
 	return "", false
@@ -154,25 +158,33 @@ func main() {
 		recordName(state, name)
 		forward(args)
 	case "rm":
-		for _, a := range args {
-			if a == "--all" {
-				reject("rm --all")
-			}
+		// Only the exact shape the executor and this test use: one name,
+		// nothing else. "rm --force mine someone-elses" is rejected, not
+		// silently allowed because the first name was recorded.
+		if len(args) != 3 || args[1] != "--force" {
+			reject(`rm: want exactly "rm --force <name>"`)
 		}
-		name, ok := positionalAfter(args[1:])
-		if !ok || !loadNames(state)[name] {
+		name := args[2]
+		if !loadNames(state)[name] {
 			reject("rm of a sandbox this test did not create")
 		}
 		forward(args)
+		forgetName(state, name)
 	case "policy":
-		name, ok := flagValue(args, "--sandbox")
-		if !ok || !loadNames(state)[name] {
+		if len(args) != 6 || args[1] != "allow" || args[2] != "network" || args[4] != "--sandbox" {
+			reject(`policy: want exactly "policy allow network <host> --sandbox <name>"`)
+		}
+		name := args[5]
+		if !loadNames(state)[name] {
 			reject("policy for a sandbox this test did not create")
 		}
 		forward(args)
 	case "stop":
-		name, ok := positionalAfter(args[1:])
-		if !ok || !loadNames(state)[name] {
+		if len(args) != 2 {
+			reject(`stop: want exactly "stop <name>"`)
+		}
+		name := args[1]
+		if !loadNames(state)[name] {
 			reject("stop of a sandbox this test did not create")
 		}
 		forward(args)
