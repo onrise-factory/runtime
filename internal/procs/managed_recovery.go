@@ -114,20 +114,24 @@ func stopSurvivingGroup(ctx context.Context, id Identity) error {
 	if groupIsEmpty(id.GroupID) {
 		return nil
 	}
-	// id.PID was independently confirmed dead above (FindStale/StopIdentity
-	// found no live match for it): the signal about to go to id.GroupID is
-	// authorized only by that numeric pgid still appearing non-empty, not
-	// by any live process this function has verified. Because this
-	// package always starts its own group leader with GroupID == PID, the
-	// only way the OS can hand that same numeric id to a brand-new,
-	// unrelated group is by reusing id.PID itself as a live process's own
-	// PID -- so re-checking id.PID immediately before signalling, the
-	// same way StopIdentity re-checks immediately before its own signal,
-	// is what rules that out. Finding it alive again, for any start time,
-	// means the numeric match is no longer proof of ownership: reconcile
-	// instead of signalling a stranger's group.
-	if _, lookupErr := DefaultLookup(id.PID); lookupErr == nil {
-		return fmt.Errorf("%w: pid %d for attempt leader appears reused; refusing to signal group %d", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
+	// id.PID was independently confirmed dead above, but a bare re-check
+	// of its liveness immediately before this signal cannot by itself
+	// establish continuity through the signal: a userspace check and a
+	// userspace syscall are never fully atomic, the same residual gap
+	// StopIdentity's own doc already lives with. What this applies
+	// instead is the one standard of authority this package already
+	// trusts everywhere else -- PID together with GroupID, the exact
+	// pair that makes a process its own group's leader here (GroupID ==
+	// PID). A live process whose own GroupID differs from id.GroupID is
+	// not a target kill(-id.GroupID, ...) can ever reach, so finding one
+	// changes nothing. Only a live process that IS the leader of this
+	// exact same-numbered group is refused: the OS has already handed
+	// this numeric slot to a new, unrelated leader, so the match is no
+	// longer proof of this attempt's own ownership.
+	if live, lookupErr := DefaultLookup(id.PID); lookupErr == nil {
+		if live.GroupID == id.GroupID {
+			return fmt.Errorf("%w: pid %d is now a live leader of group %d; refusing to signal it", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
+		}
 	} else if !errors.Is(lookupErr, ErrProcessNotFound) {
 		return lookupErr
 	}

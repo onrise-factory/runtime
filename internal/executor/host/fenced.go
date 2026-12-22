@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -99,7 +100,7 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 // its own.
 func attemptGeneration(root, attempt string) (uint64, error) {
 	dir := ownership.AttemptDir(root, attempt)
-	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err := ensureOwnershipDir(dir); err != nil {
 		return 0, fmt.Errorf("host: prepare ownership directory: %w", err)
 	}
 	path := ownership.GenerationFile(root, attempt)
@@ -116,16 +117,11 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 			_ = os.Remove(path)
 			return 0, fmt.Errorf("host: persist ownership generation: %w", writeErr)
 		}
-		// fsync the file, then the directory entry that names it, before
-		// this mint is ever handed back as the one generation this
-		// attempt's whole lifetime binds to -- the same value the
-		// separate engine activation worker durably records for its own
-		// generation-bound replay. Close alone guarantees neither: on a
-		// crash, an unsynced file can lose its contents, and even a
-		// fully-synced file's O_CREAT|O_EXCL directory entry can still
-		// vanish if the directory itself is never synced, making a later
-		// restart see no marker at all and mint a second, different
-		// generation over evidence that already exists.
+		// fsync the file, then its directory entry, before this mint is
+		// handed back as the one generation this attempt's whole
+		// lifetime binds to: Close alone guarantees neither, and an
+		// unsynced directory entry can vanish on crash, letting a later
+		// restart remint a second generation over evidence that exists.
 		if syncErr := f.Sync(); syncErr != nil {
 			_ = f.Close()
 			_ = os.Remove(path)
@@ -135,7 +131,7 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 			_ = os.Remove(path)
 			return 0, fmt.Errorf("host: persist ownership generation: %w", closeErr)
 		}
-		if syncErr := syncDir(dir); syncErr != nil {
+		if syncErr := syncDirFunc(dir); syncErr != nil {
 			return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
 		}
 		return generation, nil
@@ -151,13 +147,53 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 	if parseErr != nil || generation == 0 {
 		return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
 	}
+	// A prior mint can have written this marker but still failed its own
+	// directory sync above: retry that sync here rather than let this
+	// read silently report success for unconfirmed durability.
+	if syncErr := syncDirFunc(dir); syncErr != nil {
+		return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
+	}
 	return generation, nil
 }
 
-// syncDir fsyncs dir itself, so a directory entry created in it (the
-// generation marker's O_CREAT|O_EXCL above) is as durable against a crash
-// as the file's own fsynced contents, not only readable until the next
-// one.
+// ensureOwnershipDir is os.MkdirAll(dir, 0o700), plus fsyncing the parent
+// of every directory this call actually creates, shallowest first: each
+// is a new entry that must survive a crash too, not just the generation
+// file inside it. A directory that already existed is left unsynced.
+func ensureOwnershipDir(dir string) error {
+	var created []string
+	for cur := dir; ; {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		created = append(created, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return err
+	}
+	for i := len(created) - 1; i >= 0; i-- {
+		if err := syncDirFunc(filepath.Dir(created[i])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncDirFunc is syncDir, indirected so a test can deterministically
+// inject a sync failure for a chosen directory -- a real fsync failure
+// (ENOSPC, a remounted-read-only volume, a failing block device) is not
+// something a unit test can reliably provoke by picking a path.
+var syncDirFunc = syncDir
+
+// syncDir fsyncs dir itself, so an entry just created in it is as durable
+// against a crash as the entry's own fsynced contents.
 func syncDir(dir string) error {
 	d, err := os.Open(dir) //nolint:gosec // runtime-owned ownership directory, never agent input
 	if err != nil {

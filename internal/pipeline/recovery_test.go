@@ -330,6 +330,29 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 // must resolve to the same launch directory as.
 const testManagedStepID = "0/run_agent"
 
+// beginRunningOwnershipAt is the shared dir/attemptID-level primitive for
+// beginRunningOwnership and beginRunningOwnershipAtAttemptDir below.
+func beginRunningOwnershipAt(t *testing.T, dir, attemptID string, helper, agent procs.Identity) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	rec := ownership.Record{Attempt: attemptID, Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	if err := lock.Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.AgentPID = agent.PID
+	rec.AgentStart = agent.StartTime
+	if err := lock.Running(rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func beginRunningOwnership(t *testing.T, home, attempt string, helper, agent procs.Identity) {
 	t.Helper()
 	dir, err := ownership.LaunchDir(home, attempt, testManagedStepID)
@@ -340,23 +363,14 @@ func beginRunningOwnership(t *testing.T, home, attempt string, helper, agent pro
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	lock, err := ownership.Acquire(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lock.Close() }()
-	rec := ownership.Record{Attempt: id, Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
-	if err := lock.Begin(rec); err != nil {
-		t.Fatal(err)
-	}
-	rec.AgentPID = agent.PID
-	rec.AgentStart = agent.StartTime
-	if err := lock.Running(rec); err != nil {
-		t.Fatal(err)
-	}
+	beginRunningOwnershipAt(t, dir, id, helper, agent)
+}
+
+// beginRunningOwnershipAtAttemptDir plants the pre-c794d75 layout: one
+// record directly at AttemptDir, not under LaunchesSubdir.
+func beginRunningOwnershipAtAttemptDir(t *testing.T, home, attempt string, helper, agent procs.Identity) {
+	t.Helper()
+	beginRunningOwnershipAt(t, ownership.AttemptDir(home, attempt), attempt, helper, agent)
 }
 
 // deadProcess starts and fully reaps a process, returning the Identity it
@@ -413,6 +427,70 @@ func TestRecover_ManagedAttemptLiveHelperPreservesLeaderAndReconciles(t *testing
 	}
 	if record.Status != stepNeedsReconcile {
 		t.Fatalf("step status = %s, want %s", record.Status, stepNeedsReconcile)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_ManagedAttemptOldLayoutRecordAtAttemptDirStillVerified proves
+// the pre-c794d75 layout (one record directly at AttemptDir) is still
+// independently re-verified, not bypassed by today's per-launch lookup.
+func TestRecover_ManagedAttemptOldLayoutRecordAtAttemptDirStillVerified(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	helper, agent := liveProcess(t), liveProcess(t)
+	beginRunningOwnershipAtAttemptDir(t, home, "attempt1", helper, agent)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (no replay without proof for the pre-launches-subdir layout)", spy.resets)
+	}
+	if !procs.IsAlive(helper.PID) || !procs.IsAlive(agent.PID) {
+		t.Fatal("a process recorded under the old layout was signalled")
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile proves a
+// stepID naming a launch its own LaunchesSubdir evidence lacks, while a
+// different launch of the same attempt does have evidence, is
+// inconsistent and never silently treated as safe to replay.
+func TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	otherDir, err := ownership.LaunchDir(home, "attempt1", "1/other_step")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := ownership.LaunchID("attempt1", "1/other_step")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.Reserve(context.Background(), otherDir, ownership.Record{Attempt: otherID, Generation: 1, Nonce: "n", HelperPID: os.Getpid(), HelperStart: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (current step's own launch evidence is missing)", spy.resets)
 	}
 	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
