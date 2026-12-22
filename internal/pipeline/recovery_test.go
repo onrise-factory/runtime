@@ -723,21 +723,22 @@ func TestRecover_EarlierAttemptUnverifiedOwnershipBlocksLaterReplayWithoutSignal
 
 // TestRecover_CommitStepAfterCompletedAgentReplaysSafely proves the
 // launch-match requirement inside verifyCurrentAttemptOwnership applies
-// only to a genuinely interrupted run_agent step: attempt1's run_agent
-// launch independently verifies as fully completed (dead helper, dead
-// agent, no survivors), and the attempt was then interrupted one step
-// later, at commit -- a different, non-agent StepID no launch could ever
-// have recorded. Requiring commit's own StepID to name a launch would wrongly
-// force reconciliation for an attempt that already proved its one agent
+// only to a genuinely interrupted run_agent step: attempt1's stage 0
+// run_agent launch independently verifies as fully completed (dead
+// helper, dead agent, no survivors), and the attempt was then
+// interrupted one step later, at stage 0's own commit -- a different,
+// non-agent StepID no launch could ever have recorded. Requiring
+// commit's own StepID to name a launch would wrongly force
+// reconciliation for an attempt that already proved its one agent
 // launch safe; Recover must instead replay the commit step normally.
 func TestRecover_CommitStepAfterCompletedAgentReplaysSafely(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
 
-	beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t))
+	beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t)) // stage 0's own run_agent (testManagedStepID)
 
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "1/commit", Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "0/commit", Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -756,5 +757,84 @@ func TestRecover_CommitStepAfterCompletedAgentReplaysSafely(t *testing.T) {
 	}
 	if getRecoveryRun(t, p).State != core.RunRunning {
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	}
+}
+
+// TestRecover_MissingLaunchForReachedStageForcesReconcile proves pass 3
+// review's blocker: attempt1's stage 0 run_agent launch still verifies
+// safe, but the attempt's own last known step shows it then reached
+// stage 1's commit -- which compositeExecutor's strictly sequential,
+// per-attempt step order proves stage 1's own run_agent step must
+// already have run. No launch directory exists for stage 1's run_agent
+// at all (lost, or never durably recorded). Clearing stepID for a
+// non-agent current step must never be read as "nothing else to check":
+// Recover must still require durable evidence for every run_agent step
+// this attempt's own progress proves it reached, not only whatever
+// launch directories happen to remain, and fail closed when one is
+// missing.
+func TestRecover_MissingLaunchForReachedStageForcesReconcile(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t)) // stage 0's own run_agent only
+
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "1/commit", Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (stage 1's own run_agent launch evidence is missing)", spy.resets)
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepNeedsReconcile {
+		t.Fatalf("step status = %s, want %s", record.Status, stepNeedsReconcile)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_EarlierAttemptMissingLaunchForReachedStageBlocksLaterReplayWithoutSignal
+// proves the same gap is guarded for an earlier attempt too, not only
+// currentAttempt: attempt1's own last known step shows it reached stage
+// 1's commit with no stage 1 run_agent launch evidence, while attempt2
+// (current) has an ordinary, otherwise safe interrupted step. attempt2
+// must never be reset or replayed, and -- the cause being attempt1's, not
+// attempt2's own -- attempt2's step record is left exactly as it was.
+func TestRecover_EarlierAttemptMissingLaunchForReachedStageBlocksLaterReplayWithoutSignal(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t))
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "1/commit", Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (attempt1's stage 1 run_agent evidence is missing)", spy.resets)
+	}
+	record, err := readStep(home, "run1", "attempt2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepInProgress || record.Reason != "" {
+		t.Fatalf("attempt2 record = %+v, want unchanged (no signal for an earlier attempt's uncertainty)", record)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
 	}
 }
