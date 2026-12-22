@@ -43,15 +43,17 @@ type Agent interface {
 // FencedHostAgent is the only sanctioned production bridge from a
 // selected *host.Executor (executor.Select(0, ...) always returns one)
 // into Options.Agent. Admission is never decided by this type's shape
-// or by detecting it through a wrapper: Pipeline.Run authorizes each
-// real launch directly on exec itself, immediately before the one call
-// it covers (exec.AuthorizeManagedLaunch), so the safety boundary lives
-// on the real Executor instance, not on how Options.Agent reaches it.
-// No embedding, aliasing or opaque delegation around FencedHostAgent
-// can forge that grant, and none needs detecting: without it, exec's
-// own Run refuses the real fenced launch outright, whatever shape the
-// caller used to reach that call. Identity reporting is not wired
-// through yet (the K2 I5 gap, tracked separately).
+// or by detecting it through a wrapper, and never by any state stored
+// on exec: its ordinary Run (used for every unmanaged and non-host
+// caller) never performs the real fenced launch at all, and
+// RunManaged below -- called only by compositeExecutor, only for a
+// managed attempt, passing the generation directly -- is the single
+// trusted path in. No embedding, aliasing or opaque delegation around
+// FencedHostAgent can forge that call, and none needs detecting:
+// without it, exec's own Run refuses the real fenced launch outright,
+// whatever shape the caller used to reach that call. Identity
+// reporting is not wired through yet (the K2 I5 gap, tracked
+// separately).
 type FencedHostAgent struct{ exec *host.Executor }
 
 // NewFencedHostAgent wraps exec for use as Options.Agent. It rejects a
@@ -69,6 +71,20 @@ func (a FencedHostAgent) Run(ctx context.Context, input core.StepInput, _ func(p
 		return core.StepResult{}, errors.New("pipeline: FencedHostAgent has a nil executor")
 	}
 	return a.exec.Run(ctx, input)
+}
+
+// RunManaged invokes the real fenced launch directly, passing
+// generation as this one call's own authority rather than anything
+// stored on exec. compositeExecutor is the only caller, and only for
+// an attempt it has already decided is managed: a wrapper, embedding
+// or alias around FencedHostAgent never reaches this method, since Go
+// method sets do not expose it through core.Executor or Agent, and
+// FencedHostAgent.Run itself never grants the same authority.
+func (a FencedHostAgent) RunManaged(ctx context.Context, input core.StepInput, generation uint64) (core.StepResult, error) {
+	if a.exec == nil {
+		return core.StepResult{}, errors.New("pipeline: FencedHostAgent has a nil executor")
+	}
+	return a.exec.RunManaged(ctx, input, generation)
 }
 
 // fencedHome reports the wrapped executor's own FencedHome, never a

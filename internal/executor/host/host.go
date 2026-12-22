@@ -83,9 +83,6 @@ type Executor struct {
 	fenced           *fencedLaunch
 	fencedHome       string
 	fencedHomeSet    bool
-
-	admissionMu sync.Mutex
-	admissions  map[admissionKey]uint64
 }
 
 type fencedLaunch struct {
@@ -94,59 +91,15 @@ type fencedLaunch struct {
 	probe  func() *exec.Cmd
 }
 
-// admissionKey identifies one real fenced launch: a specific attempt's
-// specific step. Two concurrent launches on the same shared Executor
-// never collide here, because each has its own distinct key -- unlike a
-// single shared pending-grant field, which one launch's authorization
-// would silently overwrite another's.
-type admissionKey struct {
-	attemptID string
-	stepID    string
-}
-
-// AuthorizeManagedLaunch grants exactly the next Run call for
-// attemptID/stepID permission to perform the real fenced launch, for
-// generation (whatever the caller already durably bound, e.g. via
-// ownership.BindGeneration). It is the only way in: Run's own fenced
-// dispatch below refuses outright without a matching grant, keyed to
-// this exact attempt and step, on this exact Executor instance -- no
-// matter what shape or wrapping the caller reaches that call through,
-// and independent of any other attempt/step concurrently authorized on
-// the same shared instance. Call it immediately before the one Run call
-// it authorizes; takeAdmission below consumes it, so it never survives
-// past that call.
-func (e *Executor) AuthorizeManagedLaunch(attemptID, stepID string, generation uint64) {
-	e.admissionMu.Lock()
-	defer e.admissionMu.Unlock()
-	if e.admissions == nil {
-		e.admissions = make(map[admissionKey]uint64)
-	}
-	e.admissions[admissionKey{attemptID: attemptID, stepID: stepID}] = generation
-}
-
-// takeAdmission consumes and returns this attempt/step's grant, if any
-// -- always removing it under the same lock as the lookup, so a
-// mismatched or already-consumed grant can never linger to cover a
-// later call, and a concurrent launch for a different attempt or step
-// never observes or disturbs this one's entry.
-func (e *Executor) takeAdmission(attemptID, stepID string) (uint64, bool) {
-	e.admissionMu.Lock()
-	defer e.admissionMu.Unlock()
-	key := admissionKey{attemptID: attemptID, stepID: stepID}
-	generation, ok := e.admissions[key]
-	if ok {
-		delete(e.admissions, key)
-	}
-	return generation, ok
-}
-
 // ErrFencedStartup identifies a failed or unverified opt-in launch.
 var ErrFencedStartup = errors.New("host: fenced startup failed")
 
-// ErrUnauthorizedLaunch means Run's fenced dispatch was reached for an
-// attempt/step with no matching AuthorizeManagedLaunch grant on this
-// exact Executor instance. It never falls back to an unfenced launch.
-var ErrUnauthorizedLaunch = errors.New("host: fenced launch has no trusted admission")
+// ErrUnauthorizedLaunch means a WithFencedHome Executor's dynamic
+// fenced dispatch was reached through plain Run, which never performs
+// it: only RunManaged, called directly by a trusted managed bridge
+// with the attempt's own durably bound generation, can. It never falls
+// back to an unfenced launch.
+var ErrUnauthorizedLaunch = errors.New("host: fenced launch requires the trusted RunManaged entry point")
 
 // WithFencedLaunch is an internal, trusted-caller option. The permit,
 // directory and probe must come from the runtime, never from agent input.
@@ -312,7 +265,34 @@ var _ core.Executor = (*Executor)(nil)
 // core.Executor for its documented contract. A step-owned timeout (as
 // opposed to ctx cancellation) is reported as a StepResult with Status
 // StepTimeout and a nil error, once the process tree has fully exited.
+// For a WithFencedHome Executor, Run never performs the real dynamic
+// fenced launch itself: RunManaged is the only entry point for that.
 func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResult, error) {
+	return e.run(ctx, input, nil)
+}
+
+// RunManaged performs the real dynamic fenced launch for exactly this
+// attempt, step and generation (whatever the caller already durably
+// bound, e.g. via ownership.BindGeneration). It is the only way into a
+// WithFencedHome Executor's dynamic fenced dispatch -- plain Run always
+// refuses that dispatch outright, before doing any work for it, so only
+// a trusted managed bridge calling RunManaged directly, with the one
+// generation it means to authorize, can reach it. There is no shared
+// admission state to steal, leak past a later failure or cancellation,
+// or let a wrapper, embedding or alias forge: generation lives only on
+// this call's own stack, for this call's own duration, never on e.
+func (e *Executor) RunManaged(ctx context.Context, input core.StepInput, generation uint64) (core.StepResult, error) {
+	return e.run(ctx, input, &generation)
+}
+
+func (e *Executor) run(ctx context.Context, input core.StepInput, managedGeneration *uint64) (core.StepResult, error) {
+	// Reject before any work -- claude path resolution, metadata, the
+	// command itself -- rather than after: a WithFencedHome Executor's
+	// dynamic fenced dispatch only ever proceeds for the one call that
+	// supplied its own generation directly, through RunManaged.
+	if e.fenced == nil && e.fencedHomeSet && managedGeneration == nil {
+		return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
+	}
 	claudePath, err := e.resolveClaudePath()
 	if err != nil {
 		return core.StepResult{}, err
@@ -343,23 +323,11 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		if e.fencedHome == "" {
 			return core.StepResult{}, fmt.Errorf("%w: fenced home must not be empty", ErrFencedStartup)
 		}
-		// The positive admission boundary: no wrapper, embedding or
-		// alias around this Executor can ever reach a real fenced
-		// launch without a grant minted for this exact attempt, step
-		// and instance by AuthorizeManagedLaunch -- never a claimed
-		// capability, never inferred from how the caller got here.
-		// Keyed by attempt+step, so a concurrent launch for a different
-		// attempt or step on this same shared Executor can never take,
-		// overwrite or be blocked by this one's grant.
-		generation, ok := e.takeAdmission(input.AttemptID, input.StepID)
-		if !ok {
-			return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
-		}
 		fenced, err = e.deriveFencedLaunch(input, claudePath)
 		if err != nil {
 			return core.StepResult{}, err
 		}
-		if fenced.permit.Generation != generation {
+		if fenced.permit.Generation != *managedGeneration {
 			return core.StepResult{}, fmt.Errorf("%w: launch generation does not match the authorized grant", ErrUnauthorizedLaunch)
 		}
 	}

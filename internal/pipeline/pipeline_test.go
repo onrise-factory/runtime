@@ -293,12 +293,12 @@ func TestRun_SelectedHostExecutor_UsesRealProductionBridge(t *testing.T) {
 }
 
 // TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision
-// proves the production wiring that calls AuthorizeManagedLaunch inside
-// compositeExecutor.Run passes each attempt's own identity: reusing one
-// FencedHostAgent (and so one shared *host.Executor) across two
-// separate Pipeline.Run attempts must authorize and admit each one on
-// its own terms, never let the first attempt's authorization collide
-// with, starve, or be satisfied by the second's.
+// proves the production wiring that calls FencedHostAgent.RunManaged
+// inside compositeExecutor.Run passes each attempt's own identity and
+// generation directly: reusing one FencedHostAgent (and so one shared
+// *host.Executor) across two separate Pipeline.Run attempts must admit
+// each one on its own terms, with no state for the first attempt's
+// call to collide with, starve, or be satisfied by the second's.
 func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	blobs, err := blobfs.New(blobfs.WithRoot(home))

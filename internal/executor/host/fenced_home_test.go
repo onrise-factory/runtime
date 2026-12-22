@@ -31,12 +31,9 @@ func TestFencedHomeRejectsMissingAttemptOrStepID(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "argv")
 			e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
 			input.WorkDir = t.TempDir()
-			e.AuthorizeManagedLaunch(input.AttemptID, input.StepID, 0)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, err := e.Run(ctx, input)
+			_, err := e.RunManaged(context.Background(), input, 0)
 			if !errors.Is(err, host.ErrFencedStartup) {
-				t.Fatalf("Run error = %v, want ErrFencedStartup", err)
+				t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
 			}
 			if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("agent ran despite missing attempt/step id: %v", statErr)
@@ -52,11 +49,12 @@ func TestFencedHomeRejectsMissingAttemptOrStepID(t *testing.T) {
 func TestFencedHomeEmptyNeverDowngradesToUnfenced(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "argv")
 	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(""))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
+	// RunManaged, the trusted entry point itself, must still fail
+	// closed: an empty home is a configuration bug, never something a
+	// caller's own authorization can paper over.
+	_, err := e.RunManaged(context.Background(), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}, 0)
 	if !errors.Is(err, host.ErrFencedStartup) {
-		t.Fatalf("Run error = %v, want ErrFencedStartup", err)
+		t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
 	}
 	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("agent ran unfenced despite empty fenced home: %v", statErr)
@@ -81,15 +79,12 @@ func TestFencedHomeRejectsSymlinkedLaunchDir(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "argv")
 	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
 	// The symlink blocks ownership.BindGeneration too (EnsureDir rejects
-	// it before any generation is minted), so this grant's own generation
+	// it before any generation is minted), so the passed-in generation
 	// is never checked: deriveFencedLaunch fails first, same as a real
 	// caller's -- there is no real value to derive here either.
-	e.AuthorizeManagedLaunch("a", "0/run_agent", 0)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
+	_, err := e.RunManaged(context.Background(), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}, 0)
 	if !errors.Is(err, host.ErrFencedStartup) {
-		t.Fatalf("Run error = %v, want ErrFencedStartup", err)
+		t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
 	}
 	entries, err := os.ReadDir(outside)
 	if err != nil {
@@ -126,10 +121,9 @@ func TestFencedHomeDerivesDistinctDirsSharingOneGeneration(t *testing.T) {
 	}
 
 	for _, step := range []string{"0/run_agent", "1/run_agent"} {
-		e.AuthorizeManagedLaunch("shared-attempt", step, generation)
-		result, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"})
+		result, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"}, generation)
 		if err != nil || result.Status != core.StepSucceeded {
-			t.Fatalf("Run(%s): result=%+v err=%v", step, result, err)
+			t.Fatalf("RunManaged(%s): result=%+v err=%v", step, result, err)
 		}
 	}
 
@@ -180,9 +174,8 @@ func TestFencedHomeLeaderExitCleansSurvivingDescendant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.AuthorizeManagedLaunch("leader-exit", "0/run_agent", generation)
 	started := time.Now()
-	result, err := e.Run(ctx, input)
+	result, err := e.RunManaged(ctx, input, generation)
 	if err != nil || result.Status != core.StepFailed {
 		t.Fatalf("direct exit: %+v %v", result, err)
 	}
@@ -217,44 +210,41 @@ func TestFencedHomeLeaderExitCleansSurvivingDescendant(t *testing.T) {
 	}
 }
 
-// TestFencedHomeRefusesLaunchWithoutAuthorization proves Factory #100's
-// positive admission boundary: no wrapper, embedding or alias around a
-// WithFencedHome Executor can reach the real fenced launch without an
-// AuthorizeManagedLaunch grant for this exact attempt and step on this
-// exact instance -- not inferred from the caller's shape, never a
-// signal this package has to detect by reflection.
-func TestFencedHomeRefusesLaunchWithoutAuthorization(t *testing.T) {
+// TestFencedHomeOrdinaryRunNeverPerformsTheDynamicFencedLaunch proves
+// Factory #100's positive admission boundary: a WithFencedHome
+// Executor's own Run -- the one every wrapper, embedding, alias or
+// opaque delegate around it ultimately reaches, whatever shape it
+// has -- never performs the real dynamic fenced launch itself, for
+// any attempt or step, before doing any work for it. Only RunManaged,
+// called directly, does.
+func TestFencedHomeOrdinaryRunNeverPerformsTheDynamicFencedLaunch(t *testing.T) {
 	home := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "argv")
 	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// No AuthorizeManagedLaunch call at all: Run must refuse.
-	_, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
-	if !errors.Is(err, host.ErrUnauthorizedLaunch) {
-		t.Fatalf("unauthorized Run error = %v, want ErrUnauthorizedLaunch", err)
-	}
-
-	// A grant for a different attempt must not cover this one.
-	e.AuthorizeManagedLaunch("other-attempt", "0/run_agent", 0)
-	_, err = e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
-	if !errors.Is(err, host.ErrUnauthorizedLaunch) {
-		t.Fatalf("mismatched-attempt Run error = %v, want ErrUnauthorizedLaunch", err)
+	for _, input := range []core.StepInput{
+		{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"},
+		{WorkDir: t.TempDir(), RunID: "r"},
+	} {
+		if _, err := e.Run(ctx, input); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+			t.Fatalf("Run(%+v) error = %v, want ErrUnauthorizedLaunch", input, err)
+		}
 	}
 
 	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("agent ran despite no matching authorization: %v", statErr)
+		t.Fatalf("agent ran despite no RunManaged call: %v", statErr)
 	}
 }
 
-// TestFencedHomeAdmissionGrantsNeverCollideOnASharedExecutor proves
-// AuthorizeManagedLaunch's grants are keyed per attempt+step, not held
-// in one shared pending slot: authorizing a second attempt's launch
-// must never overwrite, steal, or be blocked by a first attempt's still
-// unconsumed grant on the same Executor instance, and an unauthorized
-// or mismatched call must never consume (or be satisfied by) either.
-func TestFencedHomeAdmissionGrantsNeverCollideOnASharedExecutor(t *testing.T) {
+// TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor
+// proves RunManaged's generation argument lives only on its own call,
+// never on the Executor: two attempts sharing one Executor each
+// succeed on their own terms, with no state for one to overwrite,
+// starve, or be satisfied by the other's, and an ordinary (never
+// RunManaged) call for a third attempt is still refused.
+func TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor(t *testing.T) {
 	home := t.TempDir()
 	blobs := newFakeBlobStore()
 	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
@@ -271,31 +261,76 @@ func TestFencedHomeAdmissionGrantsNeverCollideOnASharedExecutor(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Authorize both attempts' launches on the same shared Executor
-	// before either one runs -- attempt-b's grant must not disturb
-	// attempt-a's still-pending one.
-	e.AuthorizeManagedLaunch("attempt-a", "0/run_agent", genA)
-	e.AuthorizeManagedLaunch("attempt-b", "0/run_agent", genB)
-
-	// A third, unauthorized attempt must be refused, and must not
-	// consume either real grant.
 	if _, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-c", StepID: "0/run_agent"}); !errors.Is(err, host.ErrUnauthorizedLaunch) {
 		t.Fatalf("unauthorized attempt-c Run error = %v, want ErrUnauthorizedLaunch", err)
 	}
 
-	resultA, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"})
+	resultA, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"}, genA)
 	if err != nil || resultA.Status != core.StepSucceeded {
-		t.Fatalf("Run(attempt-a) = %+v, err %v; want its own grant to still be intact", resultA, err)
+		t.Fatalf("RunManaged(attempt-a) = %+v, err %v", resultA, err)
 	}
-	resultB, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"})
+	resultB, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"}, genB)
 	if err != nil || resultB.Status != core.StepSucceeded {
-		t.Fatalf("Run(attempt-b) = %+v, err %v; want attempt-a's consumption to leave its own grant untouched", resultB, err)
+		t.Fatalf("RunManaged(attempt-b) = %+v, err %v; want attempt-a's call to leave this one unaffected", resultB, err)
+	}
+}
+
+// TestFencedHomeRunManagedEarlyErrorLeavesNoStaleAuthorityForLaterCall
+// proves an early error inside RunManaged -- before any real launch
+// starts -- leaves nothing behind: a later ordinary Run call for the
+// identical attempt and step must still be refused, since the earlier
+// call's generation argument lived only on its own stack, never on
+// the Executor, and so cannot linger to authorize anything else.
+func TestFencedHomeRunManagedEarlyErrorLeavesNoStaleAuthorityForLaterCall(t *testing.T) {
+	home := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "argv")
+	// No claude binary reachable on PATH: resolveClaudePath fails
+	// before metadata, the command, or the real fenced derivation are
+	// ever reached.
+	e := host.New(newFakeBlobStore(), host.WithEnv(baseEnv("PATH="+t.TempDir())), host.WithFencedHome(home))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}
+
+	if _, err := e.RunManaged(ctx, input, 0); !errors.Is(err, host.ErrClaudeNotFound) {
+		t.Fatalf("RunManaged early error = %v, want ErrClaudeNotFound", err)
 	}
 
-	// Each grant is single-use: replaying either attempt's step again
-	// with no fresh AuthorizeManagedLaunch call must be refused, never
-	// silently reuse the grant the first Run already consumed.
-	if _, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"}); !errors.Is(err, host.ErrUnauthorizedLaunch) {
-		t.Fatalf("replayed attempt-a Run error = %v, want ErrUnauthorizedLaunch (grant already consumed)", err)
+	if _, err := e.Run(ctx, input); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+		t.Fatalf("later same-key Run error = %v, want ErrUnauthorizedLaunch", err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("agent ran despite no trusted authorization: %v", statErr)
+	}
+}
+
+// TestFencedHomeRunManagedCancellationLeavesNoStaleAuthority proves a
+// RunManaged call that never gets to start the real launch, because
+// its context was already cancelled, leaves nothing behind either: a
+// later ordinary Run call for the identical attempt and step is still
+// refused.
+func TestFencedHomeRunManagedCancellationLeavesNoStaleAuthority(t *testing.T) {
+	home := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "argv")
+	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
+	generation, err := ownership.BindGeneration(home, "cancelled-attempt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "cancelled-attempt", StepID: "0/run_agent"}
+
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := e.RunManaged(cancelledCtx, input, generation); err == nil {
+		t.Fatal("RunManaged with an already-cancelled context unexpectedly succeeded")
+	}
+
+	runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := e.Run(runCtx, input); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+		t.Fatalf("later same-key Run error = %v, want ErrUnauthorizedLaunch", err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("agent ran despite the authorizing call being cancelled: %v", statErr)
 	}
 }

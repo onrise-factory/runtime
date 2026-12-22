@@ -29,14 +29,13 @@ type compositeExecutor struct {
 	reason  string
 	// managed records Pipeline.Run's own admission decision for this
 	// exact attempt, taken once before engine.Open. StepRunAgent only
-	// authorizes the real fenced host executor's next launch (below)
-	// when this is true, the one positive grant that ever lets a real
-	// fenced launch proceed.
+	// calls FencedHostAgent.RunManaged (below) when this is true; it is
+	// the one condition that ever lets a real fenced launch proceed.
 	managed bool
 	// generation is the same durable value Pipeline.Run bound before
-	// Open, passed through so every stage's AuthorizeManagedLaunch call
-	// grants the real executor the identical value it will itself
-	// re-derive, never an independently minted one.
+	// Open, passed directly into every stage's RunManaged call so the
+	// real executor's own re-derivation is checked against the
+	// identical value, never an independently minted one.
 	generation uint64
 }
 
@@ -89,29 +88,33 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 					continue
 				}
 				stepID := strconv.Itoa(i) + "/" + string(kind)
-				// The positive admission boundary lives on the real
-				// *host.Executor itself (host.Executor.AuthorizeManagedLaunch):
-				// only a managed attempt ever grants it, for exactly
-				// this attempt and step, immediately before this one
-				// call. An unmanaged engine never grants it, so a real
-				// fenced host launch -- plain, wrapped, embedded or
-				// aliased -- refuses itself with no help needed here.
-				if e.managed {
-					if fha, ok := e.options.Agent.(FencedHostAgent); ok {
-						fha.exec.AuthorizeManagedLaunch(string(e.attempt.ID), stepID, e.generation)
-					}
+				stepInput := core.StepInput{
+					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
+					RunID: e.runID, StepID: stepID, AttemptID: string(e.attempt.ID),
 				}
 				agentCtx, cancel := context.WithCancel(ctx)
 				var saveErr error
-				result, err := e.options.Agent.Run(agentCtx, core.StepInput{
-					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
-					RunID: e.runID, StepID: stepID, AttemptID: string(e.attempt.ID),
-				}, func(id procs.Identity) {
+				identityCb := func(id procs.Identity) {
 					saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
 					if saveErr != nil {
 						cancel()
 					}
-				})
+				}
+				var result core.StepResult
+				var err error
+				// The real fenced launch boundary lives on *host.Executor
+				// itself: its ordinary Run never performs it, so only a
+				// managed attempt's own direct call to RunManaged --
+				// never any other path, wrapper or alias -- can reach it.
+				// RunManaged takes this attempt's own durable generation
+				// as a direct argument: nothing is granted ahead of time
+				// and nothing can be left stale by this call returning
+				// early or being cancelled.
+				if fha, ok := e.options.Agent.(FencedHostAgent); e.managed && ok {
+					result, err = fha.RunManaged(agentCtx, stepInput, e.generation)
+				} else {
+					result, err = e.options.Agent.Run(agentCtx, stepInput, identityCb)
+				}
 				cancel()
 				identityPath, pathErr := attemptFile(e.options.Home, e.runID, string(e.attempt.ID), identitiesFile)
 				if pathErr != nil {
