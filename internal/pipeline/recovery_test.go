@@ -974,14 +974,10 @@ func waitForProcessGone(t *testing.T, pid int) {
 	}
 }
 
-// waitForOwnershipPhase polls dir's own ownership record until it
-// reports phase, bounded: waitForProcessGone confirms the real
-// dedicated helper process itself has exited, but that is still only
-// a proxy for its last write having actually landed -- this instead
-// re-reads the one piece of state Pipeline.Recover itself relies on,
-// directly, until it is observed in the exact phase a caller is about
-// to depend on, closing the gap a CI run once caught between "the
-// helper process is gone" and "its Complete record is visible here."
+// waitForOwnershipPhase polls dir's own ownership record, bounded,
+// until it reports phase: a process being gone is only a proxy for
+// its last write having landed, so this re-reads the record itself,
+// closing the gap a CI run once caught between the two.
 func waitForOwnershipPhase(t *testing.T, dir, phase string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -1001,15 +997,11 @@ func waitForOwnershipPhase(t *testing.T, dir, phase string) {
 	}
 }
 
-// stopLaunchForTest tears a LaunchHandle down through its own API, never
-// a raw numeric signal of this test's own: Run already handles "nothing
-// has happened yet" (requests a stop and waits for the real dedicated
-// helper's own confirmed cleanup, which reaches every group member,
-// descendants included) and "the leader already crashed and Run already
-// returned" (returns the stored report immediately -- Run may be called
-// repeatedly) with the same call, so a cleanup registered unconditionally
-// right after launch is always correct and never risks signalling a
-// group that is already gone or that another process has since reused.
+// stopLaunchForTest tears a LaunchHandle down through its own API,
+// never a raw numeric signal: Run handles both "nothing happened yet"
+// (stop, wait for real cleanup) and "already exited" (returns the
+// stored report) the same way, so it is always safe to register
+// unconditionally and never risks signalling a reused group.
 func stopLaunchForTest(h *procs.LaunchHandle) {
 	stopCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1017,13 +1009,11 @@ func stopLaunchForTest(h *procs.LaunchHandle) {
 	h.Close()
 }
 
-// realHelperCustodyLaunch is the shared setup for both pipeline-level
-// helper-custody tests below: a genuine procs.LaunchFenced launch -- a
-// real dedicated helper, a real agent leader, and a real surviving
-// descendant in the agent's own group -- at the exact LaunchDir/LaunchID
-// a real production launch of attempt1/testManagedStepID would use, so
-// Pipeline.Recover's own verifyCurrentAttemptOwnership finds it exactly
-// as it would in production. It never fakes an ownership record.
+// realHelperCustodyLaunch is the shared setup for the two tests below:
+// a genuine procs.LaunchFenced launch at the exact LaunchDir/LaunchID
+// a real production launch would use, so Recover's own ownership
+// verification finds it exactly as production would. Never fakes a
+// record.
 func realHelperCustodyLaunch(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID, helperPID int) {
 	t.Helper()
 	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
@@ -1074,10 +1064,9 @@ func realHelperCustodyLaunch(t *testing.T, home string) (h *procs.LaunchHandle, 
 	return h, descendantPID, record.HelperPID
 }
 
-// TestRecover_RealPipelineHelperCustodyUnprovenReconcile proves a real,
-// still-live helper (genuinely launched via procs.LaunchFenced, not
-// simulated) blocks replay: Recover must reach needs_reconcile without
-// ever signalling the leader or its surviving descendant.
+// TestRecover_RealPipelineHelperCustodyUnprovenReconcile proves a
+// real, still-live helper blocks replay: Recover reaches
+// needs_reconcile without signalling the leader or its descendant.
 func TestRecover_RealPipelineHelperCustodyUnprovenReconcile(t *testing.T) {
 	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	h, descendantPID, _ := realHelperCustodyLaunch(t, home)
@@ -1099,12 +1088,10 @@ func TestRecover_RealPipelineHelperCustodyUnprovenReconcile(t *testing.T) {
 	}
 }
 
-// TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay proves
-// the converse: once the real dedicated helper has genuinely finished
-// (the agent leader stopped, its own group confirmed empty, its own
-// descendant deterministically reaped via becomeSubreaperForTest and
-// reapDescendant rather than any timing guess), a second Recover may
-// safely reset and replay.
+// TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay is
+// the converse: once the real helper has genuinely finished (group
+// empty, descendant deterministically reaped, record Complete),
+// Recover may safely reset and replay.
 func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing.T) {
 	becomeSubreaperForTest(t)
 	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
@@ -1119,13 +1106,8 @@ func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing
 		t.Fatal("test setup: descendant should have been signalled by real cleanup")
 	}
 	waitForProcessGone(t, helperPID)
-	// IsAlive above already tolerates an unreaped zombie, but
-	// groupIsEmpty's own raw kill(-pgid, 0) check -- the one
-	// RecoverManagedAttempt actually uses -- does not: a genuinely dead
-	// descendant still answers that probe until something reaps it.
-	// becomeSubreaperForTest made this process the descendant's parent
-	// once the agent died, so this blocks for a real, deterministic
-	// reap, never a timing guess.
+	// groupIsEmpty's raw kill(-pgid, 0) check, unlike IsAlive, still
+	// answers for an unreaped zombie; this blocks for a real reap.
 	reapDescendant(t, descendantPID)
 	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
 	if err != nil {
@@ -1144,15 +1126,12 @@ func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing
 	}
 }
 
-// cleanupHoldHelperOnce builds procs' own test-only cleanupholdhelper
-// command exactly once per test binary run, with the
-// procs_test_cleanup_hold build tag: a real, separate executable
-// that, purely by importing internal/procs for its side effect, gets
-// the exact same re-exec dispatch as the real dedicated launch parent,
-// plus -- only because of that tag -- the bounded cleanup-hold
-// rendezvous the tag compiles in. It is never part of this module's
-// own build graph: testdata is skipped by every Go tool's package
-// discovery, so no production or default gate build ever sees it.
+// cleanupHoldHelperOnce builds, once per test binary run, procs' own
+// test-only cleanupholdhelper command with the procs_test_cleanup_hold
+// build tag: a real, separate executable that, by importing
+// internal/procs, gets the real re-exec dispatch plus, only because
+// of that tag, the bounded cleanup-hold rendezvous. Under testdata,
+// so no production or default gate build ever sees it.
 var (
 	cleanupHoldHelperOnce sync.Once
 	cleanupHoldHelperPath string
@@ -1182,24 +1161,17 @@ func buildCleanupHoldHelper(t *testing.T) string {
 	return cleanupHoldHelperPath
 }
 
-// realHelperCustodyLaunchWithDyingLeader launches a real, genuine
-// procs.LaunchFenced agent whose leader exits almost immediately after
-// backgrounding a surviving descendant in its own group, with
-// buildCleanupHoldHelper's own test-only executable standing in as the
-// dedicated launch parent (via procs.SetLaunchParentExecutableForTest),
-// and holds it -- via procs.TestCleanupHoldFIFOEnv, a rendezvous that
-// crosses the actual re-exec process boundary, never a sleep or a race
-// against this package's own reaction time -- at the exact point
-// where it has already confirmed the leader's own exit but has not
-// yet signalled the group: leader dead, descendant alive, cleanup
-// genuinely paused, never simulated, and never present in the
-// module's own binary or its own test binary. Opening the hold FIFO
-// for writing below blocks until that real helper process's own
-// rendezvous has opened it for reading, which is proof, not an
-// assumption, that the pause was actually reached. release unblocks
-// the real cleanup; it is safe to call more than once (a t.Cleanup
-// calls it again as a safety net using LIFO ordering, after any
-// explicit call the test itself already made).
+// realHelperCustodyLaunchWithDyingLeader launches a real
+// procs.LaunchFenced agent whose leader exits right after
+// backgrounding a surviving descendant, with buildCleanupHoldHelper's
+// executable standing in as the dedicated launch parent (via
+// SetLaunchParentExecutableForTest), held via TestCleanupHoldFIFOEnv
+// at the exact point past confirming the leader's exit but before
+// signalling the group: leader dead, descendant alive, genuinely
+// paused, never present in the module's own binary. Opening the hold
+// FIFO for writing blocks until that real process's own rendezvous
+// opens it for reading -- proof, not assumption. release unblocks it
+// and is safe to call more than once.
 func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID, helperPID int, release func()) {
 	t.Helper()
 	becomeSubreaperForTest(t)
@@ -1294,14 +1266,10 @@ func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs
 }
 
 // TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequired
-// is a real restart landing in the exact window between a genuinely
-// launched agent leader's own crash and its still-live, real dedicated
-// helper's own cleanup of it, held open by
-// realHelperCustodyLaunchWithDyingLeader. Unlike an independent
-// liveProcess standing in for "the helper is alive", this is the real
-// production path, genuinely paused, not raced. Recover must report
-// ReconcileRequired and touch neither process while the hold is in
-// effect.
+// lands in the real window between a leader's crash and its still-live
+// helper's own cleanup, held open by realHelperCustodyLaunchWithDyingLeader --
+// the real production path, genuinely paused, never raced. Recover
+// must report ReconcileRequired and touch neither process.
 func TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequired(t *testing.T) {
 	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	_, descendantPID, _, _ := realHelperCustodyLaunchWithDyingLeader(t, home)
@@ -1321,14 +1289,9 @@ func TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequ
 }
 
 // TestRecover_ManagedAttemptDeadLeaderDescendantReapedAfterHeldCleanupReplaysSafely
-// is the converse of the test above, on a fresh run: once the real
-// dedicated helper's own paused cleanup is released and finishes (the
-// leader's group confirmed empty, its descendant deterministically
-// reaped via reapDescendant, never a timing guess), Recover may safely
-// reset and replay. A fresh Pipeline/run is used because Recover treats
-// RunNeedsReconcile as terminal and never re-examines a run already
-// there, so this is never chained onto the reconcile-required case
-// above within one run.
+// is the converse, on a fresh run (Recover treats RunNeedsReconcile as
+// terminal, so this never chains onto the case above): once the held
+// cleanup is released and finishes, Recover may safely replay.
 func TestRecover_ManagedAttemptDeadLeaderDescendantReapedAfterHeldCleanupReplaysSafely(t *testing.T) {
 	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	h, descendantPID, helperPID, release := realHelperCustodyLaunchWithDyingLeader(t, home)
@@ -1337,12 +1300,8 @@ func TestRecover_ManagedAttemptDeadLeaderDescendantReapedAfterHeldCleanupReplays
 	if outcome := h.Run(context.Background(), nil); outcome.CleanupErr != nil {
 		t.Fatal(outcome.CleanupErr)
 	}
-	// Run's own report returning is not enough to prove the real,
-	// re-exec'd helper process has actually finished (and so has
-	// genuinely committed its own Complete record) -- only once that
-	// process itself is confirmed gone, then its descendant
-	// deterministically reaped, is the state Recover re-reads certain
-	// to be final.
+	// Run's report returning is not proof the real process has
+	// finished committing its Complete record.
 	waitForProcessGone(t, helperPID)
 	reapDescendant(t, descendantPID)
 	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)

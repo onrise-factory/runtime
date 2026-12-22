@@ -305,28 +305,21 @@ var signalGroupFn = signalGroup
 // timeout.
 var cmdWaitFn = func(agent *exec.Cmd) error { return agent.Wait() }
 
-// TestCleanupHoldFIFOEnv names the environment variable a test may set
-// to activate the bounded cleanup-hold rendezvous. This constant alone
-// is harmless and present in every build: it is never read by
-// anything in this file, or anywhere outside the
-// procs_test_cleanup_hold build tag's own file, which is what actually
-// performs the os.Getenv read -- and that file is absent from every
-// binary this module ships or that an ordinary gate run compiles.
-// Exported only so a test-only executable and the test that builds it
-// (possibly in another package) share one name.
+// TestCleanupHoldFIFOEnv names the env var that activates the bounded
+// cleanup-hold rendezvous. Harmless and present in every build: never
+// read here, only by the procs_test_cleanup_hold tag's own file, which
+// is absent from anything this module ships or an ordinary gate run
+// compiles. Exported so a test-only executable and the test building
+// it share one name.
 const TestCleanupHoldFIFOEnv = "ONRISE_PROCS_TEST_CLEANUP_HOLD_FIFO"
 
 // cleanupHoldHook, when non-nil, runs once ownership is confirmed and
-// before the group is signalled. It is nil in every ordinary build: no
-// file in this package ever sets it except one gated behind the
-// procs_test_cleanup_hold build tag, which no production, release, or
-// default `go build`/`go test` ever passes. This process therefore
-// cannot be made to pause here by anything it reads from its own
-// environment, in any binary that actually ships or that an ordinary
-// gate run compiles -- the hold code is not merely inert, it is absent.
-// A test that needs a genuine, bounded mid-cleanup rendezvous runs a
-// separately built, test-only executable (never the module's own test
-// binary) compiled with that tag instead.
+// before the group is signalled. Nil in every ordinary build: only a
+// file gated behind procs_test_cleanup_hold, which no production,
+// release or default build/test ever passes, sets it -- the hold code
+// is absent, not merely inert, from anything that ships. A test needing
+// a genuine mid-cleanup rendezvous builds a separate, test-only
+// executable with that tag instead.
 var cleanupHoldHook func()
 
 // boundedCmdWait performs the sole Wait on agent, bounded by timeout,

@@ -27,18 +27,15 @@ const waitLimit = 5 * time.Second
 
 // launchParentExecutableFn names the binary LaunchFenced re-execs as
 // the dedicated launch parent. Indirected, like signalGroupFn, so a
-// test may point it at a separately built, test-only executable
-// instead of this process's own binary -- never by reading anything
-// from the environment, and with no effect on any caller that never
-// overrides it, which is every production caller.
+// test may point it at a separately built, test-only executable, with
+// no effect on any caller that never overrides it (every production
+// caller).
 var launchParentExecutableFn = os.Executable
 
-// SetLaunchParentExecutableForTest points LaunchFenced's own re-exec
-// target at exe instead of this process's own binary until restore is
-// called. Exported for a test outside this package (e.g. one standing
-// up a separately built, test-only helper executable); nothing in
-// this package, and no production path, ever calls it itself, and
-// calling it has no effect on anything already launched.
+// SetLaunchParentExecutableForTest points LaunchFenced's re-exec
+// target at exe until restore is called. Exported for a test outside
+// this package; no production path calls it, and it affects nothing
+// already launched.
 func SetLaunchParentExecutableForTest(exe string) (restore func()) {
 	prev := launchParentExecutableFn
 	launchParentExecutableFn = func() (string, error) { return exe, nil }
