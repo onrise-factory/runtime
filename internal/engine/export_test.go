@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 
+	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
+
 	"github.com/onrise-factory/runtime/internal/core"
 )
 
@@ -128,6 +130,24 @@ func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (ma
 		return false, 0, err
 	}
 	return row.Managed, row.Generation, nil
+}
+
+// AttemptWorkflowStatusForTest returns attemptID's current DBOS
+// workflow status directly -- letting a test assert a managed
+// attempt's replay actually left it WorkflowStatusSuspended
+// (recoverable), never WorkflowStatusError (terminal), rather than
+// inferring it only from Store-side or executor-call-count side
+// effects that a different failure could coincidentally also produce.
+func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowStatusType, error) {
+	handle, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, attemptID)
+	if err != nil {
+		return "", err
+	}
+	st, err := handle.GetStatus()
+	if err != nil {
+		return "", err
+	}
+	return st.Status, nil
 }
 
 // MarkManagedForTest force-sets attemptID's already-existing
