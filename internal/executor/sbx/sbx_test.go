@@ -293,14 +293,21 @@ func TestRunSandboxLifecycle(t *testing.T) {
 		t.Fatalf("status %s", got.Status)
 	}
 	argv := calls(t, log)
-	if len(argv) != 5 {
+	if len(argv) != 6 {
 		t.Fatalf("calls: %v", argv)
 	}
-	want := [][]string{{"ls", "-q"}, {"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"}, {"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"}, {"exec", "onrise-run-1-attempt-1", "claude", "-p", "--output-format", "stream-json", "--verbose"}, {"rm", "--force", "onrise-run-1-attempt-1"}}
+	want := [][]string{{"ls", "-q"}, {"run", "claude", work, "--detach", "--name", "onrise-run-1-attempt-1", "--skills", "off"}, nil /* the agent check, asserted below */, {"policy", "allow", "network", "api.anthropic.com", "--sandbox", "onrise-run-1-attempt-1"}, {"exec", "onrise-run-1-attempt-1", "claude", "-p", "--output-format", "stream-json", "--verbose"}, {"rm", "--force", "onrise-run-1-attempt-1"}}
 	for i := range want {
+		if want[i] == nil {
+			continue
+		}
 		if strings.Join(argv[i], "|") != strings.Join(want[i], "|") {
 			t.Errorf("call %d = %v, want %v", i, argv[i], want[i])
 		}
+	}
+	check := argv[2]
+	if len(check) != 5 || check[0] != "exec" || check[1] != "onrise-run-1-attempt-1" || check[2] != "sh" || check[3] != "-c" {
+		t.Errorf("agent check call = %v", check)
 	}
 	if _, err := os.Stat(filepath.Join(work, "written-by-guest")); err != nil {
 		t.Fatal(err)

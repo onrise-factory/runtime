@@ -89,8 +89,25 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	checkCredential := watchCredential(t, credential)
 	input := core.StepInput{RunID: "run-stream", StepID: "run_agent", AttemptID: "attempt-stream", WorkDir: t.TempDir(), Args: []string{"codex"}}
 	done := make(chan error, 1)
-	start := time.Now()
 	go func() { _, err := e.Run(ctx, input); done <- err }()
+	agentLoggedDeadline := time.Now().Add(5 * time.Second)
+	for {
+		logged := false
+		for _, argv := range calls(t, log) {
+			if len(argv) > 2 && argv[0] == "exec" && argv[2] != "sh" {
+				logged = true
+				break
+			}
+		}
+		if logged {
+			break
+		}
+		if time.Now().After(agentLoggedDeadline) {
+			t.Fatal("agent exec call not logged within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
 	key := "runs/run-stream/steps/run_agent/attempts/attempt-stream/transcript.jsonl"
 	for {
 		r, err := blobs.Get(ctx, key)
@@ -114,7 +131,14 @@ func TestRunStreamsAndForwardsCredentials(t *testing.T) {
 	}
 	checkCredential()
 	all := calls(t, log)
-	if !strings.Contains(strings.Join(all[2], " "), "-e CODEX_HOME=/guest/codex") {
+	foundCodexCall := false
+	for _, argv := range all {
+		if strings.Contains(strings.Join(argv, " "), "-e CODEX_HOME=/guest/codex") {
+			foundCodexCall = true
+			break
+		}
+	}
+	if !foundCodexCall {
 		t.Fatalf("codex env missing: %v", all)
 	}
 	if strings.Contains(strings.Join(all[1], " "), credential) {

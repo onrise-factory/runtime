@@ -33,6 +33,7 @@ func sbxEnv() []string {
 	}
 	return out
 }
+
 var ErrDependency = errors.New("sbx dependency unavailable")
 var ErrNetworkDenied = errors.New("sbx network denied")
 
@@ -162,6 +163,12 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (result core.S
 	if err := e.store.WithTx(context.Background(), func(tx core.StoreTx) error {
 		return tx.SetSandboxStartedAt(context.Background(), input.AttemptID, started)
 	}); err != nil {
+		return core.StepResult{}, err
+	}
+	if err := e.checkNoAgent(ctx, name); err != nil {
+		if ctx.Err() != nil {
+			return core.StepResult{Status: core.StepCancelled}, ctx.Err()
+		}
 		return core.StepResult{}, err
 	}
 	for _, host := range e.hosts {
