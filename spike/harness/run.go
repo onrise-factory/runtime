@@ -318,10 +318,16 @@ var knownChildStderrLines = []struct {
 }
 
 // actionKillPoint names the kill point a child action corresponds to,
-// for the two actions runOneAttempt's K6/K7 cases attribute a specific
-// kill point to; "start" drives K1-K5 and "resume" drives every restart,
-// so neither maps to one single cause category here.
-var actionKillPoint = map[string]string{"approve": "K6", "cancel": "K7"}
+// for the one action (of the cleanup-EPERM-eligible set, see
+// actionFailureCleanupEPermPattern) runOneAttempt's K7 case attributes a
+// specific kill point to; "resume" drives every restart, so it never
+// maps to one single cause category here. "approve" is deliberately
+// absent: no registered engine in this codebase (stub's four names,
+// sqlitesm, dbos, internal/engine's "engine-adapter" test shim) ever
+// calls a cleanup routine from Approve, only from Resume or Cancel, so
+// an "approve" action can never genuinely carry this diagnostic (see
+// actionFailureCleanupEPermPattern's op enum).
+var actionKillPoint = map[string]string{"cancel": "K7"}
 
 // actionFailureCleanupEPermPattern is the two shapes among "<prefix>:
 // action %q on engine %q failed: ..." diagnostics (see
@@ -334,22 +340,44 @@ var actionKillPoint = map[string]string{"approve": "K6", "cancel": "K7"}
 //
 //   - spike/harness/stub's cleanupLeftoverProcesses wrapping killGroup's
 //     own wrapKillErr (see stub/common.go): "cleanupLeftoverProcesses:
-//     role=<role>: signaling process group <pgid>: ...operation not
+//     role=<role>: signaling process group <pgid>: operation not
 //     permitted", used only by this package's own synthetic stub engine.
 //   - this package's own KillLeftoverProcesses wrapping wrapKillErr (see
-//     invariant.go): "signaling pid <pgid> (role=\"<role>\"): ...operation
+//     invariant.go): "signaling pid <pgid> (role=\"<role>\"): operation
 //     not permitted", the shape a real engine adapter's Resume actually
 //     produces (e.g. internal/engine's shim, harness_engine_shim_test.go,
 //     whose Resume calls this package's KillLeftoverProcesses directly
-//     before ever touching stub) -- the genuine K2/K6/K7-resume EPERM a
+//     before ever touching stub) -- the genuine K2/K7-resume EPERM a
 //     production run can hit, not merely a test fixture's invented shape.
+//
+// Both shapes wrap err's own Error() text directly after the pgid, with
+// no intervening text of any kind: err is always exactly syscall.EPERM
+// (killPID/killGroup only ever propagate a kill syscall's own error,
+// filtered for ESRCH first), whose Error() is the fixed string "operation
+// not permitted" -- so the pattern anchors ": operation not permitted"
+// immediately after each shape's own pgid, rather than allowing an
+// unbounded ".*" there a crafted or corrupted line could otherwise use to
+// splice arbitrary text in before that fixed suffix and still match.
+//
+// op and engine are both restricted to this codebase's own fixed,
+// verified enums -- never a free-form character class -- for the same
+// reason: op to "cancel" and "resume", the only two actions any
+// registered engine's cleanup call sites are ever reachable from (see
+// actionKillPoint's doc; "start" and "approve" never call a cleanup
+// routine in stub, sqlitesm, dbos, or internal/engine's shim), and
+// engine to every name harness.Register is ever called with in this
+// codebase (spike/harness/stub's four stub-* names, "sqlitesm", "dbos",
+// and internal/engine's test-only "engine-adapter" shim) -- so a
+// malicious, overlong, or merely unrecognized op or engine field can
+// never be decomposed as though it were one of this package's own real
+// producers; it falls through to the generic fallback below instead.
 //
 // Matching either shape is not by itself treated as proof the captured
 // groups are safe to embed -- classifyActionFailure re-validates every
 // one of them against a small, fixed, known-safe set before using any of
 // them.
 var actionFailureCleanupEPermPattern = regexp.MustCompile(
-	`^(?P<prefix>recovery|engine-harness): action "(?P<op>[a-z]+)" on engine "(?P<engine>[A-Za-z0-9_.-]{1,64})" failed: (?:cleanupLeftoverProcesses: role=(?P<stubrole>[a-z]+): signaling process group (?P<stubpgid>\d{1,10})|signaling pid (?P<realpgid>\d{1,10}) \(role="(?P<realrole>[a-z]+)"\)): .*operation not permitted$`,
+	`^(?P<prefix>recovery|engine-harness): action "(?P<op>cancel|resume)" on engine "(?P<engine>stub|stub-missing-marker|stub-double-approval|stub-leaked-child|sqlitesm|dbos|engine-adapter)" failed: (?:cleanupLeftoverProcesses: role=(?P<stubrole>[a-z]+): signaling process group (?P<stubpgid>\d{1,10}): operation not permitted|signaling pid (?P<realpgid>\d{1,10}) \(role="(?P<realrole>[a-z]+)"\): operation not permitted)$`,
 )
 
 // actionFailureCleanupEPermSubexpNames caches the pattern's named
@@ -358,9 +386,10 @@ var actionFailureCleanupEPermPattern = regexp.MustCompile(
 var actionFailureCleanupEPermSubexpNames = actionFailureCleanupEPermPattern.SubexpNames()
 
 // classifyActionFailure decomposes line into a diagnostic that preserves
-// the operation, its kill-point cause category (K6 for approve, K7 for
-// cancel), the engine name, the role and the numeric process-group id of
-// a cleanupLeftoverProcesses EPERM failure -- the one documented residual
+// the operation, its kill-point cause category (K7 for cancel; resume
+// has none of its own, see actionKillPoint), the engine name, the role
+// and the numeric process-group id of a cleanupLeftoverProcesses EPERM
+// failure -- the one documented residual
 // risk of this package's own macOS process cleanup (signaling a pgid the
 // OS has since reused) -- instead of collapsing it to the same
 // undifferentiated label as every other action failure. Every field is

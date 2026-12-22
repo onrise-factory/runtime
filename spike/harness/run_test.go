@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	coreengine "github.com/onrise-factory/runtime/internal/engine"
 )
 
 var (
@@ -426,11 +428,15 @@ func TestClassifyChildStderr_PrefixLookalike_DoesNotFalselyClassify(t *testing.T
 // covers the second review blocker: collapsing every "action ... failed"
 // diagnostic to the same undifferentiated label discards the one
 // structured, already-safe information a cleanupLeftoverProcesses EPERM
-// failure carries -- which action (and, for approve/cancel, which kill
-// point, K6/K7), which engine, that the role was "agent", and the
-// numeric process-group id the kernel refused to signal. classifyChildStderr
+// failure carries -- which action (and, for cancel, which kill point,
+// K7), which engine, that the role was "agent", and the numeric
+// process-group id the kernel refused to signal. classifyChildStderr
 // must now surface exactly those fields instead of the generic label,
-// for both the "recovery:" and "engine-harness:" prefixes.
+// for both the "recovery:" and "engine-harness:" prefixes. "approve" is
+// deliberately not exercised here: see
+// TestClassifyChildStderr_ApproveNeverClassifiesAsCleanupEPerm, the
+// cross-review regression for why no case in this table may ever use
+// it.
 func TestClassifyChildStderr_CleanupEPermFailure_PreservesStructuredFields(t *testing.T) {
 	cases := []struct {
 		name string
@@ -443,9 +449,9 @@ func TestClassifyChildStderr_CleanupEPermFailure_PreservesStructuredFields(t *te
 			want: `recovery: action failed (op=cancel/K7 engine=stub role=agent pgid=4242 errno=EPERM)`,
 		},
 		{
-			name: "engine-harness approve K6",
-			line: `engine-harness: action "approve" on engine "stub-double-approval" failed: cleanupLeftoverProcesses: role=agent: signaling process group 99: operation not permitted` + "\n",
-			want: `engine-harness: action failed (op=approve/K6 engine=stub-double-approval role=agent pgid=99 errno=EPERM)`,
+			name: "engine-harness cancel K7, double-approval engine",
+			line: `engine-harness: action "cancel" on engine "stub-double-approval" failed: cleanupLeftoverProcesses: role=agent: signaling process group 99: operation not permitted` + "\n",
+			want: `engine-harness: action failed (op=cancel/K7 engine=stub-double-approval role=agent pgid=99 errno=EPERM)`,
 		},
 		{
 			name: "resume has no kill-point category",
@@ -492,6 +498,144 @@ func TestClassifyChildStderr_CleanupFailure_UnsafeFieldsFallBackToGeneric(t *tes
 				t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback \"recovery: action failed\", never a partial decomposition", c.line, got)
 			}
 		})
+	}
+}
+
+// TestClassifyChildStderr_MaliciousOrUnknownOpAndEngine_FallBackToGeneric
+// is the cross-review regression for actionFailureCleanupEPermPattern's
+// op and engine fields once used to be open character classes
+// ([a-z]+ and [A-Za-z0-9_.-]{1,64}): a crafted or corrupted line whose
+// op or engine was never one this codebase's own child-mode dispatch
+// (spike/cmd/recovery/main.go's validActions/harness.Lookup,
+// internal/engine's runHarnessChild) can actually produce -- an
+// unregistered engine, an overlong one, or an action no registered
+// engine ever reaches a cleanup call site from -- must never be
+// decomposed as though it were a genuine producer, even when every
+// other part of the line matches one of the two real cleanup shapes
+// exactly. Each must fall through to the safe, fixed, generic label.
+func TestClassifyChildStderr_MaliciousOrUnknownOpAndEngine_FallBackToGeneric(t *testing.T) {
+	overlongEngine := strings.Repeat("a", 500)
+	cases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "unregistered engine, otherwise well-formed",
+			line: `recovery: action "cancel" on engine "not-a-real-engine" failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: operation not permitted` + "\n",
+		},
+		{
+			name: "overlong engine name",
+			line: fmt.Sprintf(`recovery: action "cancel" on engine %q failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: operation not permitted`+"\n", overlongEngine),
+		},
+		{
+			name: "injected engine field with quotes and control characters",
+			line: "recovery: action \"cancel\" on engine \"stub\\\"\x1b[31m\" failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: operation not permitted\n",
+		},
+		{
+			name: "op start never reaches a cleanup call site in any registered engine",
+			line: `recovery: action "start" on engine "stub" failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: operation not permitted` + "\n",
+		},
+		{
+			name: "op approve never reaches a cleanup call site in any registered engine (the fixed invented fixture)",
+			line: `recovery: action "approve" on engine "stub-double-approval" failed: cleanupLeftoverProcesses: role=agent: signaling process group 99: operation not permitted` + "\n",
+		},
+		{
+			name: "unknown op entirely",
+			line: `recovery: action "launch" on engine "stub" failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: operation not permitted` + "\n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := classifyChildStderr(c.line)
+			if got != "recovery: action failed" {
+				t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback \"recovery: action failed\", never a partial decomposition", c.line, got)
+			}
+			if strings.Contains(got, "errno=EPERM") {
+				t.Errorf("classifyChildStderr(%q) = %q, a malicious/unknown op or engine must never be reported as a verified cleanup-EPERM failure", c.line, got)
+			}
+		})
+	}
+}
+
+// TestClassifyChildStderr_ApproveNeverClassifiesAsCleanupEPerm is the
+// cross-review regression for run_test.go's own former K6 fixture: that
+// fixture hand-invented a line claiming an "approve" action failed with
+// spike/harness/stub's cleanupLeftoverProcesses EPERM text, a scenario
+// that cannot actually happen. Neither (*stub.engine).Approve (which
+// only ever calls persistDecision, then applyApproval, then announces
+// K6 -- see spike/harness/stub/engine.go) nor internal/engine's real
+// shim's Approve (which only ever calls eng.Send, then re-reads the
+// decided decision, then records it counted -- see
+// internal/engine/harness_engine_shim_test.go) ever calls a cleanup
+// routine at all; only Resume and Cancel do. So this exact invented
+// shape, and any other combination of action="approve" with a
+// cleanup-EPERM-shaped message, must always fall back to the generic
+// label, never the structured one -- proven by the two negative cases
+// here and by TestClassifyChildStderr_MaliciousOrUnknownOpAndEngine_FallBackToGeneric's
+// "op approve" case above.
+func TestClassifyChildStderr_ApproveNeverClassifiesAsCleanupEPerm(t *testing.T) {
+	for _, prefix := range []string{"recovery", "engine-harness"} {
+		line := fmt.Sprintf(`%s: action "approve" on engine "stub" failed: cleanupLeftoverProcesses: role=agent: signaling process group 4242: operation not permitted`+"\n", prefix)
+		got := classifyChildStderr(line)
+		want := prefix + ": action failed"
+		if got != want {
+			t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback %q: approve can never genuinely produce a cleanup-EPERM diagnostic", line, got, want)
+		}
+	}
+}
+
+// TestClassifyChildStderr_ApproveFailure_RealStubProducer_FallsBackSafely
+// is the real-producer regression this package's review asked for: the
+// actual stub engine's Approve (see spike/harness/stub/engine.go) calls
+// persistDecision first, which calls validEnvHome before writing
+// anything -- so an empty -home, exactly as a real misconfigured child
+// invocation would pass, makes the real recovery binary fail inside
+// that real producer, not a hand-typed string. classifyChildStderr must
+// reduce that real failure to the safe generic fallback: never the
+// structured cleanup-EPERM fields (persistDecision never reaches a
+// cleanup call site), and never the raw "env.Home must not be empty"
+// text itself.
+func TestClassifyChildStderr_ApproveFailure_RealStubProducer_FallsBackSafely(t *testing.T) {
+	f := childFlags{
+		engine:    "stub",
+		home:      "", // triggers persistDecision's real validEnvHome failure
+		action:    "approve",
+		runID:     "r1",
+		step:      "K6",
+		attemptID: "a1",
+		gate:      "g1",
+		approver:  "alice",
+		approved:  true,
+	}
+	err := runChildToCompletion(context.Background(), testRecoveryBinary, f)
+	if err == nil {
+		t.Fatal("runChildToCompletion with an empty -home on approve = nil error, want a failure")
+	}
+	if !strings.Contains(err.Error(), "(child stderr: recovery: action failed)") {
+		t.Errorf("runChildToCompletion error = %q, want it to carry the safe generic fallback \"(child stderr: recovery: action failed)\"", err.Error())
+	}
+	if strings.Contains(err.Error(), "env.Home") || strings.Contains(err.Error(), "errno=EPERM") {
+		t.Errorf("runChildToCompletion error = %q, must never leak persistDecision's raw message or misclassify it as a cleanup-EPERM failure", err.Error())
+	}
+}
+
+// TestClassifyChildStderr_ApproveFailure_RealEngineAdapterSend_FallsBackSafely
+// is the other real-producer regression this package's review asked
+// for: internal/engine's real shim's Approve (harness_engine_shim_test.go)
+// delivers the decision via eng.Send, this module's actual
+// internal/engine.Engine.Send -- and Send's own documented, exported
+// sentinel (ErrNoMatchingWait, returned whenever runID is not currently
+// waiting for approval at this gate/attempt, including after an
+// interrupted Start that never reached RunWaitingApproval) is exactly
+// the shape a genuine "approve" failure from that boundary carries. Its
+// text comes from the real exported var, not a hand-typed string, so
+// this proves classifyChildStderr's fallback is safe against the actual
+// producer, not merely a guess at what it might say.
+func TestClassifyChildStderr_ApproveFailure_RealEngineAdapterSend_FallsBackSafely(t *testing.T) {
+	line := fmt.Sprintf("engine-harness: action %q on engine %q failed: %v\n", "approve", "engine-adapter", coreengine.ErrNoMatchingWait)
+	got := classifyChildStderr(line)
+	if got != "engine-harness: action failed" {
+		t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback \"engine-harness: action failed\"", line, got)
 	}
 }
 
