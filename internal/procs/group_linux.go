@@ -52,7 +52,7 @@ func groupMembersAllZombieOrGone(pgid int) (allZombie, ok bool) {
 		if convErr != nil {
 			continue
 		}
-		state, _, pgrp, statErr := readProcStat(pid)
+		state, _, pgrp, _, statErr := readProcStat(pid)
 		if statErr != nil {
 			if statErrMeansGone(statErr) {
 				continue

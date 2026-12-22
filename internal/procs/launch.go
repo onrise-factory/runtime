@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"syscall"
@@ -135,14 +136,18 @@ type launchSpec struct {
 	Dir       string
 }
 type launchRequest struct {
-	Probe, Agent      launchSpec
-	Timeout           time.Duration
-	IdentityReadFault bool
-	ReadyGatePath     string
-	GroupGatePath     string
-	GroupLookupFault  syscall.Errno
-	FencedDir         string
-	FencedPermit      ownership.Record
+	Probe, Agent           launchSpec
+	Timeout                time.Duration
+	IdentityReadFault      bool
+	ReadyGatePath          string
+	GroupGatePath          string
+	GroupLookupFault       syscall.Errno
+	FencedDir              string
+	FencedPermit           ownership.Record
+	SubreaperFault         bool
+	DrainProofGrace        time.Duration
+	OwnershipRunningFault  bool
+	DrainProofFullCoverage bool
 }
 
 // Test injection is copied into the private launch request before re-exec.
@@ -151,6 +156,8 @@ var launchProbeTimeout = probeLimit
 var launchReadyGatePath string
 var launchGroupGatePath string
 var launchGroupLookupFault syscall.Errno
+var launchSubreaperFault bool
+var launchOwnershipRunningFault bool
 var beforeLaunchAuthorization func()
 
 // The authorization decision is serialized by mu. The successful context
@@ -328,7 +335,7 @@ func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permi
 			h.exitReply, h.exitOK = reply, true
 		}
 	}()
-	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit}
+	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit, SubreaperFault: launchSubreaperFault, DrainProofGrace: drainProofGrace, OwnershipRunningFault: launchOwnershipRunningFault, DrainProofFullCoverage: drainProofFullCoverage}
 	go func() {
 		_ = json.NewEncoder(configW).Encode(req)
 		_ = configW.Close()
@@ -416,6 +423,22 @@ func runLaunchParent() int {
 		_ = enc.Encode(launchReply{Kind: "probe-error", Error: err.Error()})
 		return 1
 	}
+	// Established before starting any child: a descendant that later
+	// calls setsid(2) and loses its immediate parent must reparent here,
+	// never all the way to PID 1, or reapAdoptedDescendants could never
+	// find it. A real failure (or the injected test fault) must abort
+	// the launch outright rather than proceed without this guarantee and
+	// implicitly claim a safety this process can no longer prove.
+	if err := becomeChildSubreaper(); err != nil {
+		_ = enc.Encode(launchReply{Kind: "probe-error", Error: "subreaper: " + err.Error()})
+		return 1
+	}
+	if req.SubreaperFault {
+		_ = enc.Encode(launchReply{Kind: "probe-error", Error: "subreaper: injected failure"})
+		return 1
+	}
+	drainSrv, stopDrainProof := startDrainProofServer(req.FencedDir, req.FencedPermit, req.DrainProofFullCoverage)
+	defer stopDrainProof()
 	probe := commandFromSpec(req.Probe)
 	if err := probe.Start(); err != nil {
 		_ = enc.Encode(launchReply{Kind: "probe-error", Error: err.Error()})
@@ -460,6 +483,11 @@ func runLaunchParent() int {
 		startErr = ownership.Launch(context.Background(), req.FencedDir, req.FencedPermit, func() (int, error) {
 			if err := agent.Start(); err != nil {
 				return 0, err
+			}
+			if req.OwnershipRunningFault {
+				// Test-only: simulate ownership.Launch's post-spawn
+				// Running-phase write failing despite a genuine spawn.
+				_ = os.Remove(filepath.Join(req.FencedDir, "ownership.json"))
 			}
 			return agent.Process.Pid, nil
 		})
@@ -526,12 +554,16 @@ func runLaunchParent() int {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
+	drainSrv.setAgent(Identity{PID: pid, StartTime: start, GroupID: group}, startErr != nil)
 	if startErr != nil {
 		_ = enc.Encode(launchReply{Kind: "agent-error", PID: pid, Error: "ownership registration: " + startErr.Error()})
 	} else {
 		_ = enc.Encode(launchReply{Kind: "ready", PID: pid, Identity: Identity{PID: pid, StartTime: start, GroupID: group}})
 	}
-	runAgentLifecycle(enc, agent, Identity{PID: pid, StartTime: start, GroupID: group}, stop)
+	runAgentLifecycle(enc, agent, Identity{PID: pid, StartTime: start, GroupID: group}, stop, drainSrv)
+	if drainSrv != nil {
+		time.Sleep(req.DrainProofGrace)
+	}
 	return 0
 }
 

@@ -286,6 +286,53 @@ func TestKillAndConfirmAgent_InconclusiveSignal_FallsBackToGroupIsEmpty(t *testi
 	}
 }
 
+// TestKillAndConfirmAgent_WaitNotConfirmedComplete_NeverSignalsLeaderViaAdoption
+// proves the deferred adoption cleanup never runs while the leader's own
+// Wait is still unconfirmed: cmdWaitFn is mocked to never return within
+// the bound below, so boundedCmdWait reports its own timeout while the
+// real leader -- already SIGKILLed by the normal group signal, but left
+// deliberately unreaped since the mock never calls the real Wait -- is
+// still a real zombie and still this process's direct child. Before the
+// fix, reapAdoptedDescendants' /proc scan could not tell that zombie
+// apart from a genuinely adopted, setsid'd orphan, and would reap it
+// itself through a second, concurrent waiter racing the leader's own
+// outstanding Wait -- removing it from the process table entirely.
+// Independent evidence, not any of this package's own helpers: a raw
+// signal-0 probe on the real pid must still succeed (zombie, not gone)
+// immediately after killAndConfirmAgent returns.
+func TestKillAndConfirmAgent_WaitNotConfirmedComplete_NeverSignalsLeaderViaAdoption(t *testing.T) {
+	cmd := helperCommand("sleep-ignore-term")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		t.Fatalf("waiting for helper ready signal: %v", err)
+	}
+	id := Identity{PID: cmd.Process.Pid, StartTime: mustStartTime(t, cmd.Process.Pid), GroupID: cmd.Process.Pid}
+
+	orig := cmdWaitFn
+	block := make(chan struct{})
+	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
+	defer func() { cmdWaitFn = orig }()
+
+	_, cleanupErr := killAndConfirmAgent(cmd, id, 100*time.Millisecond)
+	if !errors.Is(cleanupErr, ErrCleanupUncertain) {
+		t.Fatalf("cleanupErr = %v, want ErrCleanupUncertain", cleanupErr)
+	}
+
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("leader pid %d no longer inspectable after an unconfirmed Wait (%v): adoption cleanup must never run against it", id.PID, err)
+	}
+
+	close(block)
+	killPIDAndReap(t, cmd.Process, func() error { _, err := cmd.Process.Wait(); return err }, 2*time.Second)
+}
+
 // killPIDAndReap independently reaps proc, bounded by timeout. The
 // caller must own proc exclusively, with no concurrent goroutine
 // (e.g. an abandoned production boundedCmdWait) still signalling or
@@ -408,7 +455,7 @@ func TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI(t *test
 	block := make(chan struct{})
 	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
 	var statusBuf bytes.Buffer
-	runAgentLifecycle(json.NewEncoder(&statusBuf), cmd, id, stopR)
+	runAgentLifecycle(json.NewEncoder(&statusBuf), cmd, id, stopR, nil)
 	cmdWaitFn = orig
 	close(block)
 
