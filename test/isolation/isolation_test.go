@@ -35,15 +35,11 @@ func setLevel(rowData map[Check]*Row, level Level, verdict Verdict, reason strin
 	}
 }
 
-// runAndRecordLevel runs level via run, then writes the resulting
-// verdicts into rowData -- or, on any error from run or from
-// evaluateLevel (a pipeline failure, a construction error, or a failed
-// control), a fail row carrying that error's text, so the other
-// levels still run and the matrix still gets written. It returns the
-// error instead of calling t.Errorf itself, so a unit test can invoke
-// it directly with a stub run and a real *testing.T, asserting on the
-// returned error and rowData without that act of testing marking the
-// calling test itself failed.
+// runAndRecordLevel runs level via run and records its verdicts into
+// rowData, or a fail row on any error, so one level's failure never
+// stops the others or the matrix. It returns the error rather than
+// calling t.Errorf itself, so a stub run can be tested directly
+// without marking the calling test failed.
 func runAndRecordLevel(t *testing.T, level Level, rowData map[Check]*Row, run func(*testing.T, Level) (probeOutcome, controls, error)) error {
 	t.Helper()
 	outcome, c, err := run(t, level)

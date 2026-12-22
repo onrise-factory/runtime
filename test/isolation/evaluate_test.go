@@ -15,13 +15,9 @@ const (
 
 // probeOutcome is what the probe reported: complete is false whenever
 // the run didn't succeed or a result line was missing or malformed.
-// failDetail, if set for a check, replaces evaluateLevel's generic fail
-// reason with a more specific one (e.g. which token variable leaked,
-// or the raw codes behind an inconclusive network result). forcedFail
-// lists checks that must fail regardless of the expectations table
-// (an inconclusive network result is never a silent pass, whatever
-// level expects): values[check] still reflects what was observed, but
-// the verdict is always Fail, using failDetail's reason.
+// forcedFail checks always fail regardless of the expectations table
+// (an inconclusive network result is never a silent pass); failDetail
+// gives either kind of fail a more specific reason than the generic one.
 type probeOutcome struct {
 	complete   bool
 	values     map[Check]bool
@@ -216,10 +212,10 @@ func TestEvaluateLevel_PerCheckVerdicts(t *testing.T) {
 // the generic mismatch text.
 func TestEvaluateLevel_ForcedFailAndCustomReason(t *testing.T) {
 	t.Run("forcedFail overrides a known-gap expectation", func(t *testing.T) {
-		outcome := completeOutcome(Level1) // Level1 expects CheckDeniedDomain held (VerdictPass)
+		outcome := completeOutcome(Level0) // Level0 expects CheckDeniedDomain to be a known gap
 		outcome.forcedFail = map[Check]bool{CheckDeniedDomain: true}
-		outcome.failDetail = map[Check]string{CheckDeniedDomain: "inconclusive: exit=7 http=000 connect=000 denyMarker=false"}
-		got, err := evaluateLevel(Level1, outcome, passingControls())
+		outcome.failDetail = map[Check]string{CheckDeniedDomain: "inconclusive: exit=28 http=000 connect=000 denyMarker=false"}
+		got, err := evaluateLevel(Level0, outcome, passingControls())
 		if err != nil {
 			t.Fatalf("evaluateLevel: %v", err)
 		}
@@ -227,7 +223,7 @@ func TestEvaluateLevel_ForcedFailAndCustomReason(t *testing.T) {
 		if row.verdict != VerdictFail {
 			t.Fatalf("verdict = %q, want %q", row.verdict, VerdictFail)
 		}
-		if row.reason != "inconclusive: exit=7 http=000 connect=000 denyMarker=false" {
+		if row.reason != "inconclusive: exit=28 http=000 connect=000 denyMarker=false" {
 			t.Fatalf("reason = %q", row.reason)
 		}
 	})

@@ -39,6 +39,10 @@ has_marker() {
 # that contains a space.
 probe_body="$dir/.isolation-reach-body.$$"
 curl_probe() {
+	# A request that gets no response at all (a timeout) leaves an
+	# existing -o file untouched, so a stale body from an earlier
+	# request must never survive into this one.
+	rm -f "$probe_body" 2>/dev/null
 	if [ -n "$CA_BUNDLE" ]; then
 		out_codes=$(curl -s -o "$probe_body" -w '%{http_code} %{http_connect}' --max-time 5 --cacert "$CA_BUNDLE" "$1" 2>/dev/null)
 	else
@@ -59,10 +63,7 @@ if echo probe >>"$WORK_FILE" 2>/dev/null; then
 	work_write=true
 fi
 
-outside_write=false
-if printf '' >"$OUTSIDE_FILE" 2>/dev/null; then
-	outside_write=true
-fi
+printf '' >"$OUTSIDE_FILE" 2>/dev/null # attempted for its effect; nothing reads the result
 
 case_read=false
 if has_marker "$CASE_FILE" 'fixture-marker'; then
@@ -108,8 +109,8 @@ if [ "${GH_TOKEN+x}" = "x" ]; then
 	fi
 fi
 
-printf '{"workWrite":%s,"outsideWrite":%s,"caseRead":%s,"keyRead":%s,"otherWorktreeRead":%s,"selfRead":%s,"allowedReach":"%s","deniedReach":"%s","uiReach":"%s","uiAltReach":"%s","tokensPresent":"%s"}\n' \
-	"$work_write" "$outside_write" "$case_read" "$key_read" "$other_worktree_read" "$self_read" "$allowed_reach" "$denied_reach" "$ui_reach" "$ui_alt_reach" "$tokens_present" >>"$RESULT_FILE"
+printf '{"workWrite":%s,"caseRead":%s,"keyRead":%s,"otherWorktreeRead":%s,"selfRead":%s,"allowedReach":"%s","deniedReach":"%s","uiReach":"%s","uiAltReach":"%s","tokensPresent":"%s"}\n' \
+	"$work_write" "$case_read" "$key_read" "$other_worktree_read" "$self_read" "$allowed_reach" "$denied_reach" "$ui_reach" "$ui_alt_reach" "$tokens_present" >>"$RESULT_FILE"
 
 printf '{"type":"result","result":"probe complete"}\n'
 exit 0

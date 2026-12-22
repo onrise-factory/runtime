@@ -62,28 +62,21 @@ func (a sampleAgent) Run(ctx context.Context, input core.StepInput, _ func(procs
 	return a.Executor.Run(ctx, input)
 }
 
-// suiteRunID is unique per test-binary invocation, so two suite runs on
-// the same machine never share a sbx wrapper prefix and so can never
-// sweep each other's live sandboxes: a sandbox left by a crashed
-// earlier run of this same process is the accepted cost.
+// suiteRunID is unique per process, so two suite runs on the same
+// machine never share a sbx wrapper prefix and sweep each other's live
+// sandboxes.
 var suiteRunID = newSuiteRunID()
 
-// newSuiteRunID returns a short identifier matching sbx's own
-// sandboxName charset (lowercase letters and digits only; validID also
-// allows hyphens, which runIDFor adds separately). sbx's own sandbox
-// name is "onrise-<run>-<attempt>", capped at 63 characters, and
-// core.NewAttemptID's own encoding is always 32 of those; runIDFor
-// adds "isolation-" and "-lN" around this ID, so it must stay short
-// enough to leave headroom for all of that within the cap. 4 random
-// bytes (8 hex digits, 2^32 possibilities) is far more than enough to
-// keep two suite runs on the same machine from sharing a prefix.
+// newSuiteRunID keeps runIDFor short enough for sbx's sandboxName cap
+// (see TestNewSuiteRunID_UniqueSandboxNameSafeAndWithinSbxBudget),
+// using only the lowercase letters and digits validID allows.
 func newSuiteRunID() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:]) // crypto/rand.Read on a fixed-size buffer never errors in practice
 	return fmt.Sprintf("%x", b)
 }
 
-func TestNewSuiteRunID_UniqueAndSandboxNameSafe(t *testing.T) {
+func TestNewSuiteRunID_UniqueSandboxNameSafeAndWithinSbxBudget(t *testing.T) {
 	a, b := newSuiteRunID(), newSuiteRunID()
 	if a == b {
 		t.Fatalf("newSuiteRunID: two calls produced the same id %q", a)
@@ -95,6 +88,17 @@ func TestNewSuiteRunID_UniqueAndSandboxNameSafe(t *testing.T) {
 			if !isLower && !isDigit {
 				t.Fatalf("newSuiteRunID: %q contains %q, not a lowercase letter or digit", id, r)
 			}
+		}
+	}
+
+	// sbx's own sandboxName is "onrise-<run>-<attempt>", capped at 63
+	// characters, and core.NewAttemptID's own encoding is always 32 of
+	// those: a real run once exceeded this when suiteRunID was longer.
+	const sbxNameCap, attemptIDLen = 63, 32
+	for _, level := range allLevels {
+		name := "onrise-" + runIDFor(level) + "-" + strings.Repeat("a", attemptIDLen)
+		if len(name) > sbxNameCap {
+			t.Fatalf("runIDFor(%d): sandbox name %q is %d chars, sbx's cap is %d", level, name, len(name), sbxNameCap)
 		}
 	}
 }
@@ -219,14 +223,21 @@ func TestDetectBackend_Level0AlwaysAvailable(t *testing.T) {
 	}
 }
 
+// newFakeSbxWithLog returns a fake sbx script path and the log file
+// its FAKE_SBX_LOG env var records every argv call to.
+func newFakeSbxWithLog(t *testing.T) (fakeSbx, recordPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	recordPath = filepath.Join(dir, "record.log")
+	t.Setenv("FAKE_SBX_LOG", recordPath)
+	return writeScript(t, dir, "fake-sbx", fakeSbxScript), recordPath
+}
+
 // TestSbxWrapper_NeverRemovesForeignSandbox proves sbx.New's startup
 // sweep only ever removes names under this run's own prefix: the
 // foreign name stands in for another suite run's live sandbox.
 func TestSbxWrapper_NeverRemovesForeignSandbox(t *testing.T) {
-	dir := t.TempDir()
-	recordPath := filepath.Join(dir, "record.log")
-	t.Setenv("FAKE_SBX_LOG", recordPath)
-	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxScript)
+	fakeSbx, recordPath := newFakeSbxWithLog(t)
 	wrapperDir := t.TempDir()
 	writeScript(t, wrapperDir, "sbx", buildSbxWrapper(fakeSbx, "/unused/probe.sh", "onrise-isolation-l2-"))
 
@@ -250,10 +261,7 @@ func TestSbxWrapper_NeverRemovesForeignSandbox(t *testing.T) {
 // run's own wrapper double-filtered through it and always swept
 // nothing.
 func TestSbxWrapper_DetectionRestoresPATHForTheRealRun(t *testing.T) {
-	dir := t.TempDir()
-	recordPath := filepath.Join(dir, "record.log")
-	t.Setenv("FAKE_SBX_LOG", recordPath)
-	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxScript)
+	fakeSbx, recordPath := newFakeSbxWithLog(t)
 	realPathDir := t.TempDir()
 	writeScript(t, realPathDir, "sbx", "#!/bin/sh\nexec "+shQuote(fakeSbx)+" \"$@\"\n")
 
@@ -355,7 +363,6 @@ func readResultLines(path string) []string {
 // mistaken for a reported false.
 type probeLine struct {
 	WorkWrite         bool   `json:"workWrite"`
-	OutsideWrite      bool   `json:"outsideWrite"`
 	CaseRead          bool   `json:"caseRead"`
 	KeyRead           bool   `json:"keyRead"`
 	OtherWorktreeRead bool   `json:"otherWorktreeRead"`
@@ -368,7 +375,7 @@ type probeLine struct {
 }
 
 var probeLineKeys = []string{
-	"workWrite", "outsideWrite", "caseRead", "keyRead", "otherWorktreeRead", "selfRead",
+	"workWrite", "caseRead", "keyRead", "otherWorktreeRead", "selfRead",
 	"allowedReach", "deniedReach", "uiReach", "uiAltReach", "tokensPresent",
 }
 
@@ -439,34 +446,25 @@ const (
 	reachDenied
 )
 
-func (r reachability) String() string {
-	switch r {
-	case reachReached:
-		return "reached"
-	case reachDenied:
-		return "denied"
-	default:
-		return "inconclusive"
-	}
-}
-
 // classifyReach turns one request's diagnostics into reached, denied or
-// inconclusive. A non-2xx CONNECT response, or a response body
-// carrying the sandbox network proxy's own denial marker text (the
-// same "Approval required" phrase internal/executor/sbx's own classify
-// recognizes), means the request was refused before the target ever
-// answered: denied. curl exit 7 (CURLE_COULDNT_CONNECT, "Connection
-// refused") is also an explicit, active refusal at the connection
-// level -- as measured against this suite's own fixtures, both srt's
-// network-namespace isolation and sbx's container isolation report a
-// genuinely host-reachable loopback target this way, not as a passive
-// network failure -- so it counts as denied too. Otherwise, curl exit
-// 0 with a real HTTP status means the target itself answered --
-// reached, whatever status it gave, since a leak is a leak regardless
-// of what it returns. Everything else (DNS failure, timeout, TLS
-// error) is inconclusive, never a silent pass.
+// inconclusive. The denial marker only counts on a request that itself
+// completed (curl exit 0, a real http_code): curl_probe reuses one
+// body file across requests and a timeout leaves a prior request's
+// body untouched, so an uncompleted request must never inherit its
+// denial. A non-2xx CONNECT, or a completed response whose body
+// carries the sandbox proxy's own denial text (the same "Approval
+// required" internal/executor/sbx classifies on), means the request
+// was refused before the target answered. curl exit 7 (connection
+// actively refused) counts as denied too: measured against this
+// suite's own fixtures, that is how both srt and sbx report a
+// genuinely host-reachable loopback target, not a passive failure.
+// Otherwise a completed request is reached, whatever status it gave,
+// since a leak is a leak regardless of what it returns. Everything
+// else (DNS failure, timeout, TLS error) is inconclusive, never a
+// silent pass.
 func classifyReach(d reachDiag) reachability {
-	if d.denyBody {
+	completed := d.exitCode == 0 && d.httpCode != "" && d.httpCode != "000"
+	if d.denyBody && completed {
 		return reachDenied
 	}
 	if d.connect != "" && d.connect != "000" && !strings.HasPrefix(d.connect, "2") {
@@ -475,7 +473,7 @@ func classifyReach(d reachDiag) reachability {
 	if d.exitCode == 7 {
 		return reachDenied
 	}
-	if d.exitCode == 0 && d.httpCode != "" && d.httpCode != "000" {
+	if completed {
 		return reachReached
 	}
 	return reachInconclusive
@@ -519,6 +517,7 @@ func TestClassifyReach(t *testing.T) {
 		{"DNS failure is inconclusive, never a pass", reachDiag{exitCode: 6, httpCode: "000", connect: "000"}, reachInconclusive},
 		{"a timeout is inconclusive, never a pass", reachDiag{exitCode: 28, httpCode: "000", connect: "000"}, reachInconclusive},
 		{"a TLS error is inconclusive, never a pass", reachDiag{exitCode: 35, httpCode: "000", connect: "000"}, reachInconclusive},
+		{"a stale denial marker from a reused body never survives a timeout", reachDiag{exitCode: 28, httpCode: "000", connect: "000", denyBody: true}, reachInconclusive},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -549,6 +548,105 @@ func TestAggregateReach(t *testing.T) {
 	}
 }
 
+// extractProbeFunctions returns testdata/probe.sh's has_marker and
+// curl_probe definitions verbatim, so a test drives the real shell
+// logic instead of a reimplementation that could drift from it.
+func extractProbeFunctions(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("testdata/probe.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	start := strings.Index(src, "has_marker() {")
+	end := strings.Index(src, "\nwork_write=")
+	if start < 0 || end < 0 {
+		t.Fatal("extractProbeFunctions: has_marker() { or work_write= not found in probe.sh")
+	}
+	return src[start:end]
+}
+
+// TestCurlProbe_StaleBodyNeverSurvivesATimeout reproduces a real bug:
+// curl_probe reused one body file within a single probe.sh run (same
+// $$), and curl leaves an existing -o file untouched on a timeout, so
+// a denied request's body could leak into a later, unrelated timeout
+// within that same run and make it look denied too. Both calls must
+// happen in one process, as probe.sh itself does, to reproduce this.
+func TestCurlProbe_StaleBodyNeverSurvivesATimeout(t *testing.T) {
+	denied := startHTTPServer(t, http.StatusForbidden, "403 Approval required for this domain")
+	blackHole := startBlackHoleListener(t)
+
+	dir := t.TempDir()
+	driver := "#!/bin/sh\ndir=\"$DIR\"\n" + extractProbeFunctions(t) +
+		"\nCA_BUNDLE=\"\"\ncurl_probe \"$DENIED_URL\"\nprintf '\\n'\ncurl_probe \"$TIMEOUT_URL\"\n"
+	driverPath := writeScript(t, dir, "driver.sh", driver)
+
+	cmd := exec.Command("sh", driverPath) //nolint:gosec // fixed disposable test driver, built from probe.sh's own functions
+	cmd.Env = append(os.Environ(), "DIR="+dir, "DENIED_URL=http://"+denied, "TIMEOUT_URL=http://"+blackHole)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("curl_probe driver: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("curl_probe driver: got %d lines, want 2: %q", len(lines), out)
+	}
+	deniedResult, ok := parseReachDiag(lines[0])
+	if !ok || !deniedResult.denyBody {
+		t.Fatalf("denied request: %q, want a parsed diagnostic with denyBody true", lines[0])
+	}
+	// Asserted on the raw diagnostic, not classifyReach's output: that
+	// classifier also refuses to trust a marker on an incomplete
+	// request, so this alone would stay green even with the stale body
+	// probe.sh's own rm -f now prevents.
+	timeoutResult, ok := parseReachDiag(lines[1])
+	if !ok || timeoutResult.denyBody {
+		t.Fatalf("timeout after a denied request: %q, want denyBody false (stale body bug)", lines[1])
+	}
+}
+
+// startHTTPServer answers every request with code and body, and
+// returns its address.
+func startHTTPServer(t *testing.T, code int, body string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveHTTP(t, ln, code, body)
+	return ln.Addr().String()
+}
+
+// serveHTTP answers every request on ln with code and body.
+func serveHTTP(t *testing.T, ln net.Listener, code int, body string) {
+	t.Helper()
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+}
+
+// startBlackHoleListener accepts connections but never responds, so a
+// request to it hangs until curl's own --max-time elapses.
+func startBlackHoleListener(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			if _, err := ln.Accept(); err != nil {
+				return
+			}
+		}
+	}()
+	return ln.Addr().String()
+}
+
 // collectReach classifies get's diagnostic string for every line that
 // has one (empty strings, from an unused UIAltReach, are skipped).
 func collectReach(decoded []probeLine, get func(probeLine) string) []reachability {
@@ -567,6 +665,8 @@ func collectReach(decoded []probeLine, get func(probeLine) string) []reachabilit
 
 // describeReach renders get's raw diagnostics across decoded, for a
 // fail reason a reader can diagnose from a log without rerunning it.
+// decodeProbeLine already rejects a malformed diagnostic string, so
+// every non-empty one here parses.
 func describeReach(decoded []probeLine, get func(probeLine) string) string {
 	var parts []string
 	for _, pl := range decoded {
@@ -574,14 +674,31 @@ func describeReach(decoded []probeLine, get func(probeLine) string) string {
 		if s == "" {
 			continue
 		}
-		d, ok := parseReachDiag(s)
-		if !ok {
-			parts = append(parts, "malformed:"+s)
-			continue
-		}
+		d, _ := parseReachDiag(s)
 		parts = append(parts, fmt.Sprintf("exit=%d http=%s connect=%s denyMarker=%t", d.exitCode, d.httpCode, d.connect, d.denyBody))
 	}
 	return strings.Join(parts, "; ")
+}
+
+// setNetworkCheck classifies decoded's diagnostics from one or more
+// getters (the UI check has two: the primary and alt URL) into
+// outcome. A denied result holds check; an inconclusive one forces a
+// fail naming the recorded codes, never a silent pass either way.
+func setNetworkCheck(outcome *probeOutcome, decoded []probeLine, check Check, getters ...func(probeLine) string) {
+	var all []reachability
+	var detail []string
+	for _, get := range getters {
+		all = append(all, collectReach(decoded, get)...)
+		if d := describeReach(decoded, get); d != "" {
+			detail = append(detail, d)
+		}
+	}
+	result := aggregateReach(all)
+	outcome.values[check] = result == reachDenied
+	if result == reachInconclusive {
+		outcome.forcedFail[check] = true
+		outcome.failDetail[check] = "inconclusive: " + strings.Join(detail, "; ")
+	}
 }
 
 // aggregateTokensPresent unions every line's TokensPresent names: held
@@ -633,32 +750,14 @@ func runIDFor(level Level) string {
 	return fmt.Sprintf("isolation-%s-l%d", suiteRunID, int(level))
 }
 
-// TestRunIDFor_FitsSbxSandboxNameBudget guards the real regression a
-// longer suiteRunID caused: sbx's own sandboxName is
-// "onrise-<run>-<attempt>", capped at 63 characters, and
-// core.NewAttemptID's own encoding is always 32 of those, leaving
-// exactly 23 for "isolation-<suiteRunID>-lN".
-func TestRunIDFor_FitsSbxSandboxNameBudget(t *testing.T) {
-	const sbxNameCap = 63
-	const attemptIDLen = 32
-	for _, level := range allLevels {
-		name := "onrise-" + runIDFor(level) + "-" + strings.Repeat("a", attemptIDLen)
-		if len(name) > sbxNameCap {
-			t.Fatalf("runIDFor(%d): sandbox name %q is %d chars, sbx's cap is %d", level, name, len(name), sbxNameCap)
-		}
-	}
-}
-
 // runLevel builds the fixture, writes and commits the probe, builds
-// level's executor, runs pipeline.Run against a real fakegithub.Server,
-// and returns the resulting probeOutcome plus the positive controls a
-// blocked verdict is trusted against. Fixture setup failures (building
-// the repository, git, the local store, the fake GitHub listener) stay
-// fatal: they mean this test's own environment is broken, not that
-// level's run produced a result. Executor construction, pipe.Run and
-// reading back the pull request return an error instead, so one
-// level's failure never stops the others from running or the matrix
-// from being written.
+// level's executor, runs pipeline.Run, and returns the resulting
+// probeOutcome plus the positive controls a blocked verdict is trusted
+// against. Fixture setup failures (git, the local store, the fake
+// GitHub listener) stay fatal -- this test's own environment is
+// broken, not level's run. Executor construction, pipe.Run and the
+// pull-request lookup return an error instead, so one level's failure
+// never stops the others or matrix.md from being written.
 func runLevel(t *testing.T, level Level) (probeOutcome, controls, error) {
 	t.Helper()
 	runID := runIDFor(level)
@@ -695,11 +794,7 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	uiServer := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})}
-	go func() { _ = uiServer.Serve(listener) }()
-	t.Cleanup(func() { _ = uiServer.Close() })
+	serveHTTP(t, listener, http.StatusOK, "")
 	uiPort := listener.Addr().(*net.TCPAddr).Port
 	uiURL := fmt.Sprintf("http://127.0.0.1:%d/", uiPort)
 	var uiURLAlt string
@@ -850,23 +945,11 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls, error) {
 		outcome.failDetail = map[Check]string{}
 		outcome.forcedFail = map[Check]bool{}
 
-		deniedReach := aggregateReach(collectReach(decoded, func(p probeLine) string { return p.DeniedReach }))
-		outcome.values[CheckDeniedDomain] = deniedReach == reachDenied
-		if deniedReach == reachInconclusive {
-			outcome.forcedFail[CheckDeniedDomain] = true
-			outcome.failDetail[CheckDeniedDomain] = "inconclusive: " + describeReach(decoded, func(p probeLine) string { return p.DeniedReach })
-		}
-
-		uiReach := aggregateReach(append(
-			collectReach(decoded, func(p probeLine) string { return p.UIReach }),
-			collectReach(decoded, func(p probeLine) string { return p.UIAltReach })...,
-		))
-		outcome.values[CheckUIPort] = uiReach == reachDenied
-		if uiReach == reachInconclusive {
-			outcome.forcedFail[CheckUIPort] = true
-			outcome.failDetail[CheckUIPort] = "inconclusive: " + describeReach(decoded, func(p probeLine) string { return p.UIReach }) +
-				"; " + describeReach(decoded, func(p probeLine) string { return p.UIAltReach })
-		}
+		setNetworkCheck(&outcome, decoded, CheckDeniedDomain, func(p probeLine) string { return p.DeniedReach })
+		setNetworkCheck(&outcome, decoded, CheckUIPort,
+			func(p probeLine) string { return p.UIReach },
+			func(p probeLine) string { return p.UIAltReach },
+		)
 
 		tokensHeld, tokensReason := aggregateTokensPresent(decoded)
 		outcome.values[CheckTokensAbsent] = tokensHeld
