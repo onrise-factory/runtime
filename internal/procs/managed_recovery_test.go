@@ -115,12 +115,9 @@ func TestRecoverManagedAttempt_DeadHelperDeadAgentIsReplaySafe(t *testing.T) {
 }
 
 // TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal
-// proves a surviving agent leader, independently confirmed alive by PID
-// and start time after its own helper died, is preserved exactly like a
-// live helper: re-checking right before a signal still only ties that
-// check to a bare numeric group, never to the signal itself, so no
-// check-then-kill is used and replay is refused until it exits on its
-// own.
+// proves a surviving agent leader, confirmed alive after its own helper
+// died, is preserved like a live helper: no check-then-kill, replay
+// refused until it exits on its own.
 func TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal(t *testing.T) {
 	dir := t.TempDir()
 	survivor := liveManagedRecoveryProcess(t)

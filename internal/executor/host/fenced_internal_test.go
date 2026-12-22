@@ -34,17 +34,12 @@ func TestAttemptGeneration_NeverRemintsOverExistingEvidence(t *testing.T) {
 	}
 }
 
-// TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue is the
-// regression for the race this package's own review found: the marker
-// at path used to become visible to a racing O_EXCL caller before its
-// content was ever written or synced, so a concurrent reader could
-// observe a corrupt, empty value, and a failed writer removing that
-// marker could let a later caller remint a second, disagreeing value.
-// Minting into a private temp file and only ever publishing it at path
-// by linking in that already-synced file removes the race by
-// construction, so every concurrent caller here must agree on exactly
-// one durable value, never a corrupt one, deterministically regardless
-// of scheduling.
+// TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue regresses
+// the race this review found: path used to become visible to a racing
+// caller before its content was synced, risking a corrupt read, and a
+// failed writer's cleanup could let a later caller remint a second,
+// disagreeing value. Temp-then-link removes the race by construction,
+// so every concurrent caller here must agree on one durable value.
 func TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue(t *testing.T) {
 	root := t.TempDir()
 	const n = 8

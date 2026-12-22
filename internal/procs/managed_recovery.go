@@ -33,15 +33,11 @@ const (
 // RecoverManagedAttempt independently re-verifies one managed attempt's
 // ownership evidence at restart. A persisted Phase, even Complete, is
 // never trusted as proof by itself: ReplaySafe is returned only once
-// this package's own liveness check -- the same PID-plus-start-time
-// match FindStale and StopIdentity already require everywhere else --
-// has confirmed no live process still matches the recorded agent
-// identity. A helper, or the agent leader itself, independently found
-// still alive is a live leader that may still finish its own cleanup, so
-// it is left alone and ReconcileRequired is returned without ever
-// sending it a signal: no check-then-kill is ever used here. Anything
-// this function cannot itself confirm also returns ReconcileRequired,
-// unsent.
+// this package's own liveness check has confirmed no live process still
+// matches the recorded agent identity. A helper, or the agent leader
+// itself, found still alive is left alone and ReconcileRequired is
+// returned unsent: no check-then-kill is used here. Anything this
+// function cannot itself confirm also returns ReconcileRequired, unsent.
 func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, error) {
 	if decision, err := ownership.Recover(ctx, dir); err == nil {
 		if decision == ownership.FencedDecision {
@@ -84,14 +80,12 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	return ReplaySafe, nil
 }
 
-// reconcileSurvivingGroup never signals anything. A surviving leader
-// independently confirmed alive is preserved exactly like a live helper
-// above -- re-checking PID, start time and GroupID immediately before a
-// signal still only ties that check to a bare numeric group, never to the
-// signal itself, so no check-then-kill is safe here either. Only once the
-// leader itself is independently confirmed dead does this check whether
-// its group has already emptied on its own; see errDeadLeaderGroup below
-// for why no numeric fallback replaces that either.
+// reconcileSurvivingGroup never signals anything. A live leader is
+// preserved exactly like a live helper above: rechecking right before a
+// signal still only ties that check to a bare numeric group, not to the
+// signal, so no check-then-kill is used. Only once the leader is
+// confirmed dead does this check whether its group already emptied on
+// its own (see errDeadLeaderGroup for why no numeric fallback exists).
 func reconcileSurvivingGroup(id Identity) error {
 	if live, err := DefaultLookup(id.PID); err == nil {
 		if live.StartTime == id.StartTime {

@@ -94,16 +94,13 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 // binds one generation to an attempt's whole lifetime, never to each
 // individual launch inside it -- a launch's own nonce is what stays
 // unique per launch instead (newOwnershipNonce). The value is minted and
-// fsynced into a private temp file first and only ever published at the
-// final path by linking that already-complete file into place: the path
-// a concurrent caller's own O_EXCL-equivalent Link can observe therefore
-// never holds a partially written or unsynced value, and a failed mint
-// here never removes an already-published path -- only its own unlinked
-// temp file -- so a write or sync failure here can never let a second,
-// disagreeing generation be reminted once one has truly been published.
-// Two racing first launches of the same brand-new attempt still agree on
-// exactly one generation: the loser's Link fails with ErrExist and it
-// reads back whatever the winner published instead of minting its own.
+// fsynced into a private temp file first, published at the final path
+// only by linking that already-complete file in: path can therefore
+// never hold a partial or unsynced value, and a failed mint never
+// removes an already-published path -- only its own unlinked temp file
+// -- so it can never let a second, disagreeing generation be reminted.
+// Two racing first launches still agree on one generation: the loser's
+// Link fails with ErrExist and reads back what the winner published.
 func attemptGeneration(root, attempt string) (uint64, error) {
 	dir := ownership.AttemptDir(root, attempt)
 	if err := ensureOwnershipDir(root, dir); err != nil {
@@ -145,27 +142,19 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 			return 0, fmt.Errorf("host: read ownership generation marker: %w", readErr)
 		}
 		// A prior mint can have published this marker but still failed
-		// its own directory sync below: retry that sync here rather
-		// than let this read silently report success for unconfirmed
-		// durability.
+		// its own directory sync below: retry it here rather than let
+		// this read report success for unconfirmed durability.
 		if syncErr := syncDirFunc(dir); syncErr != nil {
 			return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
 		}
-		return parseGenerationMarker(path, data)
+		won, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+		if parseErr != nil || won == 0 {
+			return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
+		}
+		return won, nil
 	}
 	if syncErr := syncDirFunc(dir); syncErr != nil {
 		return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
-	}
-	return generation, nil
-}
-
-// parseGenerationMarker parses the durable value already published at
-// path: zero or unparseable is corrupt, never a legacy sentinel to treat
-// specially.
-func parseGenerationMarker(path string, data []byte) (uint64, error) {
-	generation, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || generation == 0 {
-		return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
 	}
 	return generation, nil
 }

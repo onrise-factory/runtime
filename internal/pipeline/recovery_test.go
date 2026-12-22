@@ -498,13 +498,8 @@ func TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile(t *testing.T
 }
 
 // TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles
-// is Factory #100's "preserve live leaders, no check-then-kill" half of
-// leader-exit proof: attempt1's dedicated launch parent has already died,
-// but its agent descendant survived it and is still running. No stable
-// authority ties a bare PID-plus-start-time recheck to a safe moment to
-// signal a numeric group, so Recover must never kill that survivor to
-// force a replay -- it must preserve it, exactly like a live helper, and
-// move the run to needs_reconcile instead.
+// proves attempt1's agent, surviving its own dead helper, is preserved
+// (no check-then-kill) and the run moves to needs_reconcile instead.
 func TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
@@ -530,10 +525,8 @@ func TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles(t
 }
 
 // TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile proves
-// a read error from the pre-c794d75 layout's own record -- corrupt JSON,
-// not merely absent -- routes to needs_reconcile like any other unproven
-// evidence, instead of propagating out of Recover and blocking this run's
-// own unrelated legacy sweep for attempt2.
+// corrupt old-layout JSON routes to needs_reconcile, not an error that
+// would block this run's own unrelated legacy sweep for attempt2.
 func TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
 	spy := &countingWorktrees{Manager: manager}
