@@ -6,6 +6,12 @@ import (
 	"github.com/onrise-factory/runtime/internal/core"
 )
 
+// SetLaunchAttemptHookForTest observes each caller at the launch boundary,
+// before it enters the once gate. Configure it before concurrent calls.
+func SetLaunchAttemptHookForTest(e *Engine, hook func()) {
+	e.onLaunchAttempt = hook
+}
+
 // RecordIntentOnlyAttemptForTest records exactly the bookkeeping row Start
 // would have written before ever calling RunWorkflow, so
 // TestRecover_IntentWithoutWorkflow_Resumes can simulate a crash in the
