@@ -5,11 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 func TestRunCommand_ExitAndOutput(t *testing.T) {
@@ -63,3 +66,28 @@ var _ = os.Stat
 var _ = filepath.Join
 var _ = time.Second
 var _ = csfs.Check{}
+
+func TestRunCommand_TimeoutStopsChild(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "child")
+	command := Command{Argv: []string{"sleep 2 & echo $! > child; wait"}, IsString: true}
+	got, err := New(WithStopGrace(100*time.Millisecond)).RunCommand(context.Background(), command, dir, 250*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, readErr := os.ReadFile(marker)
+	if readErr != nil {
+		t.Fatalf("child did not start: %v", readErr)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(data)))
+	if convErr != nil {
+		t.Fatal(convErr)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if !got.TimedOut || got.ExitCode != -1 {
+		t.Fatalf("attempt = %+v", got)
+	}
+	if procs.IsAlive(pid) {
+		t.Fatalf("child %d still alive", pid)
+	}
+}

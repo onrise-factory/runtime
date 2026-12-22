@@ -4,13 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
 
-	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 const OutputLimit = 10 * 1024 * 1024
@@ -93,7 +92,6 @@ func (r *Runner) RunCommand(ctx context.Context, command Command, dir string, ti
 	}
 	start := time.Now()
 	attempt := Attempt{Command: command, ExitCode: -1, StartTime: r.now().UTC()}
-	defer func() { _ = start }()
 	args := command.Argv
 	if command.IsString {
 		args = []string{"sh", "-c", args[0]}
@@ -102,21 +100,57 @@ func (r *Runner) RunCommand(ctx context.Context, command Command, dir string, ti
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader("")
 	cmd.Env = commandEnv(dir)
+	cmd.WaitDelay = time.Second
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err = cmd.Run()
-	attempt.DurationMillis = max(0, time.Since(start).Milliseconds())
-	attempt.Stdout = stdout.String()
-	attempt.Stderr = stderr.String()
+	finish := func() {
+		attempt.DurationMillis = max(0, time.Since(start).Milliseconds())
+		attempt.Stdout = stdout.String()
+		attempt.Stderr = stderr.String()
+	}
+	if err = ctx.Err(); err != nil {
+		return Attempt{}, err
+	}
+	handle, err := procs.Start(cmd)
+	if err != nil {
+		attempt.StartError = err
+		finish()
+		return attempt, nil
+	}
+	observedCtx := ctx
+	cancel := func() {}
+	if timeout > 0 {
+		observedCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	_, observeErr := procs.ObserveChildExit(observedCtx, handle.Identity().PID, handle.Identity().StartTime)
+	callerErr := ctx.Err()
+	timedOut := callerErr == nil && observedCtx.Err() == context.DeadlineExceeded
+	cancel()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), r.stopGrace+5*time.Second)
+	stopErr := handle.Stop(stopCtx, procs.StopOptions{Grace: r.stopGrace})
+	stopCancel()
+	if errors.Is(stopErr, exec.ErrWaitDelay) {
+		stopErr = nil
+	}
 	if cmd.ProcessState != nil {
 		attempt.ExitCode = cmd.ProcessState.ExitCode()
 	}
-	var exitErr *exec.ExitError
-	if err != nil && !errors.As(err, &exitErr) {
-		attempt.StartError = err
+	if callerErr != nil {
+		attempt.Cancelled = true
+		attempt.ExitCode = -1
+	} else if timedOut {
+		attempt.TimedOut = true
+		attempt.ExitCode = -1
 	}
-	return attempt, nil
+	finish()
+	if callerErr != nil {
+		return attempt, errors.Join(callerErr, stopErr)
+	}
+	if timedOut {
+		return attempt, stopErr
+	}
+	return attempt, errors.Join(observeErr, stopErr)
 }
 func commandEnv(dir string) []string {
 	env := make([]string, 0, len(os.Environ())+1)
@@ -128,6 +162,3 @@ func commandEnv(dir string) []string {
 	}
 	return append(env, "PWD="+dir)
 }
-
-var _ io.Writer
-var _ csfs.Check
