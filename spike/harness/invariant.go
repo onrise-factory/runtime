@@ -352,6 +352,23 @@ type procEntry struct {
 	StartTime int64 `json:"start_time,omitempty"`
 }
 
+// classifyRole reduces procEntry's Role field -- read back from a JSON
+// file on disk, so never trusted to hold only what this package's own
+// writers put there -- to one of a fixed, known set before it is used
+// for anything beyond the "agent" comparison CheckI5 already does: a
+// corrupt procs.json, a future writer's typo, or bytes deliberately
+// shaped like a path or containing control characters must never flow,
+// verbatim, into a diagnostic message (see wrapKillErr's callers in
+// KillLeftoverProcesses). Every real writer (spike/dbos/agent.go,
+// spike/sqlitesm/agent.go, spike/harness/stub/engine.go) only ever
+// writes "agent"; anything else classifies to "unknown".
+func classifyRole(role string) string {
+	if role == "agent" {
+		return "agent"
+	}
+	return "unknown"
+}
+
 // maxProcsFileBytes bounds how much of a procs.json file CheckI5 will read,
 // so a corrupt or unexpectedly huge file is rejected instead of read
 // unbounded into memory.
@@ -445,7 +462,7 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 			return fmt.Errorf("group %d leader identity changed during cleanup", pgid)
 		}
 		if err := killPID(-pgid); err != nil {
-			return err
+			return wrapKillErr(err, pgid, "group")
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
@@ -481,7 +498,8 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 
 	deadline := time.Now().Add(timeout)
 	for _, e := range entries {
-		isGroup := e.Role == "agent"
+		role := classifyRole(e.Role)
+		isGroup := role == "agent"
 		for {
 			alive, verr := verifyLeftover(e)
 			if verr != nil {
@@ -498,11 +516,11 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 			}
 			if isGroup {
 				if err := killPID(-e.PID); err != nil {
-					return err
+					return wrapKillErr(err, e.PID, role)
 				}
 			} else {
 				if err := killPID(e.PID); err != nil {
-					return err
+					return wrapKillErr(err, e.PID, role)
 				}
 			}
 			if time.Now().After(deadline) {
@@ -539,7 +557,14 @@ func stopRecordedChild(home string, pgid int, deadline time.Time) error {
 					}
 					return fmt.Errorf("recorded child %d is gone while group %d remains live", id.PID, pgid)
 				}
-				return killPID(id.PID)
+				if !time.Now().Before(deadline) {
+					return fmt.Errorf("recorded child %d in group %d did not exit before cleanup deadline", id.PID, pgid)
+				}
+				if err := killPID(id.PID); err != nil {
+					return wrapKillErr(err, id.PID, "agent-child")
+				}
+				time.Sleep(2 * time.Millisecond)
+				return nil
 			}
 			return fmt.Errorf("invalid child identity for group %d", pgid)
 		}
@@ -666,6 +691,20 @@ func VerifyGroupLeftover(pid int, startTime int64) (alive bool, err error) {
 		return false, fmt.Errorf("pid %d is alive but no longer leads process group %d: refusing to signal it", pid, pid)
 	}
 	return true, nil
+}
+
+// wrapKillErr names the pid and role a signal failure -- already
+// resolved for ESRCH ("no such process") by the caller -- tried to
+// reach, so a failure such as EPERM says which of procs.json's possibly
+// several recorded entries it came from instead of surfacing a bare
+// "operation not permitted" with no way to tell which PID, or whether it
+// was a lone process or a process group, triggered it. The caller verifies
+// identity before every signal; this only annotates an unresolved failure.
+func wrapKillErr(err error, pid int, role string) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("signaling pid %d (role=%q): %w", pid, role, err)
 }
 
 // killPID sends SIGKILL to pid (negative to target a process group),

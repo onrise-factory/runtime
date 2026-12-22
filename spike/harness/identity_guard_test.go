@@ -108,6 +108,16 @@ func TestKillLeftoverProcesses_AbsentLeaderStopsOnlyRecordedChild(t *testing.T) 
 	if err := os.WriteFile(filepath.Join(filepath.Dir(path), fmt.Sprintf("child-%d.json", pgid)), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	previousSignal := signalPID
+	signalPID = func(int, syscall.Signal) error { return nil }
+	if err := KillLeftoverProcesses(path, 25*time.Millisecond); err == nil || !strings.Contains(err.Error(), "cleanup deadline") {
+		signalPID = previousSignal
+		t.Fatalf("non-exiting recorded child did not reach cleanup deadline: %v", err)
+	}
+	signalPID = previousSignal
+	if !ProcessGroupAlive(pgid) {
+		t.Fatal("injected no-op signal unexpectedly stopped the child")
+	}
 	if err := KillLeftoverProcesses(path, time.Second); err != nil {
 		t.Fatal(err)
 	}

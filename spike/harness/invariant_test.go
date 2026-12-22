@@ -2,11 +2,13 @@ package harness
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -535,6 +537,38 @@ func TestValidHome_RejectsRelative(t *testing.T) {
 	}
 }
 
+// TestWrapKillErr_NilPassesThrough confirms the diagnostic wrapper added
+// for KillLeftoverProcesses/KillProcessGroupUntilDead never turns a nil
+// error (the ESRCH-tolerant, no-op success case every caller already
+// filters for) into a non-nil one.
+func TestWrapKillErr_NilPassesThrough(t *testing.T) {
+	if err := wrapKillErr(nil, 4242, "agent"); err != nil {
+		t.Fatalf("wrapKillErr(nil, ...) = %v, want nil", err)
+	}
+}
+
+// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError is a fixture-only
+// (no real signal sent) regression for the stub-missing-marker/K2 "Resume
+// (fresh instance): operation not permitted" failure: a bare EPERM from
+// KillLeftoverProcesses gave no way to tell which recorded pid or role it
+// came from. wrapKillErr must add that context while still satisfying
+// errors.Is against the original syscall error, so callers that check for
+// a specific cause (none do today, but none must be prevented from doing
+// so) are not broken, and the failure must still propagate -- never be
+// swallowed -- so an uncertain cleanup still fails closed.
+func TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError(t *testing.T) {
+	err := wrapKillErr(syscall.EPERM, 4242, "agent")
+	if err == nil {
+		t.Fatal("wrapKillErr(syscall.EPERM, ...) = nil, want a non-nil error")
+	}
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("wrapKillErr(%v) does not wrap the underlying error via errors.Is: %v", syscall.EPERM, err)
+	}
+	if !containsAll(err.Error(), "4242", "agent", "operation not permitted") {
+		t.Errorf("wrapKillErr message %q missing pid, role or the underlying error text", err.Error())
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !strings.Contains(s, sub) {
@@ -542,4 +576,46 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+// TestClassifyRole_KnownAgentRolePassesThrough confirms the one role this
+// harness (and every Engine implementation's procs.json writer) ever
+// actually records is preserved by classification, so existing
+// diagnostics naming "agent" keep reading exactly as before.
+func TestClassifyRole_KnownAgentRolePassesThrough(t *testing.T) {
+	if got := classifyRole("agent"); got != "agent" {
+		t.Errorf("classifyRole(%q) = %q, want %q", "agent", got, "agent")
+	}
+}
+
+// TestClassifyRole_UnrecognizedOrMalformedRole_FallsBackToUnknown is the
+// regression for treating procs.json's role field as untrusted: a role
+// value this harness never itself wrote -- whether from a corrupted
+// file, a future writer's typo, or bytes crafted to look like a path or
+// embed control characters -- must classify to a fixed, safe fallback
+// instead of flowing, verbatim, into a diagnostic message.
+func TestClassifyRole_UnrecognizedOrMalformedRole_FallsBackToUnknown(t *testing.T) {
+	for _, role := range []string{"", "AGENT", "agent ", "agent\x00evil", "../../etc/passwd", "secret-token-abc123"} {
+		if got := classifyRole(role); got != "unknown" {
+			t.Errorf("classifyRole(%q) = %q, want %q", role, got, "unknown")
+		}
+	}
+}
+
+// TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked is the
+// end-to-end regression for KillLeftoverProcesses/wrapKillErr: a
+// malformed or malicious procs.json role must never appear, raw, in the
+// error message this harness logs and reports -- only its classification.
+func TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked(t *testing.T) {
+	malicious := "agent\x1b[31msecret-token-xyz"
+	err := wrapKillErr(syscall.EPERM, 4242, classifyRole(malicious))
+	if err == nil {
+		t.Fatal("wrapKillErr(syscall.EPERM, ...) = nil, want a non-nil error")
+	}
+	if strings.Contains(err.Error(), "secret-token-xyz") {
+		t.Errorf("wrapKillErr message %q leaked the raw procs.json role value", err.Error())
+	}
+	if !containsAll(err.Error(), "4242", "unknown", "operation not permitted") {
+		t.Errorf("wrapKillErr message %q want pid, the classified role %q and the underlying error text", err.Error(), "unknown")
+	}
 }

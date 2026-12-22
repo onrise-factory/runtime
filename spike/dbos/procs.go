@@ -13,8 +13,9 @@ import (
 // Engine implementation writes (Assumption 3), independent of DBOS's own
 // system tables.
 type procEntry struct {
-	PID  int    `json:"pid"`
-	Role string `json:"role"`
+	PID       int    `json:"pid"`
+	Role      string `json:"role"`
+	StartTime int64  `json:"start_time,omitempty"`
 }
 
 func readProcs(home string) ([]procEntry, error) {

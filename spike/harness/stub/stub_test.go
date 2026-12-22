@@ -489,3 +489,26 @@ func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
 		t.Errorf("recordIntent/recordCommits left %d entries in the working directory, want none: %v", len(entries), names)
 	}
 }
+
+// TestWrapKillErr_NilPassesThrough confirms the just-started group cleanup
+// wrapper never turns a successful signal into an error.
+func TestWrapKillErr_NilPassesThrough(t *testing.T) {
+	if err := wrapKillErr(nil, 4242); err != nil {
+		t.Fatalf("wrapKillErr(nil, ...) = %v, want nil", err)
+	}
+}
+
+// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError checks that
+// just-started group cleanup labels a signal failure without hiding EPERM.
+func TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError(t *testing.T) {
+	err := wrapKillErr(syscall.EPERM, 4242)
+	if err == nil {
+		t.Fatal("wrapKillErr(syscall.EPERM, ...) = nil, want a non-nil error")
+	}
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("wrapKillErr(%v) does not wrap the underlying error via errors.Is: %v", syscall.EPERM, err)
+	}
+	if !strings.Contains(err.Error(), "4242") || !strings.Contains(err.Error(), "operation not permitted") {
+		t.Errorf("wrapKillErr message %q missing pgid or the underlying error text", err.Error())
+	}
+}
