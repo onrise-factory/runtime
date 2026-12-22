@@ -39,6 +39,12 @@ type Agent interface {
 	Run(context.Context, core.StepInput, func(procs.Identity)) (core.StepResult, error)
 }
 
+// managedFencedAgent is implemented by executor/host.Executor; checking it
+// via this interface avoids importing internal/executor/host here.
+type managedFencedAgent interface {
+	ManagedFencingHome() string
+}
+
 type Options struct {
 	Home        string
 	Store       core.Store
@@ -114,20 +120,17 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
 	attemptID := string(attempt.ID)
-	// Factory #100 Gate 2 activation: bind this attempt's own generation,
-	// durably, before the engine is even opened -- never a replay or a
-	// signal, only minting and persisting the value. engine.Open's
-	// WithManagedGeneration option requires this to have already
-	// happened (engine.Start rejects a fresh generation outright), so
-	// Open's own managed-attempt binding and the default host launch's
-	// later fenced launch (host.WithManagedFencing) read this same file
-	// back instead of either one minting an independent value. A failure
-	// here leaves the run without an engine at all: nothing launches.
+	// Bind the generation before Open, so the engine and the host launch read back this same value.
 	generation, err := ownership.BindGeneration(p.options.Home, attemptID)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: bind attempt generation: %w", err)
 	}
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithManagedGeneration(generation))
+	// Managed admission is offered only when Options.Agent proves itself the real default host launcher for this home.
+	var opts []engine.Option
+	if mf, ok := p.options.Agent.(managedFencedAgent); ok && mf.ManagedFencingHome() == p.options.Home {
+		opts = []engine.Option{engine.WithManagedGeneration(generation), engine.WithFreshLaunchAdmission()}
+	}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, opts...)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}

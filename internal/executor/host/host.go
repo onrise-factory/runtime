@@ -93,32 +93,34 @@ type fencedLaunch struct {
 // ErrFencedStartup identifies a failed or unverified opt-in launch.
 var ErrFencedStartup = errors.New("host: fenced startup failed")
 
-// ErrUnmanagedAttempt means Run was asked to launch a step for an attempt
-// whose generation WithManagedFencing requires but that nothing durably
-// bound (ownership.BindGeneration) before this call. It never launches an
-// unmanaged agent process as a fallback.
+// ErrUnmanagedAttempt means Run needs an attempt generation
+// WithManagedFencing requires but nothing durably bound before this call;
+// it never falls back to an unmanaged launch.
 var ErrUnmanagedAttempt = errors.New("host: attempt has no durably bound generation")
 
-// WithFencedLaunch is an internal, trusted-caller option. The permit,
-// directory and probe must come from the runtime, never from agent input.
-// It fixes one launch's dir and permit for this Executor's whole
-// lifetime; WithManagedFencing is the default, per-call alternative that
-// production uses instead (Factory #100's activation).
+// WithFencedLaunch is an internal, trusted-caller option: a fixed dir and
+// permit for this Executor's whole lifetime. WithManagedFencing is the
+// default, per-call alternative production uses instead.
 func WithFencedLaunch(dir string, permit ownership.Record, probe func() *exec.Cmd) Option {
 	return func(e *Executor) { e.fenced = &fencedLaunch{dir, permit, probe} }
 }
 
-// WithManagedFencing turns on the default, by-default managed host launch:
-// before every Run, the executor reads back input's attempt generation
-// (already durably bound by the pipeline before this Engine was opened --
-// see engine.WithManagedGeneration), reserves a fresh per-step launch
-// directory under home, and fences the real claude/codex process behind
-// the same verified probe-then-launch adapter WithFencedLaunch uses for a
-// single fixed launch. home is the runtime's own ONRISE_HOME-shaped
-// directory, never agent input. It is ignored when WithFencedLaunch (the
-// single fixed launch, test-only today) is also given.
+// WithManagedFencing turns on the default managed host launch: before
+// every Run, it reads back input's already-bound attempt generation (see
+// engine.WithManagedGeneration), reserves a fresh per-step launch
+// directory under home, and fences the process the same way
+// WithFencedLaunch does. Ignored when WithFencedLaunch is also given.
 func WithManagedFencing(home string) Option {
 	return func(e *Executor) { e.managedHome = home }
+}
+
+// ManagedFencingHome reports the home WithManagedFencing set, or "" if
+// unset or WithFencedLaunch's static launch is configured instead.
+func (e *Executor) ManagedFencingHome() string {
+	if e.fenced != nil {
+		return ""
+	}
+	return e.managedHome
 }
 
 // Option configures an Executor.
@@ -903,7 +905,8 @@ func (e *Executor) managedFencing(input core.StepInput, claudePath string) (stri
 	if err != nil {
 		return "", ownership.Record{}, nil, fmt.Errorf("host: mint launch nonce: %w", err)
 	}
-	permit := ownership.Record{Attempt: input.AttemptID, Generation: generation, Nonce: nonce}
+	// Attempt must be dir's own basename (the launch ID), never the raw attempt ID -- Lock.begin requires it.
+	permit := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: nonce}
 	env := filterEnv(e.env)
 	probe := func() *exec.Cmd {
 		cmd := exec.Command(claudePath, e.cli.versionArgs()...) //nolint:gosec // claudePath is resolved via PATH lookup or an explicit WithClaudePath option, never external input

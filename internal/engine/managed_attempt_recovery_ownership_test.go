@@ -4,6 +4,7 @@ package engine_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -85,6 +86,64 @@ func TestStart_WithManagedGeneration_BindsManagedRow(t *testing.T) {
 		_ = err // Cancel's own Store write already decided the run's outcome; this only proves Start's blocked goroutine unblocked.
 	case <-time.After(2 * time.Second):
 		t.Fatal("Start's blocked goroutine never returned after Cancel")
+	}
+}
+
+// TestFreshLaunchAdmission_AdmitsOnlyItsOwnFreshRow proves the option admits only the fresh row Start just bound, never a duplicate Start or a foreign row via Recover.
+func TestFreshLaunchAdmission_AdmitsOnlyItsOwnFreshRow(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "fresh-admission-duplicate-start")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec := &countedExecutor{}
+	eng, err := engine.Open(context.Background(), root, store, exec, engine.WithManagedGeneration(generation), engine.WithFreshLaunchAdmission())
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	if n := exec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls after first Start = %d, want 1 (admitted immediately, never parked)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunSucceeded {
+		t.Fatalf("run state = %q, want %q", got, core.RunSucceeded)
+	}
+
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); !errors.Is(err, engine.ErrManagedAttemptConflict) {
+		t.Fatalf("duplicate Start: err = %v, want ErrManagedAttemptConflict", err)
+	}
+	if n := exec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls after duplicate Start = %d, want still 1 (never re-admitted or re-run)", n)
+	}
+
+	foreignRun := createRun(t, store, "fresh-admission-foreign-row")
+	foreign := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	foreignGen, err := ownership.BindGeneration(root, string(foreign.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, foreignRun.ID, foreign, foreignGen); err != nil {
+		t.Fatalf("bind foreign row: %v", err)
+	}
+	dir, record := reserveOwnershipEvidence(t, eng, string(foreign.ID), foreignGen)
+	if err := ownership.Launch(context.Background(), dir, record, func() (int, error) { return 424242, nil }); err != nil {
+		t.Fatalf("ownership.Launch: %v", err)
+	}
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n := exec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls after Recover = %d, want still 1 (foreign Running evidence never replayed)", n)
+	}
+	if got := getRun(t, store, foreignRun.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("foreign run state = %q, want %q", got, core.RunNeedsReconcile)
 	}
 }
 

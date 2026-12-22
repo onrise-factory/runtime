@@ -79,10 +79,8 @@ func LaunchDir(home, attempt, stepID string) (string, error) {
 	return filepath.Join(AttemptDir(home, attempt), LaunchesSubdir, id), nil
 }
 
-// EnsureLaunchDir creates and durably syncs LaunchDir's own directory for
-// one launch of attempt's stepID. Reserve's own Acquire requires the
-// directory to already exist, so the default managed host launch calls
-// this once per step immediately before Reserve.
+// EnsureLaunchDir creates and durably syncs LaunchDir's directory, which
+// Reserve's own Acquire requires to already exist.
 func EnsureLaunchDir(home, attempt, stepID string) (string, error) {
 	dir, err := LaunchDir(home, attempt, stepID)
 	if err != nil {

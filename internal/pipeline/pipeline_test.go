@@ -227,6 +227,51 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	}
 }
 
+// hostManagedAgent embeds *host.Executor concretely so ManagedFencingHome stays visible to pipeline.Run's check.
+type hostManagedAgent struct{ *host.Executor }
+
+func (a hostManagedAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	return a.Executor.Run(ctx, input)
+}
+
+// TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes proves a real
+// WithManagedFencing host.Executor self-admits, completes, and really fenced -- not a stub.
+func TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	launcher := filepath.Join(t.TempDir(), "claude")
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
+		"echo changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
+	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil { //nolint:gosec // this temporary launcher must be executable and contains no credential
+		t.Fatal(err)
+	}
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := host.New(blobs, host.WithClaudePath(launcher), host.WithManagedFencing(home))
+	p := newIntegrationPipeline(t, home, manager, hostManagedAgent{agent}, &recordingGitHub{})
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunSucceeded {
+		t.Fatalf("result = %+v, err %v", result, err)
+	}
+
+	dir, err := ownership.LaunchDir(home, string(result.Attempt.ID), "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ownership.Acquire on the real fenced launch's directory: %v", err)
+	}
+	defer func() { _ = lock.Close() }()
+	rec, err := lock.Read()
+	if err != nil || rec.Generation == 0 || rec.AgentPID <= 0 || rec.Phase != ownership.RunningPhase {
+		t.Fatalf("ownership record = %+v, err %v, want a bound generation, a real agent PID, phase=%q (the default host launch never fenced)", rec, err, ownership.RunningPhase)
+	}
+}
+
 func TestRun_RejectsLoaderProblemsBeforeCreate(t *testing.T) {
 	for name, load := range map[string]LoadResult{
 		"load error":  {Err: errors.New("invalid factory")},
