@@ -15,11 +15,8 @@ import (
 )
 
 // TestBindManagedAttempt_BindsOwnershipPrimitivesGeneration proves the
-// generation this package binds is the attempt's own, externally minted
-// ownership generation (internal/ownership's Record.Generation), not a
-// value this package invents itself: it reserves a real ownership record
-// for an attempt directory, then binds the engine's own managed marker
-// to exactly the generation that record reserved.
+// bound generation is internal/ownership's own Record.Generation, not a
+// value this package invents itself.
 func TestBindManagedAttempt_BindsOwnershipPrimitivesGeneration(t *testing.T) {
 	eng, store := newTestEngine(t, &countedExecutor{})
 	run := createRun(t, store, "managed-ownership-reuse")
