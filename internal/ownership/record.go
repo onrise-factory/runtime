@@ -32,13 +32,7 @@ var ErrTransition = errors.New("ownership: invalid state transition")
 
 // Record binds one attempt generation and random launch nonce to the helper
 // and (once known) its child. Completion is only a persisted claim; callers
-// must independently establish cleanup before writing it. DrainSecret is a
-// second, unpredictable per-launch value, set only by the real helper's own
-// launch path (see procs.launch), never by Reserve's caller's choice of
-// Nonce alone: RecoverAuthorized never returns it, so only a genuine
-// RequestDrainProof reply -- which the live helper can answer only because
-// it received this same value over its own launch pipe -- can ever supply
-// it back for FenceDrained to compare against the value durably stored here.
+// must independently establish cleanup before writing it.
 type Record struct {
 	Attempt     string `json:"attempt"`
 	Generation  uint64 `json:"generation"`
@@ -47,7 +41,6 @@ type Record struct {
 	HelperStart int64  `json:"helper_start"`
 	AgentPID    int    `json:"agent_pid,omitempty"`
 	Phase       string `json:"phase"`
-	DrainSecret string `json:"drain_secret,omitempty"`
 }
 
 type Lock struct {
@@ -163,7 +156,7 @@ func validateRecordFields(data []byte) error {
 		}
 		seen[key] = true
 		switch key {
-		case "attempt", "generation", "nonce", "helper_pid", "helper_start", "agent_pid", "phase", "drain_secret":
+		case "attempt", "generation", "nonce", "helper_pid", "helper_start", "agent_pid", "phase":
 		default:
 			return fmt.Errorf("ownership: unknown record field %q", key)
 		}

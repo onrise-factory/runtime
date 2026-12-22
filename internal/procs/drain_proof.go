@@ -71,13 +71,7 @@ type DrainProofRequest struct {
 }
 
 // DrainProofReply is the helper's answer. Identity, HelperPID, HelperStart,
-// Outcome, ExitAt and DrainSecret are populated only when Status is
-// DrainProofDrained. DrainSecret echoes back the same value the launching
-// parent generated and threaded to this exact helper over its own launch
-// pipe (see procs.launch), never derivable from the request's own fields:
-// only a reply from the genuine, still-live helper this request names can
-// ever carry it, which is what lets ownership.FenceDrained tell a real
-// drain confirmation apart from a caller merely asserting one.
+// Outcome and ExitAt are populated only when Status is DrainProofDrained.
 type DrainProofReply struct {
 	Status      DrainProofStatus `json:"status"`
 	Identity    Identity         `json:"identity,omitempty"`
@@ -85,7 +79,6 @@ type DrainProofReply struct {
 	HelperStart int64            `json:"helper_start,omitempty"`
 	Outcome     string           `json:"outcome,omitempty"`
 	ExitAt      time.Time        `json:"exit_at,omitempty"`
-	DrainSecret string           `json:"drain_secret,omitempty"`
 }
 
 // drainProofServer is this helper's own, in-memory, passive record of the
@@ -99,7 +92,6 @@ type drainProofServer struct {
 	helperStart int64
 	generation  uint64
 	nonce       string
-	secret      string
 
 	// fullCoverage is drainProofFullCoverage read in the original
 	// (pre-re-exec) process and threaded in via launchRequest -- never
@@ -170,7 +162,6 @@ func (s *drainProofServer) handle(req DrainProofRequest) DrainProofReply {
 		HelperStart: s.helperStart,
 		Outcome:     s.outcome,
 		ExitAt:      s.exitAt,
-		DrainSecret: s.secret,
 	}
 }
 
@@ -213,7 +204,6 @@ func startDrainProofServer(fencedDir string, permit ownership.Record, fullCovera
 		helperStart:  permit.HelperStart,
 		generation:   permit.Generation,
 		nonce:        permit.Nonce,
-		secret:       permit.DrainSecret,
 		fullCoverage: fullCoverage,
 	}
 	go srv.serve(ln)
@@ -252,27 +242,45 @@ var ErrDrainProofPeerUnverified = fmt.Errorf("procs: drain proof peer is not the
 // Darwin this never reports DrainProofDrained -- the same pinned
 // limitation Start/Stop/StopIdentity have. Read-only observation, no
 // signal permission.
-func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequest) (DrainProofReply, error) {
+// dialVerifiedHelper dials fencedDir's live helper and verifies, via the
+// kernel (peerPID), that the connected peer is still the exact
+// incarnation req names -- not a reused PID, not an unrelated process on
+// the same address -- before anything is ever sent or trusted. Used by
+// RequestDrainProof for its own decoded exchange, and by
+// VerifyLaunchReplaySafe to hand ownership.FenceDrained a connection it
+// can run its own exchange over directly: ownership has no
+// socket-dialing or peer-credential code of its own, and never trusts a
+// caller-supplied claim in its place.
+func dialVerifiedHelper(ctx context.Context, fencedDir string, req DrainProofRequest) (*net.UnixConn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, waitLimit)
 	defer cancel()
 	var d net.Dialer
 	rawConn, err := d.DialContext(dialCtx, "unix", drainProofDialAddr(fencedDir, req))
 	if err != nil {
-		return DrainProofReply{}, fmt.Errorf("procs: drain proof dial: %w", err)
+		return nil, fmt.Errorf("procs: drain proof dial: %w", err)
 	}
 	conn := rawConn.(*net.UnixConn)
-	defer func() { _ = conn.Close() }()
-
 	pid, err := peerPID(conn)
 	if err != nil {
-		return DrainProofReply{}, fmt.Errorf("procs: drain proof peer identity: %w", err)
+		_ = conn.Close()
+		return nil, fmt.Errorf("procs: drain proof peer identity: %w", err)
 	}
 	peerStart, err := readStartTime(pid)
 	if err != nil || pid != req.HelperPID || peerStart != req.HelperStart {
-		return DrainProofReply{}, ErrDrainProofPeerUnverified
+		_ = conn.Close()
+		return nil, ErrDrainProofPeerUnverified
 	}
+	return conn, nil
+}
 
-	// Bounds the write/read below on ctx itself, not just dialCtx's fixed
+func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequest) (DrainProofReply, error) {
+	conn, err := dialVerifiedHelper(ctx, fencedDir, req)
+	if err != nil {
+		return DrainProofReply{}, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Bounds the write/read below on ctx itself, not just a fixed
 	// deadline: cancellation mid-exchange closes conn immediately.
 	done := make(chan struct{})
 	defer close(done)
@@ -285,7 +293,7 @@ func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequ
 	}()
 
 	deadline := time.Now().Add(waitLimit)
-	if d, ok := dialCtx.Deadline(); ok {
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	_ = conn.SetDeadline(deadline)
@@ -327,19 +335,19 @@ func VerifyLaunchReplaySafe(ctx context.Context, dir string) (ownership.Decision
 	if rerr != nil || record.AgentPID <= 0 {
 		return ownership.Reconcile, err
 	}
-	reply, derr := RequestDrainProof(ctx, dir, DrainProofRequest{
-		HelperPID:   record.HelperPID,
-		HelperStart: record.HelperStart,
-		Generation:  record.Generation,
-		Nonce:       record.Nonce,
-		AgentPID:    record.AgentPID,
-	})
+	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
+	reply, derr := RequestDrainProof(ctx, dir, req)
 	if derr != nil || reply.Status != DrainProofDrained {
 		return ownership.Reconcile, err
 	}
-	proof, perr := ownership.NewDrainProof(record.Attempt, record.Generation, record.Nonce, record.HelperPID, record.HelperStart, record.AgentPID, reply.DrainSecret, reply.Outcome, reply.ExitAt)
-	if perr != nil {
+	// ownership.FenceDrained never takes this reply as proof: it dials
+	// its own connection to the same, still-verified-live helper and
+	// runs its own exchange, so no Record field or decoded reply this
+	// package hands it is ever trusted in place of that.
+	conn, cerr := dialVerifiedHelper(ctx, dir, req)
+	if cerr != nil {
 		return ownership.Reconcile, err
 	}
-	return ownership.FenceDrained(ctx, dir, proof)
+	defer func() { _ = conn.Close() }()
+	return ownership.FenceDrained(ctx, dir, conn)
 }

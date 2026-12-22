@@ -3,7 +3,9 @@ package ownership
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -287,14 +289,44 @@ func TestRecoveryAcrossActorCrash(t *testing.T) {
 	}
 }
 
-// TestFenceDrained_RequiresVerifiedProofNotBareRecord proves
-// RecoverAuthorized's own Record can never be turned into proof by
-// itself: NewDrainProof refuses an empty outcome/zero exit time, and
-// only a real reported outcome and exit time ever fences the launch.
-func TestFenceDrained_RequiresVerifiedProofNotBareRecord(t *testing.T) {
+// drainWireReply mirrors procs.DrainProofReply's wire shape by field
+// name only (ownership cannot import procs); fakeHelperConn's scripted
+// server side encodes it to drive FenceDrained's own decode/verify
+// logic directly, in-process, with no real socket.
+type drainWireReply struct {
+	Status      string `json:"status"`
+	HelperPID   int    `json:"helper_pid"`
+	HelperStart int64  `json:"helper_start"`
+	Identity    struct {
+		PID int `json:"pid"`
+	} `json:"identity"`
+}
+
+// fakeHelperConn returns a net.Conn whose other end decodes FenceDrained's
+// request and encodes reply, standing in for a connection the caller
+// already dialed and peer-verified against a live helper (real in
+// production: see procs.dialVerifiedHelper's kernel-level peer check,
+// which an ordinary filesystem-level caller cannot forge regardless of
+// what it reads from this record, since it can never make its own PID
+// and start time equal the real helper's).
+func fakeHelperConn(t *testing.T, reply drainWireReply) net.Conn {
+	t.Helper()
+	client, server := net.Pipe()
+	go func() {
+		var discard map[string]any
+		_ = json.NewDecoder(server).Decode(&discard)
+		_ = json.NewEncoder(server).Encode(reply)
+		_ = server.Close()
+	}()
+	return client
+}
+
+// TestFenceDrained_GenuineHelperReplyFences proves FenceDrained fences
+// only given a live reply that itself reports this exact identity
+// drained -- never from any Record field, RecoverAuthorized's included.
+func TestFenceDrained_GenuineHelperReplyFences(t *testing.T) {
 	dir := attemptDir(t)
 	r := attempt()
-	r.DrainSecret = "real-helper-secret"
 	if err := Reserve(context.Background(), dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -305,17 +337,9 @@ func TestFenceDrained_RequiresVerifiedProofNotBareRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if proven.DrainSecret != "" {
-		t.Fatalf("RecoverAuthorized returned the secret: %+v", proven)
-	}
-	if _, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, "", "", time.Time{}); err == nil {
-		t.Fatal("empty secret/outcome/exitAt accepted as proof")
-	}
-	proof, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, r.DrainSecret, "exited", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	decision, err := FenceDrained(context.Background(), dir, proof)
+	reply := drainWireReply{Status: drainReplyStatus, HelperPID: proven.HelperPID, HelperStart: proven.HelperStart}
+	reply.Identity.PID = proven.AgentPID
+	decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, reply))
 	if err != nil || decision != FencedDecision {
 		t.Fatalf("FenceDrained: %v %v", decision, err)
 	}
@@ -330,59 +354,64 @@ func TestFenceDrained_RequiresVerifiedProofNotBareRecord(t *testing.T) {
 	}
 }
 
-// TestFenceDrained_CallerWithoutRealHelperSecretNeverFences proves the
-// deeper form of the same bypass: a caller who has a valid
-// RecoverAuthorized record (DrainSecret always redacted from it) and
-// invents a plausible "success" outcome and current timestamp, but
-// never actually queried the live helper and so never learned its real
-// DrainSecret, can never fence the launch -- construction is refused
-// outright (empty secret), and even a guessed non-empty secret is
-// refused because it can never match the value durably stored here.
-func TestFenceDrained_CallerWithoutRealHelperSecretNeverFences(t *testing.T) {
+// TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply
+// proves the trust boundary is the live reply, not any getter: an
+// ordinary caller with full, unredacted read access -- Acquire+Read,
+// not merely RecoverAuthorized -- has every field FenceDrained itself
+// checks (Attempt, Generation, Nonce, HelperPID, HelperStart, AgentPID),
+// yet without a conn whose other end genuinely reports this identity
+// drained, fencing is refused and the record is left unchanged. The
+// durable record alone, however completely read, is never evidence of
+// cleanup.
+func TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply(t *testing.T) {
 	dir := attemptDir(t)
 	r := attempt()
-	r.DrainSecret = "real-helper-secret"
 	if err := Reserve(context.Background(), dir, r); err != nil {
 		t.Fatal(err)
 	}
 	if err := Launch(context.Background(), dir, r, func() (int, error) { return 4242, nil }); err != nil {
 		t.Fatal(err)
 	}
-	proven, err := RecoverAuthorized(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, "", "exited", time.Now()); err == nil {
-		t.Fatal("no-secret fabricated proof accepted by NewDrainProof")
-	}
-	guessed, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, "guessed-secret", "exited", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision, err := FenceDrained(context.Background(), dir, guessed); decision != Reconcile || !errors.Is(err, ErrTransition) {
-		t.Fatalf("guessed secret fenced a live launch: %v %v", decision, err)
-	}
 	lock, err := Acquire(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = lock.Close() }()
-	final, err := lock.Read()
+	full, err := lock.Read()
+	_ = lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Attempt == "" || full.Generation == 0 || full.Nonce == "" || full.HelperPID == 0 || full.HelperStart == 0 || full.AgentPID == 0 {
+		t.Fatalf("ordinary reader did not actually obtain full launch state: %+v", full)
+	}
+	// No genuine helper confirmed drainage: the far end reports pending,
+	// not drained, even though it echoes this exact identity back.
+	reply := drainWireReply{Status: "pending", HelperPID: full.HelperPID, HelperStart: full.HelperStart}
+	reply.Identity.PID = full.AgentPID
+	decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, reply))
+	if decision != Reconcile || !errors.Is(err, ErrTransition) {
+		t.Fatalf("ordinary reader with full local state fenced a live launch: %v %v", decision, err)
+	}
+	lock2, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock2.Close() }()
+	final, err := lock2.Read()
 	if err != nil || final.Phase != RunningPhase {
-		t.Fatalf("record changed by an unauthenticated claim: %+v %v", final, err)
+		t.Fatalf("record changed without a genuine drained reply: %+v %v", final, err)
 	}
 }
 
-// TestFenceDrained_StaleProofNeverFalselySucceedsAgainstReplacement
-// proves the already-fenced shortcut compares evidence first: once
-// launch A is fenced and a fresh Reserve supersedes it with launch B,
-// which is itself fenced, replaying A's own (stale but internally
-// valid) proof against B's now-current Fenced record must never be
-// mistaken for success.
-func TestFenceDrained_StaleProofNeverFalselySucceedsAgainstReplacement(t *testing.T) {
+// TestFenceDrained_StaleReplyNeverFalselySucceedsAgainstReplacement
+// proves the already-fenced shortcut re-verifies live evidence against
+// the current record, not a cached one: once launch A is fenced and a
+// fresh Reserve supersedes it with launch B, which is itself fenced, a
+// conn that keeps reporting A's own (stale but well-formed) identity
+// must never be mistaken for success against B's now-current record.
+func TestFenceDrained_StaleReplyNeverFalselySucceedsAgainstReplacement(t *testing.T) {
 	dir := attemptDir(t)
 	a := attempt()
-	a.DrainSecret = "a-secret"
 	if err := Reserve(context.Background(), dir, a); err != nil {
 		t.Fatal(err)
 	}
@@ -393,16 +422,14 @@ func TestFenceDrained_StaleProofNeverFalselySucceedsAgainstReplacement(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	proofA, err := NewDrainProof(provenA.Attempt, provenA.Generation, provenA.Nonce, provenA.HelperPID, provenA.HelperStart, provenA.AgentPID, a.DrainSecret, "exited", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision, err := FenceDrained(context.Background(), dir, proofA); err != nil || decision != FencedDecision {
+	replyA := drainWireReply{Status: drainReplyStatus, HelperPID: provenA.HelperPID, HelperStart: provenA.HelperStart}
+	replyA.Identity.PID = provenA.AgentPID
+	if decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, replyA)); err != nil || decision != FencedDecision {
 		t.Fatalf("fence A: %v %v", decision, err)
 	}
 
 	b := attempt()
-	b.Generation, b.Nonce, b.DrainSecret = a.Generation+1, "b-nonce", "b-secret"
+	b.Generation, b.Nonce = a.Generation+1, "b-nonce"
 	if err := Reserve(context.Background(), dir, b); err != nil {
 		t.Fatal(err)
 	}
@@ -413,16 +440,16 @@ func TestFenceDrained_StaleProofNeverFalselySucceedsAgainstReplacement(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	proofB, err := NewDrainProof(provenB.Attempt, provenB.Generation, provenB.Nonce, provenB.HelperPID, provenB.HelperStart, provenB.AgentPID, b.DrainSecret, "exited", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision, err := FenceDrained(context.Background(), dir, proofB); err != nil || decision != FencedDecision {
+	replyB := drainWireReply{Status: drainReplyStatus, HelperPID: provenB.HelperPID, HelperStart: provenB.HelperStart}
+	replyB.Identity.PID = provenB.AgentPID
+	if decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, replyB)); err != nil || decision != FencedDecision {
 		t.Fatalf("fence B: %v %v", decision, err)
 	}
 
-	if decision, err := FenceDrained(context.Background(), dir, proofA); decision != Reconcile || !errors.Is(err, ErrTransition) {
-		t.Fatalf("stale proof for A against B's fenced record: %v %v", decision, err)
+	// A's own identity is well-formed and was once genuine, but it no
+	// longer names B's current record.
+	if decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, replyA)); decision != Reconcile || !errors.Is(err, ErrTransition) {
+		t.Fatalf("stale reply for A against B's fenced record: %v %v", decision, err)
 	}
 	lock, err := Acquire(context.Background(), dir)
 	if err != nil {
@@ -436,12 +463,11 @@ func TestFenceDrained_StaleProofNeverFalselySucceedsAgainstReplacement(t *testin
 }
 
 // TestFenceDrained_RespectsCancellationBeforeCommit proves cancellation
-// between proof's match check and the only write never reports success,
+// between the reply's decode and the only write never reports success,
 // and never commits.
 func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
 	dir := attemptDir(t)
 	r := attempt()
-	r.DrainSecret = "real-helper-secret"
 	if err := Reserve(context.Background(), dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -452,14 +478,12 @@ func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, r.DrainSecret, "exited", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	reply := drainWireReply{Status: drainReplyStatus, HelperPID: proven.HelperPID, HelperStart: proven.HelperStart}
+	reply.Identity.PID = proven.AgentPID
 	ctx, cancel := context.WithCancel(context.Background())
-	afterFenceDrainedMatch = cancel
-	defer func() { afterFenceDrainedMatch = nil }()
-	decision, err := FenceDrained(ctx, dir, proof)
+	afterFenceDrainedReply = cancel
+	defer func() { afterFenceDrainedReply = nil }()
+	decision, err := FenceDrained(ctx, dir, fakeHelperConn(t, reply))
 	if decision != Reconcile || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled fence reported success: %v %v", decision, err)
 	}

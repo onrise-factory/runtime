@@ -4,8 +4,11 @@ package ownership
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"path/filepath"
 	"time"
 
@@ -120,12 +123,9 @@ func Recover(ctx context.Context, dir string) (Decision, error) {
 }
 
 // RecoverAuthorized reports the record Recover refused to fence for
-// crossing authorization: evidence for FenceDrained. Returns
-// ErrTransition for any phase Recover already handles itself.
-// DrainSecret is never returned: it is the one value this Record alone
-// can never supply to FenceDrained, since only the live helper named by
-// this same identity -- queried for real, not merely read back here --
-// ever learns it, over its own launch pipe.
+// crossing authorization: evidence for dialing the live helper.
+// Returns ErrTransition for any phase Recover already handles itself.
+// The Record alone is never evidence of drainage -- see FenceDrained.
 func RecoverAuthorized(ctx context.Context, dir string) (Record, error) {
 	l, err := Acquire(ctx, dir)
 	if err != nil {
@@ -139,58 +139,52 @@ func RecoverAuthorized(ctx context.Context, dir string) (Record, error) {
 	if r.Phase != Launching && r.Phase != RunningPhase && r.Phase != Complete {
 		return Record{}, ErrTransition
 	}
-	r.DrainSecret = ""
 	return r, nil
 }
 
-// DrainProof is independent evidence that one exact launch's agent was
-// durably confirmed drained by the live helper itself -- never a Record
-// a caller merely read back via RecoverAuthorized, which asserts
-// nothing about drainage at all and never returns DrainSecret. Its
-// fields are unexported: the only way to obtain one is NewDrainProof,
-// which binds it to this launch's full identity, secret, outcome and
-// exit time -- none of which RecoverAuthorized's Record alone supplies.
-type DrainProof struct {
-	attempt     string
-	generation  uint64
-	nonce       string
-	helperPID   int
-	helperStart int64
-	agentPID    int
-	secret      string
-	outcome     string
-	exitAt      time.Time
+// drainReplyStatus is the one value a wire reply's "status" key reports
+// genuine drainage with; it mirrors procs.DrainProofDrained's literal
+// wire string, never imported (ownership cannot import procs).
+const drainReplyStatus = "drained"
+
+// drainReply is the minimal shape FenceDrained itself decodes off conn;
+// matched by JSON field name alone against procs.DrainProofReply's wire
+// format, with no shared Go type and no other field ownership needs.
+type drainReply struct {
+	Status      string `json:"status"`
+	HelperPID   int    `json:"helper_pid"`
+	HelperStart int64  `json:"helper_start"`
+	Identity    struct {
+		PID int `json:"pid"`
+	} `json:"identity"`
 }
 
-// NewDrainProof binds proof to the exact launch identity RecoverAuthorized
-// named plus secret, outcome and exit time as the live helper itself
-// reported them. All three must be non-empty/non-zero: a caller who
-// merely echoes RecoverAuthorized's Record back has none of them, since
-// that Record carries no drain outcome, exit time, or secret at all.
-func NewDrainProof(attempt string, generation uint64, nonce string, helperPID int, helperStart int64, agentPID int, secret, outcome string, exitAt time.Time) (DrainProof, error) {
-	if attempt == "" || generation == 0 || nonce == "" || helperPID <= 0 || helperStart == 0 || agentPID <= 0 {
-		return DrainProof{}, ErrTransition
-	}
-	if secret == "" || outcome == "" || exitAt.IsZero() {
-		return DrainProof{}, errors.New("ownership: drain proof requires an authenticated secret, reported outcome and exit time")
-	}
-	return DrainProof{attempt: attempt, generation: generation, nonce: nonce, helperPID: helperPID, helperStart: helperStart, agentPID: agentPID, secret: secret, outcome: outcome, exitAt: exitAt}, nil
-}
+// fenceDrainedIOTimeout bounds FenceDrained's own request write and
+// reply read on conn.
+const fenceDrainedIOTimeout = 2 * time.Second
 
-// afterFenceDrainedMatch runs, if set, right after FenceDrained confirms
-// the current record matches proof and before its final ctx.Err() check
-// -- a test-only hook to cancel ctx at exactly that point deterministically.
-var afterFenceDrainedMatch func()
+// afterFenceDrainedReply runs, if set, right after FenceDrained decodes
+// conn's reply and before its final ctx.Err() check -- a test-only hook
+// to cancel ctx at exactly that point deterministically.
+var afterFenceDrainedReply func()
 
-// FenceDrained durably fences a crossed-authorization record given
-// independent drain proof for this exact launch identity. Even an
-// already-fenced row is checked against proof first, so a concurrent
-// different launch's fence (Reserve may supersede a Fenced record, see
-// Reserve) can never be mistaken for this proof's own success. ctx is
-// checked again after the lock, immediately before the only write:
-// cancellation there -- including between RequestDrainProof's return
-// and this commit -- reports Reconcile, never a replay-eligible fence.
-func FenceDrained(ctx context.Context, dir string, proof DrainProof) (Decision, error) {
+// FenceDrained durably fences a crossed-authorization record, never on
+// a caller's say-so: it builds the request itself from this record's
+// own freshly re-read identity, sends it over conn -- a connection the
+// caller must already have dialed and peer-verified against this same
+// identity's HelperPID/HelperStart (see procs.RequestDrainProof's own
+// kernel-level check; ownership has no socket-dialing or
+// peer-credential code of its own) -- and decodes conn's raw reply
+// itself. No Record field, however obtained (RecoverAuthorized or a
+// plain Acquire+Read), is ever treated as proof: only a live reply,
+// read here, naming this exact identity as genuinely drained, is. Even
+// an already-fenced row is re-sent the same live request first, so a
+// stale conn to a helper a fresh Reserve has already superseded can
+// never be mistaken for this identity's own success. ctx is checked
+// again immediately before the only write: cancellation there --
+// including between the reply's decode and this commit -- reports
+// Reconcile, never a replay-eligible fence.
+func FenceDrained(ctx context.Context, dir string, conn net.Conn) (Decision, error) {
 	l, err := Acquire(ctx, dir)
 	if err != nil {
 		return Reconcile, err
@@ -200,20 +194,50 @@ func FenceDrained(ctx context.Context, dir string, proof DrainProof) (Decision, 
 	if err != nil {
 		return Reconcile, fmt.Errorf("%w: re-inspect retained evidence for %q: %w", ErrReconciliationRequired, dir, err)
 	}
-	same := r.Attempt == proof.attempt && r.Generation == proof.generation && r.Nonce == proof.nonce &&
-		r.HelperPID == proof.helperPID && r.HelperStart == proof.helperStart && r.AgentPID == proof.agentPID &&
-		r.DrainSecret == proof.secret
+	if r.Phase != RunningPhase && r.Phase != Complete && r.Phase != Fenced {
+		return Reconcile, ErrTransition
+	}
+	deadline := time.Now().Add(fenceDrainedIOTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	req := struct {
+		HelperPID   int    `json:"helper_pid"`
+		HelperStart int64  `json:"helper_start"`
+		Generation  uint64 `json:"generation"`
+		Nonce       string `json:"nonce"`
+		AgentPID    int    `json:"agent_pid"`
+	}{r.HelperPID, r.HelperStart, r.Generation, r.Nonce, r.AgentPID}
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return Reconcile, fmt.Errorf("ownership: drain proof request: %w", err)
+	}
+	var reply drainReply
+	if err := json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&reply); err != nil {
+		return Reconcile, fmt.Errorf("ownership: drain proof reply: %w", err)
+	}
+	if afterFenceDrainedReply != nil {
+		afterFenceDrainedReply()
+	}
+	verified := reply.Status == drainReplyStatus && reply.HelperPID == r.HelperPID &&
+		reply.HelperStart == r.HelperStart && reply.Identity.PID == r.AgentPID
 	if r.Phase == Fenced {
-		if !same {
+		if !verified {
 			return Reconcile, ErrTransition
 		}
 		return FencedDecision, nil
 	}
-	if (r.Phase != RunningPhase && r.Phase != Complete) || !same {
+	if !verified {
 		return Reconcile, ErrTransition
-	}
-	if afterFenceDrainedMatch != nil {
-		afterFenceDrainedMatch()
 	}
 	if err := ctx.Err(); err != nil {
 		return Reconcile, err

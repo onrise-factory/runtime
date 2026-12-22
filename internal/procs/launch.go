@@ -4,8 +4,6 @@ package procs
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -299,12 +297,6 @@ func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permi
 			_ = parent.Wait()
 			return nil, fmt.Errorf("ownership: helper identity: %w", err)
 		}
-		permit.DrainSecret, err = randomDrainSecret()
-		if err != nil {
-			closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
-			_ = parent.Wait()
-			return nil, fmt.Errorf("ownership: drain secret: %w", err)
-		}
 	}
 	closeLaunchFiles(configR, statusW, stdinR, stdoutW, stderrW, controlR, stopR)
 	first := make(chan launchReply, 1)
@@ -389,19 +381,6 @@ func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permi
 		_, err := h.ResolveStartup(context.Background())
 		return h, err
 	}
-}
-
-// randomDrainSecret generates ownership.Record.DrainSecret: unpredictable,
-// known only in this parent's memory and whatever it threads to the launch
-// parent over its own config pipe -- never derivable from any identity
-// field RecoverAuthorized returns, so only a genuine DrainProofReply from
-// that exact live helper can ever echo it back.
-func randomDrainSecret() (string, error) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("procs: reading random drain secret: %w", err)
-	}
-	return hex.EncodeToString(b[:]), nil
 }
 
 func prepareLaunchCommand(cmd *exec.Cmd) (launchSpec, error) {
