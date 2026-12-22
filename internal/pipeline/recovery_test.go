@@ -24,6 +24,16 @@ import (
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
+// reapPollInterval and reapDeadline bound reapDescendant's WNOHANG
+// poll, so a child that never becomes reapable fails loudly instead
+// of hanging the suite. Declared here, without a build tag, so both
+// recovery_reap_linux_test.go and this file's own
+// assertGroupConfirmedEmpty see the same constants on every platform.
+const (
+	reapPollInterval = 10 * time.Millisecond
+	reapDeadline     = 5 * time.Second
+)
+
 func recoveryFixture(t *testing.T, state core.RunState, attempts ...string) (*Pipeline, string, *worktree.Manager) {
 	t.Helper()
 	ctx := context.Background()

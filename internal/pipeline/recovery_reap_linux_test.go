@@ -11,14 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// reapPollInterval and reapDeadline bound reapDescendant's WNOHANG
-// poll, so a child that never becomes reapable fails loudly instead
-// of hanging the suite.
-const (
-	reapPollInterval = 10 * time.Millisecond
-	reapDeadline     = 5 * time.Second
-)
-
 // becomeSubreaperForTest marks this test binary's one process a Linux
 // child subreaper for the test's duration: an orphan a killed agent
 // leader leaves behind then reparents here, deterministically, instead
