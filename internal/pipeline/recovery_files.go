@@ -24,11 +24,8 @@ const (
 type interruptedStep struct {
 	Stage string        `json:"stage"`
 	Kind  core.StepKind `json:"kind"`
-	// StepID is the same identifier Agent.Run received for this step
-	// (an integer stage index and the step kind, joined by "/"):
-	// recovery's own ownership.LaunchDir lookup needs it to find the
-	// exact launch directory a managed StepRunAgent minted, since an
-	// attempt with more than one stage launches more than once.
+	// StepID is Agent.Run's own identifier for this step, needed by
+	// recovery's ownership.LaunchDir lookup to find its exact launch.
 	StepID    string   `json:"step_id,omitempty"`
 	Status    string   `json:"status"`
 	Reason    string   `json:"reason,omitempty"`
