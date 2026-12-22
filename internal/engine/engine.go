@@ -51,21 +51,17 @@ const runAgentCheckName = "run_agent"
 // run to resume.
 var ErrNoMatchingWait = errors.New("engine: no matching wait for this run, gate and attempt")
 
-// ErrManagedProofRequired means bindManagedAttempt was asked to bind an
-// attempt as managed with a zero generation: treated as missing proof,
-// never as a legacy attempt, and fails closed rather than falling back.
+// ErrManagedProofRequired means bindManagedAttempt got a zero generation: missing proof, fails closed.
 var ErrManagedProofRequired = errors.New("engine: managed attempt binding requires a non-zero generation")
 
-// ErrManagedAttemptConflict means engine_attempts already has a row for
-// the attempt ID bindManagedAttempt was given, managed or not. A managed
-// binding is never replaced, downgraded or rebound once persisted, and a
-// legacy row is never silently promoted to managed.
+// ErrManagedAttemptConflict means engine_attempts already has a row for the given attempt ID.
 var ErrManagedAttemptConflict = errors.New("engine: attempt already has an engine_attempts row")
 
-// ErrManagedAttemptUnproven means Send acted on a managed attempt not
-// yet admitted. Never permanent: runAttempt parks such an attempt
-// (awaitAdmission) and resumes it once AdmitManagedAttempt admits it.
+// ErrManagedAttemptUnproven means Send acted on a managed, unadmitted attempt; a restart requires readmission.
 var ErrManagedAttemptUnproven = errors.New("engine: managed attempt replay requires an ownership-proof check this package does not yet perform")
+
+// ErrManagedAttemptGenerationMismatch means AdmitManagedAttempt's generation didn't match the attempt's bound one.
+var ErrManagedAttemptGenerationMismatch = errors.New("engine: admission generation does not match the attempt's bound generation")
 
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
@@ -97,6 +93,10 @@ type Engine struct {
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
+
+	// admitted holds attempt IDs AdmitManagedAttempt verified, for this
+	// process's lifetime only -- never persisted, so a restart starts empty.
+	admitted sync.Map
 
 	// workDirFunc computes the worktree directory for one run's attempt.
 	// Always e.defaultWorkDir in production; the harness shim overrides
@@ -165,15 +165,9 @@ type attemptRow struct {
 	DecisionApproved bool
 	Delivered        bool
 
-	// Managed and Generation are Gate 2's marker and ownership
-	// generation binding, persisted atomically. Zero for every legacy
-	// row; bindManagedAttempt sets both together, never cleared once set.
+	// Managed and Generation are Gate 2's binding, set by bindManagedAttempt.
 	Managed    bool
 	Generation uint64
-
-	// Admitted is Gate 2's admission seam: set only by
-	// AdmitManagedAttempt, once verified ownership proof exists.
-	Admitted bool
 }
 
 // Open builds (but does not Launch) an Engine sharing home's onrise.db
@@ -298,8 +292,6 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		return err
 	}
 	if !touched {
-		// saveAttemptRow's WHERE guard prevented the write: attemptID
-		// already names a managed row. Stop here, never reach RunWorkflow.
 		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, attemptID)
 	}
 	if e.onIntentRecorded != nil {
@@ -383,10 +375,7 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 		return ErrNoMatchingWait
 	}
 
-	if row.Managed && !row.Admitted {
-		// Guard before ever reserving: Decided/Delivered stay false,
-		// preserving this exact decision for a later Send once admitted.
-		// row is reread fresh every call, so concurrent Sends both refuse.
+	if row.Managed && !e.isAttemptAdmittedNow(attemptID) {
 		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptUnproven, attemptID)
 	}
 
@@ -491,9 +480,8 @@ func (e *Engine) deliverAndMarkDecision(ctx context.Context, attemptID, gate, ap
 }
 
 // AdmitManagedAttempt is Gate 2's admission seam, called once a separate
-// activation branch verifies attemptID's ownership proof (no duplicate
-// production wiring here); runAttempt or a later Recover notices it.
-func (e *Engine) AdmitManagedAttempt(ctx context.Context, attemptID string) error {
+// (out-of-scope) activation branch verifies attemptID's proof at generation.
+func (e *Engine) AdmitManagedAttempt(ctx context.Context, attemptID string, generation uint64) error {
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
 		if isNoRows(err) {
@@ -504,8 +492,11 @@ func (e *Engine) AdmitManagedAttempt(ctx context.Context, attemptID string) erro
 	if !row.Managed {
 		return fmt.Errorf("engine: attempt %s is not a managed attempt", attemptID)
 	}
-	_, err = e.db.ExecContext(ctx, `UPDATE engine_attempts SET admitted = 1 WHERE attempt_id = ?`, attemptID)
-	return err
+	if generation != row.Generation {
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptGenerationMismatch, attemptID)
+	}
+	e.admitted.Store(attemptID, generation)
+	return nil
 }
 
 // Cancel stops runID's attempt: a no-op returning nil if the run has
@@ -580,10 +571,7 @@ func (e *Engine) Recover(ctx context.Context) error {
 			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
 				return err
 			}
-			if row.Managed && !row.Admitted {
-				// Never (re)started here: move to RunNeedsReconcile.
-				// Once admitted, falls through below like any other
-				// missing-workflow attempt.
+			if row.Managed && !e.isAttemptAdmittedNow(row.AttemptID) {
 				if err := e.markNeedsReconcile(ctx, row.RunID); err != nil {
 					return err
 				}
@@ -688,10 +676,7 @@ func (e *Engine) listUnfinishedStoreAttempts(ctx context.Context) ([]unfinishedS
 // first when the run isn't there already. A run already in
 // RunNeedsReconcile is left alone — routing it back through RunRunning
 // first, the way a naive "always ensureRunning then ensureState" would,
-// is itself a valid transition and would wrongly move it back out. A
-// run already terminal (Cancel, or a decision already delivered) is
-// also left alone, so one already-terminal run in Recover's pass
-// doesn't abort the rest with an InvalidTransitionError.
+// is itself a valid transition and would wrongly move it back out; terminal, too, is left alone.
 func (e *Engine) markNeedsReconcile(ctx context.Context, runID string) error {
 	run, err := e.getRun(ctx, runID)
 	if err != nil {

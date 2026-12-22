@@ -103,8 +103,7 @@ func BaseCommitForAttemptForTest(ctx context.Context, e *Engine, attemptID strin
 	return row.BaseCommit, nil
 }
 
-// BindManagedAttemptForTest calls this package's own bindManagedAttempt
-// directly, since no production code path calls it yet.
+// BindManagedAttemptForTest calls bindManagedAttempt directly.
 func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, attempt core.Attempt, generation uint64) error {
 	return e.bindManagedAttempt(ctx, attemptRow{
 		AttemptID:  string(attempt.ID),
@@ -115,8 +114,7 @@ func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, att
 	}, generation)
 }
 
-// ManagedAttemptForTest returns the managed marker and generation
-// loadAttemptRow holds for attemptID.
+// ManagedAttemptForTest returns the managed marker and generation for attemptID.
 func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (managed bool, generation uint64, err error) {
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
@@ -125,8 +123,7 @@ func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (ma
 	return row.Managed, row.Generation, nil
 }
 
-// AttemptWorkflowStatusForTest returns attemptID's current DBOS
-// workflow status directly, rather than inferring it from side effects.
+// AttemptWorkflowStatusForTest returns attemptID's current DBOS workflow status directly.
 func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowStatusType, error) {
 	handle, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, attemptID)
 	if err != nil {
@@ -139,9 +136,7 @@ func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowSt
 	return st.Status, nil
 }
 
-// MarkManagedForTest force-sets attemptID's already-existing row to
-// managed with generation, simulating activation landing on an attempt
-// whose DBOS workflow already started under the legacy path.
+// MarkManagedForTest force-sets attemptID's existing row to managed with generation.
 func MarkManagedForTest(ctx context.Context, e *Engine, attemptID string, generation uint64) error {
 	_, err := e.db.ExecContext(ctx, `UPDATE engine_attempts SET managed = 1, generation = ? WHERE attempt_id = ?`, generation, attemptID)
 	return err

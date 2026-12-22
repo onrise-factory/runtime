@@ -14,9 +14,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
-// TestBindManagedAttempt_BindsOwnershipPrimitivesGeneration proves the
-// bound generation is internal/ownership's own Record.Generation, not a
-// value this package invents itself.
+// TestBindManagedAttempt_BindsOwnershipPrimitivesGeneration proves the generation is ownership.Record's own.
 func TestBindManagedAttempt_BindsOwnershipPrimitivesGeneration(t *testing.T) {
 	eng, store := newTestEngine(t, &countedExecutor{})
 	run := createRun(t, store, "managed-ownership-reuse")
