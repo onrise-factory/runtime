@@ -992,7 +992,7 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls, error) {
 	}
 	writeProbeFiles(t, source, params)
 	runGit(t, source, "add", ".")
-	runGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "add isolation probe")
+	runGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add isolation probe")
 	baseRef := gitOutput(t, source, "rev-parse", "HEAD")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
