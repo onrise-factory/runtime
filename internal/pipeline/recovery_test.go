@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -20,6 +22,16 @@ import (
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/worktree"
+)
+
+// reapPollInterval and reapDeadline bound reapDescendant's WNOHANG
+// poll, so a child that never becomes reapable fails loudly instead
+// of hanging the suite. Declared here, without a build tag, so both
+// recovery_reap_linux_test.go and this file's own
+// assertGroupConfirmedEmpty see the same constants on every platform.
+const (
+	reapPollInterval = 10 * time.Millisecond
+	reapDeadline     = 5 * time.Second
 )
 
 func recoveryFixture(t *testing.T, state core.RunState, attempts ...string) (*Pipeline, string, *worktree.Manager) {
@@ -929,5 +941,453 @@ func TestRecover_EarlierAttemptInvalidStepIDProgressBlocksLaterReplayWithoutSign
 	}
 	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// waitForDescendantPID polls pidFile, written by a backgrounded shell
+// job once it actually starts, until it has a PID in it -- bounded, not
+// a fixed sleep, since the job's own start time is not otherwise
+// observable from here.
+func waitForDescendantPID(t *testing.T, pidFile string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(pidFile) //nolint:gosec // test-only fixed path under t.TempDir
+		if err == nil && len(strings.TrimSpace(string(data))) > 0 {
+			pid, convErr := strconv.Atoi(strings.TrimSpace(string(data)))
+			if convErr != nil {
+				t.Fatal(convErr)
+			}
+			return pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("descendant pid was never written")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitForProcessGone polls procs.DefaultLookup until pid is confirmed
+// gone, bounded, for assertions that need the dedicated helper process
+// itself to have actually exited (not merely signalled).
+func waitForProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := procs.DefaultLookup(pid); errors.Is(err, procs.ErrProcessNotFound) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d was never confirmed gone", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitForOwnershipPhase polls dir's own ownership record, bounded,
+// until it reports phase: a process being gone is only a proxy for
+// its last write having landed, so this re-reads the record itself,
+// closing the gap a CI run once caught between the two.
+func waitForOwnershipPhase(t *testing.T, dir, phase string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lock, err := ownership.Acquire(context.Background(), dir)
+		if err == nil {
+			record, readErr := lock.Read()
+			_ = lock.Close()
+			if readErr == nil && record.Phase == phase {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ownership record at %s never reached phase %q", dir, phase)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// stopLaunchForTest tears a LaunchHandle down through its own API,
+// never a raw numeric signal: Run handles both "nothing happened yet"
+// (stop, wait for real cleanup) and "already exited" (returns the
+// stored report) the same way, so it is always safe to register
+// unconditionally and never risks signalling a reused group.
+func stopLaunchForTest(h *procs.LaunchHandle) {
+	stopCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.Run(stopCtx, nil)
+	h.Close()
+}
+
+// realHelperCustodyLaunch is the shared setup for the two tests below:
+// a genuine procs.LaunchFenced launch at the exact LaunchDir/LaunchID
+// a real production launch would use, so Recover's own ownership
+// verification finds it exactly as production would. Never fakes a
+// record.
+func realHelperCustodyLaunch(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID, helperPID int) {
+	t.Helper()
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launchID, err := ownership.LaunchID("attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	permit := ownership.Record{Attempt: launchID, Generation: 1, Nonce: "n"}
+
+	probe, err := procs.DefaultProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "descendant.pid")
+	// exec, not a second plain "sleep 30": on dash (Ubuntu's /bin/sh,
+	// unlike bash's own tail-call optimization) a trailing simple
+	// command after an earlier backgrounded job still forks its own
+	// child instead of replacing the shell, leaving a third, untracked
+	// process in this group that this fixture's single pidFile can
+	// never name or reap -- a real, CI-only zombie, not a PID-reuse
+	// guess. exec keeps the leader itself alive as the trailing sleep,
+	// on every shell, with exactly one child to track.
+	agent := exec.Command("sh", "-c", "sleep 30 & echo $! > "+pidFile+"; exec sleep 30") //nolint:gosec // test-only: fixed script, no attacker-controlled input
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	h, err = procs.LaunchFenced(ctx, probe, agent, dir, permit)
+	if err != nil {
+		t.Fatalf("LaunchFenced: %v", err)
+	}
+	t.Cleanup(func() { stopLaunchForTest(h) })
+	if _, err := h.ResolveStartup(ctx); err != nil {
+		t.Fatalf("ResolveStartup: %v", err)
+	}
+
+	descendantPID = waitForDescendantPID(t, pidFile)
+	if !procs.IsAlive(h.PID()) || !procs.IsAlive(descendantPID) {
+		t.Fatal("test setup: leader or descendant is not alive")
+	}
+
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, descendantPID, record.HelperPID
+}
+
+// TestRecover_RealPipelineHelperCustodyUnprovenReconcile proves a
+// real, still-live helper blocks replay: Recover reaches
+// needs_reconcile without signalling the leader or its descendant.
+func TestRecover_RealPipelineHelperCustodyUnprovenReconcile(t *testing.T) {
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
+	h, descendantPID, _ := realHelperCustodyLaunch(t, home)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (helper still holds custody)", spy.resets)
+	}
+	if !procs.IsAlive(h.PID()) {
+		t.Fatal("live helper was signalled")
+	}
+	if !procs.IsAlive(descendantPID) {
+		t.Fatal("recorded descendant was signalled while its helper is still alive")
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay is
+// the converse: once the real helper has genuinely finished (group
+// empty, descendant deterministically reaped, record Complete),
+// Recover may safely reset and replay.
+func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing.T) {
+	becomeSubreaperForTest(t)
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
+	h, descendantPID, helperPID := realHelperCustodyLaunch(t, home)
+
+	stopCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if outcome := h.Run(stopCtx, nil); outcome.CleanupErr != nil {
+		t.Fatal(outcome.CleanupErr)
+	}
+	if procs.IsAlive(descendantPID) {
+		t.Fatal("test setup: descendant should have been signalled by real cleanup")
+	}
+	waitForProcessGone(t, helperPID)
+	// groupIsEmpty's raw kill(-pgid, 0) check, unlike IsAlive, still
+	// answers for an unreaped zombie; this blocks for a real reap.
+	reapDescendant(t, descendantPID)
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForOwnershipPhase(t, dir, ownership.Complete)
+	// Prove, deterministically and before Recover ever runs, that this
+	// fixture's own owned children are reaped and the group is already
+	// empty: a failure here names this test's own process tree, not
+	// Recover, instead of surfacing only as a confusing resets count.
+	assertGroupConfirmedEmpty(t, h.PID())
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		logHelperCustodyRecoverDiagnostics(t, home, "attempt1", dir, h.PID())
+		t.Fatalf("resets = %d, want 1 (cleanup is now genuinely verified)", spy.resets)
+	}
+	if getRecoveryRun(t, p).State != core.RunRunning {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	}
+}
+
+// logHelperCustodyRecoverDiagnostics logs, read-only, which of
+// Recover's own evidence disagreed once this test is already failing:
+// the step file's Reason, the launch's ownership record, and the raw
+// group signal still observable for the leader's pgid. Never affects
+// pass/fail; only explains a CI-only failure not reproduced locally.
+func logHelperCustodyRecoverDiagnostics(t *testing.T, home, attempt, launchDir string, leaderPID int) {
+	t.Helper()
+	if step, err := readStep(home, "run1", attempt); err == nil {
+		t.Logf("diagnostic: step status=%q reason=%q", step.Status, step.Reason)
+	} else {
+		t.Logf("diagnostic: readStep error: %v", err)
+	}
+	if lock, err := ownership.Acquire(context.Background(), launchDir); err == nil {
+		record, readErr := lock.Read()
+		_ = lock.Close()
+		if readErr == nil {
+			t.Logf("diagnostic: ownership record phase=%q helper_pid=%d helper_start=%d agent_pid=%d agent_start=%d",
+				record.Phase, record.HelperPID, record.HelperStart, record.AgentPID, record.AgentStart)
+		} else {
+			t.Logf("diagnostic: ownership read error: %v", readErr)
+		}
+	} else {
+		t.Logf("diagnostic: ownership acquire error: %v", err)
+	}
+	t.Logf("diagnostic: kill(-%d, 0) = %v (ESRCH means the group this process can still see is empty)", leaderPID, syscall.Kill(-leaderPID, 0))
+}
+
+// assertGroupConfirmedEmpty polls, bounded, the same raw kill(-pgid, 0)
+// existence check Recover's own reconcileSurvivingGroup uses -- ESRCH
+// is the only way a group counts as empty -- never a /proc scan. It
+// is a precondition on this test's own fixture, checked once before
+// Recover runs, not a retry of the real assertion that follows it.
+func assertGroupConfirmedEmpty(t *testing.T, pgid int) {
+	t.Helper()
+	deadline := time.Now().Add(reapDeadline)
+	for {
+		err := syscall.Kill(-pgid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("test setup: group %d not confirmed empty before Recover (kill(-pgid,0) = %v)", pgid, err)
+		}
+		time.Sleep(reapPollInterval)
+	}
+}
+
+// cleanupHoldHelperOnce builds, once per test binary run, procs' own
+// test-only cleanupholdhelper command with the procs_test_cleanup_hold
+// build tag: a real, separate executable that, by importing
+// internal/procs, gets the real re-exec dispatch plus, only because
+// of that tag, the bounded cleanup-hold rendezvous. Under testdata,
+// so no production or default gate build ever sees it.
+var (
+	cleanupHoldHelperOnce sync.Once
+	cleanupHoldHelperPath string
+	cleanupHoldHelperErr  error
+)
+
+func buildCleanupHoldHelper(t *testing.T) string {
+	t.Helper()
+	cleanupHoldHelperOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "cleanupholdhelper")
+		if err != nil {
+			cleanupHoldHelperErr = err
+			return
+		}
+		out := filepath.Join(dir, "cleanupholdhelper")
+		cmd := exec.Command("go", "build", "-tags", "procs_test_cleanup_hold", "-o", out, //nolint:gosec // test-only: fixed args, no attacker-controlled input
+			"github.com/onrise-factory/runtime/internal/procs/testdata/cleanupholdhelper")
+		if output, buildErr := cmd.CombinedOutput(); buildErr != nil {
+			cleanupHoldHelperErr = fmt.Errorf("building cleanupholdhelper: %w: %s", buildErr, output)
+			return
+		}
+		cleanupHoldHelperPath = out
+	})
+	if cleanupHoldHelperErr != nil {
+		t.Fatal(cleanupHoldHelperErr)
+	}
+	return cleanupHoldHelperPath
+}
+
+// realHelperCustodyLaunchWithDyingLeader launches a real
+// procs.LaunchFenced agent whose leader exits right after
+// backgrounding a surviving descendant, with buildCleanupHoldHelper's
+// executable standing in as the dedicated launch parent (via
+// SetLaunchParentExecutableForTest), held via TestCleanupHoldFIFOEnv
+// at the exact point past confirming the leader's exit but before
+// signalling the group: leader dead, descendant alive, genuinely
+// paused, never present in the module's own binary. Opening the hold
+// FIFO for writing blocks until that real process's own rendezvous
+// opens it for reading -- proof, not assumption. release unblocks it
+// and is safe to call more than once.
+func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID, helperPID int, release func()) {
+	t.Helper()
+	becomeSubreaperForTest(t)
+
+	helperExe := buildCleanupHoldHelper(t)
+	t.Cleanup(procs.SetLaunchParentExecutableForTest(helperExe))
+
+	fifoPath := filepath.Join(t.TempDir(), "hold")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(procs.TestCleanupHoldFIFOEnv, fifoPath)
+
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launchID, err := ownership.LaunchID("attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	permit := ownership.Record{Attempt: launchID, Generation: 1, Nonce: "n"}
+
+	probe, err := procs.DefaultProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "descendant.pid")
+	agent := exec.Command("sh", "-c", "sleep 30 & echo $! > "+pidFile+"; exit 0") //nolint:gosec // test-only: fixed script, no attacker-controlled input
+
+	launchCtx, cancelLaunch := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelLaunch()
+	h, err = procs.LaunchFenced(launchCtx, probe, agent, dir, permit)
+	if err != nil {
+		t.Fatalf("LaunchFenced: %v", err)
+	}
+	t.Cleanup(func() { stopLaunchForTest(h) })
+	if _, err := h.ResolveStartup(launchCtx); err != nil {
+		t.Fatalf("ResolveStartup: %v", err)
+	}
+
+	descendantPID = waitForDescendantPID(t, pidFile)
+
+	type openResult struct {
+		f   *os.File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := os.OpenFile(fifoPath, os.O_WRONLY, 0) //nolint:gosec // test-only fixed path under t.TempDir
+		opened <- openResult{f, err}
+	}()
+	var hold *os.File
+	select {
+	case r := <-opened:
+		if r.err != nil {
+			t.Fatalf("opening cleanup hold fifo: %v", r.err)
+		}
+		hold = r.f
+	case <-time.After(10 * time.Second):
+		t.Fatal("real helper never reached the cleanup hold point")
+	}
+
+	if !procs.IsAlive(descendantPID) {
+		t.Fatal("test setup: descendant died before recovery could observe it")
+	}
+
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperPID = record.HelperPID
+
+	release = func() {
+		if hold == nil {
+			return
+		}
+		_, _ = hold.Write([]byte{0})
+		_ = hold.Close()
+		hold = nil
+	}
+	t.Cleanup(release)
+	return h, descendantPID, helperPID, release
+}
+
+// TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequired
+// lands in the real window between a leader's crash and its still-live
+// helper's own cleanup, held open by realHelperCustodyLaunchWithDyingLeader --
+// the real production path, genuinely paused, never raced. Recover
+// must report ReconcileRequired and touch neither process.
+func TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequired(t *testing.T) {
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
+	_, descendantPID, _, _ := realHelperCustodyLaunchWithDyingLeader(t, home)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (real helper's own cleanup is genuinely still held)", spy.resets)
+	}
+	if !procs.IsAlive(descendantPID) {
+		t.Fatal("descendant was signalled while the real helper's own cleanup was held, unreleased")
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_ManagedAttemptDeadLeaderDescendantReapedAfterHeldCleanupReplaysSafely
+// is the converse, on a fresh run (Recover treats RunNeedsReconcile as
+// terminal, so this never chains onto the case above): once the held
+// cleanup is released and finishes, Recover may safely replay.
+func TestRecover_ManagedAttemptDeadLeaderDescendantReapedAfterHeldCleanupReplaysSafely(t *testing.T) {
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
+	h, descendantPID, helperPID, release := realHelperCustodyLaunchWithDyingLeader(t, home)
+
+	release()
+	if outcome := h.Run(context.Background(), nil); outcome.CleanupErr != nil {
+		t.Fatal(outcome.CleanupErr)
+	}
+	// Run's report returning is not proof the real process has
+	// finished committing its Complete record.
+	waitForProcessGone(t, helperPID)
+	reapDescendant(t, descendantPID)
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForOwnershipPhase(t, dir, ownership.Complete)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (real cleanup is now genuinely verified complete)", spy.resets)
+	}
+	if getRecoveryRun(t, p).State != core.RunRunning {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
 	}
 }

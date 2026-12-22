@@ -305,6 +305,23 @@ var signalGroupFn = signalGroup
 // timeout.
 var cmdWaitFn = func(agent *exec.Cmd) error { return agent.Wait() }
 
+// TestCleanupHoldFIFOEnv names the env var that activates the bounded
+// cleanup-hold rendezvous. Harmless and present in every build: never
+// read here, only by the procs_test_cleanup_hold tag's own file, which
+// is absent from anything this module ships or an ordinary gate run
+// compiles. Exported so a test-only executable and the test building
+// it share one name.
+const TestCleanupHoldFIFOEnv = "ONRISE_PROCS_TEST_CLEANUP_HOLD_FIFO"
+
+// cleanupHoldHook, when non-nil, runs once ownership is confirmed and
+// before the group is signalled. Nil in every ordinary build: only a
+// file gated behind procs_test_cleanup_hold, which no production,
+// release or default build/test ever passes, sets it -- the hold code
+// is absent, not merely inert, from anything that ships. A test needing
+// a genuine mid-cleanup rendezvous builds a separate, test-only
+// executable with that tag instead.
+var cleanupHoldHook func()
+
 // boundedCmdWait performs the sole Wait on agent, bounded by timeout,
 // never itself signalling it -- used when ownership could not be
 // established and right after an authorized SIGKILL, which cannot
@@ -339,6 +356,10 @@ func boundedCmdWait(agent *exec.Cmd, timeout time.Duration) error {
 func killAndConfirmAgent(agent *exec.Cmd, id Identity, timeout time.Duration) (waitErr, cleanupErr error) {
 	if err := confirmOwnedGroup(id); err != nil {
 		return boundedCmdWait(agent, timeout), err
+	}
+
+	if cleanupHoldHook != nil {
+		cleanupHoldHook()
 	}
 
 	signalErr := signalGroupFn(id.GroupID, syscall.SIGKILL)

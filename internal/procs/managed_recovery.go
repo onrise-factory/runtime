@@ -31,11 +31,13 @@ const (
 )
 
 // RecoverManagedAttempt independently re-verifies one managed attempt's
-// ownership evidence at restart. A persisted Phase is never trusted by
-// itself: ReplaySafe is returned only once no live process still
-// matches the recorded agent identity. A helper, or the agent leader,
-// found alive is left alone (no check-then-kill); ReconcileRequired is
-// returned unsent, also for anything this cannot itself confirm.
+// ownership evidence at restart. A persisted Phase, even Complete, is
+// never trusted as proof by itself -- a writable record cannot prove
+// cleanup, per Factory #100's own Gate 2 decision. ReplaySafe is
+// returned only once no live process still matches the recorded agent
+// identity. A helper, or the agent leader itself, found alive is left
+// alone (no check-then-kill): ReconcileRequired is returned unsent,
+// also for anything this function cannot itself confirm.
 func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, error) {
 	if decision, err := ownership.Recover(ctx, dir); err == nil {
 		if decision == ownership.FencedDecision {
@@ -80,7 +82,15 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 
 // reconcileSurvivingGroup never signals anything: a live leader is
 // preserved like a live helper, no check-then-kill. Only once it is
-// confirmed dead does this check whether its group already emptied.
+// confirmed dead does this check whether its group already emptied,
+// via the plain, unsignalled groupIsEmpty probe -- never a /proc scan
+// standing in as proof: a scan enumerates at one instant and cannot see
+// a fork that lands after it reads, nor any member hidden from it (a
+// different mount or PID namespace, an unreadable entry), so it can
+// only ever be additional ambiguity, never certainty, about a group
+// this process never itself signalled. A nonempty or ambiguous result
+// here always reconciles; see errDeadLeaderGroup for why no numeric
+// liveness guess may ever stand in for real, independent proof.
 func reconcileSurvivingGroup(id Identity) error {
 	if live, err := DefaultLookup(id.PID); err == nil {
 		if live.StartTime == id.StartTime {
@@ -95,14 +105,20 @@ func reconcileSurvivingGroup(id Identity) error {
 	return errDeadLeaderGroup(id)
 }
 
-// errDeadLeaderGroup reports id's leader confirmed dead but its group
-// non-empty, with no stable way to attribute those members: id.PID can
-// have been reused by an unrelated, already-exited process, leaving a
-// stranger's children as the only thing a numeric pgid probe finds, and
-// no PID/PGID check tells that apart from the harmless case. Lacking
-// authority that survives PID reuse (a dedicated cgroup, or a pidfd the
-// helper keeps across its own exit), fail closed rather than risk
-// signalling a stranger's group.
+// errDeadLeaderGroup reports that id's leader is confirmed dead but its
+// group is not empty, with no stable way left to prove who those
+// members now are -- including a group holding only a genuinely dead
+// descendant still awaiting reap, which this deliberately cannot tell
+// apart from one truly still running. A live-or-dead recheck of
+// id.PID, however close to a signal, can never settle it either: the
+// OS can have handed id.PID to an unrelated process that became a new,
+// same-numbered group leader and is itself still running. No PID or
+// PGID check, and no scan of this process's own, distinguishes any of
+// that from the harmless case where nothing was ever reused. Until a
+// stronger authority exists -- a dedicated cgroup per launch
+// (membership fixed regardless of PID reuse), or the dedicated helper
+// retaining a pidfd across its own exit -- fail closed rather than
+// risk signalling a stranger's group.
 func errDeadLeaderGroup(id Identity) error {
 	return fmt.Errorf("%w: attempt leader %d is dead and group %d cannot be attributed without PID/PGID reuse risk; no stable authority to signal it", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
 }
