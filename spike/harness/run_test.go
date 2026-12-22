@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -277,6 +278,14 @@ func TestRunRestartTrackingStatus_ExitsZeroWithoutStatus_FailsI4(t *testing.T) {
 	if i4detail == "" {
 		t.Error("i4detail = \"\", want a non-empty explanation of why I4 failed")
 	}
+	// The review regression: a restart that exits 0 silently (waitErr ==
+	// nil) used to be reported identically to one still genuinely
+	// in-flight when the timeout fires, because the exit outcome was only
+	// folded into the detail on a non-nil waitErr. That silent-success
+	// case is exactly the one this test drives, so the detail must say so.
+	if !strings.Contains(i4detail, "exited") {
+		t.Errorf("i4detail = %q, want it to record that the child exited (status 0, no error) even though it never reported a status", i4detail)
+	}
 	if latencyMS != 0 {
 		t.Errorf("latencyMS = %d, want 0: latency must come only from a real reported status, never synthesized from the exit", latencyMS)
 	}
@@ -303,6 +312,98 @@ func TestBoundedBuffer_DiscardsPastLimit_KeepsPrefix(t *testing.T) {
 func TestStderrSuffix_EmptyBufferYieldsEmptyString(t *testing.T) {
 	if got := stderrSuffix(&boundedBuffer{limit: 64}); got != "" {
 		t.Errorf("stderrSuffix(empty) = %q, want \"\" so a failure with no captured stderr reads exactly as before this diagnostic existed", got)
+	}
+}
+
+// TestClassifyChildStderr_KnownDiagnosticPrefixPassesThroughVerbatim is
+// the positive case: the one-line "recovery: ..."/"engine-harness: ..."
+// diagnostic the runtime-under-test's own child mode is documented to
+// write on a handled failure (see maxCapturedChildStderrBytes) must
+// still be surfaced, since it is the whole point of capturing stderr at
+// all.
+func TestClassifyChildStderr_KnownDiagnosticPrefixPassesThroughVerbatim(t *testing.T) {
+	b := &boundedBuffer{limit: maxCapturedChildStderrBytes}
+	_, _ = b.Write([]byte("recovery: unknown engine \"bogus\"\nwhatever else followed\n"))
+	want := `recovery: unknown engine "bogus"`
+	if got := classifyChildStderr(b); got != want {
+		t.Errorf("classifyChildStderr(%q) = %q, want %q", b.String(), got, want)
+	}
+}
+
+// TestClassifyChildStderr_UnrecognizedOutput_NeverEchoesRawBytes is the
+// regression for the actual review blocker: a runtime-under-test child's
+// stderr is not limited to this package's own known diagnostic lines --
+// it is whatever the real agent process or command that child launched
+// wrote, which can include secrets, filesystem paths, or terminal
+// control sequences. None of that may be reproduced, even bounded, in a
+// harness-level error or CI log; only a safe classification may.
+func TestClassifyChildStderr_UnrecognizedOutput_NeverEchoesRawBytes(t *testing.T) {
+	b := &boundedBuffer{limit: maxCapturedChildStderrBytes}
+	secret := "API_KEY=sk-super-secret-token at /home/user/.ssh/id_rsa" //nolint:gosec // fixture text standing in for a leaked secret, not a real credential
+	_, _ = b.Write([]byte(secret))
+	got := classifyChildStderr(b)
+	if strings.Contains(got, "sk-super-secret-token") || strings.Contains(got, "id_rsa") {
+		t.Fatalf("classifyChildStderr(%q) = %q, want the raw unrecognized bytes never echoed", secret, got)
+	}
+	if want := fmt.Sprintf("%d", len(secret)); !strings.Contains(got, want) {
+		t.Errorf("classifyChildStderr(%q) = %q, want a byte count (%s) for unclassified output, not its content", secret, got, want)
+	}
+}
+
+// TestClassifyChildStderr_PrefixWithControlCharacters_NotTrustedVerbatim
+// guards against a child crafting a line that merely starts with an
+// allowed prefix to smuggle terminal escape sequences or other control
+// characters past the allowlist.
+func TestClassifyChildStderr_PrefixWithControlCharacters_NotTrustedVerbatim(t *testing.T) {
+	b := &boundedBuffer{limit: maxCapturedChildStderrBytes}
+	_, _ = b.Write([]byte("recovery: \x1b[31minjected\x1b[0m\n"))
+	if got := classifyChildStderr(b); strings.ContainsAny(got, "\x1b") {
+		t.Errorf("classifyChildStderr(%q) = %q, want control characters never passed through verbatim", b.String(), got)
+	}
+}
+
+// TestNewAnnouncingChild_DescendantInheritsStderr_WaitDoesNotHang is the
+// regression for a real hang: when cmd.Stderr is a plain io.Writer (not
+// an *os.File), the exec package pipes it through its own internal
+// goroutine and Wait() blocks until that pipe reaches EOF -- which never
+// happens if a descendant the child forked (and did not itself close on
+// exec) still holds the write end open, even after the directly-exec'd
+// child has already exited. A capture mechanism built on an *os.File
+// pipe, read independently of Wait(), must let Wait() return the moment
+// the direct child exits, regardless of what any inherited descendant
+// still has open.
+func TestNewAnnouncingChild_DescendantInheritsStderr_WaitDoesNotHang(t *testing.T) {
+	script := `
+exec 3>&- 4>&-
+(sleep 30 </dev/null >/dev/null &)
+exit 0
+`
+	ap, _, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", script})
+	if err != nil {
+		t.Fatalf("newAnnouncingChild: %v", err)
+	}
+	pid := ap.Cmd.Process.Pid
+	t.Cleanup(func() { _ = KillProcessGroupUntilDead(pid, 5*time.Second) })
+
+	for {
+		_, ok, err := ap.Events.Next()
+		if err != nil {
+			t.Fatalf("reading announcements: %v", err)
+		}
+		if !ok {
+			break
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- ap.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("ap.Wait() = %v, want nil (the direct child itself exits 0)", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ap.Wait() did not return within 2s -- a descendant inheriting the stderr pipe must never block Cmd.Wait()")
 	}
 }
 

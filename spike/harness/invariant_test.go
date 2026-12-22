@@ -577,3 +577,45 @@ func containsAll(s string, subs ...string) bool {
 	}
 	return true
 }
+
+// TestClassifyRole_KnownAgentRolePassesThrough confirms the one role this
+// harness (and every Engine implementation's procs.json writer) ever
+// actually records is preserved by classification, so existing
+// diagnostics naming "agent" keep reading exactly as before.
+func TestClassifyRole_KnownAgentRolePassesThrough(t *testing.T) {
+	if got := classifyRole("agent"); got != "agent" {
+		t.Errorf("classifyRole(%q) = %q, want %q", "agent", got, "agent")
+	}
+}
+
+// TestClassifyRole_UnrecognizedOrMalformedRole_FallsBackToUnknown is the
+// regression for treating procs.json's role field as untrusted: a role
+// value this harness never itself wrote -- whether from a corrupted
+// file, a future writer's typo, or bytes crafted to look like a path or
+// embed control characters -- must classify to a fixed, safe fallback
+// instead of flowing, verbatim, into a diagnostic message.
+func TestClassifyRole_UnrecognizedOrMalformedRole_FallsBackToUnknown(t *testing.T) {
+	for _, role := range []string{"", "AGENT", "agent ", "agent\x00evil", "../../etc/passwd", "secret-token-abc123"} {
+		if got := classifyRole(role); got != "unknown" {
+			t.Errorf("classifyRole(%q) = %q, want %q", role, got, "unknown")
+		}
+	}
+}
+
+// TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked is the
+// end-to-end regression for KillLeftoverProcesses/wrapKillErr: a
+// malformed or malicious procs.json role must never appear, raw, in the
+// error message this harness logs and reports -- only its classification.
+func TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked(t *testing.T) {
+	malicious := "agent\x1b[31msecret-token-xyz"
+	err := wrapKillErr(syscall.EPERM, 4242, classifyRole(malicious))
+	if err == nil {
+		t.Fatal("wrapKillErr(syscall.EPERM, ...) = nil, want a non-nil error")
+	}
+	if strings.Contains(err.Error(), "secret-token-xyz") {
+		t.Errorf("wrapKillErr message %q leaked the raw procs.json role value", err.Error())
+	}
+	if !containsAll(err.Error(), "4242", "unknown", "operation not permitted") {
+		t.Errorf("wrapKillErr message %q want pid, the classified role %q and the underlying error text", err.Error(), "unknown")
+	}
+}

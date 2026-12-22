@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -139,13 +140,22 @@ const maxCapturedChildStderrBytes = 4096
 // output of. Write always reports having written every byte it was
 // given (matching io.Writer's contract for a sink that may legitimately
 // discard), so a child whose stderr exceeds limit is never treated as a
-// broken pipe because of this.
+// broken pipe because of this. Guarded by mu because newAnnouncingChild
+// now fills it from a goroutine that outlives Cmd.Wait() (see that
+// function's doc): Wait() returning no longer happens-before the copy
+// goroutine's last Write, so a caller reading String() right after Wait()
+// is a genuine data race without this lock -- the bytes it misses from
+// a copy goroutine still catching up are an accepted, harmless gap in a
+// best-effort diagnostic; a torn read or write is not.
 type boundedBuffer struct {
+	mu    sync.Mutex
 	buf   bytes.Buffer
 	limit int
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	n := len(p)
 	if room := b.limit - b.buf.Len(); room > 0 {
 		if len(p) > room {
@@ -156,13 +166,65 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (b *boundedBuffer) String() string { return strings.TrimSpace(b.buf.String()) }
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
+}
 
-// stderrSuffix formats stderr's captured bytes for appending to an error
-// message, or "" if nothing was captured, so a failure with no stderr
-// output reads exactly as it did before this diagnostic existed.
-func stderrSuffix(stderr *boundedBuffer) string {
+// allowedChildStderrPrefixes are the exact one-line diagnostic prefixes
+// a runtime-under-test child is documented (maxCapturedChildStderrBytes)
+// to write to stderr on a known, handled failure: see
+// spike/cmd/recovery/main.go's runChild and internal/engine's
+// runHarnessChild. Only a line starting with one of these is ever
+// surfaced verbatim in a harness-level error.
+var allowedChildStderrPrefixes = []string{"recovery: ", "engine-harness: "}
+
+// classifyChildStderr reduces a captured, bounded child-stderr buffer to
+// a diagnostic string safe to embed in a harness-level error or CI log:
+// the first line, verbatim, if and only if it starts with one of
+// allowedChildStderrPrefixes and contains nothing but printable ASCII;
+// otherwise a byte count, never the content. A runtime-under-test
+// child's stderr is not limited to this package's own known diagnostic
+// lines -- it is whatever the real agent process or command that child
+// launched wrote, which can include secrets, filesystem paths, or
+// terminal control sequences, none of which this package has any
+// business reproducing.
+func classifyChildStderr(stderr *boundedBuffer) string {
 	s := stderr.String()
+	if s == "" {
+		return ""
+	}
+	line := s
+	if i := strings.IndexByte(line, '\n'); i >= 0 {
+		line = line[:i]
+	}
+	for _, prefix := range allowedChildStderrPrefixes {
+		if strings.HasPrefix(line, prefix) && isPrintableASCII(line) {
+			return line
+		}
+	}
+	return fmt.Sprintf("unrecognized diagnostic (%d bytes)", len(s))
+}
+
+// isPrintableASCII reports whether s contains only ASCII bytes in the
+// printable range (space through '~'), so a line that merely starts
+// with an allowed prefix cannot smuggle terminal control sequences or
+// non-ASCII bytes past classifyChildStderr's allowlist.
+func isPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// stderrSuffix formats stderr's classified diagnostic for appending to
+// an error message, or "" if nothing was captured, so a failure with no
+// stderr output reads exactly as it did before this diagnostic existed.
+func stderrSuffix(stderr *boundedBuffer) string {
+	s := classifyChildStderr(stderr)
 	if s == "" {
 		return ""
 	}
@@ -186,10 +248,40 @@ func newAnnouncingChild(ctx context.Context, binary string, args []string) (*Ann
 	// one process, by design, so a real SIGKILL's inability to reach an
 	// already-spawned child stays exactly what I5 exercises.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	stderr := &boundedBuffer{limit: maxCapturedChildStderrBytes}
-	cmd.Stderr = stderr
+
+	// cmd.Stderr is wired through our own os.Pipe, exactly as
+	// StartAnnouncingProcess already wires fd 3/4, rather than handed a
+	// plain io.Writer: if it were, the exec package would pipe it through
+	// its own internal goroutine and Wait() would block until that pipe's
+	// read side reaches EOF -- which never happens if a descendant the
+	// child forked (without itself closing the fd on exec) still holds
+	// the write end open, even long after the directly-exec'd child has
+	// exited. Reading stderrR ourselves, in a goroutine Wait() never
+	// joins, means Wait() returns the moment the direct child exits,
+	// whatever any inherited descendant still has open; that goroutine
+	// may then keep blocking on Read (bounded only by boundedBuffer's
+	// memory, never by time), which is an accepted, harmless leak next to
+	// the alternative of Wait() itself hanging.
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd.Stderr = stderrW
+
 	ap, err := StartAnnouncingProcess(cmd)
-	return ap, stderr, err
+	_ = stderrW.Close() // the started process (and anything it forks) holds its own copy; this one must not.
+	if err != nil {
+		_ = stderrR.Close()
+		return nil, nil, err
+	}
+
+	stderr := &boundedBuffer{limit: maxCapturedChildStderrBytes}
+	go func() {
+		_, _ = io.Copy(stderr, stderrR)
+		_ = stderrR.Close()
+	}()
+
+	return ap, stderr, nil
 }
 
 func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingProcess, *boundedBuffer, error) {
@@ -397,8 +489,9 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 	// CheckI4 decides from whatever real statuses the resumed process
 	// itself reported on fd 3, nothing more. waitErr is kept only to
 	// enrich i4detail below when no status ever arrived, so an I4 timeout
-	// caused by the resumed process dying immediately -- e.g. the
-	// documented EPERM residual risk of KillLeftoverProcesses/
+	// caused by the resumed process dying -- including a *clean* exit 0
+	// that never reported anything, every bit as much as a crash, e.g.
+	// the documented EPERM residual risk of KillLeftoverProcesses/
 	// cleanupLeftoverProcesses signaling a reused PID -- is traceable
 	// instead of reading identically to one still genuinely in progress.
 	waitErr := ap.Wait()
@@ -409,12 +502,18 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 	// timeout above, once the deadline has passed. Latency only means
 	// anything relative to a real reported status; synthesizing one
 	// from the moment the process happened to exit would claim recovery
-	// was observed when it never was.
+	// was observed when it never was. The exit outcome is folded into
+	// the detail unconditionally, including the silent (waitErr == nil,
+	// exit 0) case: without it, a restart that exited cleanly without
+	// ever reporting a status reads identically to one still hung past
+	// the deadline, which is exactly the distinction this detail exists
+	// to preserve.
 	if !sawStatus {
-		detail := i4DetailLocal
+		exitDesc := "with exit status 0 and no error, but never reported a status"
 		if waitErr != nil {
-			detail = fmt.Sprintf("%s; child (action %s) exited: %v%s", detail, f.action, waitErr, stderrSuffix(stderr))
+			exitDesc = fmt.Sprintf("with error: %v", waitErr)
 		}
+		detail := fmt.Sprintf("%s; child (action %s) exited %s%s", i4DetailLocal, f.action, exitDesc, stderrSuffix(stderr))
 		return 0, i4OkLocal, detail, nil
 	}
 	return firstStatusAt.Sub(killAt).Milliseconds(), i4OkLocal, i4DetailLocal, nil

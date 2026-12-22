@@ -342,6 +342,23 @@ type procEntry struct {
 	Role string `json:"role"`
 }
 
+// classifyRole reduces procEntry's Role field -- read back from a JSON
+// file on disk, so never trusted to hold only what this package's own
+// writers put there -- to one of a fixed, known set before it is used
+// for anything beyond the "agent" comparison CheckI5 already does: a
+// corrupt procs.json, a future writer's typo, or bytes deliberately
+// shaped like a path or containing control characters must never flow,
+// verbatim, into a diagnostic message (see wrapKillErr's callers in
+// KillLeftoverProcesses). Every real writer (spike/dbos/agent.go,
+// spike/sqlitesm/agent.go, spike/harness/stub/engine.go) only ever
+// writes "agent"; anything else classifies to "unknown".
+func classifyRole(role string) string {
+	if role == "agent" {
+		return "agent"
+	}
+	return "unknown"
+}
+
 // maxProcsFileBytes bounds how much of a procs.json file CheckI5 will read,
 // so a corrupt or unexpectedly huge file is rejected instead of read
 // unbounded into memory.
@@ -455,18 +472,19 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 
 	deadline := time.Now().Add(timeout)
 	for _, e := range entries {
-		isGroup := e.Role == "agent"
+		role := classifyRole(e.Role)
+		isGroup := role == "agent"
 		for {
 			if isGroup {
 				if err := killPID(-e.PID); err != nil {
-					return wrapKillErr(err, e.PID, e.Role)
+					return wrapKillErr(err, e.PID, role)
 				}
 				if !ProcessGroupAlive(e.PID) {
 					break
 				}
 			} else {
 				if err := killPID(e.PID); err != nil {
-					return wrapKillErr(err, e.PID, e.Role)
+					return wrapKillErr(err, e.PID, role)
 				}
 				if !ProcessAlive(e.PID) {
 					break
