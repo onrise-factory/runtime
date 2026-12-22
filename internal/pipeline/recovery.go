@@ -35,12 +35,30 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if run.State.IsTerminal() {
 		return nil
 	}
-	if run.State == core.RunNeedsReconcile {
-		return p.reconcileManagedEngine(ctx, load, runID)
-	}
 	attempts, err := p.attempts(ctx, runID)
 	if err != nil {
 		return err
+	}
+	if run.State == core.RunNeedsReconcile {
+		// A run can land here either via the engine's own admission
+		// guard (Factory #100 Gate 2) or via this function's own legacy
+		// sweep below, on an earlier call -- and either way, an earlier
+		// attempt's own unverified or still-live evidence must block
+		// this call from ever reaching reconcileManagedEngine's own
+		// admit-and-resume, exactly as it already blocks the legacy
+		// sweep below (forcedWithoutSignal): never skipped merely
+		// because the run already carries this state. A blocked run
+		// stays needs_reconcile untouched -- no further signal or reset
+		// written, nothing here for reconcileManagedEngine to safely
+		// resume.
+		blocked, err := p.anyGovernedAttemptForcesReconcile(ctx, runID, attempts)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return nil
+		}
+		return p.reconcileManagedEngine(ctx, load, runID)
 	}
 	steps := make(map[string]interruptedStep, len(attempts))
 	var current interruptedStep
@@ -57,9 +75,6 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if step.Status == stepInProgress || step.Status == stepResetDone || step.Status == stepNeedsReconcile {
 			current, currentAttempt = step, attempt
 		}
-	}
-	if current.Status == stepResetDone {
-		return nil
 	}
 
 	// Factory #100 Gate 2: an attempt that minted its own ownership
@@ -123,6 +138,24 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		}
 	}
 
+	if forcedWithoutSignal {
+		// An earlier attempt's own cleanup is still unproven, or some
+		// attempt's own recorded progress is untrustworthy: this must
+		// block every further action on this run -- including the
+		// legacy stale-identity sweep below (a real, live-process-
+		// affecting side effect: it signals and stops processes) and
+		// the stepResetDone early exit that used to run before either
+		// check ever did -- never only gating the final state
+		// transition after both have already run. Never attribute the
+		// cause to currentAttempt's own record: it is left exactly as
+		// it was, with no reason or status signal written to it, only
+		// the run itself moved to needs_reconcile.
+		return p.parkNeedsReconcileNoSignal(ctx, runID)
+	}
+	if current.Status == stepResetDone {
+		return nil
+	}
+
 	for _, attempt := range attempts {
 		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempt)); statErr == nil {
 			// Governed by ownership alone (verified above): never
@@ -161,32 +194,23 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 			return err
 		}
 	}
-	if run.State == core.RunBlocked || currentAttempt == "" {
+	if run.State == core.RunBlocked {
 		return nil
 	}
-	if forcedWithoutSignal {
-		// An earlier attempt's own cleanup is still unproven, or some
-		// attempt's own recorded progress is untrustworthy: never reset
-		// or replay currentAttempt's step while that is true, and never
-		// attribute the cause to currentAttempt's own record -- it is
-		// left exactly as it was, with no reason or status signal written
-		// to it, only the run itself moved to needs_reconcile.
-		return p.options.Store.WithTx(ctx, func(tx core.StoreTx) error {
-			latest, err := tx.GetRun(ctx, runID)
-			if err != nil {
-				return err
-			}
-			if latest.State == core.RunNeedsReconcile {
-				return nil
-			}
-			if latest.State == core.RunQueued || latest.State == core.RunWaitingApproval {
-				if err := tx.UpdateRunState(ctx, runID, latest.Version, core.RunRunning); err != nil {
-					return err
-				}
-				latest.Version++
-			}
-			return tx.UpdateRunState(ctx, runID, latest.Version, core.RunNeedsReconcile)
-		})
+	if currentAttempt == "" {
+		// Start's own durable managed bind (bindManagedAttempt, Gate 2)
+		// can land before this attempt's own executor ever writes its
+		// first interruptedStep -- a crash in that narrow window leaves
+		// no step file for the sweep above to find, but the engine
+		// already has a durable, resumable workflow for it.
+		// forcedWithoutSignal (checked above) already blocked this call
+		// when any attempt's own evidence was unverified; otherwise,
+		// route through the same engine-managed recovery
+		// reconcileManagedEngine already provides for a needs_reconcile
+		// run -- a safe no-op when nothing ownership-governed exists for
+		// this run at all, never a silent stranding of a durably-started
+		// but never-stepped attempt.
+		return p.reconcileManagedEngine(ctx, load, runID)
 	}
 	if currentGoverned {
 		engineManaged, err := p.attemptIsEngineManaged(ctx, currentAttempt)
@@ -306,7 +330,19 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt string, re
 	entries, readErr := os.ReadDir(launchesDir)
 	if readErr != nil {
 		if os.IsNotExist(readErr) {
-			// No launch evidence at all: safe only if nothing this
+			if hasOldRecord {
+				// The old (pre-c794d75) layout kept exactly one record
+				// for the attempt's own most recent launch, overwritten
+				// by each new one -- it carries no memory of any earlier
+				// launch. A verified ReplaySafe there (above) is
+				// demonstrable proof for at most that one launch, never
+				// for several distinct stages' own run_agent launches at
+				// once: never assume one record proves multiple. Safe
+				// only when this attempt's own progress proves at most
+				// one run_agent launch was ever reached.
+				return len(required) > 1, nil
+			}
+			// No evidence in either shape: safe only if nothing this
 			// attempt's own progress says it must have reached either
 			// -- never relying solely on there being nothing to list.
 			return len(required) != 0, nil
@@ -428,6 +464,85 @@ func hasOwnershipRecord(ctx context.Context, dir string) (bool, error) {
 	return true, nil
 }
 
+// attemptReachedStepIDs loads attempt's own last recorded interrupted
+// step (never any other attempt's) and derives the run_agent launch IDs
+// its own progress proves it must have reached, exactly as Recover's own
+// sweep loop above does per attempt. ok is false only for untrustworthy
+// progress (reachedRunAgentStepIDs' own contract); the caller must then
+// fail closed rather than treat reached as empty-and-satisfied. No step
+// record at all (os.ErrNotExist) is "nothing to derive", the same
+// pre-Gate-2 legacy case reachedRunAgentStepIDs itself returns for an
+// empty StepID.
+func attemptReachedStepIDs(home, runID, attempt string) (reached []string, ok bool, err error) {
+	step, readErr := readStep(home, runID, attempt)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil, true, nil
+		}
+		return nil, false, readErr
+	}
+	reached, ok = reachedRunAgentStepIDs(step.StepID, step.Kind)
+	return reached, ok, nil
+}
+
+// anyGovernedAttemptForcesReconcile reports whether any of attempts with
+// ownership evidence fails verifyCurrentAttemptOwnership, deriving each
+// attempt's own required run_agent launch evidence from its own recorded
+// progress exactly as Recover's main sweep does (attemptReachedStepIDs).
+// Untrustworthy progress also forces reconciliation (fail closed), same
+// as the main sweep's own forcedWithoutSignal. Used by Recover's own
+// RunNeedsReconcile branch so an earlier, unverified or still-live
+// attempt blocks reconcileManagedEngine's admit-and-resume exactly as it
+// already blocks the legacy sweep for a run not yet in this state.
+func (p *Pipeline) anyGovernedAttemptForcesReconcile(ctx context.Context, runID string, attempts []string) (bool, error) {
+	for _, attempt := range attempts {
+		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempt)); statErr != nil {
+			continue
+		}
+		reached, ok, err := attemptReachedStepIDs(p.options.Home, runID, attempt)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return true, nil
+		}
+		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attempt, reached)
+		if err != nil {
+			return false, err
+		}
+		if forced {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// parkNeedsReconcileNoSignal moves runID to RunNeedsReconcile (via
+// RunRunning first when still Queued or WaitingApproval, core's state
+// table allowing no direct move from either), with no reason or status
+// signal written to any attempt's step record. Used whenever unverified,
+// untrustworthy or still-live ownership evidence must block replay
+// without attributing the cause to any particular attempt. A no-op if
+// the run already carries this state.
+func (p *Pipeline) parkNeedsReconcileNoSignal(ctx context.Context, runID string) error {
+	return p.options.Store.WithTx(ctx, func(tx core.StoreTx) error {
+		latest, err := tx.GetRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if latest.State == core.RunNeedsReconcile {
+			return nil
+		}
+		if latest.State == core.RunQueued || latest.State == core.RunWaitingApproval {
+			if err := tx.UpdateRunState(ctx, runID, latest.Version, core.RunRunning); err != nil {
+				return err
+			}
+			latest.Version++
+		}
+		return tx.UpdateRunState(ctx, runID, latest.Version, core.RunNeedsReconcile)
+	})
+}
+
 // ReconcileManagedAdmission is Factory #100 Gate 2's recovery-path
 // proof: the one production bridge from this package's own,
 // independent ownership verification (verifyCurrentAttemptOwnership,
@@ -496,7 +611,22 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 			return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
 		}),
 		engine.WithRecoveryAdmissionCheck(func(ctx context.Context, attemptID string) error {
-			return p.ReconcileManagedAdmission(ctx, eng, attemptID, nil)
+			// attemptID's own reached run_agent launches, never nil: a nil
+			// reached set makes verifyCurrentAttemptOwnership's own
+			// required set vacuously empty, which would admit an attempt
+			// whose real recorded progress proves it must already have
+			// reached launch evidence this call never even looked for.
+			// Untrustworthy progress (ok==false) must fail closed here
+			// exactly as the legacy sweep's own loop above does for it --
+			// never admitted on a guessed-empty reached set either.
+			reached, ok, err := attemptReachedStepIDs(p.options.Home, runID, attemptID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			return p.ReconcileManagedAdmission(ctx, eng, attemptID, reached)
 		}),
 	)
 	if err != nil {
@@ -514,8 +644,25 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 	// recovery -- the attempt can legitimately still be parked, e.g. on
 	// an unresolved admission verdict -- so only a different error fails
 	// this call closed.
-	if err := eng.WaitForEvent(ctx, runID, attemptID); err != nil && !errors.Is(err, engine.ErrWaitForEventTimeout) {
-		return err
+	if err := eng.WaitForEvent(ctx, runID, attemptID); err != nil {
+		if !errors.Is(err, engine.ErrWaitForEventTimeout) {
+			return err
+		}
+		// WaitForEvent's own bound elapsed with no durable checkpoint
+		// signalled yet -- this attempt's one step may still be actively
+		// executing in the background goroutine Recover's own Launch
+		// started. The deferred Close above must never run while that is
+		// true: it would shut down the underlying DBOS context mid-step,
+		// and since an interrupted step's result is never checkpointed,
+		// the next recovery's own Launch would then replay (duplicate)
+		// it instead of resuming past it. Wait for that execution to
+		// actually finish -- bounded only by ctx, never by
+		// WaitForEvent's own short internal bound -- before returning to
+		// the deferred Close; a nil result here (nothing was executing)
+		// is the common case and returns immediately.
+		if err := eng.AwaitStepExecutionDone(ctx, attemptID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -322,6 +322,12 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 				return core.StepResult{}, err
 			}
 		}
+		// Only from here on is this attempt's own real, side-effecting
+		// work actually starting -- AwaitStepExecutionDone's one signal
+		// for what is worth blocking a caller's own Close on; a step
+		// still parked above, awaiting an admission that may legitimately
+		// never come, is never marked executing.
+		e.markStepExecuting(input.AttemptID)
 		return e.runStep(stepCtx, row)
 	})
 	if err != nil {

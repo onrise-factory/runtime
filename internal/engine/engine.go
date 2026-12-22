@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -209,9 +210,17 @@ func WithRecoveryAdmissionCheck(check func(ctx context.Context, attemptID string
 // stepExecution tracks one attempt's currently executing step, so Cancel
 // can interrupt it: cancel stops core.Executor.Run's context, and done
 // closes once runStep has actually returned (fix round 4, issue 2).
+// executing is false for the whole span this same tracking covers a
+// managed attempt merely parked in awaitAdmission's own poll loop,
+// strictly before runStep's own real, side-effecting work ever starts
+// (workflow.go's own markStepExecuting call, right before it): a parked
+// wait that may legitimately never be admitted is always safe for Close
+// to interrupt, the same way it already was before AwaitStepExecutionDone
+// existed; only runStep's own real execution is ever worth waiting for.
 type stepExecution struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel    context.CancelFunc
+	done      chan struct{}
+	executing atomic.Bool
 }
 
 // attemptRow is this package's own bookkeeping for one attempt, stored in
@@ -468,12 +477,60 @@ func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID strin
 			return nil
 		}
 		return e.awaitTerminal(attemptID)
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-time.After(2 * time.Second):
 		// Launch's own recovery goroutine has not reached a wait point or
 		// a terminal state yet within this bound; the caller (or a later
 		// WaitForEvent/Recover call) can observe the run's eventual state
 		// through core.Store instead of this call blocking indefinitely.
 		return fmt.Errorf("engine: wait for event on run %s attempt %s: %w", runID, attemptID, ErrWaitForEventTimeout)
+	}
+}
+
+// markStepExecuting records that attemptID's current stepExecution, if
+// any, has moved from merely being parked (e.g. awaitAdmission's own
+// poll loop) into runStep's own real, side-effecting execution --
+// AwaitStepExecutionDone's one signal for what is actually worth
+// blocking on.
+func (e *Engine) markStepExecuting(attemptID string) {
+	if v, ok := e.stepExecs.Load(attemptID); ok {
+		if se, ok := v.(*stepExecution); ok {
+			se.executing.Store(true)
+		}
+	}
+}
+
+// AwaitStepExecutionDone blocks until attemptID's step has moved past
+// runStep's own real execution, or ctx is cancelled first; nil
+// immediately if none is actually executing right now -- including an
+// attempt merely parked in awaitAdmission's own poll loop (e.g. still
+// awaiting an admission verdict a live leader elsewhere will keep
+// denying for as long as that leader runs), which is always safe to
+// abandon, exactly as it already was before this method existed. A
+// caller recovering a managed attempt must call this -- strictly after
+// a WaitForEvent timeout, strictly before its own Close -- rather than
+// close this Engine while its replay may still be actively running
+// attemptID's one real step: Close shuts down the underlying DBOS
+// context, which would interrupt that step mid-flight; since an
+// interrupted step's result is never checkpointed, the next recovery's
+// own Launch would then replay (duplicate) it instead of resuming past
+// it. This is a one-shot wait, never a lock: a nil result is no
+// guarantee a step does not start executing again immediately after.
+func (e *Engine) AwaitStepExecutionDone(ctx context.Context, attemptID string) error {
+	v, ok := e.stepExecs.Load(attemptID)
+	if !ok {
+		return nil
+	}
+	se, ok := v.(*stepExecution)
+	if !ok || !se.executing.Load() {
+		return nil
+	}
+	select {
+	case <-se.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -675,6 +732,30 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 // recorded, this is just the Launch call, which returns in well under a
 // second (AC4).
 func (e *Engine) Recover(ctx context.Context) error {
+	// Verify every still-unadmitted managed attempt BEFORE ensureLaunched
+	// ever runs, not after: Launch replays a managed attempt already past
+	// its first checkpointed step straight to runAttempt's post-step-0
+	// code (workflow.go) without ever re-entering the admission guard
+	// embedded in that first RunAsStep closure -- that guard only runs
+	// when the closure itself is re-executed, never on a replay that
+	// resumes from a later checkpoint. Pre-admitting here, before any
+	// replay goroutine can start, closes that gap at its source; the
+	// per-row loop below still runs recoveryAdmissionCheck again for a
+	// never-dispatched row (idempotent: it no-ops once already admitted),
+	// and runAttempt's own pre-approval-wait guard (workflow.go) is this
+	// fix's second, independent layer for every other re-entry.
+	preRows, err := e.listAttempts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range preRows {
+		if row.Managed && !e.isAttemptAdmittedNow(row.AttemptID) && e.recoveryAdmissionCheck != nil {
+			if err := e.recoveryAdmissionCheck(ctx, row.AttemptID); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := e.ensureLaunched(); err != nil {
 		return err
 	}

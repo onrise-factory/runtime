@@ -931,3 +931,178 @@ func TestRecover_EarlierAttemptInvalidStepIDProgressBlocksLaterReplayWithoutSign
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
 	}
 }
+
+// TestRecover_OldLayoutReplaySafeSatisfiesExactlyOneReachedLaunch proves
+// the pre-c794d75 layout's one record, once independently re-verified
+// ReplaySafe, is demonstrable proof for the one run_agent launch this
+// attempt's own progress proves it reached -- never forced to reconcile
+// merely because the old layout has no LaunchesSubdir to list.
+func TestRecover_OldLayoutReplaySafeSatisfiesExactlyOneReachedLaunch(t *testing.T) {
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1") // "0/run_agent": exactly one reached launch
+	beginRunningOwnershipAtAttemptDir(t, home, "attempt1", deadProcess(t), deadProcess(t))
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (old layout ReplaySafe proves this attempt's one reached launch)", spy.resets)
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepResetDone {
+		t.Fatalf("step status = %s, want %s", record.Status, stepResetDone)
+	}
+	if getRecoveryRun(t, p).State != core.RunRunning {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	}
+}
+
+// TestRecover_OldLayoutReplaySafeNeverProvesTwoReachedLaunches proves the
+// companion safety half: the same old-layout single record, still
+// ReplaySafe, must never be read as proof for two distinct stages' own
+// run_agent launches at once -- attempt1's own last known step (stage
+// 1's commit) proves it reached both stage 0's and stage 1's run_agent,
+// and the old layout carries no memory of more than its one most recent
+// launch.
+func TestRecover_OldLayoutReplaySafeNeverProvesTwoReachedLaunches(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	beginRunningOwnershipAtAttemptDir(t, home, "attempt1", deadProcess(t), deadProcess(t))
+	// reached = ["0/run_agent", "1/run_agent"]: stage 1's own commit proves
+	// both stage 0's and stage 1's run_agent already ran.
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "1/commit", Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (one old-layout record can never prove two distinct launches)", spy.resets)
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepNeedsReconcile {
+		t.Fatalf("step status = %s, want %s", record.Status, stepNeedsReconcile)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_EarlierGovernedUncertaintyBlocksLegacyStaleIdentitySweep
+// proves attempt1's own unverified (live helper) ownership evidence
+// blocks every further action on this run, including the legacy
+// stale-identity sweep -- a real, live-process-affecting side effect --
+// for attempt2, a plain legacy (non-governed) attempt of the very same
+// run. Before the forcedWithoutSignal gate moved ahead of that sweep,
+// attempt2's own recorded, genuinely live identity would already have
+// been stopped and its identity file removed before attempt1's own
+// uncertainty was ever checked.
+func TestRecover_EarlierGovernedUncertaintyBlocksLegacyStaleIdentitySweep(t *testing.T) {
+	p, home, _ := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+
+	helper, agent := liveProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, "attempt1", helper, agent) // governed, unverified: live helper
+
+	identity := liveProcess(t)
+	recordIdentity(t, home, "attempt2", identity) // plain legacy attempt, no ownership evidence at all
+
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if !procs.IsAlive(identity.PID) {
+		t.Fatal("attempt2's own legacy identity was stopped before attempt1's earlier uncertainty was resolved")
+	}
+	path, err := attemptFile(home, "run1", "attempt2", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("attempt2's identity file was removed: %v", err)
+	}
+	record, err := readStep(home, "run1", "attempt2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepInProgress || record.Reason != "" {
+		t.Fatalf("attempt2 record = %+v, want unchanged", record)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_EarlierGovernedUncertaintyBlocksStepResetDoneEarlyExit
+// proves the same ordering fix applies to the stepResetDone early exit:
+// attempt2's own step already reached stepResetDone (a prior Recover
+// call already reset its worktree), which used to return nil
+// immediately -- before ever checking attempt1's own earlier, still-
+// unverified ownership evidence. That uncertainty must still move the
+// run to needs_reconcile, never silently skipped because attempt2's own
+// step already reached stepResetDone.
+func TestRecover_EarlierGovernedUncertaintyBlocksStepResetDoneEarlyExit(t *testing.T) {
+	p, home, _ := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+
+	helper, agent := liveProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, "attempt1", helper, agent)
+
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepResetDone}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if !procs.IsAlive(helper.PID) || !procs.IsAlive(agent.PID) {
+		t.Fatal("attempt1's live processes were signalled")
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s (earlier uncertainty must not be skipped by stepResetDone)", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_NeedsReconcileRunBlockedByEarlierUnverifiedAttempt proves
+// the fix for a run already parked at needs_reconcile: before this
+// fix, that state alone routed straight into reconcileManagedEngine,
+// skipping the earlier-attempt ownership sweep entirely. attempt1's
+// own live helper must still block any admit-and-resume attempt here,
+// exactly as it already blocks the legacy sweep for a run not yet in
+// this state.
+func TestRecover_NeedsReconcileRunBlockedByEarlierUnverifiedAttempt(t *testing.T) {
+	p, home, _ := recoveryFixture(t, core.RunRunning, "attempt1")
+	if err := p.options.Store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		run, err := tx.GetRun(context.Background(), "run1")
+		if err != nil {
+			return err
+		}
+		return tx.UpdateRunState(context.Background(), "run1", run.Version, core.RunNeedsReconcile)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	helper, agent := liveProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, "attempt1", helper, agent)
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepNeedsReconcile}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if !procs.IsAlive(helper.PID) || !procs.IsAlive(agent.PID) {
+		t.Fatal("a live helper's own process tree must never be signalled by recovery")
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s (stays parked, blocked by attempt1's own unverified evidence)", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}

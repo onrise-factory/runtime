@@ -284,3 +284,78 @@ func TestExecutor_IdentitySaveFailureCancelsAgent(t *testing.T) {
 		t.Fatalf("save failure did not cancel promptly: %v", err)
 	}
 }
+
+// TestExecutor_RunUsesPerCallAttemptNotConstructionTime proves one
+// shared compositeExecutor instance -- exactly what reconcileManagedEngine
+// hands DBOS's own Launch when it replays every pending workflow through
+// one engine, each with its own attempt of the same run -- isolates each
+// call's own identity file under that call's own input.RunID/
+// input.AttemptID, never the executor's own construction-time
+// runID/attempt fields (here deliberately mismatched so any leak is
+// caught) nor another call's own attempt made through the same
+// executor instance.
+func TestExecutor_RunUsesPerCallAttemptNotConstructionTime(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	agent1 := &identityAgent{started: make(chan procs.Identity, 1), release: make(chan struct{})}
+	e := &compositeExecutor{options: Options{Home: home, Worktrees: manager, Agent: agent1}, factory: csfs.Factory{Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}}}}, runID: "ctor-run", attempt: core.Attempt{ID: "ctor-attempt"}}
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := e.Run(context.Background(), core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1"), RunID: "run1", AttemptID: "attempt1"})
+		done1 <- err
+	}()
+	id1 := <-agent1.started
+	path1, err := attemptFile(home, "run1", "attempt1", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctorPath, err := attemptFile(home, "ctor-run", "ctor-attempt", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(ctorPath); !os.IsNotExist(statErr) {
+		t.Fatalf("identity file written under the executor's own construction-time attempt, not the call's: %v", statErr)
+	}
+	file1, err := os.Open(path1) //nolint:gosec // path built from validated test-owned attempt IDs
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids1, err := procs.LoadIdentities(file1)
+	_ = file1.Close()
+	if err != nil || len(ids1) != 1 || ids1[0] != id1 {
+		t.Fatalf("attempt1 identities = %+v, %v", ids1, err)
+	}
+	close(agent1.release)
+	if err := <-done1; err != nil {
+		t.Fatal(err)
+	}
+
+	agent2 := &identityAgent{started: make(chan procs.Identity, 1), release: make(chan struct{})}
+	e.options.Agent = agent2
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := e.Run(context.Background(), core.StepInput{WorkDir: filepath.Join(home, "worktrees", "run1"), RunID: "run1", AttemptID: "attempt2"})
+		done2 <- err
+	}()
+	id2 := <-agent2.started
+	path2, err := attemptFile(home, "run1", "attempt2", identitiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(path1); !os.IsNotExist(statErr) {
+		t.Fatalf("attempt1's own identity file still present during attempt2's own run: %v", statErr)
+	}
+	file2, err := os.Open(path2) //nolint:gosec // path built from validated test-owned attempt IDs
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids2, err := procs.LoadIdentities(file2)
+	_ = file2.Close()
+	if err != nil || len(ids2) != 1 || ids2[0] != id2 {
+		t.Fatalf("attempt2 identities = %+v, %v", ids2, err)
+	}
+	close(agent2.release)
+	if err := <-done2; err != nil {
+		t.Fatal(err)
+	}
+}

@@ -132,6 +132,57 @@ func TestRecover_UnverifiedParkedAttemptStaysReconcileOnRealRestart(t *testing.T
 	}
 }
 
+// TestReconcileManagedEngine_AdmissionChecksDerivedReachedNotNil proves
+// the fix for reconcileManagedEngine's own WithRecoveryAdmissionCheck
+// closure directly, bypassing Recover's own outer sweep (whose
+// anyGovernedAttemptForcesReconcile already independently re-derives
+// and would otherwise mask this exact closure's own behavior): the
+// closure used to call ReconcileManagedAdmission with a nil reached
+// set, no matter what attemptID's own recorded progress actually proved
+// it reached. attemptID's own last known step (stage 1's commit) proves
+// both stage 0's and stage 1's own run_agent already ran, but only
+// stage 0's launch evidence exists -- a nil reached set derives an
+// empty, vacuously-satisfied required set and would have wrongly
+// admitted it (nothing left to find missing, so noopExecutor's Start
+// would run to RunSucceeded); deriving reached from attemptID's own
+// progress instead must still force it to stay parked.
+func TestReconcileManagedEngine_AdmissionChecksDerivedReachedNotNil(t *testing.T) {
+	const attemptID = "attempt1"
+	p, home, _ := recoveryFixture(t, core.RunRunning, attemptID)
+	first := parkManagedAttemptForTest(t, home, p.options.Store, "run1", attemptID, 1)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage 0's own run_agent launch independently verifies safe (dead
+	// processes); stage 1's own launch evidence is missing entirely --
+	// simulating a crash after stage 0's commit but before stage 1's
+	// launch was ever durably recorded.
+	dir, err := ownership.LaunchDir(home, attemptID, "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := ownership.LaunchID(attemptID, "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beginRunningOwnershipAt(t, dir, id, deadProcess(t), deadProcess(t))
+	if err := writeStep(home, "run1", attemptID, interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "1/commit", Status: stepNeedsReconcile}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.reconcileManagedEngine(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got := getRecoveryRun(t, p).State; got != core.RunNeedsReconcile {
+			t.Fatalf("run state = %q, want %q (stage 1's own missing launch evidence must still block admission)", got, core.RunNeedsReconcile)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // blockingAttemptFixture builds a RunRunning run with one recorded
 // attempt and a Pipeline whose Agent blocks until released, so a test
 // can pause attemptID's own real, engine-driven execution exactly
