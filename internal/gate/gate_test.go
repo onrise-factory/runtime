@@ -64,8 +64,8 @@ func TestRunCommand_FiltersTokens(t *testing.T) {
 func TestRunCommand_TimeoutStopsChild(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "child")
-	command := Command{Argv: []string{"sleep 2 & echo $! > child; wait"}, IsString: true}
-	got, err := New(WithStopGrace(100*time.Millisecond)).RunCommand(context.Background(), command, dir, 250*time.Millisecond)
+	command := Command{Argv: []string{"sleep 30 & echo $! > child; wait"}, IsString: true}
+	got, err := New(WithStopGrace(100*time.Millisecond)).RunCommand(context.Background(), command, dir, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,11 @@ func TestRunCheck_WorkingDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !got.Passed || strings.TrimSpace(got.Attempts[0].Stdout) != tc.want {
+			resolved, err := filepath.EvalSymlinks(tc.want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.Passed || strings.TrimSpace(got.Attempts[0].Stdout) != resolved {
 				t.Fatalf("result = %+v", got)
 			}
 		})
