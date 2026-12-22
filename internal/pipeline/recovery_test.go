@@ -161,7 +161,7 @@ func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("dirty"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -200,7 +200,7 @@ func humanRecoveryFixture(t *testing.T, state core.RunState) (*Pipeline, string,
 		}
 		return k.Label()
 	}
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 	return p, home, spy
@@ -297,7 +297,7 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager, failOnce: true}
 	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err == nil {
@@ -325,9 +325,21 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 // process's own PID and start time, so a caller can independently
 // re-verify either one later exactly as procs.RecoverManagedAttempt
 // does, rather than trusting the stored Phase.
+// testManagedStepID matches the StepID these tests also give writeStep,
+// for the one step ownership.LaunchDir(home, attempt, testManagedStepID)
+// must resolve to the same launch directory as.
+const testManagedStepID = "0/run_agent"
+
 func beginRunningOwnership(t *testing.T, home, attempt string, helper, agent procs.Identity) {
 	t.Helper()
-	dir := ownership.AttemptDir(home, attempt)
+	dir, err := ownership.LaunchDir(home, attempt, testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := ownership.LaunchID(attempt, testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +348,7 @@ func beginRunningOwnership(t *testing.T, home, attempt string, helper, agent pro
 		t.Fatal(err)
 	}
 	defer func() { _ = lock.Close() }()
-	rec := ownership.Record{Attempt: attempt, Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	rec := ownership.Record{Attempt: id, Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
 	if err := lock.Begin(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +389,7 @@ func TestRecover_ManagedAttemptLiveHelperPreservesLeaderAndReconciles(t *testing
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 	helper, agent := liveProcess(t), liveProcess(t)
@@ -418,7 +430,7 @@ func TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay(t *testing.T)
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 	helper, survivor := deadProcess(t), liveProcess(t)
@@ -448,14 +460,21 @@ func TestRecover_ManagedAttemptNeverLaunchedReplaysNormally(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
-	dir := ownership.AttemptDir(home, "attempt1")
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := ownership.LaunchID("attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ownership.Reserve(context.Background(), dir, ownership.Record{Attempt: "attempt1", Generation: 1, Nonce: "n", HelperPID: os.Getpid(), HelperStart: 1}); err != nil {
+	if err := ownership.Reserve(context.Background(), dir, ownership.Record{Attempt: id, Generation: 1, Nonce: "n", HelperPID: os.Getpid(), HelperStart: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -516,7 +535,7 @@ func TestRecover_ManagedAttemptDeadLeaderLiveDescendantStoppedBeforeReplay(t *te
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
 	leader, descendantPID := leaderExitsLeavingDescendant(t)

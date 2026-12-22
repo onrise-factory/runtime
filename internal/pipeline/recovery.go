@@ -61,22 +61,26 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// governed attempts" (design notes at c104b9b). procs.RecoverManagedAttempt
 	// independently re-verifies that evidence rather than trusting a
 	// persisted Phase alone, stopping a genuine survivor before
-	// ReplaySafe is ever returned. ownershipForced is set only for
-	// currentAttempt, the one attempt whose step state actually drives
-	// the decision below; an unproven attempt the current step record
-	// does not name has nothing left to replay or reconcile on its own.
+	// ReplaySafe is ever returned. Only currentAttempt's own interrupted
+	// step can set ownershipForced: an attempt with more than one stage
+	// launches more than once (ownership.LaunchDir, keyed by StepID),
+	// and the specific launch that matters here is whichever one
+	// current.StepID names -- an unproven attempt the current step
+	// record does not name has nothing left to replay or reconcile on
+	// its own.
 	ownershipForced := false
-	for _, attempt := range attempts {
-		dir := ownership.AttemptDir(p.options.Home, attempt)
-		if _, statErr := os.Stat(dir); statErr != nil {
-			if os.IsNotExist(statErr) {
-				continue
-			}
-			return statErr
+	if currentAttempt != "" && current.StepID != "" {
+		dir, dirErr := ownership.LaunchDir(p.options.Home, currentAttempt, current.StepID)
+		if dirErr != nil {
+			return dirErr
 		}
-		decision, _ := procs.RecoverManagedAttempt(ctx, dir)
-		if decision != procs.ReplaySafe && attempt == currentAttempt {
-			ownershipForced = true
+		if _, statErr := os.Stat(dir); statErr == nil {
+			decision, _ := procs.RecoverManagedAttempt(ctx, dir)
+			if decision != procs.ReplaySafe {
+				ownershipForced = true
+			}
+		} else if !os.IsNotExist(statErr) {
+			return statErr
 		}
 	}
 

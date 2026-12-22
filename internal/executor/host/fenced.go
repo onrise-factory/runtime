@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -33,19 +35,40 @@ func (e *Executor) resolveFencedLaunch(input core.StepInput) (*fencedLaunch, err
 	return e.defaultFencedLaunch(input)
 }
 
-// defaultFencedLaunch mints this attempt's own generation and nonce,
-// creates its ownership directory under e.ownershipRoot, and uses
-// procs.DefaultProbe as the trusted probe -- the no-flag default launch
-// configuration for every attempt once WithOwnershipRoot is configured,
-// with no separate opt-in required per attempt.
+// defaultFencedLaunch mints this attempt's own generation -- once,
+// durably, for the attempt's whole lifetime -- and this one launch's own
+// nonce, creates this launch's own ownership directory under
+// e.ownershipRoot, and uses procs.DefaultProbe as the trusted probe --
+// the no-flag default launch configuration for every attempt once
+// WithOwnershipRoot is configured, with no separate opt-in required per
+// attempt or per launch.
 func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, error) {
-	dir := ownership.AttemptDir(e.ownershipRoot, input.AttemptID)
+	generation, err := attemptGeneration(e.ownershipRoot, input.AttemptID)
+	if err != nil {
+		return nil, err
+	}
+	// A factory pipeline with more than one stage calls Agent.Run, and
+	// so eventually this Run, more than once for the same AttemptID
+	// (internal/pipeline/executor.go's own stage loop): stepID is what
+	// already distinguishes those calls uniquely. A caller with no
+	// StepID of its own (every existing direct host.Executor test, or
+	// any attempt that only ever launches once) falls back to
+	// AttemptID alone, preserving today's one-generation-one-launch
+	// directory unchanged.
+	stepID := input.StepID
+	if stepID == "" {
+		stepID = input.AttemptID
+	}
+	id, err := ownership.LaunchID(input.AttemptID, stepID)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := ownership.LaunchDir(e.ownershipRoot, input.AttemptID, stepID)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
 		return nil, fmt.Errorf("host: prepare ownership directory: %w", err)
-	}
-	generation, err := newOwnershipGeneration()
-	if err != nil {
-		return nil, fmt.Errorf("host: mint ownership generation: %w", err)
 	}
 	nonce, err := newOwnershipNonce()
 	if err != nil {
@@ -53,7 +76,7 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 	}
 	return &fencedLaunch{
 		dir:    dir,
-		permit: ownership.Record{Attempt: input.AttemptID, Generation: generation, Nonce: nonce},
+		permit: ownership.Record{Attempt: id, Generation: generation, Nonce: nonce},
 		probe: func() *exec.Cmd {
 			cmd, err := procs.DefaultProbe()
 			if err != nil {
@@ -62,6 +85,56 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 			return cmd
 		},
 	}, nil
+}
+
+// attemptGeneration mints and durably persists a generation once per
+// attempt, at ownership.GenerationFile under its own ownership.AttemptDir,
+// reused by every later launch of the same attempt: Factory #100 Gate 2
+// binds one generation to an attempt's whole lifetime, never to each
+// individual launch inside it -- a launch's own nonce is what stays
+// unique per launch instead (newOwnershipNonce). The file is created
+// with O_EXCL so two racing first launches of the same brand-new
+// attempt still agree on exactly one generation: the loser's O_EXCL
+// fails and it reads back whatever the winner wrote instead of minting
+// its own.
+func attemptGeneration(root, attempt string) (uint64, error) {
+	dir := ownership.AttemptDir(root, attempt)
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return 0, fmt.Errorf("host: prepare ownership directory: %w", err)
+	}
+	path := ownership.GenerationFile(root, attempt)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err == nil {
+		generation, genErr := newOwnershipGeneration()
+		if genErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("host: mint ownership generation: %w", genErr)
+		}
+		_, writeErr := f.WriteString(strconv.FormatUint(generation, 10))
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("host: persist ownership generation: %w", writeErr)
+		}
+		if closeErr != nil {
+			_ = os.Remove(path)
+			return 0, fmt.Errorf("host: persist ownership generation: %w", closeErr)
+		}
+		return generation, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return 0, fmt.Errorf("host: open ownership generation marker: %w", err)
+	}
+	data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
+	if readErr != nil {
+		return 0, fmt.Errorf("host: read ownership generation marker: %w", readErr)
+	}
+	generation, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if parseErr != nil || generation == 0 {
+		return 0, fmt.Errorf("host: corrupt ownership generation marker %q", path)
+	}
+	return generation, nil
 }
 
 // newOwnershipGeneration mints a fresh, non-zero generation:
