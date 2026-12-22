@@ -300,36 +300,11 @@ func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequ
 	return reply, nil
 }
 
-// VerifyLaunchReplaySafe is ownership.Recover, extended with this
-// package's own independent drain proof for exactly the one gap
-// ownership.Recover documents and refuses to close itself: a launch
-// record that crossed authorization (Launching, running or complete).
-// ownership.Recover alone already correctly fences everything else
-// (missing, malformed, Reserved or already-Fenced evidence); this
-// function changes nothing about that and defers to it first. Only
-// when Recover itself reports ErrReconciliationRequired does this seek
-// RequestDrainProof, and only for a record that already names a known
-// agent PID (RecoverAuthorized's own requirement) -- a crossed-phase
-// record with no agent PID yet (a crash between spawn and its PID
-// being durably written) has no identity to query the helper about,
-// and stays exactly as unsafe as it always has (the K2 I5 gap,
-// unaffected by this function).
-//
-// This is the single decision both internal/engine.Engine.Recover and
-// internal/pipeline.Pipeline.Recover use (wired through each package's
-// own injection point, never duplicated), so their replay-safety
-// verdicts for identical launch evidence can never diverge. It never
-// signals a process, never resets a worktree, and never trusts a raw
-// PID or an in-band "complete" claim -- only RequestDrainProof's own
-// kernel-verified, helper-confirmed DrainProofDrained reply, checked
-// again here against the exact record it was requested for before
-// ownership.FenceDrained is ever asked to durably apply it. Any
-// failure along this path -- dial, peer mismatch, pending, uncertain,
-// mismatch, or ctx cancellation -- is reported back as Reconcile with
-// Recover's own original error, never a fatal one: the caller's
-// response to "not proven" is to park the attempt at needs_reconcile,
-// not to treat an inconclusive query as either a confirmed drain or a
-// confirmed survivor.
+// VerifyLaunchReplaySafe is ownership.Recover, extended with drain
+// proof for a record that crossed authorization: only seeks
+// RequestDrainProof when Recover reports ErrReconciliationRequired for
+// a record with a known agent PID. Both internal/engine.Engine.Recover
+// and internal/pipeline.Pipeline.Recover use this one function.
 func VerifyLaunchReplaySafe(ctx context.Context, dir string) (ownership.Decision, error) {
 	decision, err := ownership.Recover(ctx, dir)
 	if err == nil {

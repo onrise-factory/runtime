@@ -17,31 +17,11 @@ import (
 )
 
 // Reopen reconstructs the managed *engine.Engine for an attempt this
-// Pipeline already created -- a process restart or replacement after
-// the original process exited or was replaced, never a fresh
-// Pipeline.Run -- using exactly the same admission construction Run
-// itself uses: this Pipeline's own options.Agent (the real
-// FencedHostAgent bridge Run was given, never a synthetic or
-// independently constructed one) and the attempt's own durably bound
-// generation, read back via ownership.BindGeneration's idempotent
-// publish-or-read-back contract rather than minted again. Nothing here
-// decides replay safety or grants admission itself: the caller still
-// must call the returned Engine's own Recover, which alone asks the
-// verified ownership layer (procs.VerifyLaunchReplaySafe) before ever
-// admitting a managed, unadmitted attempt -- exactly the same check
-// Pipeline.Recover's own ownershipReplaySafe performs over the
-// identical launch evidence. Reopen therefore never passes
-// engine.WithFreshLaunchAdmission: that option self-admits only a
-// fresh Start's own just-bound row, never an existing attempt's
-// retained evidence, and using it here would let a bare known
-// generation substitute for proof -- exactly the shortcut this
-// package refuses to take.
-//
-// load must describe the same Factory the attempt was originally
-// started against: Reopen does not itself re-validate that against
-// any durably recorded value (the engine's own ManagedLaunchSteps
-// check inside Recover's proveManagedLaunches does, by rejecting a
-// launch-step count or order that no longer matches).
+// Pipeline already created -- a restart, never a fresh Pipeline.Run --
+// using options.Agent and the attempt's bound generation (read back,
+// never re-minted). It grants no admission itself: the caller must call
+// the returned Engine's Recover. load must describe the same Factory
+// the attempt started against.
 func (p *Pipeline) Reopen(ctx context.Context, load LoadResult, runID string, attempt core.Attempt) (*engine.Engine, error) {
 	if load.Err != nil {
 		return nil, fmt.Errorf("pipeline: load factory: %w", load.Err)
@@ -51,6 +31,14 @@ func (p *Pipeline) Reopen(ctx context.Context, load LoadResult, runID string, at
 	}
 	if runID == "" || attempt.ID == "" || len(load.Factory.Pipeline.Stages) == 0 {
 		return nil, errors.New("pipeline: run ID, attempt and stages are required")
+	}
+	// Check runID/attempt is the pairing this home actually recorded.
+	persistedRunID, persistedBase, err := p.attemptAssociation(ctx, string(attempt.ID))
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: reopen attempt %s: %w", attempt.ID, err)
+	}
+	if persistedRunID != runID || persistedBase != attempt.BaseCommit {
+		return nil, fmt.Errorf("pipeline: attempt %s is persisted under run %q base %q, not the given run %q base %q", attempt.ID, persistedRunID, persistedBase, runID, attempt.BaseCommit)
 	}
 	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
 	managed := isFencedHost && fha.fencedHome() == p.options.Home
@@ -68,19 +56,8 @@ func (p *Pipeline) Reopen(ctx context.Context, load LoadResult, runID string, at
 		opts = []engine.Option{engine.WithManagedGeneration(generation)}
 	}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt, managed: managed, generation: generation}
-	// exec itself trusts its own captured runID/attempt/factory for
-	// every path that does not read input's own RunID/AttemptID
-	// directly (worktree step-progress bookkeeping, the GitHub PR and
-	// comment targets, and the fenced-host admission check all do):
-	// it is built for this one attempt, not attempt-agnostic.
-	// Engine.Recover does not know that -- it inspects every row this
-	// home's engine_attempts table holds and dispatches whichever ones
-	// it decides are safe to replay through this exact Engine's own
-	// core.Executor, the same one for every attempt it ever touches.
-	// scoped refuses, before any delegation or side effect, a step for
-	// any attempt but the one Reopen was given: a second pending row
-	// this process did not call Reopen for is never silently run with
-	// this attempt's wrong worktree, run ID or factory.
+	// scoped implements attemptGate so Engine.Recover refuses any row
+	// but the one Reopen was given.
 	scoped := &attemptScopedExecutor{runID: runID, attemptID: string(attempt.ID), inner: exec}
 	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, scoped, opts...)
 	if err != nil {
@@ -89,11 +66,8 @@ func (p *Pipeline) Reopen(ctx context.Context, load LoadResult, runID string, at
 	return eng, nil
 }
 
-// attemptScopedExecutor wraps the real per-attempt compositeExecutor
-// Reopen built and refuses, before ever delegating to it, a step whose
-// RunID or AttemptID names a different attempt. It still reports
-// inner's own ManagedLaunchSteps so Engine's admission check keeps
-// seeing the real factory's launch-step manifest, not a default.
+// attemptScopedExecutor refuses, before delegating to the real
+// compositeExecutor, a step naming a different run or attempt.
 type attemptScopedExecutor struct {
 	runID, attemptID string
 	inner            core.Executor
@@ -111,6 +85,26 @@ func (e *attemptScopedExecutor) ManagedLaunchSteps() []string {
 		return provider.ManagedLaunchSteps()
 	}
 	return nil
+}
+
+// AdmitsAttempt implements engine's attemptGate.
+func (e *attemptScopedExecutor) AdmitsAttempt(runID, attemptID string) bool {
+	return runID == e.runID && attemptID == e.attemptID
+}
+
+// attemptAssociation reads attemptID's run ID and base commit back from
+// durable bookkeeping, the same read-only idiom Pipeline.attempts uses.
+func (p *Pipeline) attemptAssociation(ctx context.Context, attemptID string) (runID, baseCommit string, err error) {
+	dbURL := url.URL{Scheme: "file", Path: filepath.Join(p.options.Home, "onrise.db"), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dbURL.String())
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.QueryRowContext(ctx, "SELECT run_id, base_commit FROM attempts WHERE id = ?", attemptID).Scan(&runID, &baseCommit); err != nil {
+		return "", "", fmt.Errorf("pipeline: no persisted attempt %s: %w", attemptID, err)
+	}
+	return runID, baseCommit, nil
 }
 
 func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) error {

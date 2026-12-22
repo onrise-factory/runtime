@@ -403,6 +403,11 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 // RunAsStep closure" mapping, so a replay never re-runs the step without
 // also re-recording (idempotently) the check it produced.
 func (e *Engine) runStep(ctx context.Context, row attemptRow) (core.StepResult, error) {
+	// Defense in depth after Recover's own two gate checks: refuse
+	// before touching row's worktree, not only once Run is called.
+	if !e.admitsAttempt(row.RunID, row.AttemptID) {
+		return core.StepResult{}, fmt.Errorf("engine: executor does not admit attempt %s for run %s", row.AttemptID, row.RunID)
+	}
 	if err := os.MkdirAll(row.WorkDir, 0o750); err != nil { //nolint:gosec // row.WorkDir is this package's own recorded worktree path, never external input
 		return core.StepResult{}, fmt.Errorf("engine: prepare worktree %s: %w", row.WorkDir, err)
 	}

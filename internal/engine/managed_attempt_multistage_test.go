@@ -15,9 +15,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
-// multiStepExecutor declares more than one managed launch step, so
-// proveManagedLaunches must verify every stage's own launch evidence,
-// never only steps[0].
+// multiStepExecutor declares more than one managed launch step.
 type multiStepExecutor struct {
 	steps []string
 	calls atomic.Int32
@@ -30,10 +28,7 @@ func (e *multiStepExecutor) Run(context.Context, core.StepInput) (core.StepResul
 func (e *multiStepExecutor) ManagedLaunchSteps() []string { return e.steps }
 
 // reserveLaunchAt reserves (never launches) a real ownership.Record at
-// attemptID's own launch directory for stepID, the way
-// reserveOwnershipEvidence does for the single-step default -- but for
-// an arbitrary step, so a multi-stage attempt's later stages can be
-// set up too.
+// attemptID's launch directory for an arbitrary stepID.
 func reserveLaunchAt(t *testing.T, root, attemptID, stepID string, generation uint64) (string, ownership.Record) {
 	t.Helper()
 	dir, err := ownership.LaunchDir(root, attemptID, stepID)
@@ -73,10 +68,7 @@ func newMultiStageManaged(t *testing.T, name string) (root string, store core.St
 }
 
 // TestRecover_ManagedAttemptMultiStage_AllStagesProvenAdmitsAndReplays
-// proves the positive half of the engine.go:527 fix: a managed attempt
-// that genuinely reached its second stage, with both stages' own launch
-// evidence independently provable, is admitted and replayed -- not
-// rejected merely for having more than one launch directory.
+// proves a two-stage attempt with both stages provable is admitted.
 func TestRecover_ManagedAttemptMultiStage_AllStagesProvenAdmitsAndReplays(t *testing.T) {
 	root, store, eng, exec, run, attempt, generation := newMultiStageManaged(t, "multistage-all-proven")
 	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
@@ -92,9 +84,7 @@ func TestRecover_ManagedAttemptMultiStage_AllStagesProvenAdmitsAndReplays(t *tes
 }
 
 // TestRecover_ManagedAttemptMultiStage_GapInEarlierStageRejectsAdmission
-// proves the earlier stage's evidence may never be assumed fine just
-// because a later stage's own directory exists and is itself provable:
-// a gap before the first proven stage must fail closed.
+// proves a gap before the first proven stage fails closed.
 func TestRecover_ManagedAttemptMultiStage_GapInEarlierStageRejectsAdmission(t *testing.T) {
 	root, store, eng, exec, run, attempt, generation := newMultiStageManaged(t, "multistage-gap")
 	reserveLaunchAt(t, root, string(attempt.ID), "1/run_agent", generation)
@@ -111,10 +101,7 @@ func TestRecover_ManagedAttemptMultiStage_GapInEarlierStageRejectsAdmission(t *t
 }
 
 // TestRecover_ManagedAttemptMultiStage_OneUnprovenStageRejectsAdmission
-// proves one stage's own evidence can never be overridden by another
-// stage's genuine proof: stage 0 is safely Reserved, but stage 1
-// crossed authorization naming an agent PID no real helper can confirm
-// drained, so the whole attempt stays unproven.
+// proves stage 1's unconfirmable proof blocks the whole attempt.
 func TestRecover_ManagedAttemptMultiStage_OneUnprovenStageRejectsAdmission(t *testing.T) {
 	root, store, eng, exec, run, attempt, generation := newMultiStageManaged(t, "multistage-one-unproven")
 	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
@@ -134,11 +121,97 @@ func TestRecover_ManagedAttemptMultiStage_OneUnprovenStageRejectsAdmission(t *te
 	}
 }
 
+// gatedExecutor implements attemptGate directly.
+type gatedExecutor struct {
+	admit func(runID, attemptID string) bool
+	calls atomic.Int32
+}
+
+func (e *gatedExecutor) Run(context.Context, core.StepInput) (core.StepResult, error) {
+	e.calls.Add(1)
+	return core.StepResult{Status: core.StepSucceeded}, nil
+}
+
+func (e *gatedExecutor) AdmitsAttempt(runID, attemptID string) bool { return e.admit(runID, attemptID) }
+
+// TestRecover_ScopedExecutorNeverTouchesAnUnrelatedPendingAttempt proves
+// recovering A through an engine admitting only A never advances,
+// resets, fences, fails or consumes B's own pending row, and B can
+// still be recovered correctly afterward through its own engine.
+func TestRecover_ScopedExecutorNeverTouchesAnUnrelatedPendingAttempt(t *testing.T) {
+	root, store := openRootedStore(t)
+
+	runA := createRun(t, store, "two-rows-a")
+	attemptA := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	genA, err := ownership.BindGeneration(root, string(attemptA.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runB := createRun(t, store, "two-rows-b")
+	attemptB := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	genB, err := ownership.BindGeneration(root, string(attemptB.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	execA := &gatedExecutor{admit: func(_, attemptID string) bool { return attemptID == string(attemptA.ID) }}
+	engA, err := engine.Open(context.Background(), root, store, execA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engA.Close() }()
+	if err := engine.BindManagedAttemptForTest(context.Background(), engA, runA.ID, attemptA, genA); err != nil {
+		t.Fatal(err)
+	}
+	reserveOwnershipEvidence(t, engA, string(attemptA.ID), genA)
+
+	// B is set up through its own engine, then closed: engA was never
+	// asked about B's attempt and must never touch it.
+	engBSetup, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.BindManagedAttemptForTest(context.Background(), engBSetup, runB.ID, attemptB, genB); err != nil {
+		t.Fatal(err)
+	}
+	reserveOwnershipEvidence(t, engBSetup, string(attemptB.ID), genB)
+	if err := engBSetup.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := engA.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runA.ID).State })
+	if n := execA.calls.Load(); n != 1 {
+		t.Fatalf("execA calls = %d, want 1 (only its own attempt)", n)
+	}
+	if got := getRun(t, store, runB.ID).State; got == core.RunSucceeded || got == core.RunFailed {
+		t.Fatalf("run B state = %q after reopening A alone; B must be left untouched", got)
+	}
+	if _, err := engine.AttemptWorkflowStatusForTest(engA, string(attemptB.ID)); err == nil {
+		t.Fatal("A's engine created a DBOS workflow for B; it must never dispatch an attempt it doesn't admit")
+	}
+
+	// B can still be reopened and recovered correctly afterward.
+	execB := &countedExecutor{}
+	engB, err := engine.Open(context.Background(), root, store, execB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engB.Close() }()
+	if err := engB.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover B: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runB.ID).State })
+	if n := execB.calls.Load(); n != 1 {
+		t.Fatalf("execB calls = %d, want 1", n)
+	}
+}
+
 // TestRecover_ManagedAttemptMultiStage_StrayLaunchDirectoryRejectsAdmission
-// proves a directory naming no expected step -- same total count as a
-// legitimate two-stage attempt would have -- is refused as ambiguous,
-// never silently matched to whichever expected step it is read in the
-// same position as.
+// proves a directory naming no expected step is refused as ambiguous.
 func TestRecover_ManagedAttemptMultiStage_StrayLaunchDirectoryRejectsAdmission(t *testing.T) {
 	root, store, eng, exec, run, attempt, generation := newMultiStageManaged(t, "multistage-stray")
 	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)

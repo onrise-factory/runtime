@@ -174,15 +174,8 @@ func validateRecordFields(data []byte) error {
 	return nil
 }
 
-// Fenced is the one terminal phase a record can carry a zero or a
-// positive AgentPID in: it means either "never launched" (Recover's own
-// fence of a Reserved record, AgentPID still 0) or "launched, and
-// independently proven drained" (FenceDrained, over what was Running or
-// Complete, so AgentPID stays the one it actually ran -- changing it to
-// 0 here would erase exactly the audit trail that this launch really
-// happened and was proven safe, not merely assumed so). Either way,
-// Fenced itself is never advanced further; only a fresh Reserve may
-// supersede it.
+// Fenced may carry AgentPID == 0 (never launched) or > 0 (FenceDrained's
+// proven-drained record, kept as its audit trail).
 func valid(r Record) bool {
 	return r.Attempt != "" && r.Generation != 0 && r.Nonce != "" &&
 		r.HelperPID > 0 && r.HelperStart != 0 &&

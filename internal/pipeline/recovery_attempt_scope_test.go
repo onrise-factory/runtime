@@ -1,15 +1,21 @@
 package pipeline
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
+	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
 type callCountingExecutor struct {
@@ -24,12 +30,8 @@ func (e *callCountingExecutor) Run(_ context.Context, input core.StepInput) (cor
 func (e *callCountingExecutor) ManagedLaunchSteps() []string { return e.steps }
 
 // TestAttemptScopedExecutor_RejectsMismatchedInputBeforeDelegating proves
-// the recovery.go:45-70 fix: the executor Reopen hands to engine.Open
-// never delegates to the real compositeExecutor for any run or attempt
-// other than the one Reopen was given -- not even once, since a
-// wrongly-scoped delegation (using this attempt's own captured runID,
-// attempt and factory for someone else's step) is exactly how a second
-// pending attempt sharing the same home would get its state corrupted.
+// the executor Reopen hands to engine.Open never delegates for a
+// mismatched run or attempt.
 func TestAttemptScopedExecutor_RejectsMismatchedInputBeforeDelegating(t *testing.T) {
 	inner := &callCountingExecutor{steps: []string{"0/run_agent", "1/run_agent"}}
 	scoped := &attemptScopedExecutor{runID: "run-a", attemptID: "attempt-a", inner: inner}
@@ -81,56 +83,59 @@ func (blockingAgentExecutorAdapter) Run(context.Context, core.StepInput) (core.S
 }
 
 // TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine
-// proves the positive path end to end: an attempt whose original
-// process is abandoned mid-step (simulating a crash, never calling
-// Close) is picked back up by a second, independently constructed
-// *Pipeline (its own Options, its own Agent) calling Reopen and then
-// Recover -- the real restart path Reopen's own doc promises -- and
-// completes correctly through the new engine's own, correctly-scoped
-// executor.
+// proves the positive path against a genuine crash: an in-process
+// "crash" never releases the original Engine's executor lock, so
+// recoverInactiveExecutors refuses to touch it -- the CI failure this
+// test originally hit. The original therefore runs as a subprocess
+// (ONRISE_PIPELINE_TEST_CRASH_HOME set), killed outright; a second,
+// independent *Pipeline then picks the attempt back up.
 func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testing.T) {
+	if home := os.Getenv("ONRISE_PIPELINE_TEST_CRASH_HOME"); home != "" {
+		runCrashingOriginalForTest(t, home)
+		return
+	}
+
 	ctx := context.Background()
 	home, _, manager := repoFixture(t)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine$") //nolint:gosec // invokes this test binary only, with a fixed test selector
+	cmd.Env = append(os.Environ(), "ONRISE_PIPELINE_TEST_CRASH_HOME="+home)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan string, 1)
+	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); ready <- line }()
+	var attemptID, base string
+	select {
+	case line := <-ready:
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[0] != "READY" {
+			t.Fatalf("original process startup: %q", line)
+		}
+		attemptID, base = fields[1], fields[2]
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("original process did not report readiness")
+	}
+
+	// A genuine crash: kill it outright, never Close.
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
-	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
-
-	stuck := &blockingAgent{entered: make(chan core.StepInput, 1), release: make(chan struct{})}
-	original, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: stuck, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		// The original process's own Run call never returns: Close is
-		// never called on its Engine either, exactly as a real crash
-		// leaves both unresolved -- this goroutine is deliberately
-		// leaked for the lifetime of the test.
-		_, _ = original.Run(ctx, load, "run1", "HEAD")
-	}()
-
-	var input core.StepInput
-	select {
-	case input = <-stuck.entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("original executor was not entered")
-	}
-
-	db, err := sql.Open("sqlite", filepath.Join(home, "onrise.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	var attemptID, base string
-	if err := db.QueryRow("SELECT id, base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&attemptID, &base); err != nil {
-		t.Fatal(err)
-	}
-	if input.WorkDir == "" {
-		t.Fatal("original executor saw no work dir")
-	}
-
 	restarted, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: &editingAgent{edit: true}, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +150,7 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 		t.Fatalf("Recover: %v", err)
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		run := getRecoveryRun(t, restarted)
 		if run.State == core.RunSucceeded {
@@ -155,5 +160,96 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 			t.Fatalf("run state = %q after waiting for the restarted engine to replay attempt %s, want %q", run.State, attemptID, core.RunSucceeded)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// runCrashingOriginalForTest is the child-process half of the test
+// above: rebuilds the worktree.Manager over repoFixture's layout
+// (a separate process shares no Go objects), starts the attempt,
+// reports its ID and base commit on stdout, then blocks until killed.
+func runCrashingOriginalForTest(t *testing.T, home string) {
+	t.Helper()
+	ctx := context.Background()
+	source := filepath.Join(filepath.Dir(home), "source")
+	manager, err := worktree.New(source, worktree.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+	stuck := &blockingAgent{entered: make(chan core.StepInput, 1), release: make(chan struct{})}
+	original, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: stuck, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = original.Run(ctx, load, "run1", "HEAD") }()
+
+	var input core.StepInput
+	select {
+	case input = <-stuck.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("original executor was not entered")
+	}
+	if input.WorkDir == "" {
+		t.Fatal("original executor saw no work dir")
+	}
+	db, err := sql.Open("sqlite", filepath.Join(home, "onrise.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attemptID, base string
+	if err := db.QueryRow("SELECT id, base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&attemptID, &base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(os.Stdout, "READY %s %s\n", attemptID, base); err != nil {
+		t.Fatal(err)
+	}
+	<-stuck.release // never closed: the parent kills this process first.
+}
+
+// TestReopen_RejectsAttemptNotPersistedUnderGivenRun proves a wrong
+// run ID, wrong base commit, or unrecorded attempt ID is each refused
+// before BindGeneration or engine.Open runs. The matching positive
+// case is covered by the restart-path test above.
+func TestReopen_RejectsAttemptNotPersistedUnderGivenRun(t *testing.T) {
+	ctx := context.Background()
+	home, _, manager := repoFixture(t)
+	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	p, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: &editingAgent{edit: true}, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run-real", Factory: "demo", State: core.RunQueued, CreatedAt: time.Now().UTC(), Version: 1}); err != nil {
+			return err
+		}
+		return tx.RecordAttemptIntent(ctx, "run-real", core.Attempt{ID: "attempt-real", BaseCommit: "deadbeef", StartedAt: time.Now().UTC()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+
+	for _, tc := range []struct {
+		name    string
+		runID   string
+		attempt core.Attempt
+	}{
+		{"wrong run ID", "run-other", core.Attempt{ID: "attempt-real", BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}},
+		{"wrong base commit", "run-real", core.Attempt{ID: "attempt-real", BaseCommit: "wrong-base", StartedAt: time.Now().UTC()}},
+		{"attempt never persisted", "run-real", core.Attempt{ID: "attempt-ghost", BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if eng, err := p.Reopen(ctx, load, tc.runID, tc.attempt); err == nil {
+				_ = eng.Close()
+				t.Fatal("want an error for a runID/attempt pairing this home never persisted together")
+			}
+		})
 	}
 }
