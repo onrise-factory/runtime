@@ -3,6 +3,8 @@ package sbx
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -189,6 +191,80 @@ func TestAgentCheckScript(t *testing.T) {
 			}
 			t.Setenv("PATH", dir)
 			t.Setenv("SSH_AUTH_SOCK", "")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, shPath, "-c", script) //nolint:gosec // fixed test script, isolated PATH
+			out, err := cmd.Output()
+			if err != nil {
+				if _, ok := err.(*exec.ExitError); !ok {
+					t.Fatalf("run script: %v", err)
+				}
+			}
+			got := strings.TrimSpace(string(out))
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAgentCheckScriptProbesDistinctSockets exercises the script with two
+// distinct UNIX sockets live at once: one standing in for /run/ssh-agent.sock
+// and a different one standing in for $SSH_AUTH_SOCK. A fake socat answers
+// differently per socket address so each path's contribution is isolated.
+func TestAgentCheckScriptProbesDistinctSockets(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	need := map[string]string{}
+	for _, name := range []string{"rm", "timeout"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Skipf("%s not available", name)
+		}
+		need[name] = path
+	}
+
+	for _, tc := range []struct {
+		name       string
+		secondBody string
+		want       string
+	}{
+		{name: "second socket replies", secondBody: "printf '\\000\\000\\000\\005\\014\\000\\000\\000\\000'\nexit 0", want: "REACHABLE"},
+		{name: "second socket fails", secondBody: "exit 7", want: "UNCLEAR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock1Path := filepath.Join(t.TempDir(), "first.sock")
+			l1, err := net.Listen("unix", sock1Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = l1.Close() }()
+
+			sock2Path := filepath.Join(t.TempDir(), "second.sock")
+			l2, err := net.Listen("unix", sock2Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = l2.Close() }()
+
+			script := strings.Replace(agentCheckScript, "/run/ssh-agent.sock", sock1Path, 1)
+
+			dir := t.TempDir()
+			for name, path := range need {
+				if err := os.Symlink(path, filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			socatScript := fmt.Sprintf("#!/bin/sh\naddr=\"$4\"\ncase \"$addr\" in\n  TCP:gateway.docker.internal:3129)\n    exit 0\n    ;;\n  UNIX-CONNECT:%s)\n    exit 0\n    ;;\n  UNIX-CONNECT:%s)\n    %s\n    ;;\n  *)\n    exit 1\n    ;;\nesac\n", sock1Path, sock2Path, tc.secondBody)
+			if err := os.WriteFile(filepath.Join(dir, "socat"), []byte(socatScript), 0o700); err != nil { //nolint:gosec // test fixture under t.TempDir()
+				t.Fatal(err)
+			}
+
+			t.Setenv("PATH", dir)
+			t.Setenv("SSH_AUTH_SOCK", sock2Path)
+
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, shPath, "-c", script) //nolint:gosec // fixed test script, isolated PATH

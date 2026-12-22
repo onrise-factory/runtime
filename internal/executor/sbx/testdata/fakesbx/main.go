@@ -4,8 +4,18 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
+
+// envSummary is the only environment information fakesbx ever logs: not
+// the raw environment (which could include any token or key in the
+// developer's or CI's environment), just whether SSH_AUTH_SOCK is present
+// and whether this test's own marker variable has its expected value.
+type envSummary struct {
+	SSHAuthSockPresent bool `json:"ssh_auth_sock_present"`
+	MarkerPresent      bool `json:"marker_present"`
+}
 
 func main() {
 	f, err := os.OpenFile(os.Getenv("FAKE_SBX_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -16,11 +26,20 @@ func main() {
 	_, _ = f.Write(append(b, '\n'))
 	_ = f.Close()
 	if envLog := os.Getenv("FAKE_SBX_ENV_LOG"); envLog != "" {
+		var summary envSummary
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "SSH_AUTH_SOCK=") {
+				summary.SSHAuthSockPresent = true
+			}
+			if kv == "ONRISE_TEST_MARKER=present" {
+				summary.MarkerPresent = true
+			}
+		}
 		ef, err := os.OpenFile(envLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			os.Exit(3)
 		}
-		eb, _ := json.Marshal(os.Environ())
+		eb, _ := json.Marshal(summary)
 		_, _ = ef.Write(append(eb, '\n'))
 		_ = ef.Close()
 	}

@@ -27,10 +27,13 @@ func (e *SSHAgentError) Unwrap() error        { return ErrSSHAgentForwarded }
 func (e *SSHAgentError) Is(target error) bool { return target == ErrSSHAgentForwarded }
 func (e *SSHAgentError) ExitCode() int        { return 2 }
 
-// agentCheckScript probes, from inside the sandbox, whether an SSH agent
-// answers either through the usual socket or through a direct connection to
-// the Docker Sandboxes gateway port, and prints exactly one of NONE,
-// REACHABLE or UNCLEAR. It sends the raw SSH agent wire request for
+// agentCheckScript probes, from inside the sandbox, every distinct
+// candidate that could answer as an SSH agent: the Docker Sandboxes gateway
+// port, /run/ssh-agent.sock if it is a socket, and $SSH_AUTH_SOCK if it is
+// set, is a socket and differs from /run/ssh-agent.sock. It prints exactly
+// one of NONE, REACHABLE or UNCLEAR: REACHABLE if any candidate replies,
+// NONE only if every candidate that was probed finished cleanly with zero
+// bytes, UNCLEAR otherwise. It sends the raw SSH agent wire request for
 // SSH2_AGENTC_REQUEST_IDENTITIES and looks only at whether any reply bytes
 // come back, because an agent with zero keys still answers, and a sealed
 // port's exit code is otherwise indistinguishable from a broken probe.
@@ -49,37 +52,34 @@ probe_one() {
   rm -f "$f"
   printf '%s %s' "$rc" "$sz"
 }
+
+reachable=0
+all_clean=1
+check() {
+  rc="$1"
+  sz="$2"
+  if [ "$sz" = nonzero ]; then reachable=1; fi
+  if [ "$rc" != 0 ] || [ "$sz" != zero ]; then all_clean=0; fi
+}
+
 gw=$(probe_one gw TCP:gateway.docker.internal:3129)
-gw_rc=${gw%% *}
-gw_sz=${gw##* }
-usual_applicable=0
-usual_rc=1
-usual_sz=zero
+check "${gw%% *}" "${gw##* }"
+
+sock_a=""
 if [ -S /run/ssh-agent.sock ]; then
-  usual_applicable=1
-  u=$(probe_one usual UNIX-CONNECT:/run/ssh-agent.sock)
-elif [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then
-  usual_applicable=1
-  u=$(probe_one usual UNIX-CONNECT:"$SSH_AUTH_SOCK")
+  sock_a=/run/ssh-agent.sock
+  a=$(probe_one sock_a UNIX-CONNECT:"$sock_a")
+  check "${a%% *}" "${a##* }"
 fi
-if [ "$usual_applicable" -eq 1 ]; then
-  usual_rc=${u%% *}
-  usual_sz=${u##* }
+
+if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ] && [ "$SSH_AUTH_SOCK" != "$sock_a" ]; then
+  b=$(probe_one sock_b UNIX-CONNECT:"$SSH_AUTH_SOCK")
+  check "${b%% *}" "${b##* }"
 fi
-if [ "$gw_sz" = nonzero ]; then
-  printf 'REACHABLE\n'; exit 0
-fi
-if [ "$usual_applicable" -eq 1 ] && [ "$usual_sz" = nonzero ]; then
-  printf 'REACHABLE\n'; exit 0
-fi
-gw_clean=0
-[ "$gw_rc" = 0 ] && [ "$gw_sz" = zero ] && gw_clean=1
-usual_clean=1
-if [ "$usual_applicable" -eq 1 ]; then
-  usual_clean=0
-  [ "$usual_rc" = 0 ] && [ "$usual_sz" = zero ] && usual_clean=1
-fi
-if [ "$gw_clean" -eq 1 ] && [ "$usual_clean" -eq 1 ]; then
+
+if [ "$reachable" -eq 1 ]; then
+  printf 'REACHABLE\n'
+elif [ "$all_clean" -eq 1 ]; then
   printf 'NONE\n'
 else
   printf 'UNCLEAR\n'

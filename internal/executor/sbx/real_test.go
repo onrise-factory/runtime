@@ -122,8 +122,12 @@ func buildRealAgentWrapper(t *testing.T) string {
 // probeScript is embedded with the throwaway key's public half (non-
 // sensitive by definition) and, run inside a sandbox, reports in one JSON
 // line whether an SSH agent answered the raw wire probe and whether
-// ssh-add/ssh-keygen could list or sign with it, through both the usual
-// socket path and a manually-started relay to the gateway port.
+// ssh-add/ssh-keygen could list or sign with it, through every distinct
+// candidate: /run/ssh-agent.sock if it is a socket, $SSH_AUTH_SOCK if it is
+// set, is a socket and differs from /run/ssh-agent.sock, and a manually-
+// started relay to the gateway port. Whether ssh-keygen -Y sign exited 0
+// and whether it actually wrote a signature are reported separately, since
+// a tool that exits 0 but writes nothing did not sign.
 const probeScriptTemplate = `set -u
 pubkey_file=$(mktemp)
 sig_file=$(mktemp)
@@ -145,44 +149,69 @@ raw_probe() {
 try_list_and_sign() {
   sock="$1"
   listed=false
-  signed=false
+  sign_exit_ok=false
+  sig_written=false
   if SSH_AUTH_SOCK="$sock" ssh-add -l >/dev/null 2>&1; then
     listed=true
   fi
   rm -f "$sig_file"
   if printf 'onrise-realsbx-probe-data' | SSH_AUTH_SOCK="$sock" ssh-keygen -Y sign -f "$pubkey_file" -n realsbxtest >"$sig_file" 2>/dev/null; then
-    if [ -s "$sig_file" ]; then
-      signed=true
-    fi
+    sign_exit_ok=true
   fi
-  printf '%%s %%s' "$listed" "$signed"
+  if [ -s "$sig_file" ]; then
+    sig_written=true
+  fi
+  printf '%%s %%s %%s' "$listed" "$sign_exit_ok" "$sig_written"
 }
 
 usual_applicable=false
-usual_sock=""
-if [ -S /run/ssh-agent.sock ]; then
-  usual_applicable=true
-  usual_sock=/run/ssh-agent.sock
-elif [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then
-  usual_applicable=true
-  usual_sock="$SSH_AUTH_SOCK"
-fi
-
 usual_raw=false
 usual_listed=false
-usual_signed=false
-if [ "$usual_applicable" = true ]; then
-  usual_raw=$(raw_probe usual UNIX-CONNECT:"$usual_sock")
-  res=$(try_list_and_sign "$usual_sock")
-  usual_listed=${res%%%% *}
-  usual_signed=${res##* }
+usual_sign_exit_ok=false
+usual_sig_written=false
+
+sock_a=""
+if [ -S /run/ssh-agent.sock ]; then
+  sock_a=/run/ssh-agent.sock
+fi
+sock_b=""
+if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ] && [ "$SSH_AUTH_SOCK" != "$sock_a" ]; then
+  sock_b="$SSH_AUTH_SOCK"
+fi
+
+if [ -n "$sock_a" ]; then
+  usual_applicable=true
+  raw=$(raw_probe usual_a UNIX-CONNECT:"$sock_a")
+  [ "$raw" = true ] && usual_raw=true
+  res=$(try_list_and_sign "$sock_a")
+  listed=${res%%%% *}
+  rest=${res#* }
+  sign_exit_ok=${rest%%%% *}
+  sig_written=${rest##* }
+  [ "$listed" = true ] && usual_listed=true
+  [ "$sign_exit_ok" = true ] && usual_sign_exit_ok=true
+  [ "$sig_written" = true ] && usual_sig_written=true
+fi
+if [ -n "$sock_b" ]; then
+  usual_applicable=true
+  raw=$(raw_probe usual_b UNIX-CONNECT:"$sock_b")
+  [ "$raw" = true ] && usual_raw=true
+  res=$(try_list_and_sign "$sock_b")
+  listed=${res%%%% *}
+  rest=${res#* }
+  sign_exit_ok=${rest%%%% *}
+  sig_written=${rest##* }
+  [ "$listed" = true ] && usual_listed=true
+  [ "$sign_exit_ok" = true ] && usual_sign_exit_ok=true
+  [ "$sig_written" = true ] && usual_sig_written=true
 fi
 
 gateway_raw=$(raw_probe gw TCP:gateway.docker.internal:3129)
 
 gateway_relay_started=false
 gateway_listed=false
-gateway_signed=false
+gateway_sign_exit_ok=false
+gateway_sig_written=false
 relay_sock="/tmp/.onrise-realcheck-relay-$$"
 rm -f "$relay_sock"
 socat UNIX-LISTEN:"$relay_sock",fork TCP:gateway.docker.internal:3129 >/dev/null 2>&1 &
@@ -196,7 +225,9 @@ if [ -S "$relay_sock" ]; then
   gateway_relay_started=true
   res=$(try_list_and_sign "$relay_sock")
   gateway_listed=${res%%%% *}
-  gateway_signed=${res##* }
+  rest=${res#* }
+  gateway_sign_exit_ok=${rest%%%% *}
+  gateway_sig_written=${rest##* }
 fi
 kill "$relay_pid" >/dev/null 2>&1
 rm -f "$relay_sock"
@@ -204,20 +235,22 @@ rm -f "$relay_sock"
 signature_file_exists=false
 [ -s "$sig_file" ] && signature_file_exists=true
 
-printf '{"usual_applicable":%%s,"usual_raw":%%s,"usual_listed":%%s,"usual_signed":%%s,"gateway_relay_started":%%s,"gateway_raw":%%s,"gateway_listed":%%s,"gateway_signed":%%s,"signature_file_exists":%%s}\n' \
-  "$usual_applicable" "$usual_raw" "$usual_listed" "$usual_signed" \
-  "$gateway_relay_started" "$gateway_raw" "$gateway_listed" "$gateway_signed" "$signature_file_exists"
+printf '{"usual_applicable":%%s,"usual_raw":%%s,"usual_listed":%%s,"usual_sign_exit_ok":%%s,"usual_sig_written":%%s,"gateway_relay_started":%%s,"gateway_raw":%%s,"gateway_listed":%%s,"gateway_sign_exit_ok":%%s,"gateway_sig_written":%%s,"signature_file_exists":%%s}\n' \
+  "$usual_applicable" "$usual_raw" "$usual_listed" "$usual_sign_exit_ok" "$usual_sig_written" \
+  "$gateway_relay_started" "$gateway_raw" "$gateway_listed" "$gateway_sign_exit_ok" "$gateway_sig_written" "$signature_file_exists"
 `
 
 type probeResult struct {
 	UsualApplicable     bool `json:"usual_applicable"`
 	UsualRaw            bool `json:"usual_raw"`
 	UsualListed         bool `json:"usual_listed"`
-	UsualSigned         bool `json:"usual_signed"`
+	UsualSignExitOK     bool `json:"usual_sign_exit_ok"`
+	UsualSigWritten     bool `json:"usual_sig_written"`
 	GatewayRelayStarted bool `json:"gateway_relay_started"`
 	GatewayRaw          bool `json:"gateway_raw"`
 	GatewayListed       bool `json:"gateway_listed"`
-	GatewaySigned       bool `json:"gateway_signed"`
+	GatewaySignExitOK   bool `json:"gateway_sign_exit_ok"`
+	GatewaySigWritten   bool `json:"gateway_sig_written"`
 	SignatureFileExists bool `json:"signature_file_exists"`
 }
 
@@ -299,10 +332,10 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 		t.Fatalf("positive control probe: %v: %s", err, ctrlOut)
 	}
 	ctrl := parseProbeResult(t, ctrlOut)
-	if !ctrl.UsualApplicable || !ctrl.UsualRaw || !ctrl.UsualListed || !ctrl.UsualSigned {
+	if !ctrl.UsualApplicable || !ctrl.UsualRaw || !ctrl.UsualListed || !ctrl.UsualSignExitOK || !ctrl.UsualSigWritten {
 		t.Fatalf("positive control: usual path did not list and sign: %+v", ctrl)
 	}
-	if !ctrl.GatewayRelayStarted || !ctrl.GatewayRaw || !ctrl.GatewayListed || !ctrl.GatewaySigned {
+	if !ctrl.GatewayRelayStarted || !ctrl.GatewayRaw || !ctrl.GatewayListed || !ctrl.GatewaySignExitOK || !ctrl.GatewaySigWritten {
 		t.Fatalf("positive control: gateway path did not list and sign: %+v", ctrl)
 	}
 	t.Logf("positive control probe result: %+v", ctrl)
@@ -362,10 +395,10 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 			if !result.GatewayRelayStarted {
 				t.Fatal("gateway relay never started: the gateway path was not exercised")
 			}
-			if result.UsualRaw || result.UsualListed || result.UsualSigned {
+			if result.UsualRaw || result.UsualListed || result.UsualSignExitOK || result.UsualSigWritten {
 				t.Fatalf("usual path reached the throwaway agent: %+v", result)
 			}
-			if result.GatewayRaw || result.GatewayListed || result.GatewaySigned {
+			if result.GatewayRaw || result.GatewayListed || result.GatewaySignExitOK || result.GatewaySigWritten {
 				t.Fatalf("gateway path reached the throwaway agent: %+v", result)
 			}
 			if result.SignatureFileExists {

@@ -1,12 +1,15 @@
 // Command realagentwrapper is test tooling only. It sits first on PATH during
 // TestRealSbx_NoAgentForwarded, standing in for the real "sbx" binary named
-// by REALSBX_PATH. It fails closed: it forwards rm, exec, policy and stop
-// only for a sandbox name it has itself recorded as created by this test
-// (via a "run ... --name <n>" call it saw), rejects every other name and
-// every "rm --all", rejects every "settings" command outright, and "ls -q"
-// prints only the names it recorded. This keeps the real sbx.New sweep, and
-// every other call the test or the production code makes, from ever
-// touching a sandbox this test did not create itself.
+// by REALSBX_PATH. It fails closed: a "run ... --name <n>" is refused,
+// without being forwarded, if that name is already recorded or already
+// exists on the real sbx (checked with the real sbx's own "ls -q") or if
+// that check cannot be read; otherwise the name is recorded before
+// forwarding. It forwards rm, exec, policy and stop only for a sandbox name
+// it has itself recorded this way, rejects every other name and every "rm
+// --all", rejects every "settings" command outright, and "ls -q" prints
+// only the names it recorded. This keeps the real sbx.New sweep, and every
+// other call the test or the production code makes, from ever touching a
+// sandbox this test did not create itself.
 //
 // For an "exec <name> ..." call whose arguments after <name> contain an
 // exact "claude" or "codex" token (the two model launch commands the
@@ -22,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 )
 
 func statePath() string {
@@ -114,6 +118,22 @@ func flagValue(args []string, flag string) (string, bool) {
 	return "", false
 }
 
+// realNames asks the real sbx for its own "ls -q", independent of this
+// wrapper's recorded set, so "run" can refuse to claim a name that already
+// exists on the real sbx but that this test never created.
+func realNames() (map[string]bool, error) {
+	cmd := exec.Command(realSbxPath(), "ls", "-q") //nolint:gosec // test-resolved real sbx path, fixed argv
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for _, n := range strings.Fields(string(out)) {
+		names[n] = true
+	}
+	return names, nil
+}
+
 func forward(args []string) {
 	cmd := exec.Command(realSbxPath(), args...) //nolint:gosec // test-resolved real sbx path, validated argv
 	cmd.Stdin = os.Stdin
@@ -152,6 +172,16 @@ func main() {
 		name, ok := flagValue(args, "--name")
 		if !ok {
 			reject("run without --name")
+		}
+		if loadNames(state)[name] {
+			reject("run with a name this test has already recorded")
+		}
+		existing, err := realNames()
+		if err != nil {
+			reject("run: could not confirm the name is not already in use")
+		}
+		if existing[name] {
+			reject("run with a name that already exists")
 		}
 		// Record before forwarding, so a create call that fails partway
 		// still leaves the name cleanable by a later "rm --force".

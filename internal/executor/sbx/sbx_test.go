@@ -31,7 +31,14 @@ func fake(t *testing.T) (log, envLog string) {
 	return log, envLog
 }
 
-func envCalls(t *testing.T, path string) [][]string {
+// envSummary mirrors testdata/fakesbx's own type: the only environment
+// information it logs, never the raw environment.
+type envSummary struct {
+	SSHAuthSockPresent bool `json:"ssh_auth_sock_present"`
+	MarkerPresent      bool `json:"marker_present"`
+}
+
+func envCalls(t *testing.T, path string) []envSummary {
 	t.Helper()
 	data, err := os.ReadFile(path) //nolint:gosec // test-owned call log under t.TempDir()
 	if os.IsNotExist(err) {
@@ -40,16 +47,16 @@ func envCalls(t *testing.T, path string) [][]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var result [][]string
+	var result []envSummary
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		if line == "" {
 			continue
 		}
-		var env []string
-		if err := json.Unmarshal([]byte(line), &env); err != nil {
+		var summary envSummary
+		if err := json.Unmarshal([]byte(line), &summary); err != nil {
 			t.Fatal(err)
 		}
-		result = append(result, env)
+		result = append(result, summary)
 	}
 	return result
 }
@@ -87,17 +94,11 @@ func TestNoSSHAuthSockForwarded(t *testing.T) {
 	if len(envs) == 0 {
 		t.Fatal("no invocations logged")
 	}
-	for i, env := range envs {
-		foundMarker := false
-		for _, kv := range env {
-			if strings.HasPrefix(kv, "SSH_AUTH_SOCK=") {
-				t.Fatalf("invocation %d forwarded SSH_AUTH_SOCK", i)
-			}
-			if kv == "ONRISE_TEST_MARKER=present" {
-				foundMarker = true
-			}
+	for i, summary := range envs {
+		if summary.SSHAuthSockPresent {
+			t.Fatalf("invocation %d forwarded SSH_AUTH_SOCK", i)
 		}
-		if !foundMarker {
+		if !summary.MarkerPresent {
 			t.Fatalf("invocation %d missing marker variable", i)
 		}
 	}
