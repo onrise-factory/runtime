@@ -487,8 +487,12 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 			// ESRCH, or an EPERM ResolveGroupSignalError's fallback just
 			// freshly confirmed as empty: nothing was actually signaled,
 			// but absence was already established right there -- no
-			// further observation is needed or authorized.
-			return nil
+			// further observation is needed or authorized. Still bound
+			// by this call's original deadline: the syscall itself, or
+			// the EPERM fallback's own lookup+probe, can run long enough
+			// to cross it, and that confirmation must not bypass the
+			// deadline just because it happened to arrive late.
+			return confirmedEmptyWithinDeadline(pgid, deadline)
 		}
 		signaled = true
 		if time.Now().After(deadline) {
@@ -517,16 +521,29 @@ func observeGroupAbsence(pgid int, deadline time.Time) error {
 			return fmt.Errorf("group %d has unknown members after its verified leader exited: %w", pgid, probeErr)
 		}
 		if !alive {
-			if time.Now().Before(deadline) {
-				return nil
-			}
-			return fmt.Errorf("group %d was confirmed empty only after its cleanup deadline had already passed", pgid)
+			return confirmedEmptyWithinDeadline(pgid, deadline)
 		}
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("group %d still had live members after its verified leader exited, and the cleanup deadline passed", pgid)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
+}
+
+// confirmedEmptyWithinDeadline reports success for an absence this call
+// just confirmed, but only while deadline has not yet passed: resolving
+// that confirmation -- a syscall, an EPERM fallback's lookup+probe, or a
+// liveness poll -- can itself take long enough to run past the deadline,
+// and a confirmation that only arrives after it must be refused exactly
+// like any other reading that comes too late, never silently accepted as
+// a bypass of the deadline this call was given. Shared by every site in
+// this file that accepts a "the group is empty" reading, so one change
+// here closes the check everywhere at once.
+func confirmedEmptyWithinDeadline(pgid int, deadline time.Time) error {
+	if time.Now().Before(deadline) {
+		return nil
+	}
+	return fmt.Errorf("group %d was confirmed empty only after its cleanup deadline had already passed", pgid)
 }
 
 // KillLeftoverProcesses reads procsPath and stops only processes with

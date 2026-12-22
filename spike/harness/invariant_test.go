@@ -863,8 +863,10 @@ func TestKillProcessGroupUntilDead_UnknownAfterLeaderExit_FailsClosedImmediately
 // something this call's signal just killed. Any further
 // procs.DefaultLookup call is a test failure: a kernel-confirmed-empty
 // group must return immediately, never loop back to look the leader up
-// again.
-func killGroupAlreadyEmptyViaESRCHFixture(t *testing.T, pgid int) (lookupCalls, signalCalls *int) {
+// again. signalDelay, if non-zero, is slept inside the signal call itself
+// before it returns ESRCH, to let a test cross a short deadline during
+// the syscall.
+func killGroupAlreadyEmptyViaESRCHFixture(t *testing.T, pgid int, signalDelay time.Duration) (lookupCalls, signalCalls *int) {
 	t.Helper()
 	const startTime = 111
 
@@ -887,6 +889,9 @@ func killGroupAlreadyEmptyViaESRCHFixture(t *testing.T, pgid int) (lookupCalls, 
 	prevSignal := signalPID
 	signalPID = func(pid int, sig syscall.Signal) error {
 		calls++
+		if signalDelay > 0 {
+			time.Sleep(signalDelay)
+		}
 		return syscall.ESRCH
 	}
 	t.Cleanup(func() { signalPID = prevSignal })
@@ -903,10 +908,13 @@ func killGroupAlreadyEmptyViaESRCHFixture(t *testing.T, pgid int) (lookupCalls, 
 // verified signal that would authorize observeGroupAbsence's tolerance
 // for a later transient-looking live reading: it must return success
 // immediately instead, consulting neither procs.DefaultLookup nor
-// processGroupLiveness again.
+// processGroupLiveness again. Its generous 500ms timeout, resolved near-
+// instantly by the fixture, also makes this the on-time companion to
+// TestKillProcessGroupUntilDead_LateESRCHAfterDeadlineRefuses below: a
+// confirmation reached well within the deadline must still succeed.
 func TestKillProcessGroupUntilDead_ESRCHMeansAlreadyEmptyNotASignal(t *testing.T) {
 	const pgid = 424208
-	lookupCalls, signalCalls := killGroupAlreadyEmptyViaESRCHFixture(t, pgid)
+	lookupCalls, signalCalls := killGroupAlreadyEmptyViaESRCHFixture(t, pgid, 0)
 
 	prevLiveness := processGroupLiveness
 	probes := 0
@@ -939,7 +947,10 @@ func TestKillProcessGroupUntilDead_ESRCHMeansAlreadyEmptyNotASignal(t *testing.T
 // empty. Any 4th procs.DefaultLookup call is a test failure: once that
 // fallback has freshly confirmed absence, KillProcessGroupUntilDead must
 // return immediately rather than loop back to look the leader up again.
-func killGroupEPERMConfirmedAbsentFixture(t *testing.T, pgid int) (lookupCalls, probeCalls, signalCalls *int) {
+// probeDelay, if non-zero, is slept inside that fallback's own
+// processGroupLiveness probe before it reports empty, to let a test cross
+// a short deadline during that confirmation.
+func killGroupEPERMConfirmedAbsentFixture(t *testing.T, pgid int, probeDelay time.Duration) (lookupCalls, probeCalls, signalCalls *int) {
 	t.Helper()
 	const startTime = 111
 
@@ -973,6 +984,9 @@ func killGroupEPERMConfirmedAbsentFixture(t *testing.T, pgid int) (lookupCalls, 
 	prevLiveness := processGroupLiveness
 	processGroupLiveness = func(int) (bool, error) {
 		probes++
+		if probeDelay > 0 {
+			time.Sleep(probeDelay)
+		}
 		return false, nil
 	}
 	t.Cleanup(func() { processGroupLiveness = prevLiveness })
@@ -986,10 +1000,14 @@ func killGroupEPERMConfirmedAbsentFixture(t *testing.T, pgid int) (lookupCalls, 
 // absent is, like ESRCH, a nil error from the group-signal attempt that
 // delivered nothing. It must not be mistaken for a verified signal
 // either, and must return success immediately without looping back for
-// another lookup.
+// another lookup. Its generous 500ms timeout, resolved near-instantly by
+// the fixture, also makes this the on-time companion to
+// TestKillProcessGroupUntilDead_LateEPERMConfirmationAfterDeadlineRefuses
+// below: a confirmation reached well within the deadline must still
+// succeed.
 func TestKillProcessGroupUntilDead_EPERMConfirmedAbsentIsNotASignal(t *testing.T) {
 	const pgid = 424209
-	lookupCalls, probeCalls, signalCalls := killGroupEPERMConfirmedAbsentFixture(t, pgid)
+	lookupCalls, probeCalls, signalCalls := killGroupEPERMConfirmedAbsentFixture(t, pgid, 0)
 
 	if err := KillProcessGroupUntilDead(pgid, 500*time.Millisecond); err != nil {
 		t.Fatalf("KillProcessGroupUntilDead() = %v, want nil (ResolveGroupSignalError's fallback already confirmed the group empty)", err)
@@ -999,6 +1017,65 @@ func TestKillProcessGroupUntilDead_EPERMConfirmedAbsentIsNotASignal(t *testing.T
 	}
 	if *lookupCalls != 3 {
 		t.Fatalf("procs.DefaultLookup called %d times, want exactly 3 (no extra lookup once EPERM-confirmed absence was established)", *lookupCalls)
+	}
+	if *probeCalls != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1", *probeCalls)
+	}
+}
+
+// TestKillProcessGroupUntilDead_LateESRCHAfterDeadlineRefuses is the
+// regression for a reviewer finding on commit 9e42278: an ESRCH-confirmed
+// absence returned success unconditionally, with no check against this
+// call's own deadline. If the raw signal syscall itself runs long enough
+// to cross the deadline before reporting ESRCH, the confirmation it
+// carries arrives too late and must be refused, not accepted as a
+// deadline bypass -- and, since nothing is signaled again on that
+// refusal, no new signal and no new lookup follow it either.
+func TestKillProcessGroupUntilDead_LateESRCHAfterDeadlineRefuses(t *testing.T) {
+	const pgid = 424211
+	lookupCalls, signalCalls := killGroupAlreadyEmptyViaESRCHFixture(t, pgid, 60*time.Millisecond)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(int) (bool, error) {
+		probes++
+		return true, nil // must never be consulted for ESRCH
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	err := KillProcessGroupUntilDead(pgid, 15*time.Millisecond)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error: ESRCH confirmed absence, but only after the deadline had already passed")
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no re-signal after a late refusal)", *signalCalls)
+	}
+	if *lookupCalls != 2 {
+		t.Fatalf("procs.DefaultLookup called %d times, want exactly 2 (no further lookup after a late refusal)", *lookupCalls)
+	}
+	if probes != 0 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 0", probes)
+	}
+}
+
+// TestKillProcessGroupUntilDead_LateEPERMConfirmationAfterDeadlineRefuses
+// is the EPERM-fallback companion to the ESRCH case above: the fallback's
+// own processGroupLiveness probe, not the signal syscall, is what takes
+// long enough to cross the deadline here, but the result must be refused
+// just the same, with no re-signal and no further lookup.
+func TestKillProcessGroupUntilDead_LateEPERMConfirmationAfterDeadlineRefuses(t *testing.T) {
+	const pgid = 424212
+	lookupCalls, probeCalls, signalCalls := killGroupEPERMConfirmedAbsentFixture(t, pgid, 60*time.Millisecond)
+
+	err := KillProcessGroupUntilDead(pgid, 15*time.Millisecond)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error: EPERM-confirmed absence, but only after the deadline had already passed")
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no re-signal after a late refusal)", *signalCalls)
+	}
+	if *lookupCalls != 3 {
+		t.Fatalf("procs.DefaultLookup called %d times, want exactly 3 (no further lookup after a late refusal)", *lookupCalls)
 	}
 	if *probeCalls != 1 {
 		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1", *probeCalls)
