@@ -3,14 +3,17 @@ package pipeline
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
+	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
 type noopExecutor struct{}
@@ -126,5 +129,160 @@ func TestRecover_UnverifiedParkedAttemptStaysReconcileOnRealRestart(t *testing.T
 			t.Fatalf("run state = %q, want RunNeedsReconcile (still parked)", got)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// blockingAttemptFixture builds a RunRunning run with one recorded
+// attempt and a Pipeline whose Agent blocks until released, so a test
+// can pause attemptID's own real, engine-driven execution exactly
+// where a genuine crash would leave it: admitted, its run_agent step
+// already written stepInProgress, run.State still RunRunning -- never
+// reached needs_reconcile, unlike parkManagedAttemptForTest's own
+// non-fresh-bind scenario.
+func blockingAttemptFixture(t *testing.T, attemptID string) (p *Pipeline, home string, agent *blockingAgent) {
+	t.Helper()
+	ctx := context.Background()
+	home, _, manager := repoFixture(t)
+	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	base := gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD")
+	if err := store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run1", Factory: "demo", State: core.RunQueued, CreatedAt: time.Now(), Version: 1}); err != nil {
+			return err
+		}
+		if err := tx.RecordAttemptIntent(ctx, "run1", core.Attempt{ID: core.AttemptID(attemptID), BaseCommit: base, StartedAt: time.Now()}); err != nil {
+			return err
+		}
+		return tx.UpdateRunState(ctx, "run1", 1, core.RunRunning)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agent = &blockingAgent{entered: make(chan core.StepInput, 1), release: make(chan struct{})}
+	p, err = New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, home, agent
+}
+
+func openBlockingAttemptEngine(t *testing.T, p *Pipeline, home, attemptID string, load LoadResult) *engine.Engine {
+	t.Helper()
+	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: "run1", attempt: core.Attempt{ID: core.AttemptID(attemptID)}}
+	eng, err := engine.Open(context.Background(), home, p.options.Store, exec, engine.WithManagedGenerationProvider(
+		func(_ context.Context, _ string, attempt core.Attempt) (uint64, bool, error) {
+			return ownership.ReserveGeneration(home, string(attempt.ID))
+		},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return eng
+}
+
+// TestRecover_RunRunningGovernedAttemptResumesViaEngineNotWorktreeReset
+// proves the gap this session's review flagged is closed: the most
+// realistic crash -- a managed attempt admitted and genuinely mid-step
+// when the process dies, so its run never reached needs_reconcile at
+// all -- must resume through the engine's own real admission and
+// checkpoint-replay, a single Pipeline.Recover call starting from
+// RunRunning, never through the legacy StepReplaySafe worktree-reset
+// path that would discard the attempt's own real progress.
+func TestRecover_RunRunningGovernedAttemptResumesViaEngineNotWorktreeReset(t *testing.T) {
+	const attemptID = "attempt1"
+	p, home, agent := blockingAttemptFixture(t, attemptID)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+	eng := openBlockingAttemptEngine(t, p, home, attemptID, load)
+	go func() {
+		_ = eng.Start(context.Background(), "run1", core.Attempt{ID: attemptID, StartedAt: time.Now().UTC()}, "")
+	}()
+
+	select {
+	case <-agent.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("attempt never entered its run_agent step")
+	}
+	if got := getRecoveryRun(t, p).State; got != core.RunRunning {
+		t.Fatalf("run state = %q, want RunRunning before recovery", got)
+	}
+	beginRunningOwnership(t, home, attemptID, deadProcess(t), deadProcess(t))
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- p.Recover(context.Background(), load, "run1") }()
+
+	select {
+	case <-agent.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery never resumed the attempt's own run_agent step via the engine")
+	}
+	close(agent.release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Pipeline.Recover did not return")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := getRecoveryRun(t, p).State; got == core.RunFailed {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("run state = %q, want RunFailed (the resumed step's own real result)", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRecover_RunRunningGovernedAttemptWithLiveLeaderNeverDoubleExecutes
+// proves the companion safety half: a genuinely still-active leader (no
+// crash at all) must never be given a second, competing execution by
+// Pipeline.Recover -- the existing ownership-verification gate this
+// package already uses for the needs_reconcile path must hold for the
+// RunRunning path too.
+func TestRecover_RunRunningGovernedAttemptWithLiveLeaderNeverDoubleExecutes(t *testing.T) {
+	const attemptID = "attempt1"
+	p, home, agent := blockingAttemptFixture(t, attemptID)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+	eng := openBlockingAttemptEngine(t, p, home, attemptID, load)
+	t.Cleanup(func() { _ = eng.Close() })
+	go func() {
+		_ = eng.Start(context.Background(), "run1", core.Attempt{ID: attemptID, StartedAt: time.Now().UTC()}, "")
+	}()
+
+	select {
+	case <-agent.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("attempt never entered its run_agent step")
+	}
+	helper, survivor := liveProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, attemptID, helper, survivor)
+
+	if err := p.Recover(context.Background(), load, "run1"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-agent.entered:
+		t.Fatal("recovery dispatched a second execution of a still-live attempt")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if !procs.IsAlive(helper.PID) || !procs.IsAlive(survivor.PID) {
+		t.Fatal("a genuinely live leader's own processes must never be signalled by recovery")
+	}
+	// Declining to admit a genuinely live leader correctly leaves the
+	// run at needs_reconcile, deferring to that still-running attempt
+	// or a later recovery pass -- not a regression this test asserts
+	// on; releasing the agent here only avoids leaking the still-blocked
+	// goroutine past this test's own end.
+	close(agent.release)
+	if got := getRecoveryRun(t, p).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want RunNeedsReconcile (deferred to the still-live leader)", got)
 	}
 }

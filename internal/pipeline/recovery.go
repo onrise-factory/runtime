@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/engine"
@@ -70,9 +71,13 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// would, before either ever happens (pass 2 review, blocker 3).
 	ownershipForced := false
 	earlierOwnershipUnverified := false
+	currentGoverned := false
 	for _, attempt := range attempts {
 		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempt)); statErr != nil {
 			continue // no ownership evidence: the legacy sweep below handles this attempt
+		}
+		if attempt == currentAttempt {
+			currentGoverned = true
 		}
 		// The launch-match requirement inside verifyCurrentAttemptOwnership
 		// only makes sense for the current attempt's own, genuinely
@@ -162,6 +167,32 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 			}
 			return tx.UpdateRunState(ctx, runID, latest.Version, core.RunNeedsReconcile)
 		})
+	}
+	if currentGoverned {
+		engineManaged, err := p.attemptIsEngineManaged(ctx, currentAttempt)
+		if err != nil {
+			return err
+		}
+		if engineManaged {
+			// A governed currentAttempt the engine itself bound is real
+			// re-execution is the engine's own DBOS-checkpointed workflow,
+			// never the legacy StepReplaySafe worktree-reset below: that
+			// path discards real progress a managed attempt's own engine
+			// already durably tracks, and cannot resume a step the engine
+			// itself must replay. This is the realistic crash shape --
+			// admitted, genuinely mid-step, the run never reached
+			// needs_reconcile at all -- not only the already-parked one
+			// reconcileManagedEngine's own needs_reconcile branch above
+			// already covers. reconcileManagedEngine's own ownership
+			// re-verification (ReconcileManagedAdmission) is what keeps a
+			// genuinely still-active leader from ever being given a
+			// second, competing execution here, exactly as it already
+			// does for the needs_reconcile path. An attempt with ownership
+			// evidence but no engine_attempts row at all was never given
+			// that chance -- falls through to the legacy sweep below
+			// unchanged, same as before this check existed.
+			return p.reconcileManagedEngine(ctx, load, runID)
+		}
 	}
 	label := p.options.StepLabel
 	if label == nil {
@@ -410,4 +441,32 @@ func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error)
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// attemptIsEngineManaged reports whether attemptID has a row in the
+// engine's own engine_attempts bookkeeping with managed=1 -- the real
+// signal that the engine, not merely ownership.AttemptDir's presence,
+// has ever bound and could durably checkpoint this attempt's execution.
+// engine_attempts is created lazily by engine.Open's own migration, so
+// a home/store this package's engine side has never opened at all has
+// no such table yet: that is "not engine-managed", not an error.
+func (p *Pipeline) attemptIsEngineManaged(ctx context.Context, attemptID string) (bool, error) {
+	dbURL := url.URL{Scheme: "file", Path: filepath.Join(p.options.Home, "onrise.db"), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dbURL.String())
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = db.Close() }()
+	var managed int
+	err = db.QueryRowContext(ctx, "SELECT managed FROM engine_attempts WHERE attempt_id = ?", attemptID).Scan(&managed)
+	switch {
+	case err == nil:
+		return managed != 0, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case strings.Contains(err.Error(), "no such table"):
+		return false, nil
+	default:
+		return false, err
+	}
 }

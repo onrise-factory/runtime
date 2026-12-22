@@ -376,6 +376,26 @@ func TestWaitForEvent_ManagedAttemptMidFlight_TimesOutRatherThanReportingDone(t 
 	}
 }
 
+// TestWaitForEvent_NeverDispatchedAttempt_ReturnsNilNotRawDBOSError proves
+// a caller recovering an attempt whose own admission was declined --
+// never dispatched to DBOS at all, so no workflow for it ever existed --
+// gets a nil "nothing to wait for" result, the same missing-evidence
+// tolerance Recover's own loop already gives a never-dispatched row,
+// not DBOS's own raw NonExistentWorkflow error leaking through.
+func TestWaitForEvent_NeverDispatchedAttempt_ReturnsNilNotRawDBOSError(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "wait-never-dispatched")
+	eng, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if err := eng.WaitForEvent(context.Background(), run.ID, "attempt-never-dispatched"); err != nil {
+		t.Fatalf("WaitForEvent on a never-dispatched attempt: want nil, got %v", err)
+	}
+}
+
 // startManagedWithGate starts run+attempt with gate "g1" then marks it managed.
 func startManagedWithGate(t *testing.T, runName string, generation uint64) (eng *engine.Engine, store core.Store, run core.Run, attempt core.Attempt, exec *countedExecutor) {
 	t.Helper()

@@ -446,6 +446,14 @@ func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID strin
 		return err
 	}
 	if done, err := e.reportIfTerminal(attemptID); err != nil {
+		// A declined admission (this package's own existing fail-closed
+		// behavior) never dispatches a workflow at all: DBOS's own
+		// NonExistentWorkflow here means "nothing to wait for", not a
+		// failure -- the same missing-evidence tolerance Recover's own
+		// loop already gives a never-dispatched row.
+		if errors.Is(err, tdbos.ErrNonExistentWorkflow) {
+			return nil
+		}
 		return err
 	} else if done {
 		return nil
