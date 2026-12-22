@@ -207,7 +207,6 @@ func (c *capturedStderr) signalExited() {
 // on exec.
 func (c *capturedStderr) drain(r *os.File) {
 	defer close(c.done)
-	defer func() { _ = r.Close() }()
 
 	copyDone := make(chan struct{})
 	go func() {
@@ -217,12 +216,28 @@ func (c *capturedStderr) drain(r *os.File) {
 
 	select {
 	case <-copyDone:
+		_ = r.Close()
 		return
 	case <-c.childExited:
 	}
 	select {
 	case <-copyDone:
+		_ = r.Close()
+		return
 	case <-time.After(childStderrDrainTimeout):
+		// childStderrDrainTimeout has elapsed with the copy goroutine
+		// still blocked reading r (a descendant still holds the write
+		// end open): closing r unblocks its pending Read with an error,
+		// ending that goroutine, but closing r alone does not mean the
+		// goroutine has actually finished writing whatever it already
+		// read into c.buf -- only <-copyDone, joined here before done is
+		// closed, proves that. Without this join, a caller already
+		// unblocked on <-c.done (awaited) could run concurrently with
+		// this goroutine's last c.buf.Write, undermining awaited's own
+		// documented guarantee ("never reads a partial capture racing
+		// drain's last write") on exactly this path.
+		_ = r.Close()
+		<-copyDone
 	}
 }
 
@@ -308,21 +323,39 @@ var knownChildStderrLines = []struct {
 // so neither maps to one single cause category here.
 var actionKillPoint = map[string]string{"approve": "K6", "cancel": "K7"}
 
-// actionFailureCleanupEPermPattern is the one shape among "<prefix>:
+// actionFailureCleanupEPermPattern is the two shapes among "<prefix>:
 // action %q on engine %q failed: ..." diagnostics (see
 // spike/cmd/recovery/main.go's runChild and internal/engine's
 // harness_shim_test.go) that classifyActionFailure is willing to
 // decompose into structured fields instead of collapsing to
-// classifyChildStderr's generic "action failed" label: a
-// cleanupLeftoverProcesses EPERM, as produced only by
-// spike/harness/stub's cleanupLeftoverProcesses and killGroup (see
-// common.go) when a recorded pgid can no longer be signaled. Matching
-// this pattern is not by itself treated as proof the captured groups are
-// safe to embed -- classifyActionFailure re-validates every one of them
-// against a small, fixed, known-safe set before using any of them.
+// classifyChildStderr's generic "action failed" label: a leftover-process
+// EPERM, from either of this codebase's two independent cleanup call
+// sites that can produce one --
+//
+//   - spike/harness/stub's cleanupLeftoverProcesses wrapping killGroup's
+//     own wrapKillErr (see stub/common.go): "cleanupLeftoverProcesses:
+//     role=<role>: signaling process group <pgid>: ...operation not
+//     permitted", used only by this package's own synthetic stub engine.
+//   - this package's own KillLeftoverProcesses wrapping wrapKillErr (see
+//     invariant.go): "signaling pid <pgid> (role=\"<role>\"): ...operation
+//     not permitted", the shape a real engine adapter's Resume actually
+//     produces (e.g. internal/engine's shim, harness_engine_shim_test.go,
+//     whose Resume calls this package's KillLeftoverProcesses directly
+//     before ever touching stub) -- the genuine K2/K6/K7-resume EPERM a
+//     production run can hit, not merely a test fixture's invented shape.
+//
+// Matching either shape is not by itself treated as proof the captured
+// groups are safe to embed -- classifyActionFailure re-validates every
+// one of them against a small, fixed, known-safe set before using any of
+// them.
 var actionFailureCleanupEPermPattern = regexp.MustCompile(
-	`^(recovery|engine-harness): action "([a-z]+)" on engine "([A-Za-z0-9_.-]{1,64})" failed: cleanupLeftoverProcesses: role=([a-z]+): signaling process group (\d{1,10}): .*operation not permitted$`,
+	`^(?P<prefix>recovery|engine-harness): action "(?P<op>[a-z]+)" on engine "(?P<engine>[A-Za-z0-9_.-]{1,64})" failed: (?:cleanupLeftoverProcesses: role=(?P<stubrole>[a-z]+): signaling process group (?P<stubpgid>\d{1,10})|signaling pid (?P<realpgid>\d{1,10}) \(role="(?P<realrole>[a-z]+)"\)): .*operation not permitted$`,
 )
+
+// actionFailureCleanupEPermSubexpNames caches the pattern's named
+// subexpressions once, rather than re-deriving them on every
+// classifyActionFailure call.
+var actionFailureCleanupEPermSubexpNames = actionFailureCleanupEPermPattern.SubexpNames()
 
 // classifyActionFailure decomposes line into a diagnostic that preserves
 // the operation, its kill-point cause category (K6 for approve, K7 for
@@ -344,7 +377,17 @@ func classifyActionFailure(line string) (label string, ok bool) {
 	if m == nil {
 		return "", false
 	}
-	prefix, op, engine, role, pgidStr := m[1], m[2], m[3], m[4], m[5]
+	group := func(name string) string {
+		for i, n := range actionFailureCleanupEPermSubexpNames {
+			if n == name && m[i] != "" {
+				return m[i]
+			}
+		}
+		return ""
+	}
+	prefix, op, engine := group("prefix"), group("op"), group("engine")
+	role := group("stubrole") + group("realrole") // the pattern's alternation guarantees at most one is ever non-empty
+	pgidStr := group("stubpgid") + group("realpgid")
 	if classifyRole(role) != "agent" {
 		return "", false
 	}

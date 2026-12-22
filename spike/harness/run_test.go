@@ -495,6 +495,67 @@ func TestClassifyChildStderr_CleanupFailure_UnsafeFieldsFallBackToGeneric(t *tes
 	}
 }
 
+// TestClassifyChildStderr_RealEngineAdapterCleanupEPerm_PreservesStructuredFields
+// is the regression for a real cross-review blocker: every table above
+// only ever classified spike/harness/stub's own
+// cleanupLeftoverProcesses-wrapped EPERM text, a shape a genuine engine
+// adapter under test never actually produces. internal/engine's own
+// shim (harness_engine_shim_test.go's Resume) calls this package's own
+// KillLeftoverProcesses directly, never stub's cleanupLeftoverProcesses,
+// so a real K2/K6/K7-resume EPERM from a production-shaped engine
+// adapter is wrapped by this package's own wrapKillErr (invariant.go),
+// not stub's. The fixture here is built by calling that real function,
+// not by hand-inventing a string, so this proves the pattern actually
+// matches what the real producer emits, not merely what a test author
+// assumed it would look like.
+func TestClassifyChildStderr_RealEngineAdapterCleanupEPerm_PreservesStructuredFields(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		op     string
+		engine string
+		pid    int
+		want   string
+	}{
+		{
+			name: "engine-harness resume after K2 (the real shim's own path)",
+			prefix: "engine-harness", op: "resume", engine: "engine-adapter", pid: 4242,
+			want: `engine-harness: action failed (op=resume engine=engine-adapter role=agent pgid=4242 errno=EPERM)`,
+		},
+		{
+			name: "recovery cancel after K7", prefix: "recovery", op: "cancel", engine: "engine-adapter", pid: 99,
+			want: `recovery: action failed (op=cancel/K7 engine=engine-adapter role=agent pgid=99 errno=EPERM)`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			realErr := wrapKillErr(syscall.EPERM, c.pid, "agent")
+			line := fmt.Sprintf("%s: action %q on engine %q failed: %v\n", c.prefix, c.op, c.engine, realErr)
+			got := classifyChildStderr(line)
+			if got != c.want {
+				t.Errorf("classifyChildStderr(%q) = %q, want %q", line, got, c.want)
+			}
+		})
+	}
+}
+
+// TestClassifyChildStderr_RealEngineAdapterCleanupFailure_UnsafeRoleFallsBackToGeneric
+// is the real-shape negative companion to
+// TestClassifyChildStderr_CleanupFailure_UnsafeFieldsFallBackToGeneric:
+// invariant.go's own wrapKillErr takes whatever role string its caller
+// passes, so a future caller (or a corrupted procs.json entry) outside
+// classifyRole's "agent" enum must still fall back to the generic label,
+// never a partial decomposition, in this real shape exactly as it
+// already does in stub's.
+func TestClassifyChildStderr_RealEngineAdapterCleanupFailure_UnsafeRoleFallsBackToGeneric(t *testing.T) {
+	realErr := wrapKillErr(syscall.EPERM, 4242, "github")
+	line := fmt.Sprintf("engine-harness: action %q on engine %q failed: %v\n", "cancel", "engine-adapter", realErr)
+	got := classifyChildStderr(line)
+	if got != "engine-harness: action failed" {
+		t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback, never a partial decomposition", line, got)
+	}
+}
+
 // TestNewAnnouncingChild_DescendantInheritsStderr_WaitDoesNotHang is the
 // regression for a real hang: when cmd.Stderr is a plain io.Writer (not
 // an *os.File), the exec package pipes it through its own internal
@@ -677,6 +738,83 @@ func TestCapturedStderr_Awaited_NeverRacesEarlyReadAcrossManyRuns(t *testing.T) 
 		if got := stderr.awaited(); got != "boom-diagnostic" {
 			t.Fatalf("iteration %d: awaited() = %q, want %q -- an early, unsynchronized read must never race drain's last write", i, got, "boom-diagnostic")
 		}
+	}
+}
+
+// TestCapturedStderr_DrainTimeout_JoinsCopyGoroutineBeforeClosingDone is
+// the regression for the third cross-review blocker: on the
+// childStderrDrainTimeout branch, drain used to close r and c.done
+// (via its own deferred calls) without ever waiting for the io.Copy
+// goroutine it spawned to actually finish -- closing r only unblocks
+// that goroutine's pending Read, it does not prove the goroutine has
+// finished writing what it already read into c.buf before c.done
+// closes. This drives the real codepath directly (this package's own
+// drain, not a derived behavior through a subprocess) with a real
+// os.Pipe and a descendant that both holds the write end open past the
+// timeout and keeps writing into it right up to that boundary, exactly
+// the still-live-write window the join must cover: with the fix, every
+// byte drain's own goroutine had already read off the pipe by the time
+// it stops is guaranteed captured before done closes; repeated across
+// many iterations (the same logical-race technique
+// TestCapturedStderr_Awaited_NeverRacesEarlyReadAcrossManyRuns already
+// uses here, since boundedBuffer's mutex rules out a true data race,
+// leaving only this ordering guarantee to prove) makes a regression
+// reliable instead of incidental.
+func TestCapturedStderr_DrainTimeout_JoinsCopyGoroutineBeforeClosingDone(t *testing.T) {
+	for i := 0; i < 5; i++ {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("iteration %d: os.Pipe: %v", i, err)
+		}
+
+		c := newCapturedStderr(64)
+		drainDone := make(chan struct{})
+		go func() {
+			c.drain(r)
+			close(drainDone)
+		}()
+
+		writeErrAt := make(chan time.Time, 1)
+		writerDone := make(chan struct{})
+		started := time.Now()
+		go func() {
+			defer close(writerDone)
+			defer func() { _ = w.Close() }()
+			// Keeps writing right up to, and past, childStderrDrainTimeout
+			// -- the still-live-write window the join must cover -- until
+			// closing r (which the fix does before joining, same as
+			// before) makes the next Write fail.
+			deadline := started.Add(childStderrDrainTimeout + 2*time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := w.Write([]byte("x")); err != nil {
+					writeErrAt <- time.Now()
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			writeErrAt <- time.Time{}
+		}()
+
+		// The direct child is already gone; only this still-writing
+		// descendant holds w open, forcing drain down the timeout branch.
+		c.signalExited()
+
+		select {
+		case <-drainDone:
+		case <-time.After(childStderrDrainTimeout + 2*time.Second):
+			t.Fatalf("iteration %d: drain did not finish within childStderrDrainTimeout -- timeout branch must still close r and join, never hang", i)
+		}
+
+		got := c.awaited()
+		if len(got) > 64 || strings.Trim(got, "x") != "" {
+			t.Fatalf("iteration %d: awaited() = %q, want only up-to-64 'x' bytes (whatever drain's goroutine had actually read and written before the join), never corrupted or truncated mid-write", i, got)
+		}
+
+		<-writerDone
+		if errAt := <-writeErrAt; errAt.IsZero() || errAt.Sub(started) > childStderrDrainTimeout+time.Second {
+			t.Fatalf("iteration %d: writer never saw a write error shortly after childStderrDrainTimeout -- r must be closed once the timeout fires, same as before this fix", i)
+		}
+		_ = w.Close()
 	}
 }
 
