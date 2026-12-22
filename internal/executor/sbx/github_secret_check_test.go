@@ -137,6 +137,10 @@ func TestGithubSecretCheckUnclear(t *testing.T) {
 				if !secretErr.Unclear {
 					t.Fatalf("Unclear = false, want true")
 				}
+				var exitCoder interface{ ExitCode() int }
+				if !errors.As(err, &exitCoder) || exitCoder.ExitCode() != 2 {
+					t.Fatalf("exit code: %v", err)
+				}
 				if !strings.Contains(err.Error(), "did not give a clear answer") || !strings.Contains(err.Error(), "sbx version") {
 					t.Fatalf("unclear message = %v", err)
 				}
@@ -161,10 +165,11 @@ func TestGithubSecretCheckUnclear(t *testing.T) {
 		if !secretErr.Unclear {
 			t.Fatalf("Unclear = false, want true")
 		}
-		argv := calls(t, log)
-		if agentCallStarted(argv) {
-			t.Fatalf("agent started: %v", argv)
+		var exitCoder interface{ ExitCode() int }
+		if !errors.As(err, &exitCoder) || exitCoder.ExitCode() != 2 {
+			t.Fatalf("exit code: %v", err)
 		}
+		assertNoAgentAndCleanedUp(t, calls(t, log))
 	})
 }
 

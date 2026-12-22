@@ -515,6 +515,31 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 	}
 	t.Logf("positive control probe result: %+v", ctrl)
 
+	// Part 2 needs the machine to have no global secret of its own that
+	// would apply regardless of what this test stores; check that now,
+	// so the whole test skips up front instead of failing inside Run.
+	globalCmd := exec.Command("sbx", "secret", "ls", "--global", "--json") //nolint:gosec // PATH-resolved to the test wrapper, fixed argv
+	globalOut, err := globalCmd.Output()
+	if err != nil {
+		t.Fatalf("list global secrets: %v", err)
+	}
+	secrets, custom, unclear := parseListing(globalOut)
+	if unclear {
+		t.Skip("machine's global secret listing is not clear; skipping the applying-secret part")
+	}
+	for _, s := range secrets {
+		if *s.Type == "service" && *s.Name == "github" {
+			t.Skip("machine already has a global GitHub secret that applies")
+		}
+	}
+	for _, targets := range custom {
+		for _, target := range targets {
+			if githubSecretApplies(target) {
+				t.Skip("machine already has a global custom secret that applies")
+			}
+		}
+	}
+
 	expectedCodexHome := filepath.Join(t.TempDir(), "codex-home")
 	t.Setenv("CODEX_HOME", expectedCodexHome)
 
@@ -556,37 +581,29 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 		})
 	}
 
-	// Part 2: a stored GitHub secret that applies to the next sandbox
-	// name must stop Run before the agent starts. Skip if the machine
-	// already has a global secret that would apply on its own.
-	globalCmd := exec.Command("sbx", "secret", "ls", "--global", "--json") //nolint:gosec // PATH-resolved to the test wrapper, fixed argv
-	globalOut, err := globalCmd.Output()
-	if err != nil {
-		t.Fatalf("list global secrets: %v", err)
-	}
-	secrets, custom, unclear := parseListing(globalOut)
-	if unclear {
-		t.Skip("machine's global secret listing is not clear; skipping the applying-secret part")
-	}
-	for _, s := range secrets {
-		if *s.Type == "service" && *s.Name == "github" {
-			t.Skip("machine already has a global GitHub secret that applies")
-		}
-	}
-	for _, targets := range custom {
-		for _, target := range targets {
-			if githubSecretApplies(target) {
-				t.Skip("machine already has a global custom secret that applies")
-			}
-		}
-	}
-
+	// A stored secret that applies to the next sandbox name must stop
+	// Run before the agent starts, and still remove the sandbox.
 	part2RunID := "test-ghsecret-" + suffix
 	const part2AttemptID = "attempt"
 	e := newExecutor(t, part2RunID, part2AttemptID)
 	secretName, err := sandboxName(core.StepInput{RunID: part2RunID, AttemptID: part2AttemptID})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// A secret can be scoped to a sandbox name before that sandbox
+	// exists. Check first, so this test never stores over, or removes,
+	// something it did not create.
+	preOut, err := exec.Command(realPath, "secret", "ls", "--sandbox", secretName, "--json").Output() //nolint:gosec // resolved real sbx binary, fixed argv
+	if err != nil {
+		t.Fatalf("list secrets already scoped to the next sandbox: %v", err)
+	}
+	preSecrets, preCustom, preUnclear := parseListing(preOut)
+	if preUnclear {
+		t.Skip("secrets scoped to the next sandbox are not clear; skipping the applying-secret part")
+	}
+	if len(preSecrets) > 0 || len(preCustom) > 0 {
+		t.Skip("the next sandbox name already has a secret scoped to it; skipping the applying-secret part")
 	}
 
 	// An obviously fake value, scoped to this one sandbox and removed
@@ -598,7 +615,7 @@ func TestRealSbx_NoGitHubToken(t *testing.T) {
 			return
 		}
 		secretRemoved = true
-		cmd := exec.Command(realPath, "secret", "rm", "github", "--sandbox", secretName) //nolint:gosec // resolved real sbx binary, fixed argv
+		cmd := exec.Command(realPath, "secret", "rm", "github", "--sandbox", secretName, "-f") //nolint:gosec // resolved real sbx binary, fixed argv
 		out, err := cmd.CombinedOutput()
 		// Run already removed the sandbox, which takes its secrets with
 		// it, so this is expected to find nothing to remove.

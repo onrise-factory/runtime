@@ -20,8 +20,12 @@ variable, including requests with no auth header at all. If one applies, or
 the check cannot get a clear answer, the run stops with an error before the
 agent starts, and the sandbox is removed.
 
-To use level 2 with such a secret stored, either remove it (`sbx secret rm
-github`) or store it only for the sandboxes that need it, with `--sandbox`.
+To use level 2 with such a secret stored, remove it: `sbx secret rm github`
+for a global secret, `sbx secret rm github --sandbox <sandbox>` for one
+scoped to a sandbox, or `sbx secret rm --placeholder <placeholder>` for a
+custom secret (`sbx secret ls` shows its placeholder). To keep it for other
+sandboxes, remove it this way and then `sbx secret set github --sandbox
+<other-sandbox>`.
 
 Two limits: a registry secret (used to sign in to a package registry, not to
 GitHub) never stops a run, and a secret stored after the agent has started is

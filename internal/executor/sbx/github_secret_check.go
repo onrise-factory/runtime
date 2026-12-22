@@ -25,7 +25,7 @@ func (e *GitHubSecretError) Error() string {
 	if e.Unclear {
 		return fmt.Sprintf("%s: sbx secret ls did not give a clear answer; check the sbx version", ErrGitHubSecret)
 	}
-	return fmt.Sprintf("%s: sbx has a stored GitHub secret that applies to this sandbox; remove it with `sbx secret rm github`, or store it only for the sandboxes that need it (remove it, then `sbx secret set github --sandbox <other-sandbox>`); for custom secrets, run `sbx secret ls` to see them", ErrGitHubSecret)
+	return fmt.Sprintf("%s: sbx has a stored GitHub secret that applies to this sandbox; remove it with `sbx secret rm github` (add `--sandbox <sandbox>` if it is sandbox-scoped, or use `sbx secret rm --placeholder <placeholder>` for a custom secret, with the placeholder from `sbx secret ls`), or keep it for other sandboxes by removing it this way and then running `sbx secret set github --sandbox <other-sandbox>`", ErrGitHubSecret)
 }
 func (e *GitHubSecretError) Unwrap() error        { return ErrGitHubSecret }
 func (e *GitHubSecretError) Is(target error) bool { return target == ErrGitHubSecret }
