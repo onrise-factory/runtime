@@ -103,16 +103,22 @@ func TestFencedRunDirectExitCleansSurvivingDescendant(t *testing.T) {
 		t.Fatal(err)
 	}
 	blobs := newFakeBlobStore()
-	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SPAWN_DETACHED_CHILD=1")), host.WithDrainGrace(100*time.Millisecond), host.WithFencedLaunch(dir, ownership.Record{Attempt: "a", Generation: 1, Nonce: "n"}, trustedFencedProbe))
+	stdin := filepath.Join(t.TempDir(), "stdin")
+	// fakeclaude reads stdin before it spawns and exits. runFenced closes
+	// stdin only after the helper has verified the agent's startup identity.
+	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SPAWN_DETACHED_CHILD=1", "FAKECLAUDE_STDIN_OUT="+stdin)), host.WithDrainGrace(100*time.Millisecond), host.WithFencedLaunch(dir, ownership.Record{Attempt: "a", Generation: 1, Nonce: "n"}, trustedFencedProbe))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	started := time.Now()
-	result, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: "s", AttemptID: "a"})
+	result, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), Prompt: "after-startup", RunID: "r", StepID: "s", AttemptID: "a"})
 	if err != nil || result.Status != core.StepFailed {
 		t.Fatalf("direct exit: %+v %v", result, err)
 	}
 	if time.Since(started) > 2*time.Second {
 		t.Fatal("output drain exceeded bound")
+	}
+	if got, err := os.ReadFile(stdin); err != nil || string(got) != "after-startup" { //nolint:gosec // test-owned path under t.TempDir
+		t.Fatalf("stdin handshake: %q %v", got, err)
 	}
 	b, ok := blobs.get("runs/r/steps/s/attempts/a/transcript.jsonl")
 	if !ok {
