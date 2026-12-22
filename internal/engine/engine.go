@@ -51,6 +51,18 @@ const runAgentCheckName = "run_agent"
 // run to resume.
 var ErrNoMatchingWait = errors.New("engine: no matching wait for this run, gate and attempt")
 
+// ErrManagedProofRequired means bindManagedAttempt got a zero generation: missing proof, fails closed.
+var ErrManagedProofRequired = errors.New("engine: managed attempt binding requires a non-zero generation")
+
+// ErrManagedAttemptConflict means engine_attempts already has a row for the given attempt ID.
+var ErrManagedAttemptConflict = errors.New("engine: attempt already has an engine_attempts row")
+
+// ErrManagedAttemptUnproven means Send acted on a managed, unadmitted attempt; a restart requires readmission.
+var ErrManagedAttemptUnproven = errors.New("engine: managed attempt replay requires an ownership-proof check this package does not yet perform")
+
+// ErrManagedAttemptGenerationMismatch means AdmitManagedAttempt's generation didn't match the attempt's bound one.
+var ErrManagedAttemptGenerationMismatch = errors.New("engine: admission generation does not match the attempt's bound generation")
+
 // waitSignal is sent at most twice per attempt, from runAttempt's own
 // goroutine: once if the workflow reaches a durable waiting-for-approval
 // point, and always (via its deferred signal) once the workflow function
@@ -81,6 +93,10 @@ type Engine struct {
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
+
+	// admitted holds attempt IDs AdmitManagedAttempt verified, for this
+	// process's lifetime only -- never persisted, so a restart starts empty.
+	admitted sync.Map
 
 	// workDirFunc computes the worktree directory for one run's attempt.
 	// Always e.defaultWorkDir in production; the harness shim overrides
@@ -148,6 +164,10 @@ type attemptRow struct {
 	DecisionApprover string
 	DecisionApproved bool
 	Delivered        bool
+
+	// Managed and Generation are Gate 2's binding, set by bindManagedAttempt.
+	Managed    bool
+	Generation uint64
 }
 
 // Open builds (but does not Launch) an Engine sharing home's onrise.db
@@ -267,8 +287,12 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	}
-	if err := e.saveAttemptRow(ctx, row); err != nil {
+	touched, err := e.saveAttemptRow(ctx, row)
+	if err != nil {
 		return err
+	}
+	if !touched {
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, attemptID)
 	}
 	if e.onIntentRecorded != nil {
 		if err := e.onIntentRecorded(runID, attemptID); err != nil {
@@ -349,6 +373,10 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 	}
 	if row.RunID != runID || row.Gate != gate {
 		return ErrNoMatchingWait
+	}
+
+	if row.Managed && !e.isAttemptAdmittedNow(attemptID) {
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptUnproven, attemptID)
 	}
 
 	if row.Decided {
@@ -451,6 +479,26 @@ func (e *Engine) deliverAndMarkDecision(ctx context.Context, attemptID, gate, ap
 	return e.markDecisionDelivered(ctx, attemptID)
 }
 
+// AdmitManagedAttempt is Gate 2's admission seam, called once a separate
+// (out-of-scope) activation branch verifies attemptID's proof at generation.
+func (e *Engine) AdmitManagedAttempt(ctx context.Context, attemptID string, generation uint64) error {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		if isNoRows(err) {
+			return ErrNoMatchingWait
+		}
+		return err
+	}
+	if !row.Managed {
+		return fmt.Errorf("engine: attempt %s is not a managed attempt", attemptID)
+	}
+	if generation != row.Generation {
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptGenerationMismatch, attemptID)
+	}
+	e.admitted.Store(attemptID, generation)
+	return nil
+}
+
 // Cancel stops runID's attempt: a no-op returning nil if the run has
 // already reached a terminal state (fix round 3, S07; matches
 // harness.Engine.Cancel's contract). Otherwise it cancels the DBOS
@@ -522,6 +570,12 @@ func (e *Engine) Recover(ctx context.Context) error {
 		if _, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID); err != nil {
 			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
 				return err
+			}
+			if row.Managed && !e.isAttemptAdmittedNow(row.AttemptID) {
+				if err := e.markNeedsReconcile(ctx, row.RunID); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := e.ensureRunning(ctx, row.RunID); err != nil {
 				return err
@@ -622,13 +676,13 @@ func (e *Engine) listUnfinishedStoreAttempts(ctx context.Context) ([]unfinishedS
 // first when the run isn't there already. A run already in
 // RunNeedsReconcile is left alone — routing it back through RunRunning
 // first, the way a naive "always ensureRunning then ensureState" would,
-// is itself a valid transition and would wrongly move it back out.
+// is itself a valid transition and would wrongly move it back out; terminal, too, is left alone.
 func (e *Engine) markNeedsReconcile(ctx context.Context, runID string) error {
 	run, err := e.getRun(ctx, runID)
 	if err != nil {
 		return err
 	}
-	if run.State == core.RunNeedsReconcile {
+	if run.State == core.RunNeedsReconcile || run.State.IsTerminal() {
 		return nil
 	}
 	if run.State != core.RunRunning {

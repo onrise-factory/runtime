@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 
+	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
+
 	"github.com/onrise-factory/runtime/internal/core"
 )
 
@@ -18,13 +20,14 @@ func SetLaunchAttemptHookForTest(e *Engine, hook func()) {
 // gap between the two without reaching into this package's unexported
 // fields from outside it.
 func RecordIntentOnlyAttemptForTest(e *Engine, runID string, attempt core.Attempt) error {
-	return e.saveAttemptRow(context.Background(), attemptRow{
+	_, err := e.saveAttemptRow(context.Background(), attemptRow{
 		AttemptID:  string(attempt.ID),
 		RunID:      runID,
 		Gate:       "",
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	})
+	return err
 }
 
 // RunIDForAttemptForTest returns the run ID this package's own
@@ -98,6 +101,45 @@ func BaseCommitForAttemptForTest(ctx context.Context, e *Engine, attemptID strin
 		return "", err
 	}
 	return row.BaseCommit, nil
+}
+
+// BindManagedAttemptForTest calls bindManagedAttempt directly.
+func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, attempt core.Attempt, generation uint64) error {
+	return e.bindManagedAttempt(ctx, attemptRow{
+		AttemptID:  string(attempt.ID),
+		RunID:      runID,
+		Gate:       "",
+		BaseCommit: attempt.BaseCommit,
+		WorkDir:    e.workDir(runID),
+	}, generation)
+}
+
+// ManagedAttemptForTest returns the managed marker and generation for attemptID.
+func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (managed bool, generation uint64, err error) {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		return false, 0, err
+	}
+	return row.Managed, row.Generation, nil
+}
+
+// AttemptWorkflowStatusForTest returns attemptID's current DBOS workflow status directly.
+func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowStatusType, error) {
+	handle, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, attemptID)
+	if err != nil {
+		return "", err
+	}
+	st, err := handle.GetStatus()
+	if err != nil {
+		return "", err
+	}
+	return st.Status, nil
+}
+
+// MarkManagedForTest force-sets attemptID's existing row to managed with generation.
+func MarkManagedForTest(ctx context.Context, e *Engine, attemptID string, generation uint64) error {
+	_, err := e.db.ExecContext(ctx, `UPDATE engine_attempts SET managed = 1, generation = ? WHERE attempt_id = ?`, generation, attemptID)
+	return err
 }
 
 // CountApprovalNotificationsForTest counts the rows DBOS's own
