@@ -5,13 +5,11 @@ import (
 	"testing"
 )
 
-// A genuine grant for stepKind "run_agent" reads back for that kind
-// verbatim and for any index-prefixed step of it, but never for a
-// mismatched attempt, a different kind, a zero generation, or an
-// unstamped ctx.
+// A genuine grant reads back for its kind verbatim and any
+// index-prefixed step of it, never a mismatched attempt or kind, a
+// zero generation, or an unstamped ctx.
 func TestGrantVerifyRoundTrip(t *testing.T) {
 	ctx := Grant(context.Background(), "attempt-a", "run_agent", 7)
-
 	for _, stepID := range []string{"run_agent", "0/run_agent", "1/run_agent"} {
 		if gen, ok := Verify(ctx, "attempt-a", stepID); !ok || gen != 7 {
 			t.Fatalf("Verify(%q) = (ok=%v gen=%d), want ok=true gen=7", stepID, ok, gen)
@@ -35,10 +33,7 @@ func TestGrantVerifyRoundTrip(t *testing.T) {
 	}
 }
 
-// Verify must accept only the bare kind or a canonical
-// "<non-negative-decimal>/"+kind: a HasSuffix-only match would wrongly
-// accept any of: empty, non-numeric, nested, zero-padded, signed,
-// whitespace, or overflowing index prefixes.
+// Verify rejects every forged prefix a HasSuffix-only match would wrongly accept.
 func TestVerifyRejectsForgedStepIDPrefixes(t *testing.T) {
 	ctx := Grant(context.Background(), "attempt-a", "run_agent", 7)
 	bogus := []string{

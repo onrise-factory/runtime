@@ -21,11 +21,15 @@ import (
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
+// claudeScriptVersion is reported for --version, before the body's own side effects ever run.
+const claudeScriptVersion = "claudescript-test-version"
+
 // claudeScript writes a tiny shell "claude" stand-in for this package.
 func claudeScript(t *testing.T, dir, body string) string {
 	t.Helper()
 	path := filepath.Join(dir, "claude")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o700); err != nil { //nolint:gosec // test fixture
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo " + claudeScriptVersion + "; exit 0; fi\n" + body
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil { //nolint:gosec // test fixture
 		t.Fatal(err)
 	}
 	return path
@@ -175,8 +179,8 @@ func TestRealHostExecutorRunManagedLeaderExitCleansSurvivingDescendant(t *testin
 
 	started := time.Now()
 	result, err := e.RunManaged(ctx, input)
-	if err != nil || result.Status != core.StepFailed {
-		t.Fatalf("direct exit: %+v %v", result, err)
+	if err != nil || result.Status != core.StepFailed || result.CLIVersion != claudeScriptVersion {
+		t.Fatalf("direct exit: %+v %v, want CLIVersion %q", result, err, claudeScriptVersion)
 	}
 	if time.Since(started) > 2*time.Second {
 		t.Fatal("output drain exceeded bound")
