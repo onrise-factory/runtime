@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
@@ -120,7 +121,12 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 	if err != nil {
 		return "", err
 	}
-	if err := writeProcs(env, append(existing, procEntry{PID: cmd.Process.Pid, Role: "agent"})); err != nil {
+	id, err := procs.DefaultLookup(cmd.Process.Pid)
+	if err != nil {
+		return "", fmt.Errorf("reading identity of just-started agent pid %d: %w", cmd.Process.Pid, err)
+	}
+	entry := procEntry{PID: cmd.Process.Pid, Role: "agent", StartTime: id.StartTime}
+	if err := writeProcs(env, append(existing, entry)); err != nil {
 		return "", err
 	}
 	if err := announce(env, "K2"); err != nil {

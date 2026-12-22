@@ -325,10 +325,15 @@ func loadDecision(env *harness.Env) (harness.ApprovalDecision, bool, error) {
 
 // --- leftover process tracking (I5) ---
 
-// procEntry mirrors the shape spike/harness's CheckI5 reads from procs.json.
+// procEntry mirrors the shape spike/harness's CheckI5 and
+// KillLeftoverProcesses read from procs.json, StartTime included: without
+// it, KillLeftoverProcesses has no recorded identity to verify a leftover
+// PID against before signalling it, and fails closed instead (see its
+// doc).
 type procEntry struct {
-	PID  int    `json:"pid"`
-	Role string `json:"role"`
+	PID       int    `json:"pid"`
+	Role      string `json:"role"`
+	StartTime int64  `json:"start_time,omitempty"`
 }
 
 func writeProcs(env *harness.Env, entries []procEntry) error {
@@ -392,11 +397,46 @@ func killGroup(pgid int) error {
 func killGroupUntilDead(pgid int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
+		// Checked before every signal, not just after: a group whose
+		// only members are zombies awaiting reap still exists as a
+		// kernel object, and on Darwin/XNU, kill(-pgid, SIGKILL)
+		// against such a group can return EPERM (not ESRCH) because
+		// killpg1 excludes zombies from eligible targets. Never
+		// signalling a group already confirmed empty avoids depending
+		// on that errno distinction.
+		if !harness.ProcessGroupAlive(pgid) {
+			return nil
+		}
 		if err := killGroup(pgid); err != nil {
 			return err
 		}
-		if !harness.ProcessGroupAlive(pgid) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// killLeftoverGroupUntilDead is killGroupUntilDead's counterpart for
+// cleanupLeftoverProcesses: pgid and startTime come from a procs.json
+// record this process did not itself just create, possibly read back
+// after a restart, never from a live in-process handle, so pgid is a
+// bare number that may no longer name the group it once did. Unlike
+// killGroupUntilDead, it re-verifies identity, via
+// harness.VerifyGroupLeftover, immediately before every signal it
+// sends, including retries.
+func killLeftoverGroupUntilDead(pgid int, startTime int64, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		alive, err := harness.VerifyGroupLeftover(pgid, startTime)
+		if err != nil {
+			return err
+		}
+		if !alive {
 			return nil
+		}
+		if err := killGroup(pgid); err != nil {
+			return err
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
@@ -415,10 +455,10 @@ func killGroupUntilDead(pgid int, timeout time.Duration) error {
 // leader can have already exited (e.g. its stdout pipe broke when the
 // runtime that started it was killed) while a child it spawned, sharing
 // the same group, is still running -- the group is what must be killed,
-// regardless of the leader's own fate. Killing a PID the OS has since
-// reused for an unrelated process group is a known residual risk this
-// does not solve; the full process-tree tracking that closes it is
-// P0-08.
+// regardless of the leader's own fate. killGroupUntilDead re-verifies
+// identity via harness.VerifyGroupLeftover before every signal; killing
+// a process group id the OS has since reused for an unrelated group is
+// the narrower residual risk that function's own doc describes.
 func cleanupLeftoverProcesses(env *harness.Env) error {
 	entries, err := readProcs(env)
 	if err != nil {
@@ -428,7 +468,7 @@ func cleanupLeftoverProcesses(env *harness.Env) error {
 		if p.Role != "agent" {
 			continue
 		}
-		if err := killGroupUntilDead(p.PID, 5*time.Second); err != nil {
+		if err := killLeftoverGroupUntilDead(p.PID, p.StartTime, 5*time.Second); err != nil {
 			return err
 		}
 	}

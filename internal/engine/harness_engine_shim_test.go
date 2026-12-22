@@ -19,6 +19,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/engine"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
@@ -543,9 +544,14 @@ func shimRunAgent(env *harness.Env, workDir string) error {
 	if err != nil {
 		return err
 	}
+	id, err := procs.DefaultLookup(cmd.Process.Pid)
+	if err != nil {
+		return fmt.Errorf("reading identity of just-started agent pid %d: %w", cmd.Process.Pid, err)
+	}
 	// Executor-owned evidence (design.md "Orchestrator correction 3"):
 	// the process the executor started, written only here.
-	if err := shimWriteProcs(env.Home, append(existing, shimProcEntry{PID: cmd.Process.Pid, Role: "agent"})); err != nil {
+	entry := shimProcEntry{PID: cmd.Process.Pid, Role: "agent", StartTime: id.StartTime}
+	if err := shimWriteProcs(env.Home, append(existing, entry)); err != nil {
 		return err
 	}
 	if err := env.Announce(harness.KillPoint("K2")); err != nil {
@@ -633,8 +639,9 @@ func shimPostResultComment(env *harness.Env, run harness.RunSpec) error {
 }
 
 type shimProcEntry struct {
-	PID  int    `json:"pid"`
-	Role string `json:"role"`
+	PID       int    `json:"pid"`
+	Role      string `json:"role"`
+	StartTime int64  `json:"start_time,omitempty"`
 }
 
 func shimReadProcs(home string) ([]shimProcEntry, error) {
