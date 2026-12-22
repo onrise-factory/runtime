@@ -683,3 +683,170 @@ func TestRecover_ManagedAttemptDeadLeaderLiveDescendantIsReconcileRequired(t *te
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
 	}
 }
+
+// realHelperCustodyLaunch is the shared setup for both pipeline-level
+// helper-custody tests below: a genuine procs.LaunchFenced launch -- a
+// real dedicated helper, a real agent leader, and a real surviving
+// descendant in the agent's own group -- at the exact LaunchDir/LaunchID
+// a real production launch of attempt1/testManagedStepID would use, so
+// Pipeline.Recover's own verifyCurrentAttemptOwnership finds it exactly
+// as it would in production. It never fakes an ownership record.
+func realHelperCustodyLaunch(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID, helperPID int) {
+	t.Helper()
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launchID, err := ownership.LaunchID("attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	permit := ownership.Record{Attempt: launchID, Generation: 1, Nonce: "n"}
+
+	probe, err := procs.DefaultProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "descendant.pid")
+	agent := exec.Command("sh", "-c", "sleep 30 & echo $! > "+pidFile+"; sleep 30") //nolint:gosec // test-only: fixed script, no attacker-controlled input
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	h, err = procs.LaunchFenced(ctx, probe, agent, dir, permit)
+	if err != nil {
+		t.Fatalf("LaunchFenced: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-h.PID(), syscall.SIGKILL); h.Close() })
+	if _, err := h.ResolveStartup(ctx); err != nil {
+		t.Fatalf("ResolveStartup: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, readErr := os.ReadFile(pidFile) //nolint:gosec // test-only fixed path under t.TempDir
+		if readErr == nil && len(strings.TrimSpace(string(data))) > 0 {
+			descendantPID, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("descendant pid was never written")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !procs.IsAlive(h.PID()) || !procs.IsAlive(descendantPID) {
+		t.Fatal("test setup: leader or descendant is not alive")
+	}
+
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, descendantPID, record.HelperPID
+}
+
+// waitForProcessGone polls procs.DefaultLookup until pid is
+// independently confirmed gone, bounded by a deadline: a real restart
+// never runs microseconds after a crash, so this closes the gap
+// between the launch parent's final reply and that same process
+// actually finishing its own exit, deterministically instead of
+// relying on timing.
+func waitForProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := procs.DefaultLookup(pid); errors.Is(err, procs.ErrProcessNotFound) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pid %d was never confirmed gone", pid)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRecover_RealPipelineHelperCustodyUnprovenReconcile is Factory
+// #100 Gate 2's unproven case at the level Definition-of-done item 2
+// actually requires: the real pipeline entrypoint (Recover), not
+// procs.RecoverManagedAttempt called directly, against a genuine
+// procs.LaunchFenced launch. While the real dedicated helper is alive
+// and has done nothing yet, a real restart must move the run to
+// needs_reconcile and send nothing to either the real leader or its
+// real surviving descendant.
+func TestRecover_RealPipelineHelperCustodyUnprovenReconcile(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	h, descendantPID, _ := realHelperCustodyLaunch(t, home)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0", spy.resets)
+	}
+	if !procs.IsAlive(h.PID()) || !procs.IsAlive(descendantPID) {
+		t.Fatal("a process was signalled while the helper still holds custody")
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay is
+// Factory #100 Definition-of-done item 2's positive case, through the
+// real pipeline entrypoint against the same genuine procs.LaunchFenced
+// launch: the agent leader is killed outright, and the still-live
+// helper's own independent cleanup -- its own wait4 observation of its
+// direct child and its own self-recorded group, never a restart's
+// numeric guess -- verifiably empties the group *before* Recover is
+// ever called. Only then does a real restart replay.
+func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	h, descendantPID, helperPID := realHelperCustodyLaunch(t, home)
+
+	// The agent leader crashes. The descendant survives it.
+	if err := syscall.Kill(h.PID(), syscall.SIGKILL); err != nil {
+		t.Fatalf("killing agent leader: %v", err)
+	}
+	outcome := h.Run(context.Background(), nil)
+	if outcome.CleanupErr != nil {
+		t.Fatalf("helper custody cleanup: %+v", outcome)
+	}
+	if procs.IsAlive(descendantPID) {
+		t.Fatal("descendant survived its leader's crash despite verified helper cleanup")
+	}
+	// h.Run returns once the helper's final reply is sent, which races
+	// that same, now-exiting process actually finishing; a real restart
+	// never runs microseconds after a crash, so wait for that instead
+	// of asserting against a transient gap.
+	waitForProcessGone(t, helperPID)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (verified-clean attempt still replays)", spy.resets)
+	}
+	if getRecoveryRun(t, p).State != core.RunRunning {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	}
+}

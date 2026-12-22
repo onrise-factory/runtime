@@ -5,7 +5,10 @@ package procs
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -66,6 +69,7 @@ func TestRecoverManagedAttempt_LiveHelperCustodyProvesCleanupBeforeReplay(t *tes
 	if !IsAlive(h.PID()) || !IsAlive(descendantPID) {
 		t.Fatal("test setup: leader or descendant is not alive")
 	}
+	helperPID := readHelperPID(t, dir)
 
 	// Unproven case: the helper and its agent leader are both still
 	// alive and the helper has done nothing yet. A restart must defer
@@ -97,6 +101,11 @@ func TestRecoverManagedAttempt_LiveHelperCustodyProvesCleanupBeforeReplay(t *tes
 	if IsAlive(descendantPID) {
 		t.Fatal("descendant survived its leader's crash despite verified helper cleanup")
 	}
+	// h.Run returns once the helper's final reply is sent, which races
+	// the OS actually finishing that now-exiting process's own reaping;
+	// a real restart would never run microseconds after a crash, so
+	// wait for that here instead of asserting against a transient gap.
+	waitForProcessGone(t, helperPID)
 
 	decision, err = RecoverManagedAttempt(ctx, dir)
 	if err != nil {
@@ -114,5 +123,138 @@ func TestRecoverManagedAttempt_LiveHelperCustodyProvesCleanupBeforeReplay(t *tes
 	_ = lock.Close()
 	if err != nil || record.Phase != ownership.Complete || record.AgentPID != h.PID() {
 		t.Fatalf("durable evidence: %+v %v", record, err)
+	}
+}
+
+// tamperRecordPhase directly overwrites dir's ownership record with
+// phase, bypassing every legitimate write path (Begin/Running/Complete)
+// entirely: Factory #100's own Gate 2 decision is that a writable
+// record alone can never prove cleanup, and a writer's own correctness
+// cannot protect the record's integrity after a restart reads it back,
+// so these tests simulate a stale or corrupted claim directly rather
+// than trusting any in-package writer to produce one.
+func tamperRecordPhase(t *testing.T, dir string, record ownership.Record, phase string) {
+	t.Helper()
+	record.Phase = phase
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ownership.json"), data, 0o600); err != nil { //nolint:gosec // test-owned record under t.TempDir
+		t.Fatal(err)
+	}
+}
+
+// TestRecoverManagedAttempt_TamperedCompleteWhileHelperAliveIsReconcileRequiredWithoutSignal
+// proves Factory #100's Gate 2 constraint directly: Phase is forced to
+// Complete by a raw file write, bypassing completeOwnership entirely,
+// while the helper is genuinely still alive and has done nothing. The
+// live-helper check must still catch it and send nothing to either
+// process, regardless of what the tampered Phase claims.
+func TestRecoverManagedAttempt_TamperedCompleteWhileHelperAliveIsReconcileRequiredWithoutSignal(t *testing.T) {
+	dir := t.TempDir()
+	helper, agent := liveManagedRecoveryProcess(t), liveManagedRecoveryProcess(t)
+	beginManagedRecord(t, dir, helper, agent)
+	tamperRecordPhase(t, dir, ownership.Record{Attempt: filepath.Base(dir), Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime, AgentPID: agent.PID, AgentStart: agent.StartTime}, ownership.Complete)
+
+	decision, err := RecoverManagedAttempt(context.Background(), dir)
+	if decision != ReconcileRequired {
+		t.Fatalf("decision = %v, want ReconcileRequired", decision)
+	}
+	if !errors.Is(err, ErrLiveHelper) {
+		t.Fatalf("err = %v, want ErrLiveHelper", err)
+	}
+	if !IsAlive(helper.PID) || !IsAlive(agent.PID) {
+		t.Fatal("a process was signalled based on a tampered Complete record")
+	}
+}
+
+// TestRecoverManagedAttempt_TamperedCompleteWhileSurvivorAliveStopsSurvivorFirst
+// proves the same constraint once the helper is dead: a tampered
+// Complete claim must not let a genuinely live survivor through
+// unstopped. Independent re-verification, never the record's own
+// Phase, is what finds it and stops it before ReplaySafe.
+func TestRecoverManagedAttempt_TamperedCompleteWhileSurvivorAliveStopsSurvivorFirst(t *testing.T) {
+	dir := t.TempDir()
+	survivor := liveManagedRecoveryProcess(t)
+	helper := deadManagedRecoveryProcess(t)
+	beginManagedRecord(t, dir, helper, survivor)
+	tamperRecordPhase(t, dir, ownership.Record{Attempt: filepath.Base(dir), Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime, AgentPID: survivor.PID, AgentStart: survivor.StartTime}, ownership.Complete)
+
+	decision, err := RecoverManagedAttempt(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision != ReplaySafe {
+		t.Fatalf("decision = %v, want ReplaySafe", decision)
+	}
+	if IsAlive(survivor.PID) {
+		t.Fatal("tampered Complete record let a genuinely live survivor through unstopped")
+	}
+}
+
+// TestRecoverManagedAttempt_MissingReplyNeverRecordedAgentIsReconcileRequired
+// is Factory #100 Gate 2's "loss of the helper reply" case: the launch
+// committed (Phase advanced past Reserved to Launching) but the reply
+// that would have carried the agent's own PID never arrived, so
+// AgentPID is still 0. Nothing here identifies what, if anything, to
+// even look for, so recovery must reconcile rather than assume the
+// missing reply meant a clean exit.
+func TestRecoverManagedAttempt_MissingReplyNeverRecordedAgentIsReconcileRequired(t *testing.T) {
+	dir := t.TempDir()
+	helper := deadManagedRecoveryProcess(t)
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := ownership.Record{Attempt: filepath.Base(dir), Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	beginErr := lock.Begin(r)
+	_ = lock.Close()
+	if beginErr != nil {
+		t.Fatal(beginErr)
+	}
+
+	decision, err := RecoverManagedAttempt(context.Background(), dir)
+	if decision != ReconcileRequired {
+		t.Fatalf("decision = %v, want ReconcileRequired", decision)
+	}
+	if err == nil {
+		t.Fatal("want an error when the agent was never recorded")
+	}
+}
+
+// readHelperPID reads dir's current ownership record and returns its
+// HelperPID, for a caller that needs to independently confirm that
+// exact OS process -- not the agent's -- is later fully gone.
+func readHelperPID(t *testing.T, dir string) int {
+	t.Helper()
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	record, err := lock.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record.HelperPID
+}
+
+// waitForProcessGone polls DefaultLookup until pid is independently
+// confirmed gone, bounded by a deadline: the launch parent's final
+// reply over the status pipe races its own process actually finishing
+// exit, and this closes that gap deterministically instead of relying
+// on timing.
+func waitForProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := DefaultLookup(pid); errors.Is(err, ErrProcessNotFound) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pid %d was never confirmed gone", pid)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
