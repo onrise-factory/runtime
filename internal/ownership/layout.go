@@ -32,24 +32,17 @@ func AttemptDir(home, attempt string) string {
 	return filepath.Join(home, AttemptsSubdir, attempt)
 }
 
-// GenerationFile is the one file, directly under AttemptDir, holding the
-// generation minted for attempt's whole lifetime: callers mint it once
-// (the first launch) and every later launch of the same attempt reads it
-// back, so one generation value identifies the attempt consistently
-// across however many times it launches and across restarts, exactly
-// what the engine's own binding (bindManagedAttempt) also records.
+// GenerationFile is the one file, under AttemptDir, holding the
+// generation minted once for attempt's whole lifetime and read back by
+// every later launch, matching the engine's own bindManagedAttempt.
 func GenerationFile(home, attempt string) string {
 	return filepath.Join(AttemptDir(home, attempt), "generation")
 }
 
 // LaunchID derives the identifier for one launch of attempt's stepID:
-// LaunchDir's own base component, and what a caller must then set
-// Record.Attempt to for that launch's permit (begin's own invariant:
-// Record.Attempt must equal the directory's base component). Shared by
-// every caller that mints or recovers a launch, so host.Executor (which
-// mints it) and pipeline.Recover (which must find the exact same
-// directory again from the same attempt and StepID alone) never derive
-// two different paths for what is really one launch.
+// LaunchDir's own base component and what a caller sets Record.Attempt
+// to, shared so host.Executor and pipeline.Recover never derive two
+// different paths for what is really one launch.
 func LaunchID(attempt, stepID string) (string, error) {
 	if attempt == "" || stepID == "" || strings.ContainsAny(attempt+stepID, "\x00\r\n") {
 		return "", errors.New("ownership: invalid attempt or step id")
@@ -61,12 +54,10 @@ func LaunchID(attempt, stepID string) (string, error) {
 	return id, nil
 }
 
-// LaunchDir returns the ownership directory for one specific launch of
-// attempt's stepID. An attempt with more than one stage launches more
-// than once under the same AttemptID -- reusing AttemptDir directly
-// across those launches would collide, since ownership.Reserve refuses
-// a directory that already holds a prior launch's terminal record. It
-// does not create the directory.
+// LaunchDir returns the ownership directory for one launch of attempt's
+// stepID: reusing AttemptDir directly across launches of a multi-stage
+// attempt would collide with Reserve's refusal of a prior terminal
+// record. It does not create the directory.
 func LaunchDir(home, attempt, stepID string) (string, error) {
 	id, err := LaunchID(attempt, stepID)
 	if err != nil {

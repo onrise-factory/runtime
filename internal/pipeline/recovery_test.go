@@ -330,6 +330,21 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 // must resolve to the same launch directory as.
 const testManagedStepID = "0/run_agent"
 
+// managedAttemptFixture is the shared setup for every managed-attempt
+// recovery scenario below: a running Pipeline spying on worktree resets,
+// with attempts[0]'s own interrupted-step record already written at
+// stepID. Returning spy, not manager, matches every call site's own use.
+func managedAttemptFixture(t *testing.T, stepID string, attempts ...string) (*Pipeline, string, *countingWorktrees) {
+	t.Helper()
+	p, home, manager := recoveryFixture(t, core.RunRunning, attempts...)
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", attempts[0], interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: stepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	return p, home, spy
+}
+
 // beginRunningOwnershipAt is the shared dir/attemptID-level primitive for
 // beginRunningOwnership and beginRunningOwnershipAtAttemptDir below.
 func beginRunningOwnershipAt(t *testing.T, dir, attemptID string, helper, agent procs.Identity) {
@@ -400,12 +415,7 @@ func deadProcess(t *testing.T) procs.Identity {
 // the still-live process recorded for attempt1 must survive Recover
 // completely untouched.
 func TestRecover_ManagedAttemptLiveHelperPreservesLeaderAndReconciles(t *testing.T) {
-	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
-	spy := &countingWorktrees{Manager: manager}
-	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
-		t.Fatal(err)
-	}
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	helper, agent := liveProcess(t), liveProcess(t)
 	beginRunningOwnership(t, home, "attempt1", helper, agent)
 
@@ -437,12 +447,7 @@ func TestRecover_ManagedAttemptLiveHelperPreservesLeaderAndReconciles(t *testing
 // the pre-c794d75 layout (one record directly at AttemptDir) is still
 // independently re-verified, not bypassed by today's per-launch lookup.
 func TestRecover_ManagedAttemptOldLayoutRecordAtAttemptDirStillVerified(t *testing.T) {
-	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
-	spy := &countingWorktrees{Manager: manager}
-	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
-		t.Fatal(err)
-	}
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	helper, agent := liveProcess(t), liveProcess(t)
 	beginRunningOwnershipAtAttemptDir(t, home, "attempt1", helper, agent)
 
@@ -465,12 +470,7 @@ func TestRecover_ManagedAttemptOldLayoutRecordAtAttemptDirStillVerified(t *testi
 // different launch of the same attempt does have evidence, is
 // inconsistent and never silently treated as safe to replay.
 func TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile(t *testing.T) {
-	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
-	spy := &countingWorktrees{Manager: manager}
-	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
-		t.Fatal(err)
-	}
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	otherDir, err := ownership.LaunchDir(home, "attempt1", "1/other_step")
 	if err != nil {
 		t.Fatal(err)
@@ -497,34 +497,39 @@ func TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile(t *testing.T
 	}
 }
 
-// TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay is Factory
-// #100's "verified cleanup before replay" half of leader-exit proof:
-// attempt1's dedicated launch parent has already died, but its agent
-// descendant survived it and is still running. Recover must independently
-// confirm that survivor by PID and start time -- never by trusting the
-// Running phase alone -- stop it, and only then allow the attempt to
-// replay like an ordinary interrupted step.
-func TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay(t *testing.T) {
-	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
-	spy := &countingWorktrees{Manager: manager}
-	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
-		t.Fatal(err)
-	}
+// TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles
+// proves a surviving agent is preserved (no check-then-kill) and reconciled.
+func TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles(t *testing.T) {
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	helper, survivor := deadProcess(t), liveProcess(t)
 	beginRunningOwnership(t, home, "attempt1", helper, survivor)
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.resets != 1 {
-		t.Fatalf("resets = %d, want 1 (verified-clean attempt still replays)", spy.resets)
+	if run := getRecoveryRun(t, p); spy.resets != 0 || run.State != core.RunNeedsReconcile || !procs.IsAlive(survivor.PID) {
+		t.Fatalf("resets=%d state=%s survivorAlive=%v, want 0/needs_reconcile/true", spy.resets, run.State, procs.IsAlive(survivor.PID))
 	}
-	if procs.IsAlive(survivor.PID) {
-		t.Fatal("verified survivor was not stopped before replay")
+}
+
+// TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile proves
+// corrupt old-layout JSON reconciles instead of blocking attempt2's sweep.
+func TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile(t *testing.T) {
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1", "attempt2")
+	beginRunningOwnershipAtAttemptDir(t, home, "attempt1", liveProcess(t), liveProcess(t))
+	recordPath := filepath.Join(ownership.AttemptDir(home, "attempt1"), "ownership.json")
+	if err := os.WriteFile(recordPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if getRecoveryRun(t, p).State != core.RunRunning {
-		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	stale := liveProcess(t)
+	recordIdentity(t, home, "attempt2", stale)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	run := getRecoveryRun(t, p)
+	if spy.resets != 0 || run.State != core.RunNeedsReconcile || procs.IsAlive(stale.PID) {
+		t.Fatalf("resets=%d state=%s staleAlive=%v, want 0/needs_reconcile/false", spy.resets, run.State, procs.IsAlive(stale.PID))
 	}
 }
 
@@ -577,12 +582,7 @@ func TestRecover_ManagedAttemptNeverLaunchedReplaysNormally(t *testing.T) {
 // exactly as it would with StepID set: a live helper here must still block
 // replay and leave both processes alone.
 func TestRecover_ManagedAttemptMissingStepIDStillVerifiesEveryLaunch(t *testing.T) {
-	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
-	spy := &countingWorktrees{Manager: manager}
-	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: "", Status: stepInProgress}); err != nil {
-		t.Fatal(err)
-	}
+	p, home, spy := managedAttemptFixture(t, "", "attempt1")
 	helper, agent := liveProcess(t), liveProcess(t)
 	beginRunningOwnership(t, home, "attempt1", helper, agent)
 
@@ -655,12 +655,7 @@ func leaderExitsLeavingDescendant(t *testing.T) (leader procs.Identity, descenda
 // move to needs_reconcile with no signal sent rather than guess -- this
 // real descendant stays alive as proof.
 func TestRecover_ManagedAttemptDeadLeaderLiveDescendantIsReconcileRequired(t *testing.T) {
-	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
-	spy := &countingWorktrees{Manager: manager}
-	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
-		t.Fatal(err)
-	}
+	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
 	leader, descendantPID := leaderExitsLeavingDescendant(t)
 	if procs.IsAlive(leader.PID) {
 		t.Fatal("test setup: leader did not exit")

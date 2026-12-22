@@ -31,16 +31,11 @@ const (
 )
 
 // RecoverManagedAttempt independently re-verifies one managed attempt's
-// ownership evidence at restart. A persisted Phase, even Complete, is
-// never trusted as proof by itself: ReplaySafe is returned only once
-// this package's own liveness check -- the same PID-plus-start-time
-// match FindStale and StopIdentity already require everywhere else --
-// has confirmed no live process still matches the recorded agent
-// identity, stopping one first if it finds it. A helper that is itself
-// still alive is a live leader that may still finish its own cleanup,
-// so its survivor is left alone and ReconcileRequired is returned
-// without ever sending it a signal. Anything this function cannot
-// itself confirm also returns ReconcileRequired, unsent.
+// ownership evidence at restart. A persisted Phase is never trusted by
+// itself: ReplaySafe is returned only once no live process still
+// matches the recorded agent identity. A helper, or the agent leader,
+// found alive is left alone (no check-then-kill); ReconcileRequired is
+// returned unsent, also for anything this cannot itself confirm.
 func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, error) {
 	if decision, err := ownership.Recover(ctx, dir); err == nil {
 		if decision == ownership.FencedDecision {
@@ -73,7 +68,7 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	}
 
 	id := Identity{PID: record.AgentPID, StartTime: record.AgentStart, GroupID: record.AgentPID}
-	if err := stopSurvivingGroup(ctx, id); err != nil {
+	if err := reconcileSurvivingGroup(id); err != nil {
 		return ReconcileRequired, err
 	}
 
@@ -83,21 +78,16 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	return ReplaySafe, nil
 }
 
-// stopSurvivingGroup stops id's group only while id.PID itself is still
-// verified alive: FindStale finds it, then StopIdentity re-checks PID,
-// start time and GroupID together immediately before signalling -- the
-// exact live process this package started, never a guess. Once id.PID is
-// confirmed dead, this deliberately stops: see errDeadLeaderGroup below
-// for why no numeric fallback replaces it.
-func stopSurvivingGroup(ctx context.Context, id Identity) error {
-	stale, err := FindStale([]Identity{id}, DefaultLookup)
-	if err != nil {
-		return err
-	}
-	if len(stale) > 0 {
-		if err := StopIdentity(ctx, id, StopOptions{}); err != nil && !errors.Is(err, ErrStaleIdentity) {
-			return err
+// reconcileSurvivingGroup never signals anything: a live leader is
+// preserved like a live helper, no check-then-kill. Only once it is
+// confirmed dead does this check whether its group already emptied.
+func reconcileSurvivingGroup(id Identity) error {
+	if live, err := DefaultLookup(id.PID); err == nil {
+		if live.StartTime == id.StartTime {
+			return fmt.Errorf("%w: agent leader %d is still alive", ErrLiveHelper, id.PID)
 		}
+	} else if !errors.Is(err, ErrProcessNotFound) {
+		return err
 	}
 	if groupIsEmpty(id.GroupID) {
 		return nil
@@ -105,22 +95,14 @@ func stopSurvivingGroup(ctx context.Context, id Identity) error {
 	return errDeadLeaderGroup(id)
 }
 
-// errDeadLeaderGroup reports that id's leader is confirmed dead but its
-// group is not empty, with no stable way left to prove who those members
-// now are. A live-or-dead recheck of id.PID, however close to a signal,
-// can never settle it: the OS can have handed id.PID to an unrelated
-// process that became a new, same-numbered group leader and *itself*
-// already exited too, leaving that stranger's own children -- never this
-// attempt's -- as the only thing a numeric pgid probe can find at this
-// exact number. No PID or PGID check distinguishes that from the
-// harmless case where nothing was ever reused. Proving it needs authority
-// that survives independent of any such number -- a dedicated cgroup per
-// launch (membership fixed regardless of PID reuse), or the dedicated
-// helper retaining a pidfd across its own exit -- and this package has
-// neither: the helper is itself already confirmed dead by the time
-// RecoverManagedAttempt ever reaches this call (its own ErrLiveHelper
-// check above refuses to run at all while the helper is alive). Until one
-// exists, fail closed rather than risk signalling a stranger's group.
+// errDeadLeaderGroup reports id's leader confirmed dead but its group
+// non-empty, with no stable way to attribute those members: id.PID can
+// have been reused by an unrelated, already-exited process, leaving a
+// stranger's children as the only thing a numeric pgid probe finds, and
+// no PID/PGID check tells that apart from the harmless case. Lacking
+// authority that survives PID reuse (a dedicated cgroup, or a pidfd the
+// helper keeps across its own exit), fail closed rather than risk
+// signalling a stranger's group.
 func errDeadLeaderGroup(id Identity) error {
 	return fmt.Errorf("%w: attempt leader %d is dead and group %d cannot be attributed without PID/PGID reuse risk; no stable authority to signal it", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
 }

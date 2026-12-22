@@ -114,24 +114,16 @@ func TestRecoverManagedAttempt_DeadHelperDeadAgentIsReplaySafe(t *testing.T) {
 	}
 }
 
-// TestRecoverManagedAttempt_DeadHelperLiveAgentStopsSurvivorFirst is
-// Factory #100's "verified cleanup before replay" guarantee at the
-// procs layer: a survivor independently confirmed alive by PID and
-// start time is stopped before ReplaySafe is ever returned.
-func TestRecoverManagedAttempt_DeadHelperLiveAgentStopsSurvivorFirst(t *testing.T) {
+// TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal
+// proves a surviving agent is preserved like a live helper: no check-then-kill.
+func TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal(t *testing.T) {
 	dir := t.TempDir()
 	survivor := liveManagedRecoveryProcess(t)
 	beginManagedRecord(t, dir, deadManagedRecoveryProcess(t), survivor)
 
 	decision, err := RecoverManagedAttempt(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision != ReplaySafe {
-		t.Fatalf("decision = %v, want ReplaySafe", decision)
-	}
-	if IsAlive(survivor.PID) {
-		t.Fatal("verified survivor was not stopped")
+	if decision != ReconcileRequired || !errors.Is(err, ErrLiveHelper) || !IsAlive(survivor.PID) {
+		t.Fatalf("decision=%v err=%v survivorAlive=%v, want ReconcileRequired/ErrLiveHelper/true", decision, err, IsAlive(survivor.PID))
 	}
 }
 
@@ -173,7 +165,7 @@ func leaderExitsLeavingDescendant(t *testing.T) (leader Identity, descendantPID 
 }
 
 // TestRecoverManagedAttempt_DeadLeaderLiveDescendantIsReconcileRequiredWithoutSignal
-// is the real, unfaked case stopSurvivingGroup's comment explains: the
+// is the real, unfaked case reconcileSurvivingGroup's comment explains: the
 // recorded leader PID is independently confirmed gone, but a descendant
 // it spawned is still alive in its own group. The OS could have handed
 // that same PID to an unrelated process that itself also already exited,

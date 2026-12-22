@@ -58,13 +58,9 @@ func TestRun_WithOwnershipRootActivatesFencedLaunchWithNoExplicitPermit(t *testi
 	}
 }
 
-// TestRun_WithOwnershipRootSupportsMultipleLaunchesPerAttempt proves
-// Factory #100's own multi-stage shape: a factory pipeline with more
-// than one stage calls Agent.Run, and so this Run, more than once under
-// the same AttemptID (internal/pipeline/executor.go's own stage loop).
-// The second launch must not collide with the first's now-Complete
-// ownership record, and both launches must carry the same durable
-// generation -- minted once for the attempt, not once per launch.
+// TestRun_WithOwnershipRootSupportsMultipleLaunchesPerAttempt proves a
+// second launch of the same attempt doesn't collide with the first's
+// now-Complete record, and both share one durable generation.
 func TestRun_WithOwnershipRootSupportsMultipleLaunchesPerAttempt(t *testing.T) {
 	root := t.TempDir()
 	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
