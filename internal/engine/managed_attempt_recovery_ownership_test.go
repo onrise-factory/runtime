@@ -4,6 +4,7 @@ package engine_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -85,6 +86,71 @@ func TestStart_WithManagedGeneration_BindsManagedRow(t *testing.T) {
 		_ = err // Cancel's own Store write already decided the run's outcome; this only proves Start's blocked goroutine unblocked.
 	case <-time.After(2 * time.Second):
 		t.Fatal("Start's blocked goroutine never returned after Cancel")
+	}
+}
+
+// TestStart_WithOriginatingAttempt_SelfAdmitsFreshBinding proves Factory
+// #100's activation the other blocker requires: Pipeline.Run's own engine
+// -- opened with both WithManagedGeneration and WithOriginatingAttempt --
+// runs its step immediately instead of parking, because this Start call
+// itself just bound the brand-new managed row under its own exclusive
+// claim. This is the one case TestStart_WithManagedGeneration_BindsManagedRow
+// deliberately does not exercise (it never sets WithOriginatingAttempt).
+func TestStart_WithOriginatingAttempt_SelfAdmitsFreshBinding(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "start-originating-fresh")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec := &countedExecutor{}
+	eng, err := engine.Open(context.Background(), root, store, exec, engine.WithManagedGeneration(generation), engine.WithOriginatingAttempt())
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if n := exec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls = %d, want 1 (originating attempt self-admitted)", n)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+}
+
+// TestStart_WithOriginatingAttempt_NeverAdmitsAnExistingRow proves "no
+// blanket self-admission": WithOriginatingAttempt only ever self-admits
+// the row its own Start call freshly bound. A second Start for an
+// attempt id that already has a managed row -- standing in for a
+// recovery or replay scenario -- still fails closed at
+// ErrManagedAttemptConflict, and the executor is never invoked.
+func TestStart_WithOriginatingAttempt_NeverAdmitsAnExistingRow(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "start-originating-conflict")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec := &countedExecutor{}
+	eng, err := engine.Open(context.Background(), root, store, exec, engine.WithManagedGeneration(generation), engine.WithOriginatingAttempt())
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatalf("pre-bind: %v", err)
+	}
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); !errors.Is(err, engine.ErrManagedAttemptConflict) {
+		t.Fatalf("Start error = %v, want ErrManagedAttemptConflict", err)
+	}
+	if n := exec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (pre-existing row must never be self-admitted)", n)
 	}
 }
 

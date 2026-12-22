@@ -68,6 +68,56 @@ func TestRecoveryFencesDelayedInterprocessLaunch(t *testing.T) {
 	}
 }
 
+// TestReserve_SupersedesFencedRecord_AllowsRetry proves the replay-lifecycle
+// fix: a stage whose first launch was Reserved and never crossed
+// authorization, once Recover has durably fenced it, can be retried at the
+// same deterministic LaunchDir -- reproducing the real K2/K3 proof harness
+// failure (host: fenced startup failed: ownership: reserve: ownership:
+// invalid state transition) that a blind second Reserve used to hit.
+func TestReserve_SupersedesFencedRecord_AllowsRetry(t *testing.T) {
+	dir := attemptDir(t)
+	if err := Reserve(context.Background(), dir, attempt()); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := Recover(context.Background(), dir)
+	if err != nil || decision != FencedDecision {
+		t.Fatalf("recover: %v %v", decision, err)
+	}
+	retry := attempt()
+	retry.Nonce = "retry-token"
+	if err := Reserve(context.Background(), dir, retry); err != nil {
+		t.Fatalf("retry reserve: %v", err)
+	}
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	r, err := lock.Read()
+	if err != nil || r.Phase != Reserved || r.Nonce != "retry-token" {
+		t.Fatalf("retried record: %+v %v", r, err)
+	}
+}
+
+// TestReserve_NeverSupersedesLiveRecord proves the other half: a record
+// that crossed authorization (Launching or running) still refuses any
+// second Reserve, exactly as before -- only a Fenced record, Recover's own
+// durable proof that nothing ran, may ever be superseded.
+func TestReserve_NeverSupersedesLiveRecord(t *testing.T) {
+	dir := attemptDir(t)
+	if err := Reserve(context.Background(), dir, attempt()); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, attempt(), func() (int, error) { return 4242, nil }); err != nil {
+		t.Fatal(err)
+	}
+	retry := attempt()
+	retry.Nonce = "retry-token"
+	if err := Reserve(context.Background(), dir, retry); !errors.Is(err, ErrTransition) {
+		t.Fatalf("live record superseded: %v", err)
+	}
+}
+
 func TestLauncherWinsRecoveryCannotOverwrite(t *testing.T) {
 	dir := attemptDir(t)
 	if err := Reserve(context.Background(), dir, attempt()); err != nil {

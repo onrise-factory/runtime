@@ -22,7 +22,12 @@ func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) 
 		// default, no flag -- host.WithFencedHome derives a fresh
 		// ownership dir/permit per attempt/step from home, the same home
 		// the engine's own managed-attempt admission (Engine.Recover)
-		// reads its launch evidence back from.
+		// reads its launch evidence back from. An empty home can derive
+		// no trusted dir/permit at all, so it is refused here rather than
+		// silently downgraded to an unfenced launch.
+		if home == "" {
+			return nil, fmt.Errorf("executor: sandbox level 0 requires a non-empty home")
+		}
 		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs")), host.WithFencedHome(home)), nil
 	case 1:
 		store, err := config.Load(config.WithHome(home))

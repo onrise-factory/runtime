@@ -52,6 +52,19 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if current.Status == stepResetDone {
 		return nil
 	}
+	// A managed launch's own durable ownership evidence, inspected
+	// before any survivor sweep, worktree reset or replay below: the
+	// identities.json sweep that follows never sees anything for a real
+	// fenced host launch (nothing populates it there), so it alone is
+	// not enough to protect a live leader or verify a dead one.
+	replaySafe := true
+	if currentAttempt != "" {
+		var err error
+		replaySafe, err = ownershipReplaySafe(ctx, p.options.Home, currentAttempt)
+		if err != nil {
+			return err
+		}
+	}
 	for _, attempt := range attempts {
 		path, err := attemptFile(p.options.Home, runID, attempt, identitiesFile)
 		if err != nil {
@@ -96,7 +109,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
 		return fmt.Errorf("pipeline: unknown step label for %q", current.Kind)
 	}
-	if value == core.StepReplaySafe {
+	if value == core.StepReplaySafe && replaySafe {
 		if err := p.options.Worktrees.Reset(ctx, runID); err != nil {
 			return err
 		}
@@ -109,7 +122,11 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 			return err
 		}
 		current.Status = stepNeedsReconcile
-		current.Reason = "worktree changed by interrupted attempt " + currentAttempt
+		if replaySafe {
+			current.Reason = "worktree changed by interrupted attempt " + currentAttempt
+		} else {
+			current.Reason = "managed launch evidence for interrupted attempt " + currentAttempt + " is not verified safe to replay"
+		}
 		current.Changed, current.Untracked = status.Changed, status.Untracked
 		if err := writeStep(p.options.Home, runID, currentAttempt, current); err != nil {
 			return err

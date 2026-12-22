@@ -146,6 +146,21 @@ type Engine struct {
 	// agree on one generation, never two independently minted ones).
 	managedGeneration uint64
 
+	// originating, set by WithOriginatingAttempt, marks this Engine as
+	// the exclusive originator of its one managed attempt -- the real
+	// Pipeline.Run call that is itself about to drive that attempt's
+	// first real launch, never a recovery or replay. It never admits by
+	// itself: Start only self-admits in the one branch where its own
+	// bindManagedAttempt call just durably inserted a brand-new managed
+	// row (ErrManagedAttemptConflict fails closed for any row that
+	// already existed) and this process has won that attempt's exclusive
+	// claim, so a second engine racing the same attempt id can never also
+	// self-admit. This is never set by WithManagedGeneration alone, so
+	// TestStart_WithManagedGeneration_BindsManagedRow's existing
+	// guarantee -- an arbitrary managed Start, given no admission proof,
+	// stays parked -- is unchanged for every caller that does not opt in.
+	originating bool
+
 	// ownershipRecover decides whether a managed, unadmitted attempt's
 	// launch evidence proves it is safe to replay. Defaulted to the real
 	// ownership.Recover in Open; always that function in production, so
@@ -181,6 +196,13 @@ func WithPrelaunchCheck(check func() error) Option {
 // (the default) leaves Start's unmanaged path unchanged.
 func WithManagedGeneration(generation uint64) Option {
 	return func(e *Engine) { e.managedGeneration = generation }
+}
+
+// WithOriginatingAttempt marks this Engine as the exclusive originator of
+// its one managed attempt (see the Engine.originating field doc): only
+// Pipeline.Run's own, one-engine-per-attempt call should ever set this.
+func WithOriginatingAttempt() Option {
+	return func(e *Engine) { e.originating = true }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -669,6 +691,20 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		}
 		if err := e.bindManagedAttempt(ctx, row, e.managedGeneration); err != nil {
 			return err
+		}
+		// This call itself just durably bound a brand-new managed row
+		// (bindManagedAttempt above never reaches here for one that
+		// already existed), so there is no prior launch of any kind to
+		// distinguish this from -- the exclusive originator claim below
+		// is the proof, not a guess. A second engine already holding
+		// this exact attempt id's claim is a contradiction (ids are
+		// fresh per Pipeline.Run call), but fails closed instead of
+		// self-admitting if it somehow happens.
+		if e.originating {
+			if !e.claimManaged(attemptID) {
+				return fmt.Errorf("engine: managed attempt %s is claimed by another engine", attemptID)
+			}
+			e.admitted.Store(attemptID, e.managedGeneration)
 		}
 	} else {
 		touched, err := e.saveAttemptRow(ctx, row)

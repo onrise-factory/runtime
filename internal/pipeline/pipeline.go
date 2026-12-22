@@ -114,19 +114,21 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
 	attemptID := string(attempt.ID)
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithPrelaunchCheck(func() error {
-		// Factory #100 Gate 2: bind this attempt's own generation,
-		// durably, before DBOS ever launches its workflow. This only
-		// mints and persists the value (ownership.BindGeneration is
-		// never itself a replay or a signal); the engine's own
-		// managed-attempt binding and the host's later real launch, once
-		// activated, read this same file back instead of minting an
-		// independent one. A failure here -- including ctx already being
-		// cancelled -- leaves ensureLaunched's launchOnce holding the
-		// error, so DBOS's own Launch never runs and nothing executes.
-		_, err := ownership.BindGeneration(p.options.Home, attemptID)
-		return err
-	}))
+	// Factory #100 Gate 2 + activation: bind this attempt's own durable
+	// generation before the engine ever opens, and pass it straight to
+	// WithManagedGeneration, so Start binds a managed engine_attempts row
+	// at this exact generation instead of the legacy unmanaged one -- the
+	// host's later real fenced launch (executor.Select level 0) reads
+	// this identical, already-minted value back. WithOriginatingAttempt
+	// is this call's own exclusive-originator proof: this is the one
+	// Start call that just bound that row itself, so it self-admits
+	// immediately instead of parking for admission proof that cannot yet
+	// exist (see Engine.originating's doc).
+	generation, err := ownership.BindGeneration(p.options.Home, attemptID)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("pipeline: bind generation: %w", err)
+	}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithManagedGeneration(generation), engine.WithOriginatingAttempt())
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}

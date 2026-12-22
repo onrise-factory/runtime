@@ -45,6 +45,19 @@ func TestSelect_Level0ReturnsWorkingHostExecutor(t *testing.T) {
 	}
 }
 
+// TestSelect_Level0RejectsEmptyHome proves Select(0, ...) refuses an
+// empty home outright rather than silently building a host executor
+// that can derive no trusted fenced dir/permit at all.
+func TestSelect_Level0RejectsEmptyHome(t *testing.T) {
+	exec, err := executor.Select(0, fakeBlobStore{}, "")
+	if exec != nil {
+		t.Errorf("Select(0, \"\") executor = %v, want nil", exec)
+	}
+	if err == nil {
+		t.Fatal("Select(0, \"\") error = nil, want non-nil")
+	}
+}
+
 func TestSelect_UnsupportedLevelReturnsExactNotAvailableMessage(t *testing.T) {
 	for _, level := range []int{3} {
 		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {

@@ -82,6 +82,7 @@ type Executor struct {
 	commandWrapper   func(string, []string) (string, []string)
 	fenced           *fencedLaunch
 	fencedHome       string
+	fencedHomeSet    bool
 }
 
 type fencedLaunch struct {
@@ -112,8 +113,13 @@ func WithFencedLaunch(dir string, permit ownership.Record, probe func() *exec.Cm
 // direct probe convention. This is distinct from WithFencedLaunch (static,
 // used directly by tests): callers that already know a fixed dir/permit
 // keep using that one instead. Never set both options on one Executor.
+// An empty home is never silently treated as "fencing off": Run instead
+// refuses to launch at all, since a caller that explicitly opted into
+// fenced launches, but supplied no home to derive a trusted dir/permit
+// from, almost certainly has a configuration bug, and launching unfenced
+// anyway is precisely the downgrade this option exists to prevent.
 func WithFencedHome(home string) Option {
-	return func(e *Executor) { e.fencedHome = home }
+	return func(e *Executor) { e.fencedHome = home; e.fencedHomeSet = true }
 }
 
 // Option configures an Executor.
@@ -267,7 +273,10 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		return core.StepResult{}, err
 	}
 	fenced := e.fenced
-	if fenced == nil && e.fencedHome != "" {
+	if fenced == nil && e.fencedHomeSet {
+		if e.fencedHome == "" {
+			return core.StepResult{}, fmt.Errorf("%w: fenced home must not be empty", ErrFencedStartup)
+		}
 		fenced, err = e.deriveFencedLaunch(input, claudePath)
 		if err != nil {
 			return core.StepResult{}, err
@@ -868,7 +877,11 @@ func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string) (
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+	// ownership.EnsureDir durably syncs every new directory entry this
+	// creates, including dir's own parent hierarchy, and guards every
+	// level against a symlink before Reserve ever authorizes anything
+	// here -- a plain os.MkdirAll does neither.
+	if err := ownership.EnsureDir(e.fencedHome, dir); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
 	}
 	generation, err := ownership.BindGeneration(e.fencedHome, input.AttemptID)

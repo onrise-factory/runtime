@@ -44,6 +44,59 @@ func TestFencedHomeRejectsMissingAttemptOrStepID(t *testing.T) {
 	}
 }
 
+// TestFencedHomeEmptyNeverDowngradesToUnfenced proves WithFencedHome("")
+// fails closed instead of silently running the agent unfenced: a caller
+// that opted into fencing but passed no home has a configuration bug,
+// and launching anyway would be exactly the downgrade this guards.
+func TestFencedHomeEmptyNeverDowngradesToUnfenced(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "argv")
+	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(""))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
+	if !errors.Is(err, host.ErrFencedStartup) {
+		t.Fatalf("Run error = %v, want ErrFencedStartup", err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("agent ran unfenced despite empty fenced home: %v", statErr)
+	}
+}
+
+// TestFencedHomeRejectsSymlinkedLaunchDir proves a symlink planted at the
+// launch directory's own parent -- the attempt's AttemptDir, which a
+// prior attempt under a reused or attacker-influenced home could leave
+// behind -- is refused rather than followed: Reserve must never be
+// authorized to write through it into an arbitrary outside location.
+func TestFencedHomeRejectsSymlinkedLaunchDir(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	attemptDir := ownership.AttemptDir(home, "a")
+	if err := os.MkdirAll(filepath.Dir(attemptDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, attemptDir); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "argv")
+	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
+	if !errors.Is(err, host.ErrFencedStartup) {
+		t.Fatalf("Run error = %v, want ErrFencedStartup", err)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("launch wrote outside home through symlink: %v", entries)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("agent ran despite symlinked launch directory: %v", statErr)
+	}
+}
+
 // TestFencedHomeDerivesDistinctDirsSharingOneGeneration proves two steps
 // of the same attempt each get their own ownership launch directory
 // (never reused across steps -- Reserve refuses a second launch in one
