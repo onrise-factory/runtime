@@ -377,16 +377,9 @@ func readProcs(env *harness.Env) ([]procEntry, error) {
 	return entries, nil
 }
 
-// wrapKillErr names the process group a signal failure -- already
-// filtered for ESRCH by the caller -- tried to reach, so a failure such
-// as EPERM says which recorded pgid it came from instead of surfacing a
-// bare "operation not permitted" with nothing to tell it apart from any
-// other agent entry procs.json might hold. EPERM here is exactly the
-// documented residual risk cleanupLeftoverProcesses already calls out:
-// signaling a PID the OS has since reused for an unrelated process
-// group. This only annotates that failure; it never suppresses or
-// retries it, so the caller still fails closed, propagating err
-// unchanged apart from this context.
+// wrapKillErr names the process group whose just-started cleanup failed.
+// The shared leftover cleanup adds its own classified role and PID context.
+// This wrapper preserves the underlying error for errors.Is callers.
 func wrapKillErr(err error, pgid int) error {
 	if err == nil {
 		return nil

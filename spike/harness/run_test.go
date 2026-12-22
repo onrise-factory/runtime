@@ -2,16 +2,19 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	coreengine "github.com/onrise-factory/runtime/internal/engine"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 var (
@@ -160,6 +163,23 @@ func TestRun_LeakedChild_K2_ReportsI5Failure(t *testing.T) {
 		t.Errorf("FailedInvariant = %q, want I5 (detail: %q)", rec.FailedInvariant, rec.Detail)
 	}
 	assertAllFiveInvariantsPresent(t, *rec)
+}
+
+func TestCleanupAttemptHome_UnverifiedProcessPreservesIdentityRecord(t *testing.T) {
+	home := t.TempDir()
+	data := []byte(fmt.Sprintf(`[{"pid":%d,"role":"agent","start_time":1}]`, os.Getpid()))
+	if err := os.WriteFile(ProcsPath(home), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previousSignal := signalPID
+	signalPID = func(int, syscall.Signal) error { t.Fatal("unverified process was signalled"); return nil }
+	t.Cleanup(func() { signalPID = previousSignal })
+	if err := cleanupAttemptHome(home); err == nil {
+		t.Fatal("unverified cleanup returned success")
+	}
+	if _, err := os.Stat(ProcsPath(home)); err != nil {
+		t.Fatalf("cleanup removed the identity record: %v", err)
+	}
 }
 
 // TestRun_KillLatency_UnderTwoHundredMillis is AC2: the gap between the
@@ -681,7 +701,7 @@ func TestClassifyChildStderr_RealEngineAdapterCleanupEPerm_PreservesStructuredFi
 		want   string
 	}{
 		{
-			name: "engine-harness resume after K2 (the real shim's own path)",
+			name:   "engine-harness resume after K2 (the real shim's own path)",
 			prefix: "engine-harness", op: "resume", engine: "engine-adapter", pid: 4242,
 			want: `engine-harness: action failed (op=resume engine=engine-adapter role=agent pgid=4242 errno=EPERM)`,
 		},
@@ -729,18 +749,65 @@ func TestClassifyChildStderr_RealEngineAdapterCleanupFailure_UnsafeRoleFallsBack
 // pipe, read independently of Wait(), must let Wait() return the moment
 // the direct child exits, regardless of what any inherited descendant
 // still has open.
+// stopOwnedDescendant uses the PID written by this test's shell and verifies
+// its start time and group before signaling it. The shell leader has exited,
+// so its numeric group ID alone cannot authorize cleanup.
+func stopOwnedDescendant(t *testing.T, pgid int, pidFile string) {
+	t.Helper()
+	data, err := os.ReadFile(pidFile) //nolint:gosec // path belongs to this test's private temp dir
+	if err != nil {
+		t.Errorf("read descendant pid: %v", err)
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Errorf("parse descendant pid: %v", err)
+		return
+	}
+	id, err := procs.DefaultLookup(pid)
+	if errors.Is(err, procs.ErrProcessNotFound) {
+		if ProcessGroupAlive(pgid) {
+			t.Errorf("descendant %d is absent while group %d remains live", pid, pgid)
+		}
+		return
+	}
+	if err != nil || id.GroupID != pgid || id.StartTime <= 0 {
+		t.Errorf("descendant %d has invalid identity %+v: %v", pid, id, err)
+		return
+	}
+	alive, err := VerifySingleLeftover(pid, id.StartTime)
+	if err != nil {
+		t.Errorf("verify descendant %d: %v", pid, err)
+		return
+	}
+	if alive {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("stop descendant %d: %v", pid, err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for ProcessGroupAlive(pgid) {
+		if !time.Now().Before(deadline) {
+			t.Errorf("group %d remained live after stopping owned descendant %d", pgid, pid)
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestNewAnnouncingChild_DescendantInheritsStderr_WaitDoesNotHang(t *testing.T) {
-	script := `
+	childPIDFile := filepath.Join(t.TempDir(), "descendant.pid")
+	script := fmt.Sprintf(`
 exec 3>&- 4>&-
-(sleep 30 </dev/null >/dev/null &)
+sleep 30 </dev/null >/dev/null & echo $! > %q
 exit 0
-`
+`, childPIDFile)
 	ap, _, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", script})
 	if err != nil {
 		t.Fatalf("newAnnouncingChild: %v", err)
 	}
 	pid := ap.Cmd.Process.Pid
-	t.Cleanup(func() { _ = KillProcessGroupUntilDead(pid, 5*time.Second) })
+	t.Cleanup(func() { stopOwnedDescendant(t, pid, childPIDFile) })
 
 	for {
 		_, ok, err := ap.Events.Next()
@@ -763,9 +830,7 @@ exit 0
 		t.Fatal("ap.Wait() did not return within 2s -- a descendant inheriting the stderr pipe must never block Cmd.Wait()")
 	}
 
-	if err := KillProcessGroupUntilDead(pid, 5*time.Second); err != nil {
-		t.Errorf("KillProcessGroupUntilDead: %v", err)
-	}
+	stopOwnedDescendant(t, pid, childPIDFile)
 	if ProcessGroupAlive(pid) {
 		t.Errorf("process group %d (the background sleep) is still alive after cleanup -- leaked", pid)
 	}
@@ -782,18 +847,19 @@ exit 0
 // it did capture before giving up must still be exactly what the direct
 // child itself wrote.
 func TestCapturedStderr_DrainGoroutine_BoundedWhenDescendantHoldsPipeOpen(t *testing.T) {
-	script := `
+	childPIDFile := filepath.Join(t.TempDir(), "descendant.pid")
+	script := fmt.Sprintf(`
 exec 3>&- 4>&-
-(sleep 30 </dev/null >/dev/null &)
+sleep 30 </dev/null >/dev/null & echo $! > %q
 echo partial-output 1>&2
 exit 0
-`
+`, childPIDFile)
 	ap, stderr, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", script})
 	if err != nil {
 		t.Fatalf("newAnnouncingChild: %v", err)
 	}
 	pid := ap.Cmd.Process.Pid
-	t.Cleanup(func() { _ = KillProcessGroupUntilDead(pid, 5*time.Second) })
+	t.Cleanup(func() { stopOwnedDescendant(t, pid, childPIDFile) })
 
 	for {
 		_, ok, err := ap.Events.Next()
@@ -818,9 +884,7 @@ exit 0
 		t.Errorf("stderr.buf.String() = %q, want %q (exactly what the direct child itself wrote before the descendant kept the fd open)", got, "partial-output")
 	}
 
-	if err := KillProcessGroupUntilDead(pid, 5*time.Second); err != nil {
-		t.Errorf("KillProcessGroupUntilDead: %v", err)
-	}
+	stopOwnedDescendant(t, pid, childPIDFile)
 	if ProcessGroupAlive(pid) {
 		t.Errorf("process group %d (the background sleep) is still alive after cleanup -- leaked", pid)
 	}

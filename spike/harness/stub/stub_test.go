@@ -490,25 +490,16 @@ func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
 	}
 }
 
-// TestWrapKillErr_NilPassesThrough confirms the diagnostic wrapper added
-// to killGroup/cleanupLeftoverProcesses never turns a nil error (the
-// ESRCH-tolerant, no-op success case killGroup already filters for) into
-// a non-nil one.
+// TestWrapKillErr_NilPassesThrough confirms the just-started group cleanup
+// wrapper never turns a successful signal into an error.
 func TestWrapKillErr_NilPassesThrough(t *testing.T) {
 	if err := wrapKillErr(nil, 4242); err != nil {
 		t.Fatalf("wrapKillErr(nil, ...) = %v, want nil", err)
 	}
 }
 
-// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError is a fixture-only
-// (no real signal sent) regression for the stub-missing-marker/K2
-// "Resume (fresh instance): operation not permitted" CI failure: a bare
-// EPERM out of cleanupLeftoverProcesses gave no way to tell which
-// recorded pgid it came from. wrapKillErr must add that context while
-// still satisfying errors.Is against the original syscall error, and
-// must still propagate the failure -- never swallow it -- so an
-// uncertain cleanup still fails closed instead of silently continuing
-// Resume as though the leftover process were confirmed gone.
+// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError checks that
+// just-started group cleanup labels a signal failure without hiding EPERM.
 func TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError(t *testing.T) {
 	err := wrapKillErr(syscall.EPERM, 4242)
 	if err == nil {
