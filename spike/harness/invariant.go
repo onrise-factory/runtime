@@ -446,13 +446,20 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 		return fmt.Errorf("group %d has no valid leader identity", pgid)
 	}
 	deadline := time.Now().Add(timeout)
-	// signaled becomes true only once a signal has actually been sent to a
-	// verified leader. Until then, the leader going missing is exactly the
-	// no-verified-signal case above (first's own lookup) and must keep
-	// that same one-shot, no-retry, fail-closed-immediately behavior --
-	// bounded observation (observeGroupAbsence) is authorized only by a
-	// signal this call actually sent, never merely by having once seen a
-	// valid leader identity.
+	// signaled becomes true only when the raw kernel signal call itself
+	// found a live member to deliver SIGKILL to -- never merely because
+	// the group-kill attempt ended without error, which can also mean
+	// ESRCH (kill(-pgid, ...) found no member at all: the group was
+	// already fully empty before this call ever touched it) or an EPERM
+	// that ResolveGroupSignalError's own fallback just independently
+	// confirmed as absent. Neither of those killed anything just now, so
+	// neither may authorize observeGroupAbsence's tolerance for a later
+	// transient-looking live reading: both return success immediately
+	// below instead, since absence was already freshly established right
+	// there, and the leader going missing afterward is otherwise exactly
+	// the no-verified-signal case above (first's own lookup), which must
+	// keep that same one-shot, no-retry, fail-closed-immediately
+	// behavior.
 	signaled := false
 	for {
 		leader, lookupErr := procs.DefaultLookup(pgid)
@@ -472,8 +479,16 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 		if leader.StartTime != first.StartTime || leader.GroupID != pgid {
 			return fmt.Errorf("group %d leader identity changed during cleanup", pgid)
 		}
-		if err := killPID(-pgid); err != nil {
-			return wrapKillErr(err, pgid, "group")
+		rawErr := signalPID(-pgid, syscall.SIGKILL)
+		if resolveErr := ResolveGroupSignalError(pgid, rawErr); resolveErr != nil {
+			return wrapKillErr(resolveErr, pgid, "group")
+		}
+		if rawErr != nil {
+			// ESRCH, or an EPERM ResolveGroupSignalError's fallback just
+			// freshly confirmed as empty: nothing was actually signaled,
+			// but absence was already established right there -- no
+			// further observation is needed or authorized.
+			return nil
 		}
 		signaled = true
 		if time.Now().After(deadline) {
@@ -490,7 +505,11 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 // kill, it has no way to tell a reused pgid's new owner from the original
 // leader, so it only polls for confirmed absence -- not a new deadline,
 // the cleanup's original one -- and fails closed the instant a reading
-// cannot be trusted.
+// cannot be trusted. A reading is only ever accepted while time.Now() is
+// still before deadline: a probe that itself runs long enough to return
+// after the deadline has passed must never be treated as success, even
+// when it reports the group empty, since by then the deadline's bound on
+// how long this call may wait has already been exceeded.
 func observeGroupAbsence(pgid int, deadline time.Time) error {
 	for {
 		alive, probeErr := processGroupLiveness(pgid)
@@ -498,7 +517,10 @@ func observeGroupAbsence(pgid int, deadline time.Time) error {
 			return fmt.Errorf("group %d has unknown members after its verified leader exited: %w", pgid, probeErr)
 		}
 		if !alive {
-			return nil
+			if time.Now().Before(deadline) {
+				return nil
+			}
+			return fmt.Errorf("group %d was confirmed empty only after its cleanup deadline had already passed", pgid)
 		}
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("group %d still had live members after its verified leader exited, and the cleanup deadline passed", pgid)
