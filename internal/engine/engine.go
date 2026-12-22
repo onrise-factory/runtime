@@ -35,6 +35,14 @@ const appName = "onrise-runtime"
 // never be mistaken for a different attempt's.
 const approvalTopic = "approval"
 
+// managedProofTopic is the Recv topic parkUnproven durably blocks a
+// managed attempt's workflow on (approvalRecvTimeout, same bound as
+// the approval wait), parking it as DBOS's own WorkflowStatusSuspended
+// rather than ever erroring it to a terminal WorkflowStatusError. No
+// production code sends on this topic yet: Send only ever sends on
+// approvalTopic, never this one.
+const managedProofTopic = "managed-proof"
+
 // approvalRecvTimeout stands in for "no timeout" (dbos.Recv computes its
 // deadline as time.Now().Add(timeout), so a literal 0 would expire
 // immediately): see spike/dbos/engine.go's identical constant and
@@ -576,9 +584,18 @@ func (e *Engine) Recover(ctx context.Context) error {
 				// Factory #100 Gate 2: a managed attempt's DBOS workflow
 				// is never (re)started here without the ownership-proof
 				// check this package does not yet perform
-				// (ErrManagedAttemptUnproven) -- Recover leaves it
-				// exactly as found, neither started nor reconciled,
-				// rather than guessing it is safe to replay.
+				// (ErrManagedAttemptUnproven). A bare skip would leave
+				// this run queued (or waiting, or running) forever with
+				// no path forward and nothing to notice it, so it is
+				// moved to core.RunNeedsReconcile instead -- the same
+				// state Start's own two-write crash gap uses
+				// (listUnfinishedStoreAttempts, below) -- unless the run
+				// already reached a terminal state through some other,
+				// independent call, which markNeedsReconcile leaves
+				// untouched rather than guessing.
+				if err := e.markNeedsReconcile(ctx, row.RunID); err != nil {
+					return err
+				}
 				continue
 			}
 			if err := e.ensureRunning(ctx, row.RunID); err != nil {
@@ -680,13 +697,20 @@ func (e *Engine) listUnfinishedStoreAttempts(ctx context.Context) ([]unfinishedS
 // first when the run isn't there already. A run already in
 // RunNeedsReconcile is left alone — routing it back through RunRunning
 // first, the way a naive "always ensureRunning then ensureState" would,
-// is itself a valid transition and would wrongly move it back out.
+// is itself a valid transition and would wrongly move it back out. A
+// run that has already reached a terminal state through some other,
+// independent call (Cancel, or a decision already delivered) is also
+// left alone: core's own transition table allows no outgoing move from
+// a terminal state at all, so routing it through RunRunning first would
+// return an *core.InvalidTransitionError instead of reconciling
+// anything -- a caller with several runs to reconcile in one pass
+// (Recover) must not have one already-terminal run abort the rest.
 func (e *Engine) markNeedsReconcile(ctx context.Context, runID string) error {
 	run, err := e.getRun(ctx, runID)
 	if err != nil {
 		return err
 	}
-	if run.State == core.RunNeedsReconcile {
+	if run.State == core.RunNeedsReconcile || run.State.IsTerminal() {
 		return nil
 	}
 	if run.State != core.RunRunning {
