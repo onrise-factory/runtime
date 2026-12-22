@@ -11,6 +11,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -112,7 +113,20 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	}
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec)
+	attemptID := string(attempt.ID)
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithPrelaunchCheck(func() error {
+		// Factory #100 Gate 2: bind this attempt's own generation,
+		// durably, before DBOS ever launches its workflow. This only
+		// mints and persists the value (ownership.BindGeneration is
+		// never itself a replay or a signal); the engine's own
+		// managed-attempt binding and the host's later real launch, once
+		// activated, read this same file back instead of minting an
+		// independent one. A failure here -- including ctx already being
+		// cancelled -- leaves ensureLaunched's launchOnce holding the
+		// error, so DBOS's own Launch never runs and nothing executes.
+		_, err := ownership.BindGeneration(p.options.Home, attemptID)
+		return err
+	}))
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}

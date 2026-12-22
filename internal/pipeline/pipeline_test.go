@@ -17,6 +17,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
@@ -242,6 +243,67 @@ func TestRun_RejectsLoaderProblemsBeforeCreate(t *testing.T) {
 				t.Fatalf("Create called %d times", spy.creates)
 			}
 		})
+	}
+}
+
+// TestRun_SharesOneDurableGenerationAcrossTwoStageLaunches proves
+// Factory #100 Gate 2's "one generation per attempt, never two
+// independently minted ones" at the pipeline level: a factory with two
+// stages drives Agent.Run (so the engine's prelaunch check) more than
+// once per attempt, and both launches must see the identical generation
+// that was durably minted before the first one, not two different
+// values. It also proves restart reuse: re-deriving the generation for
+// the same attempt and home after Run has returned -- standing in for
+// a process restart that finds the same attempt again -- returns that
+// same value rather than minting a fresh one.
+func TestRun_SharesOneDurableGenerationAcrossTwoStageLaunches(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	agent := &editingAgent{edit: true}
+	gh := &recordingGitHub{}
+	p := newIntegrationPipeline(t, home, manager, agent, gh)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "first", Prompt: "one"}, {Name: "second", Prompt: "two"}}}}}
+	result, err := p.Run(context.Background(), load, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunSucceeded {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+	if agent.calls != 2 {
+		t.Fatalf("agent calls = %d, want 2 (two launches)", agent.calls)
+	}
+	attemptID := string(result.Attempt.ID)
+	generation, fresh, err := ownership.ReserveGeneration(home, attemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation == 0 {
+		t.Fatal("durable generation is zero after a run with two launches")
+	}
+	if fresh {
+		t.Fatal("re-deriving after Run returned minted a fresh generation instead of reusing the one bound before either launch")
+	}
+}
+
+// TestRun_FailsClosedWhenGenerationCannotBeDurablyBound proves the
+// uncertain-proof path never signals or launches anything: if the
+// ownership layer cannot durably bind this attempt's generation (here,
+// its own attempts directory cannot be created), the prelaunch check
+// fails, DBOS's own Launch never runs, and the agent is never invoked.
+func TestRun_FailsClosedWhenGenerationCannotBeDurablyBound(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	if err := os.WriteFile(filepath.Join(home, ownership.AttemptsSubdir), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agent := &editingAgent{edit: true}
+	gh := &recordingGitHub{}
+	p := newIntegrationPipeline(t, home, manager, agent, gh)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one", Prompt: "x"}}}}}
+	if _, err := p.Run(context.Background(), load, "run1", "HEAD"); err == nil {
+		t.Fatal("want an error when the generation cannot be durably bound")
+	}
+	if agent.calls != 0 {
+		t.Fatalf("agent was launched %d times despite unproven generation binding", agent.calls)
+	}
+	if len(gh.prs) != 0 {
+		t.Fatal("a PR was opened despite the run never having launched")
 	}
 }
 
