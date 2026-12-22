@@ -458,30 +458,40 @@ func TestRequestDrainProof_FailsClosedDespiteGenuineCleanup(t *testing.T) {
 	})
 }
 
-// is finding #4: a reply already decoded from buffered bytes must still
-// never be trusted once ctx is done. afterDrainProofDecode fires right
-// there, deterministically, instead of racing scheduling.
+// is finding #4: an already-decoded reply must never be trusted once ctx
+// is done. Forced both ways so Linux also exercises the no-coverage path.
 func TestRequestDrainProof_CancellationAfterReadFailsClosed(t *testing.T) {
-	origGrace := drainProofGrace
-	drainProofGrace = 2 * time.Second
-	defer func() { drainProofGrace = origGrace }()
+	t.Run("drained", func(t *testing.T) { testCancellationAfterReadFailsClosed(t, true) })
+	t.Run("uncertain (no full coverage)", func(t *testing.T) { testCancellationAfterReadFailsClosed(t, false) })
+}
 
+func testCancellationAfterReadFailsClosed(t *testing.T, fullCoverage bool) {
+	origCoverage, origGrace := drainProofFullCoverage, drainProofGrace
+	drainProofFullCoverage, drainProofGrace = fullCoverage, 2*time.Second
+	defer func() { drainProofFullCoverage, drainProofGrace = origCoverage, origGrace }()
+	wantConcluded := DrainProofUncertain
+	if fullCoverage {
+		wantConcluded = DrainProofDrained
+	}
 	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
 	if _, err := h.Wait(ctx); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	// Reach genuine Drained first, so the cancellation below races a
-	// real affirmative reply, not a pending one.
 	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
-	if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofDrained {
-		t.Fatalf("never reached drained before testing the cancellation race: %+v", reply)
+	if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != wantConcluded {
+		t.Fatalf("status = %q, want %q before testing the cancellation race", reply.Status, wantConcluded)
 	}
 
 	reqCtx, reqCancel := context.WithCancel(context.Background())
-	afterDrainProofDecode = reqCancel
+	hookFired := false
+	afterDrainProofDecode = func() { hookFired = true; reqCancel() }
 	defer func() { afterDrainProofDecode = nil }()
-	if _, err := RequestDrainProof(reqCtx, dir, req); err == nil {
-		t.Fatal("expected an error when ctx is canceled immediately after a reply decodes, even though it decoded Drained")
+	_, err := RequestDrainProof(reqCtx, dir, req)
+	if !hookFired {
+		t.Fatal("afterDrainProofDecode never fired: the cancellation race was never exercised")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled, not a generic connection error", err)
 	}
 	h.Close()
 }
