@@ -40,6 +40,7 @@ import (
 // being dead *before* RecoverManagedAttempt is called again, does
 // restart see ReplaySafe.
 func TestRecoverManagedAttempt_LiveHelperCustodyProvesCleanupBeforeReplay(t *testing.T) {
+	becomeSubreaperForTest(t)
 	dir, permit := fencedAttempt(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -49,7 +50,7 @@ func TestRecoverManagedAttempt_LiveHelperCustodyProvesCleanupBeforeReplay(t *tes
 		t.Fatalf("LaunchFenced: %v", err)
 	}
 	defer h.Close()
-	t.Cleanup(func() { _ = syscall.Kill(-h.PID(), syscall.SIGKILL) })
+	t.Cleanup(func() { stopLaunchForTest(h) })
 	if _, err := h.ResolveStartup(ctx); err != nil {
 		t.Fatalf("ResolveStartup: %v", err)
 	}
@@ -106,6 +107,14 @@ func TestRecoverManagedAttempt_LiveHelperCustodyProvesCleanupBeforeReplay(t *tes
 	// a real restart would never run microseconds after a crash, so
 	// wait for that here instead of asserting against a transient gap.
 	waitForProcessGone(t, helperPID)
+	// IsAlive above already tolerates an unreaped zombie, but
+	// groupIsEmpty's own raw kill(-pgid, 0) check -- the one
+	// RecoverManagedAttempt actually uses -- does not: a genuinely dead
+	// descendant still answers that probe until something reaps it.
+	// becomeSubreaperForTest made this process the descendant's parent
+	// once the agent died, so this blocks for a real, deterministic
+	// reap, never a timing guess.
+	reapDescendant(t, descendantPID)
 
 	decision, err = RecoverManagedAttempt(ctx, dir)
 	if err != nil {
@@ -251,4 +260,20 @@ func waitForProcessGone(t *testing.T, pid int) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// stopLaunchForTest tears a LaunchHandle down through its own API, never
+// a raw numeric signal of this test's own: Run already handles "nothing
+// has happened yet" (requests a stop and waits for the real dedicated
+// helper's own confirmed cleanup, which reaches every group member,
+// descendants included) and "the leader already crashed and Run already
+// returned" (returns the stored report immediately -- Run may be called
+// repeatedly) with the same call, so a cleanup registered unconditionally
+// right after launch is always correct and never risks signalling a
+// group that is already gone or that another process has since reused.
+func stopLaunchForTest(h *LaunchHandle) {
+	stopCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.Run(stopCtx, nil)
+	h.Close()
 }

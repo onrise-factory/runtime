@@ -83,9 +83,14 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 // reconcileSurvivingGroup never signals anything: a live leader is
 // preserved like a live helper, no check-then-kill. Only once it is
 // confirmed dead does this check whether its group already emptied,
-// via verifyGroupHasNoSurvivor below, and never by a numeric liveness
-// guess of its own; see errDeadLeaderGroup for why no such guess may
-// ever stand in for that.
+// via the plain, unsignalled groupIsEmpty probe -- never a /proc scan
+// standing in as proof: a scan enumerates at one instant and cannot see
+// a fork that lands after it reads, nor any member hidden from it (a
+// different mount or PID namespace, an unreadable entry), so it can
+// only ever be additional ambiguity, never certainty, about a group
+// this process never itself signalled. A nonempty or ambiguous result
+// here always reconciles; see errDeadLeaderGroup for why no numeric
+// liveness guess may ever stand in for real, independent proof.
 func reconcileSurvivingGroup(id Identity) error {
 	if live, err := DefaultLookup(id.PID); err == nil {
 		if live.StartTime == id.StartTime {
@@ -94,52 +99,26 @@ func reconcileSurvivingGroup(id Identity) error {
 	} else if !errors.Is(err, ErrProcessNotFound) {
 		return err
 	}
-	if verifyGroupHasNoSurvivor(id.GroupID) {
+	if groupIsEmpty(id.GroupID) {
 		return nil
 	}
 	return errDeadLeaderGroup(id)
 }
 
-// verifyGroupHasNoSurvivor independently settles, without ever sending
-// id.GroupID a signal of its own, whether anything in it is currently
-// alive. groupIsEmpty alone is not enough: it also reports "not empty"
-// for a group holding only zombies this package's own helper, or
-// another ancestor, has not yet been scheduled to reap, which a
-// just-finished, genuinely verified cleanup leaves behind for an
-// indeterminate but normally brief moment -- a real, scheduling-only
-// gap, never proof that anything is actually still running.
-// groupMembersAllZombieOrGone scans every process in /proc directly by
-// its current state, settling that gap the same way Stop's own
-// post-signal confirmation does, but here with no signal of ours
-// involved at all: every member genuinely alive (state neither Z nor
-// X) correctly still refuses, including an unrelated process that has
-// only coincidentally reused this exact pgid number -- that one is
-// still live and this never signals it, so nothing is misattributed
-// either way. Ambiguous evidence (ok == false: an unreadable /proc
-// entry, or Darwin, where no such scan exists) is never treated as
-// safe.
-func verifyGroupHasNoSurvivor(pgid int) bool {
-	if groupIsEmpty(pgid) {
-		return true
-	}
-	allZombie, ok := groupMembersAllZombieOrGone(pgid)
-	return ok && allZombie
-}
-
-// errDeadLeaderGroup reports that id's leader is confirmed dead but
-// verifyGroupHasNoSurvivor could not independently settle that nothing
-// in its group is still alive, with no stable way left to prove who
-// those members now are. A live-or-dead recheck of id.PID, however
-// close to a signal, can never settle it on its own: the OS can have
-// handed id.PID to an unrelated process that became a new, same-
-// numbered group leader and is itself still running. No PID or PGID
-// check distinguishes that from the harmless case where nothing was
-// ever reused; verifyGroupHasNoSurvivor's direct, unsignalled state
-// scan is what actually tells them apart, and this is reached only when
-// even that could not settle it. Until a stronger authority exists --
-// a dedicated cgroup per launch (membership fixed regardless of PID
-// reuse), or the dedicated helper retaining a pidfd across its own exit
-// -- fail closed rather than risk signalling a stranger's group.
+// errDeadLeaderGroup reports that id's leader is confirmed dead but its
+// group is not empty, with no stable way left to prove who those
+// members now are -- including a group holding only a genuinely dead
+// descendant still awaiting reap, which this deliberately cannot tell
+// apart from one truly still running. A live-or-dead recheck of
+// id.PID, however close to a signal, can never settle it either: the
+// OS can have handed id.PID to an unrelated process that became a new,
+// same-numbered group leader and is itself still running. No PID or
+// PGID check, and no scan of this process's own, distinguishes any of
+// that from the harmless case where nothing was ever reused. Until a
+// stronger authority exists -- a dedicated cgroup per launch
+// (membership fixed regardless of PID reuse), or the dedicated helper
+// retaining a pidfd across its own exit -- fail closed rather than
+// risk signalling a stranger's group.
 func errDeadLeaderGroup(id Identity) error {
 	return fmt.Errorf("%w: attempt leader %d is dead and group %d cannot be attributed without PID/PGID reuse risk; no stable authority to signal it", ownership.ErrReconciliationRequired, id.PID, id.GroupID)
 }
