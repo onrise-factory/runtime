@@ -29,6 +29,17 @@ type compositeExecutor struct {
 	reason  string
 }
 
+// ManagedLaunchSteps is the durable stage order the engine records before
+// admitting a recovered attempt. A missing later record is safe only when
+// the first stage was fenced before launch authorization.
+func (e *compositeExecutor) ManagedLaunchSteps() []string {
+	steps := make([]string, len(e.factory.Pipeline.Stages))
+	for i := range steps {
+		steps[i] = strconv.Itoa(i) + "/" + string(core.StepRunAgent)
+	}
+	return steps
+}
+
 func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core.StepResult, error) {
 	for i, stage := range e.factory.Pipeline.Stages {
 		committed, err := stageCommitted(ctx, input.WorkDir, string(e.attempt.ID), i)

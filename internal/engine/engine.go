@@ -11,11 +11,13 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	_ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite" // registers the "sqlite" database/sql driver name Config.SQLiteSystemDB needs
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 // appName is DBOS Config.AppName: required, and must match
@@ -130,6 +133,24 @@ type Engine struct {
 	// admitted holds attempt IDs AdmitManagedAttempt verified, for this
 	// process's lifetime only -- never persisted, so a restart starts empty.
 	admitted sync.Map
+	claimsMu sync.Mutex
+	claims   map[string]*os.File
+
+	// managedGeneration, set by WithManagedGeneration, is the durable
+	// generation (ownership.BindGeneration's own value) this Engine's one
+	// attempt is bound to. Zero (the default, every existing caller) keeps
+	// Start writing the legacy, unmanaged attemptRow exactly as before;
+	// non-zero makes Start bind a managed row at that generation instead
+	// (Factory #100's activation -- the pipeline mints this value before
+	// Open, so the engine's own binding and the host's later fenced launch
+	// agree on one generation, never two independently minted ones).
+	managedGeneration uint64
+
+	// ownershipRecover decides whether a managed, unadmitted attempt's
+	// launch evidence proves it is safe to replay. Defaulted to the real
+	// ownership.Recover in Open; always that function in production, so
+	// this is not a flag -- just a seam a test can still point elsewhere.
+	ownershipRecover func(context.Context, string) (ownership.Decision, error)
 
 	// workDirFunc computes the worktree directory for one run's attempt.
 	// Always e.defaultWorkDir in production; the harness shim overrides
@@ -152,6 +173,14 @@ type Option func(*Engine)
 // cached by the Engine's launchOnce, so this Engine cannot retry it.
 func WithPrelaunchCheck(check func() error) Option {
 	return func(e *Engine) { e.prelaunchCheck = check }
+}
+
+// WithManagedGeneration binds this Engine's one attempt to generation
+// (ownership.BindGeneration's own durable value for it), so Start marks
+// it managed instead of writing the legacy unmanaged row. generation == 0
+// (the default) leaves Start's unmanaged path unchanged.
+func WithManagedGeneration(generation uint64) Option {
+	return func(e *Engine) { e.managedGeneration = generation }
 }
 
 // stepExecution tracks one attempt's currently executing step, so Cancel
@@ -199,8 +228,9 @@ type attemptRow struct {
 	Delivered        bool
 
 	// Managed and Generation are Gate 2's binding, set by bindManagedAttempt.
-	Managed    bool
-	Generation uint64
+	Managed     bool
+	Generation  uint64
+	LaunchSteps string
 }
 
 // Open builds (but does not Launch) an Engine sharing home's onrise.db
@@ -256,9 +286,12 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 		return nil, errors.New("engine: DBOS executor ID overridden; ownership cannot be proven")
 	}
 
-	e := &Engine{store: store, exec: exec, home: home, db: db, logFile: logFile, ctx: dctx, shutdownTimeout: defaultShutdownTimeout, activeSteps: make(map[string]chan struct{}), activeStarts: make(map[chan struct{}]struct{})}
+	e := &Engine{store: store, exec: exec, home: home, db: db, logFile: logFile, ctx: dctx, shutdownTimeout: defaultShutdownTimeout, activeSteps: make(map[string]chan struct{}), activeStarts: make(map[chan struct{}]struct{}), claims: make(map[string]*os.File)}
 	for _, opt := range opts {
 		opt(e)
+	}
+	if e.ownershipRecover == nil {
+		e.ownershipRecover = ownership.Recover
 	}
 	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
@@ -320,7 +353,14 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 			// than silently no-oping.
 			return fmt.Errorf("%w: %v", ErrShutdownIncomplete, err)
 		}
-		closeErr := errors.Join(logFile.Close(), db.Close(), unlockExecutor(owner))
+		var claimErr error
+		e.claimsMu.Lock()
+		for id, claim := range e.claims {
+			claimErr = errors.Join(claimErr, unlockExecutor(claim))
+			delete(e.claims, id)
+		}
+		e.claimsMu.Unlock()
+		closeErr := errors.Join(logFile.Close(), db.Close(), unlockExecutor(owner), claimErr)
 		e.closed = true
 		return closeErr
 	}
@@ -359,6 +399,10 @@ func (e *Engine) ensureLaunched() error {
 		e.onLaunchAttempt()
 	}
 	e.launchOnce.Do(func() {
+		if err := e.claimPendingManaged(); err != nil {
+			e.launchErr = err
+			return
+		}
 		if e.prelaunchCheck != nil {
 			if err := e.prelaunchCheck(); err != nil {
 				e.launchErr = err
@@ -371,6 +415,123 @@ func (e *Engine) ensureLaunched() error {
 		}
 	})
 	return e.launchErr
+}
+
+// claimPendingManaged runs before DBOS Launch, which may itself replay PENDING workflows.
+// The stable lock is held until shutdown has drained every workflow.
+func (e *Engine) claimPendingManaged() error {
+	rows, err := e.listAttempts(context.Background())
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if !row.Managed {
+			continue
+		}
+		run, err := e.getRun(context.Background(), row.RunID)
+		if err != nil {
+			return err
+		}
+		if run.State.IsTerminal() {
+			continue
+		}
+		if !e.claimManaged(row.AttemptID) {
+			return fmt.Errorf("engine: managed attempt %s is claimed by another engine", row.AttemptID)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) claimManaged(attemptID string) bool {
+	e.claimsMu.Lock()
+	defer e.claimsMu.Unlock()
+	if e.claims[attemptID] != nil {
+		return true
+	}
+	claim, ok, err := tryExecutorLock(e.home, "managed:"+attemptID)
+	if err != nil || !ok {
+		return false
+	}
+	e.claims[attemptID] = claim
+	return true
+}
+
+func (e *Engine) hasClaim(attemptID string) bool {
+	e.claimsMu.Lock()
+	defer e.claimsMu.Unlock()
+	return e.claims[attemptID] != nil
+}
+
+func (e *Engine) managedLaunchSteps() ([]string, error) {
+	steps := []string{runAgentCheckName}
+	if provider, ok := e.exec.(interface{ ManagedLaunchSteps() []string }); ok {
+		steps = provider.ManagedLaunchSteps()
+	}
+	if len(steps) == 0 {
+		return nil, ErrManagedProofRequired
+	}
+	seen := make(map[string]bool, len(steps))
+	for _, step := range steps {
+		if seen[step] {
+			return nil, ErrManagedProofRequired
+		}
+		if _, err := ownership.LaunchID("attempt", step); err != nil {
+			return nil, err
+		}
+		seen[step] = true
+	}
+	return steps, nil
+}
+
+// proveManagedLaunches accepts only the first expected launch fenced before
+// authorization and no other launch evidence. Any later or foreign record
+// means the attempt may already have progressed and needs reconciliation.
+func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool {
+	var baseCommit string
+	if err := e.db.QueryRowContext(ctx, `SELECT base_commit FROM attempts WHERE id = ? AND run_id = ?`, row.AttemptID, row.RunID).Scan(&baseCommit); err != nil || baseCommit != row.BaseCommit {
+		return false
+	}
+	actual, fresh, err := ownership.ReserveGeneration(e.home, row.AttemptID)
+	if err != nil || fresh || actual != row.Generation {
+		return false
+	}
+	var steps []string
+	if err := json.Unmarshal([]byte(row.LaunchSteps), &steps); err != nil || len(steps) == 0 {
+		return false
+	}
+	expected, err := e.managedLaunchSteps()
+	if err != nil || len(expected) != len(steps) {
+		return false
+	}
+	for i := range steps {
+		if steps[i] != expected[i] {
+			return false
+		}
+	}
+	dir := filepath.Join(ownership.AttemptDir(e.home, row.AttemptID), ownership.LaunchesSubdir)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		return false
+	}
+	want, err := ownership.LaunchID(row.AttemptID, steps[0])
+	if err != nil || entries[0].Name() != want || !entries[0].IsDir() {
+		return false
+	}
+	launchDir, err := ownership.LaunchDir(e.home, row.AttemptID, steps[0])
+	if err != nil {
+		return false
+	}
+	decision, err := e.ownershipRecover(ctx, launchDir)
+	if err != nil || decision != ownership.FencedDecision {
+		return false
+	}
+	lock, err := ownership.Acquire(ctx, launchDir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = lock.Close() }()
+	record, err := lock.Read()
+	return err == nil && record.Phase == ownership.Fenced && record.Generation == row.Generation && record.Attempt == filepath.Base(launchDir) && strings.TrimSpace(record.Nonce) != ""
 }
 
 // DBOS Launch only auto-recovers this engine's unique executor ID. Claim each
@@ -498,12 +659,25 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		BaseCommit: attempt.BaseCommit,
 		WorkDir:    e.workDir(runID),
 	}
-	touched, err := e.saveAttemptRow(ctx, row)
-	if err != nil {
-		return err
-	}
-	if !touched {
-		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, attemptID)
+	if e.managedGeneration != 0 {
+		actual, fresh, err := ownership.ReserveGeneration(e.home, attemptID)
+		if err != nil {
+			return err
+		}
+		if fresh || actual != e.managedGeneration {
+			return fmt.Errorf("%w: attempt %s", ErrManagedAttemptGenerationMismatch, attemptID)
+		}
+		if err := e.bindManagedAttempt(ctx, row, e.managedGeneration); err != nil {
+			return err
+		}
+	} else {
+		touched, err := e.saveAttemptRow(ctx, row)
+		if err != nil {
+			return err
+		}
+		if !touched {
+			return fmt.Errorf("%w: attempt %s", ErrManagedAttemptConflict, attemptID)
+		}
 	}
 	if e.onIntentRecorded != nil {
 		if err := e.onIntentRecorded(runID, attemptID); err != nil {
@@ -690,8 +864,8 @@ func (e *Engine) deliverAndMarkDecision(ctx context.Context, attemptID, gate, ap
 	return e.markDecisionDelivered(ctx, attemptID)
 }
 
-// AdmitManagedAttempt is Gate 2's admission seam, called once a separate
-// (out-of-scope) activation branch verifies attemptID's proof at generation.
+// AdmitManagedAttempt admits only a claimed attempt whose durable launch
+// evidence and generation match its bound row.
 func (e *Engine) AdmitManagedAttempt(ctx context.Context, attemptID string, generation uint64) error {
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
@@ -705,6 +879,9 @@ func (e *Engine) AdmitManagedAttempt(ctx context.Context, attemptID string, gene
 	}
 	if generation != row.Generation {
 		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptGenerationMismatch, attemptID)
+	}
+	if !e.claimManaged(attemptID) || !e.proveManagedLaunches(ctx, row) {
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptUnproven, attemptID)
 	}
 	e.admitted.Store(attemptID, generation)
 	return nil
@@ -764,6 +941,19 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 // killed before ever calling RunWorkflow. With zero unfinished attempts
 // recorded, this is just the Launch call, which returns in well under a
 // second (AC4).
+//
+// Before touching any managed, unadmitted attempt, Recover first asks the
+// verified ownership layer (ownership.Recover, over the launch directory
+// its own real launch reserved) whether that attempt's launch evidence
+// proves replay is safe. Only a launch that never crossed authorization
+// (ownership.FencedDecision) admits it, in this process only, exactly as
+// AdmitManagedAttempt would; any other answer -- including no evidence at
+// all, a live launch still outstanding, or a lock this call cannot
+// acquire -- changes nothing here, so the attempt stays parked (a workflow
+// with no DBOS record yet is moved to needs_reconcile below; one already
+// mid-flight keeps parking itself at its own awaitAdmission call). Nothing
+// here ever signals the attempt or its process: admitting only lets the
+// existing replay path proceed on its own.
 func (e *Engine) Recover(ctx context.Context) error {
 	if err := e.ensureLaunched(); err != nil {
 		return err
@@ -779,6 +969,19 @@ func (e *Engine) Recover(ctx context.Context) error {
 	known := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		known[row.AttemptID] = true
+		run, err := e.getRun(ctx, row.RunID)
+		if err != nil {
+			return err
+		}
+		if run.State.IsTerminal() {
+			continue
+		}
+
+		if row.Managed && !e.isAttemptAdmittedNow(row.AttemptID) {
+			if e.hasClaim(row.AttemptID) && e.proveManagedLaunches(ctx, row) {
+				e.admitted.Store(row.AttemptID, row.Generation)
+			}
+		}
 
 		if _, err := tdbos.RetrieveWorkflow[attemptResult](e.ctx, row.AttemptID); err != nil {
 			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {

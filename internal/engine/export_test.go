@@ -2,11 +2,13 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 // ClosedForTest reports whether Close has actually released the backing
@@ -24,6 +26,12 @@ func ProbeBackingForTest(e *Engine) error {
 	}
 	_, err := e.logFile.Stat()
 	return err
+}
+
+// ForceAdmitManagedAttemptForTest exercises the workflow's admission gate
+// without fabricating ownership evidence in tests of unrelated behavior.
+func ForceAdmitManagedAttemptForTest(e *Engine, attemptID string, generation uint64) {
+	e.admitted.Store(attemptID, generation)
 }
 
 // SetShutdownTimeoutForTest overrides the timeout Close's single call to
@@ -143,6 +151,15 @@ func BaseCommitForAttemptForTest(ctx context.Context, e *Engine, attemptID strin
 
 // BindManagedAttemptForTest calls bindManagedAttempt directly.
 func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, attempt core.Attempt, generation uint64) error {
+	var existing string
+	err := e.db.QueryRowContext(ctx, `SELECT run_id FROM attempts WHERE id = ?`, attempt.ID).Scan(&existing)
+	if err == sql.ErrNoRows {
+		if err := e.store.WithTx(ctx, func(tx core.StoreTx) error { return tx.RecordAttemptIntent(ctx, runID, attempt) }); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
 	return e.bindManagedAttempt(ctx, attemptRow{
 		AttemptID:  string(attempt.ID),
 		RunID:      runID,
@@ -178,6 +195,15 @@ func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowSt
 func MarkManagedForTest(ctx context.Context, e *Engine, attemptID string, generation uint64) error {
 	_, err := e.db.ExecContext(ctx, `UPDATE engine_attempts SET managed = 1, generation = ? WHERE attempt_id = ?`, generation, attemptID)
 	return err
+}
+
+// OwnershipLaunchDirForTest returns the ownership launch directory
+// Recover's own ownership-verified admission consults for attemptID, so a
+// test can reserve/launch real evidence at exactly the path the production
+// code reads back -- without this package exporting runAgentCheckName
+// itself.
+func OwnershipLaunchDirForTest(e *Engine, attemptID string) (string, error) {
+	return ownership.LaunchDir(e.home, attemptID, runAgentCheckName)
 }
 
 // CountApprovalNotificationsForTest counts the rows DBOS's own
