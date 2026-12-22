@@ -1,12 +1,14 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/procs"
@@ -101,13 +103,13 @@ func (r *Runner) RunCommand(ctx context.Context, command Command, dir string, ti
 	cmd.Stdin = strings.NewReader("")
 	cmd.Env = commandEnv(dir)
 	cmd.WaitDelay = time.Second
-	var stdout, stderr strings.Builder
+	var stdout, stderr cappedOutput
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	finish := func() {
 		attempt.DurationMillis = max(0, time.Since(start).Milliseconds())
-		attempt.Stdout = stdout.String()
-		attempt.Stderr = stderr.String()
+		attempt.Stdout, attempt.StdoutTruncated = stdout.result()
+		attempt.Stderr, attempt.StderrTruncated = stderr.result()
 	}
 	if err = ctx.Err(); err != nil {
 		return Attempt{}, err
@@ -161,4 +163,29 @@ func commandEnv(dir string) []string {
 		env = append(env, v)
 	}
 	return append(env, "PWD="+dir)
+}
+
+type cappedOutput struct {
+	mu        sync.Mutex
+	data      bytes.Buffer
+	truncated bool
+}
+
+func (w *cappedOutput) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := len(p)
+	available := OutputLimit - w.data.Len()
+	if available < n {
+		w.truncated = true
+		p = p[:max(0, available)]
+	}
+	_, _ = w.data.Write(p)
+	return n, nil
+}
+
+func (w *cappedOutput) result() (string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.data.String(), w.truncated
 }

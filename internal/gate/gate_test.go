@@ -91,3 +91,18 @@ func TestRunCommand_TimeoutStopsChild(t *testing.T) {
 		t.Fatalf("child %d still alive", pid)
 	}
 }
+
+func TestRunCommand_OutputLimit(t *testing.T) {
+	command := Command{Argv: []string{"sh", "-c", "head -c 10485761 /dev/zero; head -c 10485761 /dev/zero >&2; touch finished"}}
+	dir := t.TempDir()
+	got, err := New().RunCommand(context.Background(), command, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ExitCode != 0 || len(got.Stdout) != OutputLimit || len(got.Stderr) != OutputLimit || !got.StdoutTruncated || !got.StderrTruncated {
+		t.Fatalf("output lengths %d/%d flags %t/%t exit %d", len(got.Stdout), len(got.Stderr), got.StdoutTruncated, got.StderrTruncated, got.ExitCode)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
+		t.Fatal(err)
+	}
+}
