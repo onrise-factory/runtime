@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
@@ -29,6 +30,7 @@ func startAgent(env *harness.Env) (*exec.Cmd, *bufio.Scanner, error) {
 		"-sleep=1ms",
 		"-child-sleep="+agentChildSleep,
 		"-child-exit=0",
+		"-child-record-dir="+env.Home,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -84,18 +86,35 @@ func drainAndReap(cmd *exec.Cmd, scanner *bufio.Scanner) {
 // agent's whole process group, announce K3, then record the result commit.
 // It is a direct adaptation of spike/harness/stub/engine.go's runAgent,
 // minus the DBOS-step wrapping (added by its caller, runAttempt).
-func runAgentStep(env *harness.Env, baseCommit string) (string, error) {
+func runAgentStep(env *harness.Env, baseCommit string) (resultCommit string, err error) {
 	cmd, scanner, err := startAgent(env)
 	if err != nil {
 		return "", err
 	}
+	tracked := false
+	defer func() {
+		if !tracked {
+			cleanupErr := harness.KillProcessGroupUntilDead(cmd.Process.Pid, 5*time.Second)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
 	existing, err := readProcs(env.Home)
 	if err != nil {
 		return "", err
 	}
-	if err := writeProcs(env.Home, append(existing, procEntry{PID: cmd.Process.Pid, Role: "agent"})); err != nil {
+	id, err := procs.DefaultLookup(cmd.Process.Pid)
+	if err != nil {
+		return "", fmt.Errorf("reading identity of just-started agent pid %d: %w", cmd.Process.Pid, err)
+	}
+	if id.StartTime <= 0 || id.GroupID != cmd.Process.Pid {
+		return "", fmt.Errorf("invalid identity of just-started agent pid %d", cmd.Process.Pid)
+	}
+	if err := writeProcs(env.Home, append(existing, procEntry{PID: id.PID, Role: "agent", StartTime: id.StartTime})); err != nil {
 		return "", err
 	}
+	tracked = true
 	if err := env.Announce(harness.KillPoint("K2")); err != nil {
 		return "", err
 	}
@@ -106,7 +125,7 @@ func runAgentStep(env *harness.Env, baseCommit string) (string, error) {
 	if err := agentStepExtra(env.WorktreeDir); err != nil {
 		return "", err
 	}
-	resultCommit, err := commitWorktree(env.WorktreeDir, "result")
+	resultCommit, err = commitWorktree(env.WorktreeDir, "result")
 	if err != nil {
 		return "", err
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/onrise-factory/runtime/spike/harness"
 )
 
 func buildRecoveryBinary(t *testing.T) string {
@@ -135,6 +138,35 @@ func TestRun_ChildMode_InProcess_NeverCrashesTheNetpoller(t *testing.T) {
 
 	runtime.GC()
 	time.Sleep(20 * time.Millisecond)
+}
+
+// TestChildFailureCause_RealStubInvalidHome_ClassifiesAsInvalidHome is
+// the producer-level regression for childFailureCause: it calls the
+// real registered "stub" engine's Approve (harness.Lookup("stub"),
+// spike/harness/stub/engine.go) with an empty env.Home, the same
+// misconfiguration a real child invocation could pass, so the error
+// handed to childFailureCause is whatever validEnvHome's real
+// ErrInvalidHome-wrapping failure actually is, never a hand-constructed
+// stand-in. This proves the errors.Is branch above actually matches
+// what the real stub engine's approve path can genuinely produce, and
+// that the fixed "invalid-home" cause it returns never carries
+// env.Home's own text (there is none to carry: env.Home is "" here).
+func TestChildFailureCause_RealStubInvalidHome_ClassifiesAsInvalidHome(t *testing.T) {
+	e, ok := harness.Lookup("stub")
+	if !ok {
+		t.Fatal(`harness.Lookup("stub") = false, want the stub engine registered`)
+	}
+	err := e.Approve(context.Background(), &harness.Env{Home: ""}, harness.ApprovalDecision{
+		Gate: "g1", Attempt: "a1", Approver: "alice", Approved: true,
+	})
+	if err == nil {
+		t.Fatal("stub Approve with empty env.Home = nil error, want a failure")
+	}
+
+	got := childFailureCause(err)
+	if got != "invalid-home" {
+		t.Errorf("childFailureCause(%v) = %q, want %q", err, got, "invalid-home")
+	}
 }
 
 // TestMain_ChildMode_MarkerSetButFDsNotPipes_ExitsTwo is the regression

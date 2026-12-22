@@ -2,10 +2,14 @@ package dbos
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
@@ -77,6 +81,52 @@ func TestRunAgentStep_SpawnsOneAgent_WritesProcsBeforeK2(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Role != "agent" || entries[0].PID == 0 {
 		t.Fatalf("procs.json entries = %+v, want exactly one agent entry with a non-zero PID", entries)
+	}
+	var recorded []struct {
+		StartTime int64 `json:"start_time"`
+	}
+	if err := json.Unmarshal(data, &recorded); err != nil || len(recorded) != 1 || recorded[0].StartTime <= 0 {
+		t.Fatalf("agent start-time identity missing from procs.json: %s (%v)", data, err)
+	}
+}
+
+func TestStartAgent_ChildRecordsIndependentIdentity(t *testing.T) {
+	env, _ := recordingEnv(t, buildFakeAgent(t))
+	cmd, scanner, err := startAgent(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		deadline := time.Now().Add(time.Second)
+		for harness.ProcessGroupAlive(cmd.Process.Pid) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if harness.ProcessGroupAlive(cmd.Process.Pid) {
+			t.Errorf("owned agent group %d survived test teardown", cmd.Process.Pid)
+		}
+	}()
+	childPID, err := awaitAction(scanner, "spawn_child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.Home, fmt.Sprintf("child-%d.json", cmd.Process.Pid))
+	deadline := time.Now().Add(2 * time.Second)
+	var data []byte
+	for time.Now().Before(deadline) {
+		data, err = os.ReadFile(path) //nolint:gosec // private test home and owned agent PID
+		if err == nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("child %d did not record identity: %v", childPID, err)
+	}
+	var child procs.Identity
+	if err := json.Unmarshal(data, &child); err != nil || child.PID != childPID || child.StartTime <= 0 || child.GroupID != cmd.Process.Pid {
+		t.Fatalf("invalid child identity: %+v (%v)", child, err)
 	}
 }
 

@@ -2,10 +2,12 @@ package stub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
 
@@ -112,17 +114,39 @@ func (e *engine) ensureResult(env *harness.Env, baseCommit string) error {
 // cleanupLeftovers fallback -- before announcing K3 and recording the
 // result commit.
 func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit string, err error) {
-	cmd, scanner, err := startAgent(env)
+	return e.runAgentWithStart(env, baseCommit, startAgent, procs.DefaultLookup)
+}
+
+func (e *engine) runAgentWithStart(env *harness.Env, baseCommit string, start agentStarter, lookup func(int) (procs.Identity, error)) (resultCommit string, err error) {
+	cmd, scanner, err := start(env)
 	if err != nil {
 		return "", err
 	}
+	tracked := false
+	defer func() {
+		if !tracked {
+			cleanupErr := killGroupUntilDead(cmd.Process.Pid, 5*time.Second)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
 	existing, err := readProcs(env)
 	if err != nil {
 		return "", err
 	}
-	if err := writeProcs(env, append(existing, procEntry{PID: cmd.Process.Pid, Role: "agent"})); err != nil {
+	id, err := lookup(cmd.Process.Pid)
+	if err != nil {
+		return "", fmt.Errorf("reading identity of just-started agent pid %d: %w", cmd.Process.Pid, err)
+	}
+	if id.StartTime <= 0 || id.GroupID != cmd.Process.Pid {
+		return "", fmt.Errorf("invalid identity of just-started agent pid %d", cmd.Process.Pid)
+	}
+	entry := procEntry{PID: cmd.Process.Pid, Role: "agent", StartTime: id.StartTime}
+	if err := writeProcs(env, append(existing, entry)); err != nil {
 		return "", err
 	}
+	tracked = true
 	if err := announce(env, "K2"); err != nil {
 		return "", err
 	}
@@ -151,7 +175,9 @@ func (e *engine) runAgent(env *harness.Env, baseCommit string) (resultCommit str
 	// a zombie when it returns success; ProcessGroupAlive already treats
 	// a zombie as not alive, and drainAndReap below still reaps it.
 	if err := killGroupUntilDead(cmd.Process.Pid, 5*time.Second); err != nil {
-		return "", err
+		if cleanupErr := cleanupLeftoverProcesses(env); cleanupErr != nil {
+			return "", errors.Join(err, cleanupErr)
+		}
 	}
 	// Synchronous, not backgrounded: CheckI5 must never race a reap this
 	// call started but did not wait for. The kill already made the
