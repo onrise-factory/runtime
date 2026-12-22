@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -879,6 +881,33 @@ func waitForProcessGone(t *testing.T, pid int) {
 	}
 }
 
+// waitForOwnershipPhase polls dir's own ownership record until it
+// reports phase, bounded: waitForProcessGone confirms the real
+// dedicated helper process itself has exited, but that is still only
+// a proxy for its last write having actually landed -- this instead
+// re-reads the one piece of state Pipeline.Recover itself relies on,
+// directly, until it is observed in the exact phase a caller is about
+// to depend on, closing the gap a CI run once caught between "the
+// helper process is gone" and "its Complete record is visible here."
+func waitForOwnershipPhase(t *testing.T, dir, phase string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lock, err := ownership.Acquire(context.Background(), dir)
+		if err == nil {
+			record, readErr := lock.Read()
+			_ = lock.Close()
+			if readErr == nil && record.Phase == phase {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ownership record at %s never reached phase %q", dir, phase)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // stopLaunchForTest tears a LaunchHandle down through its own API, never
 // a raw numeric signal of this test's own: Run already handles "nothing
 // has happened yet" (requests a stop and waits for the real dedicated
@@ -1005,6 +1034,11 @@ func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing
 	// once the agent died, so this blocks for a real, deterministic
 	// reap, never a timing guess.
 	reapDescendant(t, descendantPID)
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForOwnershipPhase(t, dir, ownership.Complete)
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
@@ -1017,24 +1051,68 @@ func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing
 	}
 }
 
+// cleanupHoldHelperOnce builds procs' own test-only cleanupholdhelper
+// command exactly once per test binary run, with the
+// procs_test_cleanup_hold build tag: a real, separate executable
+// that, purely by importing internal/procs for its side effect, gets
+// the exact same re-exec dispatch as the real dedicated launch parent,
+// plus -- only because of that tag -- the bounded cleanup-hold
+// rendezvous the tag compiles in. It is never part of this module's
+// own build graph: testdata is skipped by every Go tool's package
+// discovery, so no production or default gate build ever sees it.
+var (
+	cleanupHoldHelperOnce sync.Once
+	cleanupHoldHelperPath string
+	cleanupHoldHelperErr  error
+)
+
+func buildCleanupHoldHelper(t *testing.T) string {
+	t.Helper()
+	cleanupHoldHelperOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "cleanupholdhelper")
+		if err != nil {
+			cleanupHoldHelperErr = err
+			return
+		}
+		out := filepath.Join(dir, "cleanupholdhelper")
+		cmd := exec.Command("go", "build", "-tags", "procs_test_cleanup_hold", "-o", out, //nolint:gosec // test-only: fixed args, no attacker-controlled input
+			"github.com/onrise-factory/runtime/internal/procs/testdata/cleanupholdhelper")
+		if output, buildErr := cmd.CombinedOutput(); buildErr != nil {
+			cleanupHoldHelperErr = fmt.Errorf("building cleanupholdhelper: %w: %s", buildErr, output)
+			return
+		}
+		cleanupHoldHelperPath = out
+	})
+	if cleanupHoldHelperErr != nil {
+		t.Fatal(cleanupHoldHelperErr)
+	}
+	return cleanupHoldHelperPath
+}
+
 // realHelperCustodyLaunchWithDyingLeader launches a real, genuine
 // procs.LaunchFenced agent whose leader exits almost immediately after
-// backgrounding a surviving descendant in its own group, and holds the
-// real dedicated helper -- via procs.TestCleanupHoldFIFOEnv, a
-// rendezvous that crosses the actual re-exec process boundary, never a
-// sleep or a race against this package's own reaction time -- at the
-// exact point where it has already confirmed the leader's own exit but
-// has not yet signalled the group: leader dead, descendant alive,
-// cleanup genuinely paused, never simulated. Opening the hold FIFO for
-// writing below blocks until the real helper's own awaitTestCleanupRelease
-// has opened it for reading, which is proof, not an assumption, that
-// the pause was actually reached. release unblocks the real cleanup;
-// it is safe to call more than once (a t.Cleanup calls it again as a
-// safety net using LIFO ordering, after any explicit call the test
-// itself already made).
+// backgrounding a surviving descendant in its own group, with
+// buildCleanupHoldHelper's own test-only executable standing in as the
+// dedicated launch parent (via procs.SetLaunchParentExecutableForTest),
+// and holds it -- via procs.TestCleanupHoldFIFOEnv, a rendezvous that
+// crosses the actual re-exec process boundary, never a sleep or a race
+// against this package's own reaction time -- at the exact point
+// where it has already confirmed the leader's own exit but has not
+// yet signalled the group: leader dead, descendant alive, cleanup
+// genuinely paused, never simulated, and never present in the
+// module's own binary or its own test binary. Opening the hold FIFO
+// for writing below blocks until that real helper process's own
+// rendezvous has opened it for reading, which is proof, not an
+// assumption, that the pause was actually reached. release unblocks
+// the real cleanup; it is safe to call more than once (a t.Cleanup
+// calls it again as a safety net using LIFO ordering, after any
+// explicit call the test itself already made).
 func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID, helperPID int, release func()) {
 	t.Helper()
 	becomeSubreaperForTest(t)
+
+	helperExe := buildCleanupHoldHelper(t)
+	t.Cleanup(procs.SetLaunchParentExecutableForTest(helperExe))
 
 	fifoPath := filepath.Join(t.TempDir(), "hold")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
@@ -1174,6 +1252,11 @@ func TestRecover_ManagedAttemptDeadLeaderDescendantReapedAfterHeldCleanupReplays
 	// to be final.
 	waitForProcessGone(t, helperPID)
 	reapDescendant(t, descendantPID)
+	dir, err := ownership.LaunchDir(home, "attempt1", testManagedStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForOwnershipPhase(t, dir, ownership.Complete)
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)

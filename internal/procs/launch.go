@@ -25,6 +25,26 @@ const probeLimit = 5 * time.Second
 const launchLimit = 10 * time.Second
 const waitLimit = 5 * time.Second
 
+// launchParentExecutableFn names the binary LaunchFenced re-execs as
+// the dedicated launch parent. Indirected, like signalGroupFn, so a
+// test may point it at a separately built, test-only executable
+// instead of this process's own binary -- never by reading anything
+// from the environment, and with no effect on any caller that never
+// overrides it, which is every production caller.
+var launchParentExecutableFn = os.Executable
+
+// SetLaunchParentExecutableForTest points LaunchFenced's own re-exec
+// target at exe instead of this process's own binary until restore is
+// called. Exported for a test outside this package (e.g. one standing
+// up a separately built, test-only helper executable); nothing in
+// this package, and no production path, ever calls it itself, and
+// calling it has no effect on anything already launched.
+func SetLaunchParentExecutableForTest(exe string) (restore func()) {
+	prev := launchParentExecutableFn
+	launchParentExecutableFn = func() (string, error) { return exe, nil }
+	return func() { launchParentExecutableFn = prev }
+}
+
 var ErrUnsafeCommand = errors.New("procs: unsafe launch command")
 var ErrProbeUnverified = errors.New("procs: probe was not observed and waited successfully")
 var ErrLaunchUncertain = errors.New("procs: launch outcome uncertain; retain handle and resolve startup before using identity")
@@ -272,12 +292,12 @@ func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permi
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW)
 		return nil, err
 	}
-	exe, err := os.Executable()
+	exe, err := launchParentExecutableFn()
 	if err != nil {
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
 		return nil, err
 	}
-	parent := exec.Command(exe, launchParentArg) //nolint:gosec // re-executes our own binary with a fixed argument
+	parent := exec.Command(exe, launchParentArg) //nolint:gosec // re-executes the launch parent executable (production: this binary; test: launchParentExecutableFn's override) with a fixed argument
 	parent.ExtraFiles = []*os.File{configR, statusW, stdinR, stdoutW, stderrW, controlR, stopR}
 	if err := parent.Start(); err != nil {
 		closeLaunchFiles(configR, configW, statusR, statusW, stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW, controlR, controlW, stopR, stopW)
