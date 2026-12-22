@@ -50,9 +50,13 @@ func TestStart_WithManagedGeneration_BindsManagedRow(t *testing.T) {
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "start-managed-generation")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	exec := &countedExecutor{}
-	eng, err := engine.Open(context.Background(), root, store, exec, engine.WithManagedGeneration(7))
+	eng, err := engine.Open(context.Background(), root, store, exec, engine.WithManagedGeneration(generation))
 	if err != nil {
 		t.Fatalf("engine.Open: %v", err)
 	}
@@ -66,8 +70,8 @@ func TestStart_WithManagedGeneration_BindsManagedRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ManagedAttemptForTest: %v", err)
 	}
-	if !managed || generation != 7 {
-		t.Fatalf("managed=%v generation=%d, want managed=true generation=7", managed, generation)
+	if !managed || generation == 0 {
+		t.Fatalf("managed=%v generation=%d, want managed=true nonzero generation", managed, generation)
 	}
 	if n := exec.calls.Load(); n != 0 {
 		t.Fatalf("executor calls = %d, want 0 (parked fail-closed, no admission proof given)", n)
@@ -95,6 +99,10 @@ func TestRecover_ManagedAttemptNeverLaunched_OwnershipProvesSafeReplay(t *testin
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "recover-managed-ownership-fenced")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	exec := &countedExecutor{}
 	eng, err := engine.Open(context.Background(), root, store, exec)
@@ -103,10 +111,10 @@ func TestRecover_ManagedAttemptNeverLaunched_OwnershipProvesSafeReplay(t *testin
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 
-	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, 41); err != nil {
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
-	reserveOwnershipEvidence(t, eng, string(attempt.ID), 41)
+	reserveOwnershipEvidence(t, eng, string(attempt.ID), generation)
 
 	if err := eng.Recover(context.Background()); err != nil {
 		t.Fatalf("Recover: %v", err)
@@ -126,6 +134,10 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile(t
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "recover-managed-ownership-running")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	exec := &countedExecutor{}
 	eng, err := engine.Open(context.Background(), root, store, exec)
@@ -134,10 +146,10 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile(t
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 
-	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, 42); err != nil {
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
-	dir, record := reserveOwnershipEvidence(t, eng, string(attempt.ID), 42)
+	dir, record := reserveOwnershipEvidence(t, eng, string(attempt.ID), generation)
 	if err := ownership.Launch(context.Background(), dir, record, func() (int, error) { return 424242, nil }); err != nil {
 		t.Fatalf("ownership.Launch: %v", err)
 	}

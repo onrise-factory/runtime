@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -58,7 +59,8 @@ func ensureEngineTables(db *sql.DB) error {
 		decision_approved INTEGER NOT NULL DEFAULT 0,
 		delivered         INTEGER NOT NULL DEFAULT 0,
 		managed           INTEGER NOT NULL DEFAULT 0,
-		generation        INTEGER NOT NULL DEFAULT 0
+		generation        INTEGER NOT NULL DEFAULT 0,
+		launch_steps      TEXT NOT NULL DEFAULT ''
 	)`)
 	if err != nil {
 		return fmt.Errorf("engine: create engine_attempts table: %w", err)
@@ -67,6 +69,7 @@ func ensureEngineTables(db *sql.DB) error {
 	for _, alter := range []string{
 		`ALTER TABLE engine_attempts ADD COLUMN managed INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE engine_attempts ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE engine_attempts ADD COLUMN launch_steps TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(alter); err != nil && !isDuplicateColumnErr(err) {
 			return fmt.Errorf("engine: migrate engine_attempts table: %w", err)
@@ -117,11 +120,19 @@ func (e *Engine) bindManagedAttempt(ctx context.Context, row attemptRow, generat
 	if generation == 0 {
 		return fmt.Errorf("%w: attempt %s", ErrManagedProofRequired, row.AttemptID)
 	}
+	steps, err := e.managedLaunchSteps()
+	if err != nil {
+		return err
+	}
+	manifest, err := json.Marshal(steps)
+	if err != nil {
+		return err
+	}
 	result, err := e.db.ExecContext(ctx,
-		`INSERT INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, managed, generation, decided, decision_approver, decision_approved, delivered)
-		 VALUES (?, ?, ?, ?, ?, 1, ?, 0, '', 0, 0)
+		`INSERT INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, managed, generation, launch_steps, decided, decision_approver, decision_approved, delivered)
+		 VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0, '', 0, 0)
 		 ON CONFLICT(attempt_id) DO NOTHING`,
-		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir, generation,
+		row.AttemptID, row.RunID, row.Gate, row.BaseCommit, row.WorkDir, generation, string(manifest),
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -197,8 +208,8 @@ func (e *Engine) awaitAdmissionIfUnproven(attemptID, runID string) error {
 func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptRow, error) {
 	row := attemptRow{AttemptID: attemptID}
 	err := e.db.QueryRowContext(ctx,
-		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation FROM engine_attempts WHERE attempt_id = ?`, attemptID,
-	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation)
+		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation, launch_steps FROM engine_attempts WHERE attempt_id = ?`, attemptID,
+	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation, &row.LaunchSteps)
 	if err != nil {
 		if isNoRows(err) {
 			return attemptRow{}, err
@@ -249,7 +260,7 @@ func (e *Engine) reserveDecision(ctx context.Context, attemptID, approver string
 }
 
 func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
-	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation FROM engine_attempts`)
+	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation, launch_steps FROM engine_attempts`)
 	if err != nil {
 		return nil, fmt.Errorf("engine: list attempts: %w", err)
 	}
@@ -258,7 +269,7 @@ func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
 	var out []attemptRow
 	for rows.Next() {
 		var row attemptRow
-		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation); err != nil {
+		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation, &row.LaunchSteps); err != nil {
 			return nil, fmt.Errorf("engine: scan attempt row: %w", err)
 		}
 		out = append(out, row)
@@ -291,6 +302,13 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 			return attemptResult{Done: true}, nil
 		}
 		return attemptResult{}, fmt.Errorf("engine: workflow for attempt %s: %w", input.AttemptID, err)
+	}
+	run, err := e.getRun(context.Background(), row.RunID)
+	if err != nil {
+		return attemptResult{}, err
+	}
+	if run.State.IsTerminal() {
+		return attemptResult{Done: true}, nil
 	}
 
 	// Step index is call order; managed is checked fresh inside instead.

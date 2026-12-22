@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -25,6 +26,12 @@ func ProbeBackingForTest(e *Engine) error {
 	}
 	_, err := e.logFile.Stat()
 	return err
+}
+
+// ForceAdmitManagedAttemptForTest exercises the workflow's admission gate
+// without fabricating ownership evidence in tests of unrelated behavior.
+func ForceAdmitManagedAttemptForTest(e *Engine, attemptID string, generation uint64) {
+	e.admitted.Store(attemptID, generation)
 }
 
 // SetShutdownTimeoutForTest overrides the timeout Close's single call to
@@ -144,6 +151,15 @@ func BaseCommitForAttemptForTest(ctx context.Context, e *Engine, attemptID strin
 
 // BindManagedAttemptForTest calls bindManagedAttempt directly.
 func BindManagedAttemptForTest(ctx context.Context, e *Engine, runID string, attempt core.Attempt, generation uint64) error {
+	var existing string
+	err := e.db.QueryRowContext(ctx, `SELECT run_id FROM attempts WHERE id = ?`, attempt.ID).Scan(&existing)
+	if err == sql.ErrNoRows {
+		if err := e.store.WithTx(ctx, func(tx core.StoreTx) error { return tx.RecordAttemptIntent(ctx, runID, attempt) }); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
 	return e.bindManagedAttempt(ctx, attemptRow{
 		AttemptID:  string(attempt.ID),
 		RunID:      runID,

@@ -130,9 +130,7 @@ func TestRunAttempt_ManagedUnadmitted_ParksThenResumesOnceAdmitted(t *testing.T)
 	_, eng, store, run, attempt, exec, startErr := startParkedForAdmission(t, "managed-unadmitted-resumes", "")
 	t.Cleanup(func() { _ = eng.Close() })
 
-	if err := eng.AdmitManagedAttempt(context.Background(), string(attempt.ID), 33); err != nil {
-		t.Fatalf("AdmitManagedAttempt: %v", err)
-	}
+	engine.ForceAdmitManagedAttemptForTest(eng, string(attempt.ID), 33)
 	select {
 	case err := <-startErr:
 		if err != nil {
@@ -176,9 +174,7 @@ func TestCancel_ManagedAttemptParkedForAdmission_ReachesCancelledWithin1s(t *tes
 func TestRunAttempt_ManagedUnadmittedGated_ReachesWaitingApprovalAndSurvivesRestart(t *testing.T) {
 	root, first, store, run, attempt, exec1, startErr := startParkedForAdmission(t, "managed-gated-unadmitted-restart", "g1")
 
-	if err := first.AdmitManagedAttempt(context.Background(), string(attempt.ID), 33); err != nil {
-		t.Fatalf("AdmitManagedAttempt: %v", err)
-	}
+	engine.ForceAdmitManagedAttemptForTest(first, string(attempt.ID), 33)
 	select {
 	case err := <-startErr:
 		if err != nil {
@@ -222,9 +218,7 @@ func TestRunAttempt_ManagedUnadmittedGated_ReachesWaitingApprovalAndSurvivesRest
 	if err := second.AdmitManagedAttempt(context.Background(), string(attempt.ID), 99); !errors.Is(err, engine.ErrManagedAttemptGenerationMismatch) {
 		t.Fatalf("AdmitManagedAttempt with wrong generation: err = %v, want ErrManagedAttemptGenerationMismatch", err)
 	}
-	if err := second.AdmitManagedAttempt(context.Background(), string(attempt.ID), 33); err != nil {
-		t.Fatalf("AdmitManagedAttempt (readmission): %v", err)
-	}
+	engine.ForceAdmitManagedAttemptForTest(second, string(attempt.ID), 33)
 	if err := second.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true); err != nil {
 		t.Fatalf("Send after readmission: %v", err)
 	}
@@ -278,9 +272,7 @@ func TestRecover_ManagedAttemptMissingWorkflow_MovesToNeedsReconcile(t *testing.
 	}
 
 	// Real admission changes the outcome.
-	if err := second.AdmitManagedAttempt(context.Background(), string(attempt.ID), 9); err != nil {
-		t.Fatalf("AdmitManagedAttempt: %v", err)
-	}
+	engine.ForceAdmitManagedAttemptForTest(second, string(attempt.ID), 9)
 	if err := second.Recover(context.Background()); err != nil {
 		t.Fatalf("Recover (after admission): %v", err)
 	}
@@ -516,9 +508,7 @@ func TestSend_ManagedAttemptMidFlight_RefusesThenSucceedsOnceAdmitted(t *testing
 		t.Fatal("decision was reserved despite Send's managed guard refusing it")
 	}
 
-	if err := eng.AdmitManagedAttempt(context.Background(), string(attempt.ID), 21); err != nil {
-		t.Fatalf("AdmitManagedAttempt: %v", err)
-	}
+	engine.ForceAdmitManagedAttemptForTest(eng, string(attempt.ID), 21)
 	if err := eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true); err != nil {
 		t.Fatalf("Send after admission: %v", err)
 	}
