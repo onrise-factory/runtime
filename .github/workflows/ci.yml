@@ -10,11 +10,12 @@ permissions:
 
 jobs:
   test:
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 120 || 360 }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","ARM64"]') || matrix.os }}
     name: test (${{ matrix.os }})
     env:
       CGO_ENABLED: 0
@@ -23,14 +24,32 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
+      - name: Use job-local Go caches
+        if: runner.environment == 'self-hosted'
+        run: |
+          test "$RUNNER_NAME" = smd-mbp
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'runner.name=%s os=%s arch=%s sha=%s\n' "$RUNNER_NAME" "$(uname -s)" "$(uname -m)" "$GITHUB_SHA"
+          echo "GOCACHE=$RUNNER_TEMP/go-build-cache" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$RUNNER_TEMP/go-mod-cache" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Install real sandbox runtime
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         run: |
           npm install --global @anthropic-ai/sandbox-runtime@0.0.84
           test "$(srt --version)" = 0.0.84
+          command -v curl
+      - name: Install real sandbox runtime (self-hosted macOS)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/srt" @anthropic-ai/sandbox-runtime@0.0.84
+          test "$("$RUNNER_TEMP/srt/node_modules/.bin/srt" --version)" = 0.0.84
+          echo "$RUNNER_TEMP/srt/node_modules/.bin" >> "$GITHUB_PATH"
           command -v curl
       - name: Verify real sandbox behavior
         if: runner.os == 'macOS'
@@ -49,17 +68,23 @@ jobs:
         if: runner.os == 'Linux'
         run: go test ./... -skip '^TestRealSRT_'
       - name: Test (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         run: go test ./...
+      - name: Test (self-hosted macOS)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: go test -p 1 -count=1 ./...
       - run: go vet ./...
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16.0
+          skip-cache: ${{ runner.environment == 'self-hosted' }}
       - name: evidence record verifies with the independent dsse tool
         run: |
-          ONRISE_EVIDENCE_FIXTURE_OUT_DIR=/tmp/evidence-fixture-out go test -count=1 ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
-          go build -o /tmp/dsse-demo ./spike/dsse/cmd/dsse-demo
-          out=$(/tmp/dsse-demo --verify --envelope /tmp/evidence-fixture-out/envelope.json --public-key /tmp/evidence-fixture-out/public-key.hex)
+          evidence_dir=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/evidence-fixture.XXXXXX")
+          trap 'rm -rf "$evidence_dir"' EXIT
+          ONRISE_EVIDENCE_FIXTURE_OUT_DIR="$evidence_dir" go test -count=1 ./internal/ledger/... -run TestWriteRealEvidenceFixtureForCI -v
+          go build -o "$evidence_dir/dsse-demo" ./spike/dsse/cmd/dsse-demo
+          out=$("$evidence_dir/dsse-demo" --verify --envelope "$evidence_dir/envelope.json" --public-key "$evidence_dir/public-key.hex")
           test "$out" = "valid: accepted"
 
   cross-build:
