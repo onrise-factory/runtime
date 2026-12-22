@@ -309,17 +309,14 @@ func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t 
 	}
 }
 
-// unmanagedWrapperWithBridgeAccess is not a FencedHostAgent, so it is
-// never routed as managed, but still holds the real bridge.
+// unmanagedWrapperWithBridgeAccess is never routed as managed, but still holds the real bridge.
 type unmanagedWrapperWithBridgeAccess struct {
 	bridge FencedHostAgent
 	home   string
 }
 
 func (w unmanagedWrapperWithBridgeAccess) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
-	// Deriving the real, durably bound generation correctly proves
-	// nothing about admission: there is no way from here to mint a
-	// dispatch proof for it at all.
+	// Deriving the real generation proves nothing about admission.
 	if _, err := ownership.BindGeneration(w.home, input.AttemptID); err != nil {
 		return core.StepResult{}, err
 	}
@@ -353,8 +350,7 @@ func TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed(t *test
 	}
 }
 
-// wrappedFencedHost disguises a real fenced *host.Executor behind the
-// plain core.Executor interface, which Pipeline.Run must still refuse.
+// wrappedFencedHost disguises a fenced *host.Executor behind core.Executor, which Pipeline.Run must still refuse.
 type wrappedFencedHost struct{ core.Executor }
 
 func (a wrappedFencedHost) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
@@ -377,8 +373,7 @@ func TestRun_WrappedFencedHostExecutor_FailsClosedInsteadOfRunningUnmanaged(t *t
 	}
 }
 
-// lookalikeFencedAgent claims a matching FencedHome without a real
-// fenced executor backing it: admission depends on real identity.
+// lookalikeFencedAgent claims a matching FencedHome, no real executor backing it.
 type lookalikeFencedAgent struct{ home string }
 
 func (a lookalikeFencedAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {

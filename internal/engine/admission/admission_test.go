@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -40,8 +41,7 @@ func newBlobStore(t *testing.T) core.BlobStore {
 	return blobs
 }
 
-// This facade is exactly dispatch.Verify's view: a real index-prefixed
-// step ("0/run_agent") matches a kind-level grant ("run_agent").
+// A real index-prefixed step ("0/run_agent") matches a kind grant.
 func TestManagedDispatchGenerationDelegatesToTheNestedIssuer(t *testing.T) {
 	ctx := dispatch.Grant(context.Background(), "attempt-a", "run_agent", 7)
 	for _, step := range []string{"run_agent", "0/run_agent"} {
@@ -155,12 +155,14 @@ func TestRealHostExecutorRunManagedDerivesDistinctDirsSharingOneGeneration(t *te
 	}
 }
 
-// RunManaged does not return while a surviving descendant leaves the
-// group's state ambiguous: it is confirmed gone by the time it does.
+// A surviving descendant is confirmed gone by the time RunManaged returns.
 func TestRealHostExecutorRunManagedLeaderExitCleansSurvivingDescendant(t *testing.T) {
 	home := t.TempDir()
 	blobs := newBlobStore(t)
-	claude := claudeScript(t, t.TempDir(), "sleep 30 &\nc=$!\nprintf '{\"type\":\"spawned_detached_child\",\"pid\":%d}\\n' \"$c\"\n")
+	// Read stdin to EOF before spawning, as the real CLI does.
+	const prompt = "after-startup"
+	stdinOut := filepath.Join(t.TempDir(), "stdin")
+	claude := claudeScript(t, t.TempDir(), fmt.Sprintf("cat > %q\nsleep 30 &\nc=$!\nprintf '{\"type\":\"spawned_detached_child\",\"pid\":%%d}\\n' \"$c\"\n", stdinOut))
 	e := host.New(blobs, host.WithClaudePath(claude), host.WithDrainGrace(100*time.Millisecond), host.WithFencedHome(home))
 	generation, err := ownership.BindGeneration(home, "leader-exit")
 	if err != nil {
@@ -169,7 +171,7 @@ func TestRealHostExecutorRunManagedLeaderExitCleansSurvivingDescendant(t *testin
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ctx = dispatch.Grant(ctx, "leader-exit", "run_agent", generation)
-	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: "0/run_agent", AttemptID: "leader-exit"}
+	input := core.StepInput{WorkDir: t.TempDir(), Prompt: prompt, RunID: "r", StepID: "0/run_agent", AttemptID: "leader-exit"}
 
 	started := time.Now()
 	result, err := e.RunManaged(ctx, input)
@@ -178,6 +180,10 @@ func TestRealHostExecutorRunManagedLeaderExitCleansSurvivingDescendant(t *testin
 	}
 	if time.Since(started) > 2*time.Second {
 		t.Fatal("output drain exceeded bound")
+	}
+	got, err := os.ReadFile(stdinOut) //nolint:gosec // test-controlled tempdir path
+	if err != nil || string(got) != prompt {
+		t.Fatalf("stdin capture = %q, err %v, want %q", got, err, prompt)
 	}
 
 	rc, err := blobs.Get(context.Background(), "runs/r/steps/0/run_agent/attempts/leader-exit/transcript.jsonl")
