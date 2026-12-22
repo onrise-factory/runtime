@@ -31,7 +31,8 @@ func TestFencedHomeRejectsMissingAttemptOrStepID(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "argv")
 			e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
 			input.WorkDir = t.TempDir()
-			_, err := e.RunManaged(context.Background(), input, 0)
+			ctx := ownership.GrantManagedDispatch(context.Background(), input.AttemptID, 1)
+			_, err := e.RunManaged(ctx, input)
 			if !errors.Is(err, host.ErrFencedStartup) {
 				t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
 			}
@@ -51,8 +52,9 @@ func TestFencedHomeEmptyNeverDowngradesToUnfenced(t *testing.T) {
 	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(""))
 	// RunManaged, the trusted entry point itself, must still fail
 	// closed: an empty home is a configuration bug, never something a
-	// caller's own authorization can paper over.
-	_, err := e.RunManaged(context.Background(), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}, 0)
+	// genuine dispatch proof can paper over.
+	ctx := ownership.GrantManagedDispatch(context.Background(), "a", 1)
+	_, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
 	if !errors.Is(err, host.ErrFencedStartup) {
 		t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
 	}
@@ -79,10 +81,12 @@ func TestFencedHomeRejectsSymlinkedLaunchDir(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "argv")
 	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
 	// The symlink blocks ownership.BindGeneration too (EnsureDir rejects
-	// it before any generation is minted), so the passed-in generation
-	// is never checked: deriveFencedLaunch fails first, same as a real
-	// caller's -- there is no real value to derive here either.
-	_, err := e.RunManaged(context.Background(), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}, 0)
+	// it before any generation is minted), so the dispatch proof's own
+	// generation is never checked: deriveFencedLaunch fails first, same
+	// as a real caller's -- there is no real value to derive here
+	// either.
+	ctx := ownership.GrantManagedDispatch(context.Background(), "a", 1)
+	_, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"})
 	if !errors.Is(err, host.ErrFencedStartup) {
 		t.Fatalf("RunManaged error = %v, want ErrFencedStartup", err)
 	}
@@ -120,8 +124,9 @@ func TestFencedHomeDerivesDistinctDirsSharingOneGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	managedCtx := ownership.GrantManagedDispatch(ctx, "shared-attempt", generation)
 	for _, step := range []string{"0/run_agent", "1/run_agent"} {
-		result, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"}, generation)
+		result, err := e.RunManaged(managedCtx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"})
 		if err != nil || result.Status != core.StepSucceeded {
 			t.Fatalf("RunManaged(%s): result=%+v err=%v", step, result, err)
 		}
@@ -175,7 +180,7 @@ func TestFencedHomeLeaderExitCleansSurvivingDescendant(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	result, err := e.RunManaged(ctx, input, generation)
+	result, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "leader-exit", generation), input)
 	if err != nil || result.Status != core.StepFailed {
 		t.Fatalf("direct exit: %+v %v", result, err)
 	}
@@ -239,7 +244,7 @@ func TestFencedHomeOrdinaryRunNeverPerformsTheDynamicFencedLaunch(t *testing.T) 
 }
 
 // TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor
-// proves RunManaged's generation argument lives only on its own call,
+// proves RunManaged's dispatch proof lives only in each call's own ctx,
 // never on the Executor: two attempts sharing one Executor each
 // succeed on their own terms, with no state for one to overwrite,
 // starve, or be satisfied by the other's, and an ordinary (never
@@ -265,22 +270,30 @@ func TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor(t *t
 		t.Fatalf("unauthorized attempt-c Run error = %v, want ErrUnauthorizedLaunch", err)
 	}
 
-	resultA, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"}, genA)
+	resultA, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "attempt-a", genA), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"})
 	if err != nil || resultA.Status != core.StepSucceeded {
 		t.Fatalf("RunManaged(attempt-a) = %+v, err %v", resultA, err)
 	}
-	resultB, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"}, genB)
+	resultB, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "attempt-b", genB), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"})
 	if err != nil || resultB.Status != core.StepSucceeded {
 		t.Fatalf("RunManaged(attempt-b) = %+v, err %v; want attempt-a's call to leave this one unaffected", resultB, err)
+	}
+
+	// A call bearing attempt-a's genuine dispatch proof must never
+	// authorize a launch for attempt-b: misusing a real proof for
+	// another attempt is refused exactly like no proof at all.
+	if _, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "attempt-a", genA), core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"}); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+		t.Fatalf("attempt-a's proof used for attempt-b error = %v, want ErrUnauthorizedLaunch", err)
 	}
 }
 
 // TestFencedHomeRunManagedEarlyErrorLeavesNoStaleAuthorityForLaterCall
-// proves an early error inside RunManaged -- before any real launch
-// starts -- leaves nothing behind: a later ordinary Run call for the
-// identical attempt and step must still be refused, since the earlier
-// call's generation argument lived only on its own stack, never on
-// the Executor, and so cannot linger to authorize anything else.
+// proves an early error inside a genuinely admitted RunManaged call --
+// before any real launch starts -- leaves nothing behind: a later
+// ordinary Run call for the identical attempt and step must still be
+// refused, since the earlier call's dispatch proof lived only in its
+// own ctx, never on the Executor, and so cannot linger to authorize
+// anything else.
 func TestFencedHomeRunManagedEarlyErrorLeavesNoStaleAuthorityForLaterCall(t *testing.T) {
 	home := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "argv")
@@ -292,7 +305,7 @@ func TestFencedHomeRunManagedEarlyErrorLeavesNoStaleAuthorityForLaterCall(t *tes
 	defer cancel()
 	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}
 
-	if _, err := e.RunManaged(ctx, input, 0); !errors.Is(err, host.ErrClaudeNotFound) {
+	if _, err := e.RunManaged(ownership.GrantManagedDispatch(ctx, "a", 1), input); !errors.Is(err, host.ErrClaudeNotFound) {
 		t.Fatalf("RunManaged early error = %v, want ErrClaudeNotFound", err)
 	}
 
@@ -305,10 +318,10 @@ func TestFencedHomeRunManagedEarlyErrorLeavesNoStaleAuthorityForLaterCall(t *tes
 }
 
 // TestFencedHomeRunManagedCancellationLeavesNoStaleAuthority proves a
-// RunManaged call that never gets to start the real launch, because
-// its context was already cancelled, leaves nothing behind either: a
-// later ordinary Run call for the identical attempt and step is still
-// refused.
+// genuinely admitted RunManaged call that never gets to start the real
+// launch, because its context was already cancelled, leaves nothing
+// behind either: a later ordinary Run call for the identical attempt
+// and step is still refused.
 func TestFencedHomeRunManagedCancellationLeavesNoStaleAuthority(t *testing.T) {
 	home := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "argv")
@@ -321,7 +334,8 @@ func TestFencedHomeRunManagedCancellationLeavesNoStaleAuthority(t *testing.T) {
 
 	cancelledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	if _, err := e.RunManaged(cancelledCtx, input, generation); err == nil {
+	managedCancelledCtx := ownership.GrantManagedDispatch(cancelledCtx, "cancelled-attempt", generation)
+	if _, err := e.RunManaged(managedCancelledCtx, input); err == nil {
 		t.Fatal("RunManaged with an already-cancelled context unexpectedly succeeded")
 	}
 
@@ -332,5 +346,37 @@ func TestFencedHomeRunManagedCancellationLeavesNoStaleAuthority(t *testing.T) {
 	}
 	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("agent ran despite the authorizing call being cancelled: %v", statErr)
+	}
+}
+
+// TestFencedHomeRunManagedRefusesSelfDerivedGenerationWithoutDispatchProof
+// proves Factory #100's "resolve at source" fix: a caller that fetches
+// the attempt's own correct, durably bound generation itself -- the
+// same public ownership.BindGeneration call the real launch path uses
+// internally -- and presents it to RunManaged on a plain, unstamped
+// ctx still gets no privileged entry, and nothing real-launch-shaped
+// happens: generation matching the ownership file is not evidence of
+// the engine's own managed admission, and RunManaged accepts no
+// generation argument to match it against in the first place.
+func TestFencedHomeRunManagedRefusesSelfDerivedGenerationWithoutDispatchProof(t *testing.T) {
+	home := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "argv")
+	e := host.New(newFakeBlobStore(), host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)), host.WithFencedHome(home))
+	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "unmanaged", StepID: "0/run_agent"}
+
+	// An unmanaged caller can derive the exact same durable generation
+	// the real managed path would -- that alone proves nothing about
+	// whether this call was ever genuinely admitted.
+	if _, err := ownership.BindGeneration(home, "unmanaged"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := e.RunManaged(ctx, input); !errors.Is(err, host.ErrUnauthorizedLaunch) {
+		t.Fatalf("RunManaged on a plain ctx error = %v, want ErrUnauthorizedLaunch", err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("agent ran despite no genuine dispatch proof: %v", statErr)
 	}
 }

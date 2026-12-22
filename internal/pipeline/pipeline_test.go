@@ -323,6 +323,55 @@ func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t 
 	}
 }
 
+// unmanagedWrapperWithBridgeAccess is not itself a FencedHostAgent, so
+// Pipeline.Run's own isFencedHost check never recognizes or routes it
+// as managed -- but it still holds the real, selected bridge and tries
+// to call its privileged RunManaged directly from inside its ordinary
+// Run, bypassing compositeExecutor's own managed-only routing
+// entirely. This is Factory #100's "resolve at source" regression:
+// generation matching the ownership file is not evidence of the
+// engine's own managed admission, so even reaching for the real bridge
+// this way must still fail closed.
+type unmanagedWrapperWithBridgeAccess struct{ bridge FencedHostAgent }
+
+func (w unmanagedWrapperWithBridgeAccess) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	return w.bridge.RunManaged(ctx, input)
+}
+
+// TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed
+// proves that through the real pipeline, an attempt Pipeline.Run never
+// marks managed cannot reach the real fenced launch merely because its
+// Agent happens to hold the genuine bridge: RunManaged's own ctx-bound
+// dispatch proof (stamped only by internal/engine's trusted dispatch
+// for an attempt it has verified is managed and admitted) is absent
+// for an unmanaged attempt, so the call is refused before any real
+// launch evidence is produced -- no subprocess, no ownership record.
+func TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	bridge := newSelectedHostAgent(t, home, blobs)
+	agent := unmanagedWrapperWithBridgeAccess{bridge: bridge}
+	p := newIntegrationPipeline(t, home, manager, agent, &recordingGitHub{})
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err == nil {
+		t.Fatalf("Run with an unmanaged wrapper holding the real bridge succeeded (result = %+v); want a fail-closed error", result)
+	}
+	entries, err := os.ReadDir(filepath.Join(home, ownership.AttemptsSubdir))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if _, statErr := os.Stat(filepath.Join(home, ownership.AttemptsSubdir, entry.Name(), ownership.LaunchesSubdir)); !os.IsNotExist(statErr) {
+			t.Fatalf("privileged-entry attempt produced real fenced launch evidence under %s (stat err = %v); it must never perform a real launch", entry.Name(), statErr)
+		}
+	}
+}
+
 // wrappedFencedHost disguises a real fenced *host.Executor behind the
 // plain core.Executor interface -- exactly the shape the removed
 // pipeline.HostAgent bridge and this package's own former

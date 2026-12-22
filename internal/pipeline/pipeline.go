@@ -73,18 +73,20 @@ func (a FencedHostAgent) Run(ctx context.Context, input core.StepInput, _ func(p
 	return a.exec.Run(ctx, input)
 }
 
-// RunManaged invokes the real fenced launch directly, passing
-// generation as this one call's own authority rather than anything
-// stored on exec. compositeExecutor is the only caller, and only for
-// an attempt it has already decided is managed: a wrapper, embedding
-// or alias around FencedHostAgent never reaches this method, since Go
-// method sets do not expose it through core.Executor or Agent, and
-// FencedHostAgent.Run itself never grants the same authority.
-func (a FencedHostAgent) RunManaged(ctx context.Context, input core.StepInput, generation uint64) (core.StepResult, error) {
+// RunManaged invokes the real fenced launch directly. It passes no
+// generation or other claim of its own: exec.RunManaged accepts
+// nothing but ctx's own dispatch proof (ownership.GrantManagedDispatch),
+// stamped only by internal/engine's trusted dispatch for an attempt it
+// has itself just verified is admitted. A wrapper, embedding or alias
+// around FencedHostAgent reaching this same method gets exactly the
+// same ctx-bound answer: there is no separate authority here for it to
+// inherit, forge, or that compositeExecutor's own managed decision
+// could mistakenly grant it.
+func (a FencedHostAgent) RunManaged(ctx context.Context, input core.StepInput) (core.StepResult, error) {
 	if a.exec == nil {
 		return core.StepResult{}, errors.New("pipeline: FencedHostAgent has a nil executor")
 	}
-	return a.exec.RunManaged(ctx, input, generation)
+	return a.exec.RunManaged(ctx, input)
 }
 
 // fencedHome reports the wrapped executor's own FencedHome, never a
@@ -187,13 +189,15 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	}
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
 	attemptID := string(attempt.ID)
-	// Bind the generation before Open, so the engine and the host launch
-	// read back this same value instead of minting independent ones.
+	// Bind the generation before Open, so the engine reads back this
+	// same value instead of minting an independent one; the real host
+	// launch no longer takes a generation at all, reading its own back
+	// from the engine's ctx-stamped dispatch proof instead.
 	generation, err := ownership.BindGeneration(p.options.Home, attemptID)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: bind attempt generation: %w", err)
 	}
-	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt, managed: managed, generation: generation}
+	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt, managed: managed}
 	var opts []engine.Option
 	if managed {
 		opts = []engine.Option{engine.WithManagedGeneration(generation), engine.WithFreshLaunchAdmission()}

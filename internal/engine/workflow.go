@@ -12,6 +12,7 @@ import (
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 // attemptInput is the workflow's checkpointed input: just the attempt ID.
@@ -169,6 +170,20 @@ func (e *Engine) isAttemptAdmittedNow(attemptID string) bool {
 	return ok
 }
 
+// admittedGeneration returns the exact generation attemptID was
+// admitted at, and whether it is currently admitted at all -- the
+// same, single source of truth isAttemptAdmittedNow checks, read back
+// as the value a trusted dispatch stamps into ctx via
+// ownership.GrantManagedDispatch.
+func (e *Engine) admittedGeneration(attemptID string) (uint64, bool) {
+	value, ok := e.admitted.Load(attemptID)
+	if !ok {
+		return 0, false
+	}
+	generation, ok := value.(uint64)
+	return generation, ok
+}
+
 // admissionPollInterval is plain polling, not a DBOS primitive.
 const admissionPollInterval = 20 * time.Millisecond
 
@@ -322,11 +337,24 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		// can find it.
 		stepCtx, endStepExec := e.beginStepExec(input.AttemptID)
 		defer endStepExec()
-		if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
+		managed, merr := e.isAttemptManagedNow(input.AttemptID)
+		if merr != nil {
 			return core.StepResult{}, merr
-		} else if managed && !e.isAttemptAdmittedNow(input.AttemptID) {
+		}
+		if managed && !e.isAttemptAdmittedNow(input.AttemptID) {
 			if err := e.awaitAdmission(stepCtx, row.RunID, input.AttemptID); err != nil {
 				return core.StepResult{}, err
+			}
+		}
+		// Stamp genuine, just-verified admission into stepCtx, read back
+		// only through ownership.ManagedDispatchGeneration: this is the
+		// one point, in this package's own trusted dispatch, where
+		// "managed and admitted" has actually been checked fresh for
+		// this exact attempt, rather than assumed from a caller's own
+		// claim or a durable value anyone could independently derive.
+		if managed {
+			if generation, ok := e.admittedGeneration(input.AttemptID); ok {
+				stepCtx = ownership.GrantManagedDispatch(stepCtx, input.AttemptID, generation)
 			}
 		}
 		e.stepsMu.Lock()

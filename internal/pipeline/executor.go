@@ -28,15 +28,14 @@ type compositeExecutor struct {
 	attempt core.Attempt
 	reason  string
 	// managed records Pipeline.Run's own admission decision for this
-	// exact attempt, taken once before engine.Open. StepRunAgent only
-	// calls FencedHostAgent.RunManaged (below) when this is true; it is
-	// the one condition that ever lets a real fenced launch proceed.
+	// exact attempt, taken once before engine.Open: whether to route a
+	// FencedHostAgent's real launch through RunManaged at all, rather
+	// than the plain Run every other Agent gets. It is a routing
+	// decision only -- RunManaged's own real authority comes from ctx's
+	// engine-stamped dispatch proof (ownership.ManagedDispatchGeneration),
+	// never from this field, so a wrong value here can misroute but can
+	// never itself grant a real fenced launch.
 	managed bool
-	// generation is the same durable value Pipeline.Run bound before
-	// Open, passed directly into every stage's RunManaged call so the
-	// real executor's own re-derivation is checked against the
-	// identical value, never an independently minted one.
-	generation uint64
 }
 
 // ManagedLaunchSteps is the durable stage order the engine records before
@@ -103,15 +102,17 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				var result core.StepResult
 				var err error
 				// The real fenced launch boundary lives on *host.Executor
-				// itself: its ordinary Run never performs it, so only a
-				// managed attempt's own direct call to RunManaged --
-				// never any other path, wrapper or alias -- can reach it.
-				// RunManaged takes this attempt's own durable generation
-				// as a direct argument: nothing is granted ahead of time
-				// and nothing can be left stale by this call returning
-				// early or being cancelled.
+				// itself: its ordinary Run never performs it, and
+				// RunManaged accepts no claim of its own -- only agentCtx's
+				// own engine-stamped dispatch proof, set once, upstream,
+				// by internal/engine's trusted runAttempt for an attempt it
+				// has itself just verified is admitted. Routing here
+				// through RunManaged only when managed is just that: a
+				// route: the real grant was already decided, by the
+				// engine, before this call, and lives in agentCtx, not in
+				// anything this call supplies.
 				if fha, ok := e.options.Agent.(FencedHostAgent); e.managed && ok {
-					result, err = fha.RunManaged(agentCtx, stepInput, e.generation)
+					result, err = fha.RunManaged(agentCtx, stepInput)
 				} else {
 					result, err = e.options.Agent.Run(agentCtx, stepInput, identityCb)
 				}

@@ -271,17 +271,25 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	return e.run(ctx, input, nil)
 }
 
-// RunManaged performs the real dynamic fenced launch for exactly this
-// attempt, step and generation (whatever the caller already durably
-// bound, e.g. via ownership.BindGeneration). It is the only way into a
-// WithFencedHome Executor's dynamic fenced dispatch -- plain Run always
-// refuses that dispatch outright, before doing any work for it, so only
-// a trusted managed bridge calling RunManaged directly, with the one
-// generation it means to authorize, can reach it. There is no shared
-// admission state to steal, leak past a later failure or cancellation,
-// or let a wrapper, embedding or alias forge: generation lives only on
-// this call's own stack, for this call's own duration, never on e.
-func (e *Executor) RunManaged(ctx context.Context, input core.StepInput, generation uint64) (core.StepResult, error) {
+// RunManaged performs the real dynamic fenced launch for input's
+// attempt and step, but only when ctx itself carries genuine proof --
+// ownership.GrantManagedDispatch's own stamp -- that a trusted engine
+// dispatch, not this call's own caller, already verified this exact
+// attempt is really admitted, and at what generation. It takes no
+// generation (or any other claim) as a plain argument: there is
+// nothing a caller could present here, public data or otherwise, that
+// this method would accept as proof by itself. A wrapper, embedding or
+// alias around FencedHostAgent/Executor reaches this same check
+// through the same ctx it was handed -- it cannot forge a better one,
+// and self-deriving the correct generation (e.g. via
+// ownership.BindGeneration, which anyone can call) is not enough: that
+// proves the attempt's durable generation, never that this call is the
+// engine's own trusted dispatch.
+func (e *Executor) RunManaged(ctx context.Context, input core.StepInput) (core.StepResult, error) {
+	generation, ok := ownership.ManagedDispatchGeneration(ctx, input.AttemptID)
+	if !ok {
+		return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
+	}
 	return e.run(ctx, input, &generation)
 }
 
@@ -289,7 +297,8 @@ func (e *Executor) run(ctx context.Context, input core.StepInput, managedGenerat
 	// Reject before any work -- claude path resolution, metadata, the
 	// command itself -- rather than after: a WithFencedHome Executor's
 	// dynamic fenced dispatch only ever proceeds for the one call that
-	// supplied its own generation directly, through RunManaged.
+	// RunManaged itself verified against ctx's own genuine dispatch
+	// proof, never a bare claim.
 	if e.fenced == nil && e.fencedHomeSet && managedGeneration == nil {
 		return core.StepResult{}, fmt.Errorf("%w for attempt %s step %s", ErrUnauthorizedLaunch, input.AttemptID, input.StepID)
 	}
