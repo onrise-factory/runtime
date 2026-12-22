@@ -17,39 +17,90 @@ import (
 // that crossed authorization (RunningPhase) and whose agent genuinely
 // exited is fenced -- durably, idempotently -- once independent drain
 // proof confirms it, exactly the evidence ownership.Recover alone
-// refuses to act on.
+// refuses to act on. drainProofFullCoverage is pinned per subtest,
+// exactly as TestRequestDrainProof_FailsClosedDespiteGenuineCleanup
+// already does, rather than left at the host platform's compiled
+// default (true only on Linux; see drain_proof_darwin.go): "full
+// coverage" below is the contract every platform except Darwin gets,
+// and "no full coverage" is Darwin's own pinned limitation (no
+// subreaper-based descendant adoption to fold into nil-CleanupErr),
+// so both of this decision's platform contracts are proven on
+// whichever OS actually runs this test.
 func TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch(t *testing.T) {
-	origGrace := drainProofGrace
-	drainProofGrace = 300 * time.Millisecond
-	defer func() { drainProofGrace = origGrace }()
+	t.Run("full coverage", func(t *testing.T) {
+		origCoverage := drainProofFullCoverage
+		drainProofFullCoverage = true
+		defer func() { drainProofFullCoverage = origCoverage }()
+		origGrace := drainProofGrace
+		drainProofGrace = 300 * time.Millisecond
+		defer func() { drainProofGrace = origGrace }()
 
-	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
-	if _, err := h.Wait(ctx); err != nil {
-		t.Fatalf("Wait: %v", err)
-	}
-	t.Cleanup(h.Close)
+		ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+		if _, err := h.Wait(ctx); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		t.Cleanup(h.Close)
 
-	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
-	if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofDrained {
-		t.Fatalf("never observed DrainProofDrained: %+v", reply)
-	}
+		req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
+		if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofDrained {
+			t.Fatalf("never observed DrainProofDrained: %+v", reply)
+		}
 
-	decision, err := VerifyLaunchReplaySafe(ctx, dir)
-	if err != nil || decision != ownership.FencedDecision {
-		t.Fatalf("VerifyLaunchReplaySafe = %v, %v; want FencedDecision, nil", decision, err)
-	}
-	after := recordFromDisk(t, dir)
-	if after.Phase != ownership.Fenced {
-		t.Fatalf("record not durably fenced: %+v", after)
-	}
+		decision, err := VerifyLaunchReplaySafe(ctx, dir)
+		if err != nil || decision != ownership.FencedDecision {
+			t.Fatalf("VerifyLaunchReplaySafe = %v, %v; want FencedDecision, nil", decision, err)
+		}
+		after := recordFromDisk(t, dir)
+		if after.Phase != ownership.Fenced {
+			t.Fatalf("record not durably fenced: %+v", after)
+		}
 
-	// Idempotent: a second call sees the already-Fenced record and
-	// agrees, never re-querying drain proof (the helper's listener may
-	// already be gone by now) and never erroring on its own prior work.
-	decision, err = VerifyLaunchReplaySafe(ctx, dir)
-	if err != nil || decision != ownership.FencedDecision {
-		t.Fatalf("second VerifyLaunchReplaySafe = %v, %v; want FencedDecision, nil", decision, err)
-	}
+		// Idempotent: a second call sees the already-Fenced record and
+		// agrees, never re-querying drain proof (the helper's listener
+		// may already be gone by now) and never erroring on its own
+		// prior work.
+		decision, err = VerifyLaunchReplaySafe(ctx, dir)
+		if err != nil || decision != ownership.FencedDecision {
+			t.Fatalf("second VerifyLaunchReplaySafe = %v, %v; want FencedDecision, nil", decision, err)
+		}
+	})
+
+	// Darwin's own pinned contract: RequestDrainProof can never report
+	// DrainProofDrained there (drainProofFullCoverage is compiled false
+	// on darwin -- drain_proof_darwin.go:18 -- so drainProofServer.handle,
+	// drain_proof.go:154, always answers Uncertain), so this same genuine
+	// cleanup must still leave VerifyLaunchReplaySafe at Reconcile with
+	// the crossed-authorization record untouched -- the "unsupported
+	// Darwin can never cause unsafe replay" guarantee, proven
+	// deterministically on whichever OS runs this test.
+	t.Run("no full coverage (darwin)", func(t *testing.T) {
+		origCoverage := drainProofFullCoverage
+		drainProofFullCoverage = false
+		defer func() { drainProofFullCoverage = origCoverage }()
+		origGrace := drainProofGrace
+		drainProofGrace = 300 * time.Millisecond
+		defer func() { drainProofGrace = origGrace }()
+
+		ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+		if _, err := h.Wait(ctx); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		t.Cleanup(h.Close)
+
+		req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
+		if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofUncertain {
+			t.Fatalf("status = %q, want uncertain without full coverage despite genuine cleanup", reply.Status)
+		}
+
+		decision, err := VerifyLaunchReplaySafe(ctx, dir)
+		if decision != ownership.Reconcile || !errors.Is(err, ownership.ErrReconciliationRequired) {
+			t.Fatalf("VerifyLaunchReplaySafe = %v, %v; want Reconcile, ErrReconciliationRequired", decision, err)
+		}
+		after := recordFromDisk(t, dir)
+		if after != record {
+			t.Fatalf("retained evidence changed despite genuine cleanup without full coverage: before=%+v after=%+v", record, after)
+		}
+	})
 }
 
 // TestVerifyLaunchReplaySafe_LiveAgentNeverFenced proves the live-leader
