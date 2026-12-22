@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/onrise-factory/runtime/internal/drainpeer"
 )
 
 func attempt() Record {
@@ -290,9 +292,9 @@ func TestRecoveryAcrossActorCrash(t *testing.T) {
 }
 
 // drainWireReply mirrors procs.DrainProofReply's wire shape by field
-// name only (ownership cannot import procs); fakeHelperConn's scripted
-// server side encodes it to drive FenceDrained's own decode/verify
-// logic directly, in-process, with no real socket.
+// name only (ownership cannot import procs); serveGenuineHelper's
+// scripted server side encodes it to drive FenceDrained's own
+// dial/decode/verify logic end to end, over a real unix socket.
 type drainWireReply struct {
 	Status      string `json:"status"`
 	HelperPID   int    `json:"helper_pid"`
@@ -302,31 +304,60 @@ type drainWireReply struct {
 	} `json:"identity"`
 }
 
-// fakeHelperConn returns a net.Conn whose other end decodes FenceDrained's
-// request and encodes reply, standing in for a connection the caller
-// already dialed and peer-verified against a live helper (real in
-// production: see procs.dialVerifiedHelper's kernel-level peer check,
-// which an ordinary filesystem-level caller cannot forge regardless of
-// what it reads from this record, since it can never make its own PID
-// and start time equal the real helper's).
-func fakeHelperConn(t *testing.T, reply drainWireReply) net.Conn {
+// realSelf sets r's HelperPID/HelperStart to this test process's own,
+// kernel-verifiable identity, so a listener this same test binds at
+// drainpeer.DialAddr(dir, r...) can genuinely pass FenceDrained's own
+// peer check -- not a value a test merely asserts, but one the kernel
+// itself will independently confirm when FenceDrained dials in.
+func realSelf(t *testing.T, r *Record) {
 	t.Helper()
-	client, server := net.Pipe()
+	start, err := drainpeer.SelfStartTime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.HelperPID, r.HelperStart = os.Getpid(), start
+}
+
+// serveGenuineHelper binds a real unix listener at the exact address
+// drainpeer.DialAddr derives for r's identity and answers the one
+// connection FenceDrained's own dial makes with reply. r's
+// HelperPID/HelperStart must be this test's own (see realSelf): the
+// listener's kernel-reported peer identity is this process's real one
+// regardless of what reply claims, so only when that matches r does
+// FenceDrained ever read reply at all.
+func serveGenuineHelper(t *testing.T, dir string, r Record, reply drainWireReply) func() {
+	t.Helper()
+	addr := drainpeer.DialAddr(dir, r.Generation, r.Nonce, r.HelperPID, r.HelperStart)
+	ln, err := net.Listen("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
 		var discard map[string]any
-		_ = json.NewDecoder(server).Decode(&discard)
-		_ = json.NewEncoder(server).Encode(reply)
-		_ = server.Close()
+		_ = json.NewDecoder(conn).Decode(&discard)
+		_ = json.NewEncoder(conn).Encode(reply)
 	}()
-	return client
+	return func() { _ = ln.Close() }
 }
 
 // TestFenceDrained_GenuineHelperReplyFences proves FenceDrained fences
-// only given a live reply that itself reports this exact identity
-// drained -- never from any Record field, RecoverAuthorized's included.
+// only given a live reply from a kernel-verified peer that itself
+// reports this exact identity drained -- never from any Record field,
+// RecoverAuthorized's included, and never from an unverified
+// connection (see TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply
+// for the negative of this same scenario, and
+// 074508a's own fakeHelperConn/net.Pipe, since removed, for the bug
+// this replaced: an unverified connection's reply alone used to be
+// enough).
 func TestFenceDrained_GenuineHelperReplyFences(t *testing.T) {
 	dir := attemptDir(t)
 	r := attempt()
+	realSelf(t, &r)
 	if err := Reserve(context.Background(), dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +370,9 @@ func TestFenceDrained_GenuineHelperReplyFences(t *testing.T) {
 	}
 	reply := drainWireReply{Status: drainReplyStatus, HelperPID: proven.HelperPID, HelperStart: proven.HelperStart}
 	reply.Identity.PID = proven.AgentPID
-	decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, reply))
+	stop := serveGenuineHelper(t, dir, proven, reply)
+	defer stop()
+	decision, err := FenceDrained(context.Background(), dir)
 	if err != nil || decision != FencedDecision {
 		t.Fatalf("FenceDrained: %v %v", decision, err)
 	}
@@ -355,17 +388,27 @@ func TestFenceDrained_GenuineHelperReplyFences(t *testing.T) {
 }
 
 // TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply
-// proves the trust boundary is the live reply, not any getter: an
-// ordinary caller with full, unredacted read access -- Acquire+Read,
-// not merely RecoverAuthorized -- has every field FenceDrained itself
-// checks (Attempt, Generation, Nonce, HelperPID, HelperStart, AgentPID),
-// yet without a conn whose other end genuinely reports this identity
-// drained, fencing is refused and the record is left unchanged. The
-// durable record alone, however completely read, is never evidence of
-// cleanup.
+// proves the trust boundary is a kernel-verified live reply, never
+// anything a caller reads or supplies: an ordinary caller with full,
+// unredacted read access -- Acquire+Read, not merely
+// RecoverAuthorized -- has every field FenceDrained itself uses
+// (Attempt, Generation, Nonce, HelperPID, HelperStart, AgentPID), and
+// can derive the exact socket address its own real helper would use
+// (drainpeer.DialAddr is a pure function of those same public fields)
+// and answer there with a reply matching every one of them -- but it is
+// not, by the kernel's own report, that exact (HelperPID, HelperStart)
+// process, so FenceDrained must never even read that reply, let alone
+// trust it. The durable record alone, however completely read, is
+// never evidence of cleanup, and no unverified connection's claim ever
+// substitutes for it (contrast the now-removed fakeHelperConn/net.Pipe
+// path this fixes, preserved at 074508a for reference).
 func TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply(t *testing.T) {
 	dir := attemptDir(t)
 	r := attempt()
+	// A fixed, specific (PID, start time) pair: no process in this test
+	// binary actually is it, which is exactly what an ordinary reader
+	// of this record can never change about themselves either.
+	r.HelperPID, r.HelperStart = 999999, 123456789
 	if err := Reserve(context.Background(), dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -384,13 +427,13 @@ func TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply(
 	if full.Attempt == "" || full.Generation == 0 || full.Nonce == "" || full.HelperPID == 0 || full.HelperStart == 0 || full.AgentPID == 0 {
 		t.Fatalf("ordinary reader did not actually obtain full launch state: %+v", full)
 	}
-	// No genuine helper confirmed drainage: the far end reports pending,
-	// not drained, even though it echoes this exact identity back.
-	reply := drainWireReply{Status: "pending", HelperPID: full.HelperPID, HelperStart: full.HelperStart}
+	reply := drainWireReply{Status: drainReplyStatus, HelperPID: full.HelperPID, HelperStart: full.HelperStart}
 	reply.Identity.PID = full.AgentPID
-	decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, reply))
+	stop := serveGenuineHelper(t, dir, full, reply)
+	defer stop()
+	decision, err := FenceDrained(context.Background(), dir)
 	if decision != Reconcile || !errors.Is(err, ErrTransition) {
-		t.Fatalf("ordinary reader with full local state fenced a live launch: %v %v", decision, err)
+		t.Fatalf("ordinary reader's unverified, field-matching reply fenced a live launch: %v %v", decision, err)
 	}
 	lock2, err := Acquire(context.Background(), dir)
 	if err != nil {
@@ -399,75 +442,21 @@ func TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply(
 	defer func() { _ = lock2.Close() }()
 	final, err := lock2.Read()
 	if err != nil || final.Phase != RunningPhase {
-		t.Fatalf("record changed without a genuine drained reply: %+v %v", final, err)
+		t.Fatalf("record changed by an unverified reply: %+v %v", final, err)
 	}
 }
 
-// TestFenceDrained_StaleReplyNeverFalselySucceedsAgainstReplacement
-// proves the already-fenced shortcut re-verifies live evidence against
-// the current record, not a cached one: once launch A is fenced and a
-// fresh Reserve supersedes it with launch B, which is itself fenced, a
-// conn that keeps reporting A's own (stale but well-formed) identity
-// must never be mistaken for success against B's now-current record.
-func TestFenceDrained_StaleReplyNeverFalselySucceedsAgainstReplacement(t *testing.T) {
-	dir := attemptDir(t)
-	a := attempt()
-	if err := Reserve(context.Background(), dir, a); err != nil {
-		t.Fatal(err)
-	}
-	if err := Launch(context.Background(), dir, a, func() (int, error) { return 111, nil }); err != nil {
-		t.Fatal(err)
-	}
-	provenA, err := RecoverAuthorized(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	replyA := drainWireReply{Status: drainReplyStatus, HelperPID: provenA.HelperPID, HelperStart: provenA.HelperStart}
-	replyA.Identity.PID = provenA.AgentPID
-	if decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, replyA)); err != nil || decision != FencedDecision {
-		t.Fatalf("fence A: %v %v", decision, err)
-	}
-
-	b := attempt()
-	b.Generation, b.Nonce = a.Generation+1, "b-nonce"
-	if err := Reserve(context.Background(), dir, b); err != nil {
-		t.Fatal(err)
-	}
-	if err := Launch(context.Background(), dir, b, func() (int, error) { return 222, nil }); err != nil {
-		t.Fatal(err)
-	}
-	provenB, err := RecoverAuthorized(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	replyB := drainWireReply{Status: drainReplyStatus, HelperPID: provenB.HelperPID, HelperStart: provenB.HelperStart}
-	replyB.Identity.PID = provenB.AgentPID
-	if decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, replyB)); err != nil || decision != FencedDecision {
-		t.Fatalf("fence B: %v %v", decision, err)
-	}
-
-	// A's own identity is well-formed and was once genuine, but it no
-	// longer names B's current record.
-	if decision, err := FenceDrained(context.Background(), dir, fakeHelperConn(t, replyA)); decision != Reconcile || !errors.Is(err, ErrTransition) {
-		t.Fatalf("stale reply for A against B's fenced record: %v %v", decision, err)
-	}
-	lock, err := Acquire(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lock.Close() }()
-	final, err := lock.Read()
-	if err != nil || final.AgentPID != 222 {
-		t.Fatalf("B's fenced record corrupted: %+v %v", final, err)
-	}
-}
-
-// TestFenceDrained_RespectsCancellationBeforeCommit proves cancellation
-// between the reply's decode and the only write never reports success,
-// and never commits.
-func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
+// TestFenceDrained_AlreadyFencedReverifiesAgainstCurrentRecord proves
+// the already-fenced shortcut dials and kernel-verifies live evidence
+// again, every time, rather than trusting the stored Fenced phase
+// alone: once a helper's drain-proof listener is gone (its grace
+// window elapsed, say), a retried FenceDrained on an already-fenced
+// record must report Reconcile, never silently keep reporting success
+// from the phase byte alone.
+func TestFenceDrained_AlreadyFencedReverifiesAgainstCurrentRecord(t *testing.T) {
 	dir := attemptDir(t)
 	r := attempt()
+	realSelf(t, &r)
 	if err := Reserve(context.Background(), dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -480,10 +469,54 @@ func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
 	}
 	reply := drainWireReply{Status: drainReplyStatus, HelperPID: proven.HelperPID, HelperStart: proven.HelperStart}
 	reply.Identity.PID = proven.AgentPID
+	stop := serveGenuineHelper(t, dir, proven, reply)
+	if decision, err := FenceDrained(context.Background(), dir); err != nil || decision != FencedDecision {
+		stop()
+		t.Fatalf("fence: %v %v", decision, err)
+	}
+	stop()
+
+	// The helper's listener is gone now: a retry must re-dial and fail
+	// closed, not just read back the stored Fenced phase.
+	if decision, err := FenceDrained(context.Background(), dir); decision != Reconcile || err == nil {
+		t.Fatalf("already-fenced retry with no live helper reported success: %v %v", decision, err)
+	}
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	final, err := lock.Read()
+	if err != nil || final.Phase != Fenced || final.AgentPID != 4242 {
+		t.Fatalf("fenced record corrupted by a failed retry: %+v %v", final, err)
+	}
+}
+
+// TestFenceDrained_RespectsCancellationBeforeCommit proves cancellation
+// between the reply's decode and the only write never reports success,
+// and never commits.
+func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
+	dir := attemptDir(t)
+	r := attempt()
+	realSelf(t, &r)
+	if err := Reserve(context.Background(), dir, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, r, func() (int, error) { return 4242, nil }); err != nil {
+		t.Fatal(err)
+	}
+	proven, err := RecoverAuthorized(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := drainWireReply{Status: drainReplyStatus, HelperPID: proven.HelperPID, HelperStart: proven.HelperStart}
+	reply.Identity.PID = proven.AgentPID
+	stop := serveGenuineHelper(t, dir, proven, reply)
+	defer stop()
 	ctx, cancel := context.WithCancel(context.Background())
 	afterFenceDrainedReply = cancel
 	defer func() { afterFenceDrainedReply = nil }()
-	decision, err := FenceDrained(ctx, dir, fakeHelperConn(t, reply))
+	decision, err := FenceDrained(ctx, dir)
 	if decision != Reconcile || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled fence reported success: %v %v", decision, err)
 	}

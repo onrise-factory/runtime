@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"path/filepath"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/onrise-factory/runtime/internal/drainpeer"
 )
 
 // Decision is a replay gate, not a cleanup certificate. Reconcile means
@@ -159,32 +160,38 @@ type drainReply struct {
 	} `json:"identity"`
 }
 
+// fenceDrainedDialTimeout bounds FenceDrained's own dial and kernel
+// peer-identity check, performed by drainpeer.DialVerified.
+const fenceDrainedDialTimeout = 5 * time.Second
+
 // fenceDrainedIOTimeout bounds FenceDrained's own request write and
-// reply read on conn.
+// reply read, once drainpeer.DialVerified has returned a connection
+// whose peer it has already confirmed, by the kernel alone, is this
+// exact identity's own helper.
 const fenceDrainedIOTimeout = 2 * time.Second
 
 // afterFenceDrainedReply runs, if set, right after FenceDrained decodes
-// conn's reply and before its final ctx.Err() check -- a test-only hook
-// to cancel ctx at exactly that point deterministically.
+// its own reply and before its final ctx.Err() check -- a test-only
+// hook to cancel ctx at exactly that point deterministically.
 var afterFenceDrainedReply func()
 
 // FenceDrained durably fences a crossed-authorization record, never on
 // a caller's say-so: it builds the request itself from this record's
-// own freshly re-read identity, sends it over conn -- a connection the
-// caller must already have dialed and peer-verified against this same
-// identity's HelperPID/HelperStart (see procs.RequestDrainProof's own
-// kernel-level check; ownership has no socket-dialing or
-// peer-credential code of its own) -- and decodes conn's raw reply
-// itself. No Record field, however obtained (RecoverAuthorized or a
-// plain Acquire+Read), is ever treated as proof: only a live reply,
+// own freshly re-read identity, dials and kernel-peer-verifies the live
+// helper that identity names itself (drainpeer.DialVerified -- not a
+// connection or any other evidence a caller supplies: a caller cannot
+// assert this; it requires actually being that exact (PID, start time)
+// process), sends the request over that connection, and decodes its
+// raw reply itself. No Record field, however obtained (RecoverAuthorized
+// or a plain Acquire+Read), is ever treated as proof: only a live reply,
 // read here, naming this exact identity as genuinely drained, is. Even
-// an already-fenced row is re-sent the same live request first, so a
-// stale conn to a helper a fresh Reserve has already superseded can
-// never be mistaken for this identity's own success. ctx is checked
-// again immediately before the only write: cancellation there --
-// including between the reply's decode and this commit -- reports
-// Reconcile, never a replay-eligible fence.
-func FenceDrained(ctx context.Context, dir string, conn net.Conn) (Decision, error) {
+// an already-fenced row is re-verified the same way first, so a stale
+// identity a fresh Reserve has already superseded can never be mistaken
+// for this record's own current success. ctx is checked again
+// immediately before the only write: cancellation there -- including
+// between the reply's decode and this commit -- reports Reconcile,
+// never a replay-eligible fence.
+func FenceDrained(ctx context.Context, dir string) (Decision, error) {
 	l, err := Acquire(ctx, dir)
 	if err != nil {
 		return Reconcile, err
@@ -197,6 +204,14 @@ func FenceDrained(ctx context.Context, dir string, conn net.Conn) (Decision, err
 	if r.Phase != RunningPhase && r.Phase != Complete && r.Phase != Fenced {
 		return Reconcile, ErrTransition
 	}
+	dialCtx, dialCancel := context.WithTimeout(ctx, fenceDrainedDialTimeout)
+	addr := drainpeer.DialAddr(dir, r.Generation, r.Nonce, r.HelperPID, r.HelperStart)
+	conn, err := drainpeer.DialVerified(dialCtx, addr, r.HelperPID, r.HelperStart)
+	dialCancel()
+	if err != nil {
+		return Reconcile, fmt.Errorf("%w: %v", ErrTransition, err)
+	}
+	defer func() { _ = conn.Close() }()
 	deadline := time.Now().Add(fenceDrainedIOTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
