@@ -292,6 +292,113 @@ func TestRecover_RunRunningGovernedAttemptResumesViaEngineNotWorktreeReset(t *te
 	}
 }
 
+// getRunState reads runID's current state directly from the store,
+// independent of getRecoveryRun's own hardcoded "run1".
+func getRunState(t *testing.T, store core.Store, runID string) core.RunState {
+	t.Helper()
+	var run core.Run
+	if err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		var err error
+		run, err = tx.GetRun(context.Background(), runID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return run.State
+}
+
+// TestReconcileManagedEngine_WrongRunClosureNeverMasksAnotherRunsMissingEvidence
+// proves Factory #100 pass 2's blocker 2: reconcileManagedEngine's own
+// WithRecoveryAdmissionCheck closure used to close over the one runID
+// its caller was given and read every attempt's progress from that
+// run's own path -- but this Engine's one-time Launch sweeps EVERY
+// still-unadmitted managed row sharing this home's onrise.db, not only
+// attempts belonging to that runID. Recovering run1 here must never
+// misread run2's own attempt progress from run1's path: with the bug,
+// that wrong-run lookup finds no step file at all (attempt2's real one
+// lives under run2), silently deriving a vacuous, always-satisfied
+// required set and wrongly admitting attempt2 despite its own real
+// progress -- read from its own, correct path -- proving it reached
+// run_agent launch evidence that is actually missing.
+func TestReconcileManagedEngine_WrongRunClosureNeverMasksAnotherRunsMissingEvidence(t *testing.T) {
+	ctx := context.Background()
+	p, home, _ := recoveryFixture(t, core.RunRunning, "attempt1")
+
+	// A second, independent run (its own factory, distinct from run1's
+	// "demo") sharing the same home/store -- the realistic shape of two
+	// pending runs recovered at different times, or whose attempts both
+	// happen to still be PENDING in the same onrise.db when either is
+	// recovered.
+	if err := p.options.Store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run2", Factory: "other", State: core.RunQueued, CreatedAt: time.Now(), Version: 1}); err != nil {
+			return err
+		}
+		if err := tx.RecordAttemptIntent(ctx, "run2", core.Attempt{ID: core.AttemptID("attempt2"), StartedAt: time.Now()}); err != nil {
+			return err
+		}
+		return tx.UpdateRunState(ctx, "run2", 1, core.RunRunning)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// attempt1 (run1): no step record at all, so its own required launch
+	// set is trivially empty -- admits on dead-process ownership alone,
+	// same shape as TestRecover_AutomaticallyAdmitsParkedAttemptOnRealRestart.
+	first1 := parkManagedAttemptForTest(t, home, p.options.Store, "run1", "attempt1", 1)
+	beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t))
+	if err := first1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// attempt2 (run2): its own recorded progress (stage 1's commit)
+	// proves both stage 0's and stage 1's own run_agent already ran, but
+	// only stage 0's launch evidence actually exists -- missing required
+	// evidence that must force reconciliation once read from run2's own,
+	// correct path.
+	if err := writeStep(home, "run2", "attempt2", interruptedStep{Stage: "write", Kind: core.StepCommit, StepID: "1/commit", Status: stepNeedsReconcile}); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := ownership.LaunchDir(home, "attempt2", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := ownership.LaunchID("attempt2", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beginRunningOwnershipAt(t, dir, id, deadProcess(t), deadProcess(t))
+	first2 := parkManagedAttemptForTest(t, home, p.options.Store, "run2", "attempt2", 2)
+	if err := first2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.reconcileManagedEngine(ctx, recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for getRunState(t, p.options.Store, "run1") == core.RunNeedsReconcile {
+		if time.Now().After(deadline) {
+			t.Fatal("attempt1 never resumed via its own, correctly-admitted recovery")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := getRunState(t, p.options.Store, "run1"); got != core.RunSucceeded {
+		t.Fatalf("run1 state = %q, want %q", got, core.RunSucceeded)
+	}
+
+	// run2's attempt2 must stay parked throughout: its own missing
+	// required evidence, read from its own correct path, must never be
+	// masked by run1's recovery call reading the wrong path for it.
+	deadline = time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got := getRunState(t, p.options.Store, "run2"); got != core.RunNeedsReconcile {
+			t.Fatalf("run2 state = %q, want %q (missing required evidence must still block admission)", got, core.RunNeedsReconcile)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestRecover_RunRunningGovernedAttemptWithLiveLeaderNeverDoubleExecutes
 // proves the companion safety half: a genuinely still-active leader (no
 // crash at all) must never be given a second, competing execution by

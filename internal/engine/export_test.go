@@ -14,6 +14,16 @@ func SetLaunchAttemptHookForTest(e *Engine, hook func()) {
 	e.onLaunchAttempt = hook
 }
 
+// SetPreStepHookForTest observes attemptID at the very top of
+// runAttempt's own RunAsStep closure, before anything else it does --
+// letting a test widen the gap between a workflow goroutine actually
+// starting and its own call to markStepExecuting, to exercise
+// AwaitStepExecutionDone's handling of that gap deterministically (pass
+// 2 review, blocker 3).
+func SetPreStepHookForTest(e *Engine, hook func(attemptID string)) {
+	e.preStepHook = hook
+}
+
 // RecordIntentOnlyAttemptForTest records exactly the bookkeeping row Start
 // would have written before ever calling RunWorkflow, so
 // TestRecover_IntentWithoutWorkflow_Resumes can simulate a crash in the

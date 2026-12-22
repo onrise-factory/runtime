@@ -169,9 +169,24 @@ const admissionPollInterval = 20 * time.Millisecond
 // recoveryAdmissionCheck is called from here, once, before the poll
 // loop starts: the one place that covers every one of those re-entries
 // without duplicating the check at each of them.
+//
+// While parked, attemptID's own stepExecs record (if any -- there
+// always is one in production, via ensureStepExec/preregisterStepExec)
+// is marked parkedForAdmission: the one state AwaitStepExecutionDone may
+// still treat as safe to abandon even though execution has not started,
+// since an admission verdict a live leader elsewhere may legitimately
+// keep denying for as long as that leader runs may genuinely never come
+// (pass 2 review, blocker 3). The mark is cleared the instant admission
+// succeeds, strictly before returning, so a caller sampling
+// AwaitStepExecutionDone in the narrow window between that and the
+// caller's own next real step correctly waits rather than wrongly
+// treating the now-imminent execution as abandonable.
 func (e *Engine) awaitAdmission(ctx context.Context, runID, attemptID string) error {
 	if err := e.markNeedsReconcile(context.Background(), runID); err != nil {
 		return err
+	}
+	if se := e.lookupStepExec(attemptID); se != nil {
+		se.parkedForAdmission.Store(true)
 	}
 	if e.recoveryAdmissionCheck != nil && !e.isAttemptAdmittedNow(attemptID) {
 		if err := e.recoveryAdmissionCheck(ctx, attemptID); err != nil {
@@ -180,6 +195,9 @@ func (e *Engine) awaitAdmission(ctx context.Context, runID, attemptID string) er
 	}
 	for {
 		if e.isAttemptAdmittedNow(attemptID) {
+			if se := e.lookupStepExec(attemptID); se != nil {
+				se.parkedForAdmission.Store(false)
+			}
 			return nil
 		}
 		select {
@@ -190,10 +208,10 @@ func (e *Engine) awaitAdmission(ctx context.Context, runID, attemptID string) er
 	}
 }
 
-// parkForAdmission wraps awaitAdmission with Cancel's beginStepExec, for call sites outside RunAsStep.
+// parkForAdmission wraps awaitAdmission with Cancel's ensureStepExec, for call sites outside RunAsStep.
 func (e *Engine) parkForAdmission(runID, attemptID string) error {
-	ctx, endStepExec := e.beginStepExec(attemptID)
-	defer endStepExec()
+	ctx, se := e.ensureStepExec(attemptID)
+	defer e.endStepExec(attemptID, se)
 	return e.awaitAdmission(ctx, runID, attemptID)
 }
 
@@ -305,16 +323,31 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		return attemptResult{}, fmt.Errorf("engine: workflow for attempt %s: %w", input.AttemptID, err)
 	}
 
-	// Step index is call order; managed is checked fresh inside instead.
+	// stepCtx/se are established BEFORE calling RunAsStep, not inside its
+	// closure, and attached to (never replacing) whatever record a
+	// dispatching caller already pre-registered for this attempt moments
+	// earlier (preregisterStepExec/ensureStepExec) -- so AwaitStepExecutionDone
+	// and Cancel see one continuous record spanning dispatch through to
+	// this step's own completion, never a gap in which no record exists
+	// at all (pass 2 review, blocker 3). RunAsStep's own ctx parameter is
+	// tied to the DBOS workflow's context, not to this per-step
+	// cancellation this package controls directly (fix round 4, issue
+	// 2); stepCtx is what Cancel cancels independently.
+	//
+	// endStepExec runs only after RunAsStep itself has returned --
+	// never deferred from inside its closure -- so the done signal it
+	// sends never fires before DBOS's own durable checkpoint write for
+	// this step (which RunAsStep performs internally, after the closure
+	// returns but before RunAsStep itself does) is actually complete
+	// (pass 2 review, blocker 3: a caller reacting to done by closing
+	// this Engine must never land in the gap between "done signalled"
+	// and "actually safe to interrupt"). Step index is call order;
+	// managed is checked fresh inside instead.
+	stepCtx, se := e.ensureStepExec(input.AttemptID)
 	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {
-		// RunAsStep's own ctx is tied to the DBOS workflow's context, not
-		// to a per-step cancellation this package controls directly
-		// (fix round 4, issue 2): beginStepExec gives Cancel an
-		// independent context and a signal for when the step has
-		// actually stopped, tracked under the attempt's own ID so Cancel
-		// can find it.
-		stepCtx, endStepExec := e.beginStepExec(input.AttemptID)
-		defer endStepExec()
+		if e.preStepHook != nil {
+			e.preStepHook(input.AttemptID)
+		}
 		if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
 			return core.StepResult{}, merr
 		} else if managed && !e.isAttemptAdmittedNow(input.AttemptID) {
@@ -330,6 +363,7 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		e.markStepExecuting(input.AttemptID)
 		return e.runStep(stepCtx, row)
 	})
+	e.endStepExec(input.AttemptID, se)
 	if err != nil {
 		return attemptResult{}, err
 	}

@@ -611,6 +611,29 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 			return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
 		}),
 		engine.WithRecoveryAdmissionCheck(func(ctx context.Context, attemptID string) error {
+			// This Engine's one-time Launch sweeps EVERY still-unadmitted
+			// managed row sharing this home's onrise.db, not only
+			// attempts belonging to runID -- the call this
+			// reconcileManagedEngine invocation was actually given
+			// (pass 2 review, blocker 2). Closing over runID here, as
+			// this closure used to, would read a wrong-run attempt's
+			// progress from runID's own path instead of its real one:
+			// at best a readable-but-irrelevant file, at worst (the
+			// common case) no file at all, silently deriving a vacuous,
+			// always-satisfied required set and wrongly admitting an
+			// attempt whose own, real progress (under ITS OWN run's
+			// path) proves it reached launch evidence that is actually
+			// missing. Resolve attemptID's own real run ID fresh, every
+			// call, instead.
+			attemptRunID, rerr := p.attemptRunID(ctx, attemptID)
+			if rerr != nil {
+				if errors.Is(rerr, sql.ErrNoRows) {
+					// Unknown to the Store's own attempts table at all:
+					// nothing to verify, nothing to admit.
+					return nil
+				}
+				return rerr
+			}
 			// attemptID's own reached run_agent launches, never nil: a nil
 			// reached set makes verifyCurrentAttemptOwnership's own
 			// required set vacuously empty, which would admit an attempt
@@ -619,7 +642,7 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 			// Untrustworthy progress (ok==false) must fail closed here
 			// exactly as the legacy sweep's own loop above does for it --
 			// never admitted on a guessed-empty reached set either.
-			reached, ok, err := attemptReachedStepIDs(p.options.Home, runID, attemptID)
+			reached, ok, err := attemptReachedStepIDs(p.options.Home, attemptRunID, attemptID)
 			if err != nil {
 				return err
 			}
@@ -691,6 +714,28 @@ func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error)
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// attemptRunID reads the run ID core.Store's own "attempts" table
+// recorded for attemptID -- the one, authoritative answer to "which run
+// does this attempt actually belong to", independent of whatever run ID
+// a particular caller (e.g. reconcileManagedEngine, verifying evidence
+// for an attempt Launch's own sweep handed it that may belong to a
+// different run entirely) happens to have in scope (pass 2 review,
+// blocker 2). sql.ErrNoRows propagates unwrapped so a caller can tell
+// "no such attempt at all" apart from every other error.
+func (p *Pipeline) attemptRunID(ctx context.Context, attemptID string) (string, error) {
+	dbURL := url.URL{Scheme: "file", Path: filepath.Join(p.options.Home, "onrise.db"), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dbURL.String())
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = db.Close() }()
+	var runID string
+	if err := db.QueryRowContext(ctx, "SELECT run_id FROM attempts WHERE id = ?", attemptID).Scan(&runID); err != nil {
+		return "", err
+	}
+	return runID, nil
 }
 
 // attemptIsEngineManaged reports whether attemptID has a row in the
