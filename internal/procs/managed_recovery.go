@@ -36,11 +36,12 @@ const (
 // this package's own liveness check -- the same PID-plus-start-time
 // match FindStale and StopIdentity already require everywhere else --
 // has confirmed no live process still matches the recorded agent
-// identity, stopping one first if it finds it. A helper that is itself
-// still alive is a live leader that may still finish its own cleanup,
-// so its survivor is left alone and ReconcileRequired is returned
-// without ever sending it a signal. Anything this function cannot
-// itself confirm also returns ReconcileRequired, unsent.
+// identity. A helper, or the agent leader itself, independently found
+// still alive is a live leader that may still finish its own cleanup, so
+// it is left alone and ReconcileRequired is returned without ever
+// sending it a signal: no check-then-kill is ever used here. Anything
+// this function cannot itself confirm also returns ReconcileRequired,
+// unsent.
 func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, error) {
 	if decision, err := ownership.Recover(ctx, dir); err == nil {
 		if decision == ownership.FencedDecision {
@@ -73,7 +74,7 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	}
 
 	id := Identity{PID: record.AgentPID, StartTime: record.AgentStart, GroupID: record.AgentPID}
-	if err := stopSurvivingGroup(ctx, id); err != nil {
+	if err := reconcileSurvivingGroup(id); err != nil {
 		return ReconcileRequired, err
 	}
 
@@ -83,21 +84,21 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	return ReplaySafe, nil
 }
 
-// stopSurvivingGroup stops id's group only while id.PID itself is still
-// verified alive: FindStale finds it, then StopIdentity re-checks PID,
-// start time and GroupID together immediately before signalling -- the
-// exact live process this package started, never a guess. Once id.PID is
-// confirmed dead, this deliberately stops: see errDeadLeaderGroup below
-// for why no numeric fallback replaces it.
-func stopSurvivingGroup(ctx context.Context, id Identity) error {
-	stale, err := FindStale([]Identity{id}, DefaultLookup)
-	if err != nil {
-		return err
-	}
-	if len(stale) > 0 {
-		if err := StopIdentity(ctx, id, StopOptions{}); err != nil && !errors.Is(err, ErrStaleIdentity) {
-			return err
+// reconcileSurvivingGroup never signals anything. A surviving leader
+// independently confirmed alive is preserved exactly like a live helper
+// above -- re-checking PID, start time and GroupID immediately before a
+// signal still only ties that check to a bare numeric group, never to the
+// signal itself, so no check-then-kill is safe here either. Only once the
+// leader itself is independently confirmed dead does this check whether
+// its group has already emptied on its own; see errDeadLeaderGroup below
+// for why no numeric fallback replaces that either.
+func reconcileSurvivingGroup(id Identity) error {
+	if live, err := DefaultLookup(id.PID); err == nil {
+		if live.StartTime == id.StartTime {
+			return fmt.Errorf("%w: agent leader %d is still alive", ErrLiveHelper, id.PID)
 		}
+	} else if !errors.Is(err, ErrProcessNotFound) {
+		return err
 	}
 	if groupIsEmpty(id.GroupID) {
 		return nil

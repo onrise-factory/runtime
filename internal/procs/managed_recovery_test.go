@@ -114,24 +114,27 @@ func TestRecoverManagedAttempt_DeadHelperDeadAgentIsReplaySafe(t *testing.T) {
 	}
 }
 
-// TestRecoverManagedAttempt_DeadHelperLiveAgentStopsSurvivorFirst is
-// Factory #100's "verified cleanup before replay" guarantee at the
-// procs layer: a survivor independently confirmed alive by PID and
-// start time is stopped before ReplaySafe is ever returned.
-func TestRecoverManagedAttempt_DeadHelperLiveAgentStopsSurvivorFirst(t *testing.T) {
+// TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal
+// proves a surviving agent leader, independently confirmed alive by PID
+// and start time after its own helper died, is preserved exactly like a
+// live helper: re-checking right before a signal still only ties that
+// check to a bare numeric group, never to the signal itself, so no
+// check-then-kill is used and replay is refused until it exits on its
+// own.
+func TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal(t *testing.T) {
 	dir := t.TempDir()
 	survivor := liveManagedRecoveryProcess(t)
 	beginManagedRecord(t, dir, deadManagedRecoveryProcess(t), survivor)
 
 	decision, err := RecoverManagedAttempt(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
+	if decision != ReconcileRequired {
+		t.Fatalf("decision = %v, want ReconcileRequired", decision)
 	}
-	if decision != ReplaySafe {
-		t.Fatalf("decision = %v, want ReplaySafe", decision)
+	if !errors.Is(err, ErrLiveHelper) {
+		t.Fatalf("err = %v, want ErrLiveHelper", err)
 	}
-	if IsAlive(survivor.PID) {
-		t.Fatal("verified survivor was not stopped")
+	if !IsAlive(survivor.PID) {
+		t.Fatal("a live survivor was signalled with no stable authority over it")
 	}
 }
 
@@ -173,7 +176,7 @@ func leaderExitsLeavingDescendant(t *testing.T) (leader Identity, descendantPID 
 }
 
 // TestRecoverManagedAttempt_DeadLeaderLiveDescendantIsReconcileRequiredWithoutSignal
-// is the real, unfaked case stopSurvivingGroup's comment explains: the
+// is the real, unfaked case reconcileSurvivingGroup's comment explains: the
 // recorded leader PID is independently confirmed gone, but a descendant
 // it spawned is still alive in its own group. The OS could have handed
 // that same PID to an unrelated process that itself also already exited,

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/onrise-factory/runtime/internal/ownership"
@@ -29,6 +30,50 @@ func TestAttemptGeneration_NeverRemintsOverExistingEvidence(t *testing.T) {
 		}
 		if again != first {
 			t.Fatalf("attemptGeneration reminted %d over existing evidence %d", again, first)
+		}
+	}
+}
+
+// TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue is the
+// regression for the race this package's own review found: the marker
+// at path used to become visible to a racing O_EXCL caller before its
+// content was ever written or synced, so a concurrent reader could
+// observe a corrupt, empty value, and a failed writer removing that
+// marker could let a later caller remint a second, disagreeing value.
+// Minting into a private temp file and only ever publishing it at path
+// by linking in that already-synced file removes the race by
+// construction, so every concurrent caller here must agree on exactly
+// one durable value, never a corrupt one, deterministically regardless
+// of scheduling.
+func TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue(t *testing.T) {
+	root := t.TempDir()
+	const n = 8
+	results := make([]uint64, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := range n {
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = attemptGeneration(root, "attempt-concurrent")
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if results[i] == 0 || results[i] != results[0] {
+			t.Fatalf("call %d returned %d, want non-zero %d (concurrent mints disagreed)", i, results[i], results[0])
+		}
+	}
+	entries, err := os.ReadDir(ownership.AttemptDir(root, "attempt-concurrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Fatalf("a losing mint's temp file %q was not cleaned up", e.Name())
 		}
 	}
 }

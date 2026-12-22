@@ -497,14 +497,15 @@ func TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile(t *testing.T
 	}
 }
 
-// TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay is Factory
-// #100's "verified cleanup before replay" half of leader-exit proof:
-// attempt1's dedicated launch parent has already died, but its agent
-// descendant survived it and is still running. Recover must independently
-// confirm that survivor by PID and start time -- never by trusting the
-// Running phase alone -- stop it, and only then allow the attempt to
-// replay like an ordinary interrupted step.
-func TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay(t *testing.T) {
+// TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles
+// is Factory #100's "preserve live leaders, no check-then-kill" half of
+// leader-exit proof: attempt1's dedicated launch parent has already died,
+// but its agent descendant survived it and is still running. No stable
+// authority ties a bare PID-plus-start-time recheck to a safe moment to
+// signal a numeric group, so Recover must never kill that survivor to
+// force a replay -- it must preserve it, exactly like a live helper, and
+// move the run to needs_reconcile instead.
+func TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
@@ -517,14 +518,48 @@ func TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay(t *testing.T)
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.resets != 1 {
-		t.Fatalf("resets = %d, want 1 (verified-clean attempt still replays)", spy.resets)
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (no replay without proof)", spy.resets)
 	}
-	if procs.IsAlive(survivor.PID) {
-		t.Fatal("verified survivor was not stopped before replay")
+	if !procs.IsAlive(survivor.PID) {
+		t.Fatal("a live survivor was signalled with no stable authority over it")
 	}
-	if getRecoveryRun(t, p).State != core.RunRunning {
-		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile proves
+// a read error from the pre-c794d75 layout's own record -- corrupt JSON,
+// not merely absent -- routes to needs_reconcile like any other unproven
+// evidence, instead of propagating out of Recover and blocking this run's
+// own unrelated legacy sweep for attempt2.
+func TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, StepID: testManagedStepID, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	beginRunningOwnershipAtAttemptDir(t, home, "attempt1", liveProcess(t), liveProcess(t))
+	recordPath := filepath.Join(ownership.AttemptDir(home, "attempt1"), "ownership.json")
+	if err := os.WriteFile(recordPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale := liveProcess(t)
+	recordIdentity(t, home, "attempt2", stale)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (unreadable evidence must never force replay)", spy.resets)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+	if procs.IsAlive(stale.PID) {
+		t.Fatal("attempt2's own unrelated legacy sweep did not run")
 	}
 }
 
