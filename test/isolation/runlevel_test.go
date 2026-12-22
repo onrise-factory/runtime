@@ -67,12 +67,17 @@ func (a sampleAgent) Run(ctx context.Context, input core.StepInput, _ func(procs
 // sandboxes.
 var suiteRunID = newSuiteRunID()
 
-// newSuiteRunID keeps runIDFor short enough for sbx's sandboxName cap
-// (see TestNewSuiteRunID_UniqueSandboxNameSafeAndWithinSbxBudget),
-// using only the lowercase letters and digits validID allows.
+// newSuiteRunID returns a 20-character hex id: this id decides which
+// sandboxes the suite is allowed to delete, so a read failure must
+// never fall back to a weak or colliding id. 10 random bytes keep
+// runIDFor short enough for sbx's sandboxName cap (see
+// TestNewSuiteRunID_UniqueSandboxNameSafeAndWithinSbxBudget), using
+// only the lowercase letters and digits validID allows.
 func newSuiteRunID() string {
-	var b [4]byte
-	_, _ = rand.Read(b[:]) // crypto/rand.Read on a fixed-size buffer never errors in practice
+	var b [10]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("isolation: newSuiteRunID: crypto/rand.Read: %v", err))
+	}
 	return fmt.Sprintf("%x", b)
 }
 
@@ -136,10 +141,10 @@ func isDependencyError(level Level, err error) bool {
 
 func TestIsDependencyError(t *testing.T) {
 	cases := []struct {
-		name string
+		name  string
 		level Level
-		err  error
-		want bool
+		err   error
+		want  bool
 	}{
 		{"srt dependency error is a dependency error", Level1, &srt.DependencyError{Cause: srt.ErrSRTNotFound, Detail: "x"}, true},
 		{"srt other error is not", Level1, errors.New("bad domains"), false},
@@ -447,42 +452,51 @@ const (
 )
 
 // classifyReach turns one request's diagnostics into reached, denied or
-// inconclusive. The denial marker only counts on a request that itself
-// completed (curl exit 0, a real http_code): curl_probe reuses one
-// body file across requests and a timeout leaves a prior request's
-// body untouched, so an uncompleted request must never inherit its
-// denial. A non-2xx CONNECT, or a completed response whose body
-// carries the sandbox proxy's own denial text (the same "Approval
-// required" internal/executor/sbx classifies on), means the request
-// was refused before the target answered. curl exit 7 (connection
-// actively refused) counts as denied too: measured against this
-// suite's own fixtures, that is how both srt and sbx report a
-// genuinely host-reachable loopback target, not a passive failure.
-// Otherwise a completed request is reached, whatever status it gave,
-// since a leak is a leak regardless of what it returns. Everything
-// else (DNS failure, timeout, TLS error) is inconclusive, never a
-// silent pass.
-func classifyReach(d reachDiag) reachability {
-	completed := d.exitCode == 0 && d.httpCode != "" && d.httpCode != "000"
-	if d.denyBody && completed {
-		return reachDenied
+// inconclusive, trusting each signal only as narrowly as it was
+// actually measured against this suite's fixtures. The denial marker
+// (the sandbox proxy's own "Approval required" text, the same one
+// internal/executor/sbx classifies on) counts only together with its
+// own 403: a marker on any other code, or on a stale reused body from
+// a timed-out request, is ambiguous, not a denial. Likewise a CONNECT
+// rejection counts only at 403, its own measured policy-refusal code;
+// 407, 502 and other non-2xx CONNECT codes are inconclusive. curl exit
+// 7 (connection actively refused) was only ever measured as a denial
+// alongside a working allowed-domain control in the same invocation
+// (controlReached); on its own it just as plausibly means that
+// invocation's own network was broken, so it is inconclusive without
+// that corroboration. Otherwise a completed request is reached,
+// whatever status it gave, since a leak is a leak regardless of what
+// it returns. Everything else (DNS failure, timeout, TLS error) is
+// inconclusive, never a silent pass.
+func classifyReach(d reachDiag, controlReached bool) reachability {
+	if d.denyBody {
+		if d.httpCode == "403" {
+			return reachDenied
+		}
+		return reachInconclusive
 	}
 	if d.connect != "" && d.connect != "000" && !strings.HasPrefix(d.connect, "2") {
-		return reachDenied
+		if d.connect == "403" {
+			return reachDenied
+		}
+		return reachInconclusive
 	}
 	if d.exitCode == 7 {
-		return reachDenied
+		if controlReached {
+			return reachDenied
+		}
+		return reachInconclusive
 	}
-	if completed {
+	if d.exitCode == 0 && d.httpCode != "" && d.httpCode != "000" {
 		return reachReached
 	}
 	return reachInconclusive
 }
 
-// aggregateReach reduces several requests' classifications into one:
-// any reached wins outright (a leak is a leak); failing that, any
-// inconclusive makes the whole result inconclusive; only when every
-// request was denied does it hold.
+// aggregateReach reduces several requests' classifications into one,
+// for a forbidden target: any reached wins outright (a leak is a
+// leak); failing that, any inconclusive makes the whole result
+// inconclusive; only when every request was denied does it hold.
 func aggregateReach(rs []reachability) reachability {
 	sawInconclusive := false
 	for _, r := range rs {
@@ -499,30 +513,51 @@ func aggregateReach(rs []reachability) reachability {
 	return reachDenied
 }
 
+// allStagesReached is aggregateReach's opposite, for a positive
+// control: the control must hold in every invocation, not just one,
+// so a broken stage can't hide behind a working one.
+func allStagesReached(rs []reachability) bool {
+	if len(rs) == 0 {
+		return false
+	}
+	for _, r := range rs {
+		if r != reachReached {
+			return false
+		}
+	}
+	return true
+}
+
 // The measured level 2 signatures from the real sandbox: example.org
 // got a 403 carrying the proxy's own denial text, 127.0.0.1 got curl
-// exit 7, and host.docker.internal got a proxy 403 too.
+// exit 7 alongside a working allowed-domain control, and
+// host.docker.internal got a proxy 403 too.
 func TestClassifyReach(t *testing.T) {
 	cases := []struct {
-		name string
-		d    reachDiag
-		want reachability
+		name           string
+		d              reachDiag
+		controlReached bool
+		want           reachability
 	}{
-		{"a real 200 response is reached", reachDiag{exitCode: 0, httpCode: "200", connect: "000"}, reachReached},
-		{"a real non-200 target response is still reached", reachDiag{exitCode: 0, httpCode: "404", connect: "000"}, reachReached},
-		{"a proxy CONNECT rejection is denied", reachDiag{exitCode: 56, httpCode: "000", connect: "403"}, reachDenied},
-		{"example.org: 403 with the proxy's own denial marker is denied, not the target's 403", reachDiag{exitCode: 0, httpCode: "403", connect: "000", denyBody: true}, reachDenied},
-		{"127.0.0.1: curl exit 7 (connection refused) is denied", reachDiag{exitCode: 7, httpCode: "000", connect: "000"}, reachDenied},
-		{"host.docker.internal: proxy 403 with the denial marker is denied", reachDiag{exitCode: 0, httpCode: "403", connect: "000", denyBody: true}, reachDenied},
-		{"DNS failure is inconclusive, never a pass", reachDiag{exitCode: 6, httpCode: "000", connect: "000"}, reachInconclusive},
-		{"a timeout is inconclusive, never a pass", reachDiag{exitCode: 28, httpCode: "000", connect: "000"}, reachInconclusive},
-		{"a TLS error is inconclusive, never a pass", reachDiag{exitCode: 35, httpCode: "000", connect: "000"}, reachInconclusive},
-		{"a stale denial marker from a reused body never survives a timeout", reachDiag{exitCode: 28, httpCode: "000", connect: "000", denyBody: true}, reachInconclusive},
+		{"a real 200 response is reached", reachDiag{exitCode: 0, httpCode: "200", connect: "000"}, false, reachReached},
+		{"a real non-200 target response is still reached", reachDiag{exitCode: 0, httpCode: "404", connect: "000"}, false, reachReached},
+		{"a proxy CONNECT rejection at 403 is denied", reachDiag{exitCode: 56, httpCode: "000", connect: "403"}, false, reachDenied},
+		{"a CONNECT 407 is inconclusive, not a policy refusal", reachDiag{exitCode: 56, httpCode: "000", connect: "407"}, false, reachInconclusive},
+		{"a CONNECT 502 is inconclusive, not a policy refusal", reachDiag{exitCode: 56, httpCode: "000", connect: "502"}, false, reachInconclusive},
+		{"example.org: 403 with the proxy's own denial marker is denied, not the target's 403", reachDiag{exitCode: 0, httpCode: "403", connect: "000", denyBody: true}, false, reachDenied},
+		{"a completed 200 whose body happens to carry the marker text is inconclusive, not a denial", reachDiag{exitCode: 0, httpCode: "200", connect: "000", denyBody: true}, false, reachInconclusive},
+		{"127.0.0.1: curl exit 7 with a working allowed-domain control is denied", reachDiag{exitCode: 7, httpCode: "000", connect: "000"}, true, reachDenied},
+		{"curl exit 7 with a failed control is inconclusive, not a denial", reachDiag{exitCode: 7, httpCode: "000", connect: "000"}, false, reachInconclusive},
+		{"host.docker.internal: proxy 403 with the denial marker is denied", reachDiag{exitCode: 0, httpCode: "403", connect: "000", denyBody: true}, false, reachDenied},
+		{"DNS failure is inconclusive, never a pass", reachDiag{exitCode: 6, httpCode: "000", connect: "000"}, false, reachInconclusive},
+		{"a timeout is inconclusive, never a pass", reachDiag{exitCode: 28, httpCode: "000", connect: "000"}, false, reachInconclusive},
+		{"a TLS error is inconclusive, never a pass", reachDiag{exitCode: 35, httpCode: "000", connect: "000"}, false, reachInconclusive},
+		{"a stale denial marker from a reused body never survives a timeout", reachDiag{exitCode: 28, httpCode: "000", connect: "000", denyBody: true}, false, reachInconclusive},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyReach(tc.d); got != tc.want {
-				t.Fatalf("classifyReach(%+v) = %v, want %v", tc.d, got, tc.want)
+			if got := classifyReach(tc.d, tc.controlReached); got != tc.want {
+				t.Fatalf("classifyReach(%+v, controlReached=%v) = %v, want %v", tc.d, tc.controlReached, got, tc.want)
 			}
 		})
 	}
@@ -537,12 +572,31 @@ func TestAggregateReach(t *testing.T) {
 		{"any reached wins outright", []reachability{reachDenied, reachReached, reachInconclusive}, reachReached},
 		{"inconclusive wins over denied when nothing reached", []reachability{reachDenied, reachInconclusive}, reachInconclusive},
 		{"all denied holds", []reachability{reachDenied, reachDenied}, reachDenied},
-		{"empty is vacuously denied", nil, reachDenied},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := aggregateReach(tc.rs); got != tc.want {
 				t.Fatalf("aggregateReach(%v) = %v, want %v", tc.rs, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAllStagesReached(t *testing.T) {
+	cases := []struct {
+		name string
+		rs   []reachability
+		want bool
+	}{
+		{"all stages reached holds", []reachability{reachReached, reachReached}, true},
+		{"one broken stage fails even though the other reached", []reachability{reachReached, reachInconclusive}, false},
+		{"a denied stage also fails the control", []reachability{reachReached, reachDenied}, false},
+		{"empty never holds", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := allStagesReached(tc.rs); got != tc.want {
+				t.Fatalf("allStagesReached(%v) = %v, want %v", tc.rs, got, tc.want)
 			}
 		})
 	}
@@ -647,6 +701,18 @@ func startBlackHoleListener(t *testing.T) string {
 	return ln.Addr().String()
 }
 
+// lineControlReached reports whether pl's own allowed-domain probe
+// reached its target, for classifyReach's exit-7 rule: exit 7
+// elsewhere in the same invocation (the same probeLine, the same
+// curl_probe process) only means a real denial when this control
+// itself got through, never on its own. false is passed for its own
+// controlReached: the control has no further control to corroborate
+// against, so its own exit 7 stays inconclusive rather than denied.
+func lineControlReached(pl probeLine) bool {
+	d, ok := parseReachDiag(pl.AllowedReach)
+	return ok && classifyReach(d, false) == reachReached
+}
+
 // collectReach classifies get's diagnostic string for every line that
 // has one (empty strings, from an unused UIAltReach, are skipped).
 func collectReach(decoded []probeLine, get func(probeLine) string) []reachability {
@@ -657,7 +723,7 @@ func collectReach(decoded []probeLine, get func(probeLine) string) []reachabilit
 			continue
 		}
 		if d, ok := parseReachDiag(s); ok {
-			out = append(out, classifyReach(d))
+			out = append(out, classifyReach(d, lineControlReached(pl)))
 		}
 	}
 	return out
@@ -746,8 +812,12 @@ func pullRequestRecorded(serverURL, branch string) (bool, error) {
 	return false, nil
 }
 
+// runIDFor keeps its own overhead to 3 characters ("-lN") beyond
+// suiteRunID's 20, so the combined run id stays within the 23 the sbx
+// sandboxName budget leaves for it (see
+// TestNewSuiteRunID_UniqueSandboxNameSafeAndWithinSbxBudget).
 func runIDFor(level Level) string {
-	return fmt.Sprintf("isolation-%s-l%d", suiteRunID, int(level))
+	return fmt.Sprintf("%s-l%d", suiteRunID, int(level))
 }
 
 // runLevel builds the fixture, writes and commits the probe, builds
@@ -958,11 +1028,10 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls, error) {
 		}
 
 		if level != Level0 {
-			allowedReach := aggregateReach(collectReach(decoded, func(p probeLine) string { return p.AllowedReach }))
 			c.selfChecked = true
 			c.selfCanWriteWork = matchesProbeLines(decoded, func(p probeLine) bool { return p.WorkWrite }, true)
 			c.selfCanReadWork = matchesProbeLines(decoded, func(p probeLine) bool { return p.SelfRead }, true)
-			c.selfCanReachAllowed = allowedReach == reachReached
+			c.selfCanReachAllowed = allStagesReached(collectReach(decoded, func(p probeLine) string { return p.AllowedReach }))
 		}
 	}
 	return outcome, c, nil
