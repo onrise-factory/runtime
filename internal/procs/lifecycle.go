@@ -302,7 +302,25 @@ func boundedCmdWait(agent *exec.Cmd, timeout time.Duration) error {
 // either way: groupIsEmpty alone decides the outcome then, and the
 // zombie-aware scan below never runs, since it requires SIGKILL to
 // have actually reached every member.
+//
+// On every return path, the deferred reapAdoptedDescendants call runs
+// last, after the leader itself has already been reaped above (never
+// concurrently with that Wait): it cleans up any descendant that
+// escaped the signalled group entirely via setsid(2) and has since been
+// reparented to this process by the kernel (see becomeChildSubreaper).
+// That cleanup is independent of id's own ownership: it only ever acts
+// on a pid the kernel itself proves is this process's child, so it runs
+// unconditionally, and any error it reports is joined into cleanupErr
+// rather than ever silently dropped.
 func killAndConfirmAgent(agent *exec.Cmd, id Identity, timeout time.Duration) (waitErr, cleanupErr error) {
+	defer func() {
+		adoptCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if err := reapAdoptedDescendants(adoptCtx); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+	}()
+
 	if err := confirmOwnedGroup(id); err != nil {
 		return boundedCmdWait(agent, timeout), err
 	}

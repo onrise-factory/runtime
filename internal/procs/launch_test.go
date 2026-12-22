@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -82,6 +83,31 @@ func TestLaunchIdentityFailureNeverSignals(t *testing.T) {
 	}
 	if code, err := h.Wait(ctx); err != nil || code != 0 {
 		t.Fatalf("agent was signaled or not waited: code=%d err=%v", code, err)
+	}
+}
+
+// TestLaunchSubreaperFailureAbortsBeforeStartingAnything proves that a
+// launch parent unable to establish itself as a child subreaper -- here
+// simulated via launchSubreaperFault, mirroring launchIdentityReadFault
+// above -- reports that explicitly and starts neither the probe nor the
+// agent, rather than silently proceeding without the guarantee
+// reapAdoptedDescendants depends on and implicitly claiming a safety it
+// can no longer prove.
+func TestLaunchSubreaperFailureAbortsBeforeStartingAnything(t *testing.T) {
+	launchSubreaperFault = true
+	defer func() { launchSubreaperFault = false }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := Launch(ctx, helperCommand("waitability-child-fast"), helperCommand("waitability-child-delay"))
+	if h == nil || !errors.Is(err, ErrProbeUnverified) {
+		t.Fatalf("handle=%v err=%v", h, err)
+	}
+	defer h.Close()
+	if !strings.Contains(err.Error(), "subreaper") {
+		t.Fatalf("err = %v, want it to mention the subreaper failure", err)
+	}
+	if h.PID() != 0 {
+		t.Fatalf("PID = %d, want 0: the agent must never have been started", h.PID())
 	}
 }
 

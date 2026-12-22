@@ -143,6 +143,7 @@ type launchRequest struct {
 	GroupLookupFault  syscall.Errno
 	FencedDir         string
 	FencedPermit      ownership.Record
+	SubreaperFault    bool
 }
 
 // Test injection is copied into the private launch request before re-exec.
@@ -151,6 +152,7 @@ var launchProbeTimeout = probeLimit
 var launchReadyGatePath string
 var launchGroupGatePath string
 var launchGroupLookupFault syscall.Errno
+var launchSubreaperFault bool
 var beforeLaunchAuthorization func()
 
 // The authorization decision is serialized by mu. The successful context
@@ -328,7 +330,7 @@ func launch(ctx context.Context, probe, agent *exec.Cmd, fencedDir string, permi
 			h.exitReply, h.exitOK = reply, true
 		}
 	}()
-	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit}
+	req := launchRequest{Probe: ps, Agent: as, Timeout: launchProbeTimeout, IdentityReadFault: launchIdentityReadFault, ReadyGatePath: launchReadyGatePath, GroupGatePath: launchGroupGatePath, GroupLookupFault: launchGroupLookupFault, FencedDir: fencedDir, FencedPermit: permit, SubreaperFault: launchSubreaperFault}
 	go func() {
 		_ = json.NewEncoder(configW).Encode(req)
 		_ = configW.Close()
@@ -414,6 +416,20 @@ func runLaunchParent() int {
 	var req launchRequest
 	if err := json.NewDecoder(io.LimitReader(config, 1<<20)).Decode(&req); err != nil {
 		_ = enc.Encode(launchReply{Kind: "probe-error", Error: err.Error()})
+		return 1
+	}
+	// Established before starting any child: a descendant that later
+	// calls setsid(2) and loses its immediate parent must reparent here,
+	// never all the way to PID 1, or reapAdoptedDescendants could never
+	// find it. A real failure (or the injected test fault) must abort
+	// the launch outright rather than proceed without this guarantee and
+	// implicitly claim a safety this process can no longer prove.
+	if err := becomeChildSubreaper(); err != nil {
+		_ = enc.Encode(launchReply{Kind: "probe-error", Error: "subreaper: " + err.Error()})
+		return 1
+	}
+	if req.SubreaperFault {
+		_ = enc.Encode(launchReply{Kind: "probe-error", Error: "subreaper: injected failure"})
 		return 1
 	}
 	probe := commandFromSpec(req.Probe)

@@ -2,6 +2,7 @@ package procs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -157,6 +158,8 @@ func runHelperMode(mode string) int {
 		return spawnDescendantAndSleep(&syscall.SysProcAttr{Setsid: true})
 	case "join-other-group":
 		return joinGroupAndSleep()
+	case "adopt-scenario":
+		return runAdoptionScenario()
 	default:
 		fmt.Fprintf(os.Stderr, "procs test helper: unknown mode %q\n", mode)
 		return 1
@@ -278,4 +281,105 @@ func startZombieProcess(t *testing.T) (pgid int, reap func()) {
 	}
 
 	return h.Identity().GroupID, func() { _, _ = h.Wait() }
+}
+
+// runAdoptionScenario is the real, in-process regression for the
+// Setsid-grandchild-escapes-cleanup bug: it launches a real agent
+// ("setsid-detach") that detaches a real grandchild via setsid(2),
+// kills the leader through the normal Run/stop path, and reports via a
+// single "RESULT=" line whether the grandchild was actually cleaned
+// up -- checked by rawProcState, a parse independent of every
+// scanning/pidfd helper this package's own cleanup code uses, which
+// explicitly distinguishes gone, zombie (reaping never finished) and
+// genuinely alive (never signalled), rather than collapsing the last
+// two into one "still there" signal. Intended to run only inside its
+// own throwaway PID namespace: see the namespaced test that re-execs
+// into this mode.
+func runAdoptionScenario() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	h, err := Launch(ctx, helperCommand("waitability-child-fast"), helperCommand("setsid-detach"))
+	if err != nil {
+		fmt.Println("RESULT=launch-error:", err)
+		return 1
+	}
+	defer h.Close()
+
+	line, err := bufio.NewReader(h.Stdout).ReadString('\n')
+	if err != nil {
+		fmt.Println("RESULT=stdout-error:", err)
+		return 1
+	}
+	grandchildPID := parseDescendantPIDOrZero(line)
+	if grandchildPID == 0 {
+		fmt.Println("RESULT=parse-error:", line)
+		return 1
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	runCancel()
+	out := h.Run(runCtx, nil)
+	if out.Cause != "canceled" {
+		fmt.Println("RESULT=wrong-cause:", out.Cause)
+		return 1
+	}
+	if out.CleanupErr != nil {
+		fmt.Println("RESULT=cleanup-error:", out.CleanupErr)
+		return 1
+	}
+
+	exists, state, err := rawProcState(grandchildPID)
+	if err != nil {
+		fmt.Printf("RESULT=state-check-error pid=%d err=%v\n", grandchildPID, err)
+		return 1
+	}
+	if exists {
+		if state == "Z" || state == "X" {
+			fmt.Printf("RESULT=grandchild-zombie-unreaped pid=%d state=%s\n", grandchildPID, state)
+		} else {
+			fmt.Printf("RESULT=grandchild-still-alive pid=%d state=%s\n", grandchildPID, state)
+		}
+		return 1
+	}
+
+	fmt.Println("RESULT=ok")
+	return 0
+}
+
+// parseDescendantPIDOrZero parses the "ready <pid>" line a helper mode
+// that spawns a descendant reports, returning 0 on any parse failure
+// instead of taking down the whole scenario on a t.Fatalf this process
+// has no *testing.T to call.
+func parseDescendantPIDOrZero(line string) int {
+	var pid int
+	if _, err := fmt.Sscanf(line, "ready %d\n", &pid); err != nil {
+		return 0
+	}
+	return pid
+}
+
+// rawProcState reads /proc/<pid>/stat directly -- its own small parse,
+// deliberately independent of this package's readProcStat -- and
+// reports whether pid currently exists at all and, if so, its state
+// (proc(5) field 3): "Z"/"X" for a zombie still waiting to be reaped,
+// anything else for a genuinely running process. A nonexistent pid is
+// exists=false with no error, the only way this ever counts as
+// actually cleaned up.
+func rawProcState(pid int) (exists bool, state string, err error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)) //nolint:gosec // test-only: pid is this scenario's own grandchild, not attacker-controlled
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, "", nil
+		}
+		return false, "", err
+	}
+	closeParen := bytes.LastIndexByte(data, ')')
+	if closeParen < 0 {
+		return true, "", fmt.Errorf("unexpected /proc/%d/stat format", pid)
+	}
+	fields := bytes.Fields(data[closeParen+1:])
+	if len(fields) == 0 {
+		return true, "", fmt.Errorf("/proc/%d/stat has no state field", pid)
+	}
+	return true, string(fields[0]), nil
 }
