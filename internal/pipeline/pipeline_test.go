@@ -228,8 +228,7 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	}
 }
 
-// newSelectedHostAgent runs the real production entry point,
-// executor.Select(0, ...), then wraps it with NewFencedHostAgent.
+// newSelectedHostAgent wraps executor.Select(0, ...)'s own result.
 func newSelectedHostAgent(t *testing.T, home string, blobs core.BlobStore) FencedHostAgent {
 	t.Helper()
 	launcherDir := t.TempDir()
@@ -254,8 +253,7 @@ func newSelectedHostAgent(t *testing.T, home string, blobs core.BlobStore) Fence
 	return agent
 }
 
-// TestRun_SelectedHostExecutor_UsesRealProductionBridge proves the
-// real production path end to end: not a stub, and really fenced.
+// Proves the real production path end to end: not a stub, really fenced.
 func TestRun_SelectedHostExecutor_UsesRealProductionBridge(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	blobs, err := blobfs.New(blobfs.WithRoot(home))
@@ -286,9 +284,7 @@ func TestRun_SelectedHostExecutor_UsesRealProductionBridge(t *testing.T) {
 	}
 }
 
-// TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision
-// proves two attempts sharing one FencedHostAgent/*host.Executor each
-// admit on their own terms, with no state for one to collide with.
+// Two attempts sharing one FencedHostAgent each admit on their own terms.
 func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	blobs, err := blobfs.New(blobfs.WithRoot(home))
@@ -314,9 +310,7 @@ func TestRun_SelectedHostExecutor_SecondAttemptSharesExecutorWithoutCollision(t 
 }
 
 // unmanagedWrapperWithBridgeAccess is not a FencedHostAgent, so it is
-// never routed as managed -- but it still holds the real bridge and
-// calls RunManaged directly. This package cannot import the nested
-// dispatch package, so there is no mint call to even attempt.
+// never routed as managed, but still holds the real bridge.
 type unmanagedWrapperWithBridgeAccess struct {
 	bridge FencedHostAgent
 	home   string
@@ -332,8 +326,7 @@ func (w unmanagedWrapperWithBridgeAccess) Run(ctx context.Context, input core.St
 	return w.bridge.RunManaged(ctx, input)
 }
 
-// An unmanaged attempt holding the genuine bridge still cannot reach
-// the real fenced launch: no mint call exists for it to even attempt.
+// An unmanaged attempt holding the genuine bridge still cannot mint.
 func TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	blobs, err := blobfs.New(blobfs.WithRoot(home))
@@ -361,15 +354,13 @@ func TestRun_UnmanagedWrapperWithBridgeAccess_PrivilegedEntryFailsClosed(t *test
 }
 
 // wrappedFencedHost disguises a real fenced *host.Executor behind the
-// plain core.Executor interface. Pipeline.Run must refuse to run it
-// rather than silently reach the real fenced launch unmanaged.
+// plain core.Executor interface, which Pipeline.Run must still refuse.
 type wrappedFencedHost struct{ core.Executor }
 
 func (a wrappedFencedHost) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
 	return a.Executor.Run(ctx, input)
 }
 
-// A real fenced host, reachable only by wrapping, is refused outright.
 func TestRun_WrappedFencedHostExecutor_FailsClosedInsteadOfRunningUnmanaged(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	blobs, err := blobfs.New(blobfs.WithRoot(home))
@@ -386,9 +377,8 @@ func TestRun_WrappedFencedHostExecutor_FailsClosedInsteadOfRunningUnmanaged(t *t
 	}
 }
 
-// lookalikeFencedAgent claims a matching FencedHome string without a
-// real fenced host executor backing it: admission must depend on the
-// real executor's own identity, never a claimed, duck-typed method.
+// lookalikeFencedAgent claims a matching FencedHome without a real
+// fenced executor backing it: admission depends on real identity.
 type lookalikeFencedAgent struct{ home string }
 
 func (a lookalikeFencedAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
@@ -399,8 +389,6 @@ func (a lookalikeFencedAgent) Run(_ context.Context, input core.StepInput, _ fun
 }
 func (a lookalikeFencedAgent) FencedHome() string { return a.home }
 
-// A lookalike never gets admission, never trips the guard, and runs
-// fine unmanaged: genuine non-host agents must keep working.
 func TestRun_LookalikeFencedHomeAgent_RunsUnmanagedNeverAdmitted(t *testing.T) {
 	home, _, manager := repoFixture(t)
 	p := newIntegrationPipeline(t, home, manager, lookalikeFencedAgent{home: home}, &recordingGitHub{})
@@ -428,8 +416,7 @@ func TestNewFencedHostAgent_RejectsNilExecutor(t *testing.T) {
 	}
 }
 
-// A FencedHostAgent built for one home, used in a pipeline whose
-// Options.Home is another, is refused before any run row or worktree.
+// A FencedHostAgent for the wrong Options.Home is refused before any run row or worktree.
 func TestRun_FencedHostAgentWrongHome_FailsClosedBeforeWorktreeCreation(t *testing.T) {
 	pipelineHome := t.TempDir()
 	otherHome := t.TempDir()

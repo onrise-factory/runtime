@@ -678,7 +678,6 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		if err := e.bindManagedAttempt(ctx, row, e.managedGeneration); err != nil {
 			return err
 		}
-		// An existing row would have hit ErrManagedAttemptConflict above.
 		if e.freshLaunchAdmission {
 			e.admitted.Store(attemptID, e.managedGeneration)
 		}

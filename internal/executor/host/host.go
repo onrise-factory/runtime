@@ -268,11 +268,8 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	return e.run(ctx, input, nil)
 }
 
-// RunManaged performs the real dynamic fenced launch for input's
-// attempt and step, but only when ctx carries genuine proof, scoped
-// to this attempt and step kind, that a trusted engine dispatch
-// already admitted it, and at what generation -- minted in a package
-// nested under internal/engine that this package cannot import.
+// RunManaged performs the real launch only when ctx carries a proof
+// minted in a package nested under internal/engine, unimportable here.
 func (e *Executor) RunManaged(ctx context.Context, input core.StepInput) (core.StepResult, error) {
 	generation, ok := admission.ManagedDispatchGeneration(ctx, input.AttemptID, input.StepID)
 	if !ok {

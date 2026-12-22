@@ -34,3 +34,21 @@ func TestGrantVerifyRoundTrip(t *testing.T) {
 		t.Fatal("a zero-generation grant was accepted as genuine")
 	}
 }
+
+// Verify must accept only the bare kind or a canonical
+// "<non-negative-decimal>/"+kind: a HasSuffix-only match would wrongly
+// accept any of: empty, non-numeric, nested, zero-padded, signed,
+// whitespace, or overflowing index prefixes.
+func TestVerifyRejectsForgedStepIDPrefixes(t *testing.T) {
+	ctx := Grant(context.Background(), "attempt-a", "run_agent", 7)
+	bogus := []string{
+		"/run_agent", "bogus/run_agent", "not-a-stage/run_agent", "0/extra/run_agent",
+		"01/run_agent", "-1/run_agent", "+0/run_agent", " 0/run_agent",
+		"99999999999999999999999999999999/run_agent",
+	}
+	for _, stepID := range bogus {
+		if _, ok := Verify(ctx, "attempt-a", stepID); ok {
+			t.Fatalf("Verify accepted forged stepID %q", stepID)
+		}
+	}
+}

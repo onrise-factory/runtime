@@ -20,8 +20,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
-// claudeScript writes a tiny shell "claude" stand-in: fakeclaude's
-// Go-built double is private to internal/executor/host's own tests.
+// claudeScript writes a tiny shell "claude" stand-in for this package.
 func claudeScript(t *testing.T, dir, body string) string {
 	t.Helper()
 	path := filepath.Join(dir, "claude")
@@ -61,8 +60,7 @@ func TestManagedDispatchGenerationDelegatesToTheNestedIssuer(t *testing.T) {
 	}
 }
 
-// A real *host.Executor refuses a plain ctx, reaches past
-// authorization only with a genuine grant, and never with a stale one.
+// A real *host.Executor refuses a plain ctx or a stale grant.
 func TestRealHostExecutorRunManagedRequiresAGenuineEngineGrant(t *testing.T) {
 	e := host.New(newBlobStore(t), host.WithEnv([]string{"PATH=" + t.TempDir()}), host.WithFencedHome(t.TempDir()))
 	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "a", StepID: "0/run_agent"}
@@ -70,13 +68,10 @@ func TestRealHostExecutorRunManagedRequiresAGenuineEngineGrant(t *testing.T) {
 	if _, err := e.RunManaged(context.Background(), input); !errors.Is(err, host.ErrUnauthorizedLaunch) {
 		t.Fatalf("RunManaged on a plain ctx error = %v, want ErrUnauthorizedLaunch", err)
 	}
-	// No claude on PATH: past authorization, resolveClaudePath fails
-	// deterministically with ErrClaudeNotFound.
 	ctx := dispatch.Grant(context.Background(), "a", "run_agent", 1)
 	if _, err := e.RunManaged(ctx, input); !errors.Is(err, host.ErrClaudeNotFound) {
 		t.Fatalf("RunManaged with a genuine grant error = %v, want past authorization (ErrClaudeNotFound)", err)
 	}
-	// No reusable stale grant across attempts or steps.
 	for _, bad := range []context.Context{
 		dispatch.Grant(context.Background(), "other-attempt", "run_agent", 1),
 		dispatch.Grant(context.Background(), "a", "other_step", 1),
@@ -87,8 +82,7 @@ func TestRealHostExecutorRunManagedRequiresAGenuineEngineGrant(t *testing.T) {
 	}
 }
 
-// A genuine grant gets past authorization, but the real fenced launch
-// still fails closed when the attempt or step id is itself missing.
+// A missing attempt or step id fails closed, even past a genuine grant.
 func TestRealHostExecutorRunManagedRejectsMissingIdentityEvenWithAGenuineGrant(t *testing.T) {
 	for name, input := range map[string]core.StepInput{
 		"missing attempt": {RunID: "r", StepID: "0/run_agent"},
@@ -105,8 +99,7 @@ func TestRealHostExecutorRunManagedRejectsMissingIdentityEvenWithAGenuineGrant(t
 	}
 }
 
-// A symlink at the attempt's own AttemptDir is refused rather than
-// followed even past a genuine grant: never write outside home.
+// A symlinked AttemptDir is refused, never followed: no writes outside home.
 func TestRealHostExecutorRunManagedRejectsSymlinkedLaunchDirEvenWithAGenuineGrant(t *testing.T) {
 	home, outside := t.TempDir(), t.TempDir()
 	attemptDir := ownership.AttemptDir(home, "a")
@@ -131,8 +124,7 @@ func TestRealHostExecutorRunManagedRejectsSymlinkedLaunchDirEvenWithAGenuineGran
 	}
 }
 
-// Two real steps of one attempt, under the single grant engine mints
-// once per attempt, get distinct launch dirs sharing one generation.
+// Two real steps under one attempt grant get distinct dirs, one generation.
 func TestRealHostExecutorRunManagedDerivesDistinctDirsSharingOneGeneration(t *testing.T) {
 	home := t.TempDir()
 	claude := claudeScript(t, t.TempDir(), `echo '{"type":"result","is_error":false}'`+"\n")
@@ -163,8 +155,8 @@ func TestRealHostExecutorRunManagedDerivesDistinctDirsSharingOneGeneration(t *te
 	}
 }
 
-// WithFencedHome's derived dir/permit, authorized by a genuine grant,
-// drives procs.LaunchFenced's own leader-exit descendant cleanup.
+// RunManaged does not return while a surviving descendant leaves the
+// group's state ambiguous: it is confirmed gone by the time it does.
 func TestRealHostExecutorRunManagedLeaderExitCleansSurvivingDescendant(t *testing.T) {
 	home := t.TempDir()
 	blobs := newBlobStore(t)
@@ -174,7 +166,9 @@ func TestRealHostExecutorRunManagedLeaderExitCleansSurvivingDescendant(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := dispatch.Grant(context.Background(), "leader-exit", "run_agent", generation)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = dispatch.Grant(ctx, "leader-exit", "run_agent", generation)
 	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: "0/run_agent", AttemptID: "leader-exit"}
 
 	started := time.Now()

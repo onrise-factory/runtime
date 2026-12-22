@@ -42,10 +42,8 @@ type Agent interface {
 
 // FencedHostAgent is the only sanctioned production bridge from a
 // selected *host.Executor into Options.Agent. Its ordinary Run never
-// performs the real fenced launch; only RunManaged, below, called
-// only by compositeExecutor for a managed attempt, does. No wrapper,
-// embedding or alias can forge that call or needs detecting: without
-// it, exec's own Run refuses the real launch outright regardless.
+// performs the real fenced launch; only RunManaged, called only by
+// compositeExecutor for a managed attempt, does.
 type FencedHostAgent struct{ exec *host.Executor }
 
 // NewFencedHostAgent wraps exec, rejecting a nil exec immediately.
@@ -146,10 +144,8 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	if runID == "" || baseRef == "" || len(load.Factory.Pipeline.Stages) == 0 {
 		return RunResult{}, errors.New("pipeline: run ID, base ref and stages are required")
 	}
-	// Managed admission is offered only for this package's own
-	// FencedHostAgent, wrapping this exact home -- every other agent
-	// keeps the legacy unmanaged path. A FencedHostAgent for the wrong
-	// home is a configuration bug: fail closed before any run exists.
+	// A FencedHostAgent for the wrong home is a configuration bug:
+	// fail closed before any run exists.
 	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
 	managed := isFencedHost && fha.fencedHome() == p.options.Home
 	if isFencedHost && !managed {

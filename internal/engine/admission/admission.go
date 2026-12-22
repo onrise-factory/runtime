@@ -12,8 +12,8 @@ import (
 	"github.com/onrise-factory/runtime/internal/engine/internal/dispatch"
 )
 
-// ManagedDispatchGeneration reports the generation ctx's dispatch
-// proof carries for exactly attemptID and stepID, and whether one is present at all.
+// ManagedDispatchGeneration reports ctx's dispatch-proof generation
+// for attemptID and stepID, and whether one is present at all.
 func ManagedDispatchGeneration(ctx context.Context, attemptID, stepID string) (generation uint64, ok bool) {
 	return dispatch.Verify(ctx, attemptID, stepID)
 }
