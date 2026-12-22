@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -52,7 +53,28 @@ type Options struct {
 	IssueNumber int
 }
 
-type Pipeline struct{ options Options }
+type Pipeline struct {
+	options Options
+	closeMu sync.Mutex
+	pending []*engine.Engine
+}
+
+// Close retries any engine shutdown that Run could not complete. The pipeline
+// retains ownership of those engines until their backing handles are closed.
+func (p *Pipeline) Close() error {
+	p.closeMu.Lock()
+	defer p.closeMu.Unlock()
+	var remaining []*engine.Engine
+	var closeErr error
+	for _, eng := range p.pending {
+		if err := eng.Close(); err != nil {
+			remaining = append(remaining, eng)
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+	p.pending = remaining
+	return closeErr
+}
 
 type RunResult struct {
 	Run     core.Run
@@ -70,7 +92,7 @@ func New(options Options) (*Pipeline, error) {
 	return &Pipeline{options: options}, nil
 }
 
-func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef string) (RunResult, error) {
+func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef string) (result RunResult, runErr error) {
 	if load.Err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: load factory: %w", load.Err)
 	}
@@ -94,7 +116,16 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}
-	defer func() { _ = eng.Close() }()
+	defer func() {
+		if err := eng.Close(); err != nil {
+			if errors.Is(err, engine.ErrShutdownIncomplete) {
+				p.closeMu.Lock()
+				p.pending = append(p.pending, eng)
+				p.closeMu.Unlock()
+			}
+			runErr = errors.Join(runErr, fmt.Errorf("pipeline: close engine: %w", err))
+		}
+	}()
 	if err := eng.Start(ctx, runID, attempt, ""); err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: start engine: %w", err)
 	}

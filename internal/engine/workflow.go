@@ -294,6 +294,7 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 	}
 
 	// Step index is call order; managed is checked fresh inside instead.
+	var checkpointed chan struct{}
 	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {
 		// RunAsStep's own ctx is tied to the DBOS workflow's context, not
 		// to a per-step cancellation this package controls directly
@@ -310,8 +311,22 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 				return core.StepResult{}, err
 			}
 		}
+		e.stepsMu.Lock()
+		if e.stepsClosing {
+			e.stepsMu.Unlock()
+			return core.StepResult{}, ErrEngineClosing
+		}
+		checkpointed = make(chan struct{})
+		e.activeSteps[input.AttemptID] = checkpointed
+		e.stepsMu.Unlock()
 		return e.runStep(stepCtx, row)
 	})
+	if checkpointed != nil {
+		e.stepsMu.Lock()
+		delete(e.activeSteps, input.AttemptID)
+		close(checkpointed)
+		e.stepsMu.Unlock()
+	}
 	if err != nil {
 		return attemptResult{}, err
 	}

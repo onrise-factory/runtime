@@ -2,16 +2,54 @@ package engine
 
 import (
 	"context"
+	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 
 	"github.com/onrise-factory/runtime/internal/core"
 )
 
+// ClosedForTest reports whether Close has actually released the backing
+// *sql.DB and log file handles yet -- false after a Close that returned
+// ErrShutdownIncomplete, since that path must leave them open.
+func ClosedForTest(e *Engine) bool {
+	e.closeMu.Lock()
+	defer e.closeMu.Unlock()
+	return e.closed
+}
+
+func ProbeBackingForTest(e *Engine) error {
+	if err := e.db.Ping(); err != nil {
+		return err
+	}
+	_, err := e.logFile.Stat()
+	return err
+}
+
+// SetShutdownTimeoutForTest overrides the timeout Close's single call to
+// the underlying DBOS Shutdown is bounded by, letting a test force the
+// "work still pending" path (a blocked step outliving the timeout)
+// without waiting out the real, multi-second default.
+func SetShutdownTimeoutForTest(e *Engine, d time.Duration) {
+	e.shutdownTimeout = d
+}
+
 // SetLaunchAttemptHookForTest observes each caller at the launch boundary,
 // before it enters the once gate. Configure it before concurrent calls.
 func SetLaunchAttemptHookForTest(e *Engine, hook func()) {
 	e.onLaunchAttempt = hook
+}
+
+func SetWaitSignalHookForTest(e *Engine, hook func(string, bool)) {
+	e.onWaitSignal = func(id string, signal waitSignal) { hook(id, signal.waitingApproval) }
+}
+
+func SetWaitSignalDoneHookForTest(e *Engine, hook func(string, bool)) {
+	e.onWaitSignalDone = func(id string, signal waitSignal) { hook(id, signal.waitingApproval) }
+}
+
+func SetWaitRegisteredHookForTest(e *Engine, hook func(string)) {
+	e.onWaitRegistered = hook
 }
 
 // RecordIntentOnlyAttemptForTest records exactly the bookkeeping row Start

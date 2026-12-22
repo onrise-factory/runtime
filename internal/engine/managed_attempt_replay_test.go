@@ -39,6 +39,31 @@ func reopenAndRecover(t *testing.T, root string, store core.Store, exec core.Exe
 	return eng
 }
 
+func reopenAfterApprovalWait(t *testing.T, root string, store core.Store, exec core.Executor, attemptID string) *engine.Engine {
+	t.Helper()
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	replayed := make(chan struct{}, 1)
+	engine.SetWaitSignalDoneHookForTest(eng, func(id string, waiting bool) {
+		if id == attemptID && waiting {
+			replayed <- struct{}{}
+		}
+	})
+	if err := eng.Recover(context.Background()); err != nil {
+		_ = eng.Close()
+		t.Fatalf("Recover: %v", err)
+	}
+	select {
+	case <-replayed:
+	case <-time.After(5 * time.Second):
+		_ = eng.Close()
+		t.Fatal("replay did not reach approval wait")
+	}
+	return eng
+}
+
 // pollUntil polls got, with a 2s bound, until it reports want.
 func pollUntil(t *testing.T, want core.RunState, got func() core.RunState) {
 	t.Helper()
@@ -173,9 +198,8 @@ func TestRunAttempt_ManagedUnadmittedGated_ReachesWaitingApprovalAndSurvivesRest
 	}
 
 	exec2 := &countedExecutor{}
-	second := reopenAndRecover(t, root, store, exec2)
+	second := reopenAfterApprovalWait(t, root, store, exec2, string(attempt.ID))
 	t.Cleanup(func() { _ = second.Close() })
-	time.Sleep(200 * time.Millisecond)
 	if status, serr := engine.AttemptWorkflowStatusForTest(second, string(attempt.ID)); serr != nil {
 		t.Fatalf("AttemptWorkflowStatusForTest: %v", serr)
 	} else if status != tdbos.WorkflowStatusPending {
@@ -319,17 +343,27 @@ func startManagedMidFlight(t *testing.T, root string, store core.Store, runName 
 }
 
 // assertReplayStaysParked recovers over root and asserts the step never reruns and the run stays waiting_approval.
-func assertReplayStaysParked(t *testing.T, root string, store core.Store, runID, label string) *engine.Engine {
+func assertReplayStaysParked(t *testing.T, root string, store core.Store, runID, attemptID, label string) *engine.Engine {
 	t.Helper()
 	exec := &countedExecutor{}
 	eng, err := engine.Open(context.Background(), root, store, exec)
 	if err != nil {
 		t.Fatalf("engine.Open (%s): %v", label, err)
 	}
+	replayed := make(chan struct{}, 1)
+	engine.SetWaitSignalDoneHookForTest(eng, func(id string, waiting bool) {
+		if id == attemptID && waiting {
+			replayed <- struct{}{}
+		}
+	})
 	if err := eng.Recover(context.Background()); err != nil {
 		t.Fatalf("Recover (%s): %v", label, err)
 	}
-	time.Sleep(200 * time.Millisecond) // Launch's replay runs asynchronously (AC4)
+	select {
+	case <-replayed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("replay (%s) did not reach approval wait", label)
+	}
 	if n := exec.calls.Load(); n != 0 {
 		t.Fatalf("executor calls after %s = %d, want 0 (managed attempt must never resume its step without proof)", label, n)
 	}
@@ -344,7 +378,7 @@ func TestRecover_ManagedAttemptMidFlightReplay_StaysPendingWithoutRunningStep(t 
 	root, store := openRootedStore(t)
 	run, attempt := startManagedMidFlight(t, root, store, "recover-managed-midflight")
 
-	second := assertReplayStaysParked(t, root, store, run.ID, "replay")
+	second := assertReplayStaysParked(t, root, store, run.ID, string(attempt.ID), "replay")
 	status, err := engine.AttemptWorkflowStatusForTest(second, string(attempt.ID))
 	if err != nil {
 		t.Fatalf("AttemptWorkflowStatusForTest: %v", err)
@@ -356,7 +390,7 @@ func TestRecover_ManagedAttemptMidFlightReplay_StaysPendingWithoutRunningStep(t 
 		t.Fatalf("Close (second): %v", err)
 	}
 
-	third := assertReplayStaysParked(t, root, store, run.ID, "second restart")
+	third := assertReplayStaysParked(t, root, store, run.ID, string(attempt.ID), "second restart")
 	t.Cleanup(func() { _ = third.Close() })
 }
 
@@ -364,15 +398,84 @@ func TestWaitForEvent_ManagedAttemptMidFlight_TimesOutRatherThanReportingDone(t 
 	root, store := openRootedStore(t)
 	run, attempt := startManagedMidFlight(t, root, store, "wait-managed-midflight")
 
-	second := reopenAndRecover(t, root, store, &countedExecutor{})
+	second, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed := make(chan struct{}, 1)
+	engine.SetWaitSignalDoneHookForTest(second, func(id string, waiting bool) {
+		if id == string(attempt.ID) && waiting {
+			replayed <- struct{}{}
+		}
+	})
+	if err := second.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = second.Close() })
-	time.Sleep(300 * time.Millisecond) // let the async replay fully settle
+	select {
+	case <-replayed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replay did not emit waiting approval")
+	}
 
 	if err := second.WaitForEvent(context.Background(), run.ID, string(attempt.ID)); err == nil {
 		t.Fatal("WaitForEvent on an already-settled parked attempt: want a timeout error, got nil (falsely reported done)")
 	}
 	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
 		t.Fatalf("run state after WaitForEvent = %q, want unchanged %q", got, core.RunWaitingApproval)
+	}
+}
+
+func TestWaitForEvent_ManagedAttemptMidFlight_FreshApprovalWaitReturnsNil(t *testing.T) {
+	root, store := openRootedStore(t)
+	run, attempt := startManagedMidFlight(t, root, store, "wait-managed-fresh")
+	second, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWait := func() { releaseOnce.Do(func() { close(release) }) }
+	registered := make(chan struct{}, 1)
+	engine.SetWaitSignalHookForTest(second, func(id string, waiting bool) {
+		if id == string(attempt.ID) && waiting {
+			close(arrived)
+			<-release
+		}
+	})
+	engine.SetWaitRegisteredHookForTest(second, func(id string) {
+		if id == string(attempt.ID) {
+			registered <- struct{}{}
+		}
+	})
+	defer func() { releaseWait(); _ = second.Close() }()
+	if err := second.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replay did not reach approval wait")
+	}
+	result := make(chan error, 1)
+	go func() { result <- second.WaitForEvent(context.Background(), run.ID, string(attempt.ID)) }()
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForEvent did not register")
+	}
+	releaseWait()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("fresh approval wait = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForEvent did not return")
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("run state = %q", got)
 	}
 }
 
@@ -463,9 +566,8 @@ func TestCancel_ManagedAttemptMidFlight_ReachesCancelledWithin1s(t *testing.T) {
 	root, store := openRootedStore(t)
 	run, attempt := startManagedMidFlight(t, root, store, "cancel-managed-midflight")
 
-	second := reopenAndRecover(t, root, store, &countedExecutor{})
+	second := reopenAfterApprovalWait(t, root, store, &countedExecutor{}, string(attempt.ID))
 	t.Cleanup(func() { _ = second.Close() })
-	time.Sleep(200 * time.Millisecond) // let the replay actually reach the Recv
 
 	waiting := getRun(t, store, run.ID)
 	start := time.Now()
