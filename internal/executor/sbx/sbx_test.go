@@ -151,7 +151,7 @@ func TestCancelTimeoutAndSweep(t *testing.T) {
 				var cancel context.CancelFunc
 				runCtx, cancel = context.WithCancel(ctx)
 				defer cancel()
-				go cancelAfterCall(log, agentExecStarted, cancel)
+				cancelAfterCall(t, runCtx, log, agentExecStarted, cancel)
 			}
 			start := time.Now()
 			result, err := e.Run(runCtx, core.StepInput{RunID: "run-stop", StepID: "run_agent", AttemptID: "attempt-stop", WorkDir: t.TempDir()})
@@ -291,21 +291,43 @@ func agentExecStarted(args []string) bool {
 	return len(args) > 2 && args[0] == "exec" && args[2] != "sh"
 }
 
-// cancelAfterCall cancels once the fake sbx log records a call matching
-// want, so a slow setup under load can never make a fixed-delay cancel
-// land before, instead of during, the call it is meant to interrupt. It
-// gives up after 25s, inside this package's own 30s cleanup bound.
-func cancelAfterCall(log string, want func(args []string) bool, cancel context.CancelFunc) {
-	deadline := time.Now().Add(25 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, args := range readCalls(log) {
-			if want(args) {
-				cancel()
+// cancelAfterCall cancels runCtx once the fake sbx log records a call
+// matching want, so a slow setup under load can never make a fixed-delay
+// cancel land before, instead of during, the call it is meant to
+// interrupt. Its polling goroutine stops as soon as runCtx is done for any
+// other reason, or otherwise after 25s (inside this package's own 30s
+// cleanup bound, so a never-matched want still lets the test's own
+// assertions fail it instead of hanging); a registered t.Cleanup cancels
+// and waits for that goroutine to exit before t.TempDir is removed.
+func cancelAfterCall(t *testing.T, runCtx context.Context, log string, want func(args []string) bool, cancel context.CancelFunc) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		deadline := time.Now().Add(25 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-runCtx.Done():
 				return
+			default:
 			}
+			for _, args := range readCalls(log) {
+				if want(args) {
+					cancel()
+					return
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
 		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("cancelAfterCall: poller did not exit")
+		}
+	})
 }
 
 func TestRunSandboxLifecycle(t *testing.T) {
