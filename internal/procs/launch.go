@@ -20,6 +20,7 @@ import (
 )
 
 const launchParentArg = "--onrise-procs-launch-parent-v1"
+const probeArg = "--onrise-procs-probe-v1"
 const probeLimit = 5 * time.Second
 const launchLimit = 10 * time.Second
 const waitLimit = 5 * time.Second
@@ -391,13 +392,37 @@ func closeLaunchFiles(files ...*os.File) {
 	}
 }
 
-// init runs before a binary's main or TestMain, giving the wait parent a
-// private execution path without requiring runtime activation or main wiring.
+// init runs before a binary's main or TestMain, giving the wait parent
+// (launchParentArg) and the default probe (probeArg) a private execution
+// path without requiring runtime activation or main wiring.
 func init() {
-	if len(os.Args) != 2 || os.Args[1] != launchParentArg {
+	if len(os.Args) != 2 {
 		return
 	}
-	os.Exit(runLaunchParent())
+	switch os.Args[1] {
+	case launchParentArg:
+		os.Exit(runLaunchParent())
+	case probeArg:
+		// DefaultProbe's whole contract: start, do nothing, exit 0. Any
+		// caller-reachable behavior here would turn a trusted probe into
+		// an attacker-controlled one.
+		os.Exit(0)
+	}
+}
+
+// DefaultProbe returns a safe, self-terminating probe command for a
+// production caller with no dedicated probe binary of its own: this same
+// binary, re-executed with a fixed argument this package's own init()
+// recognizes before any main() or TestMain runs, causing it to exit 0
+// immediately and nothing else. Launch and LaunchFenced only ever see the
+// resulting *exec.Cmd turned into a launchSpec (prepareLaunchCommand) and
+// run by the separate launch parent; this process never starts it itself.
+func DefaultProbe() (*exec.Cmd, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("procs: resolve default probe executable: %w", err)
+	}
+	return exec.Command(exe, probeArg), nil //nolint:gosec // re-executes our own binary with a fixed argument
 }
 
 func runLaunchParent() int {
@@ -531,7 +556,7 @@ func runLaunchParent() int {
 	} else {
 		_ = enc.Encode(launchReply{Kind: "ready", PID: pid, Identity: Identity{PID: pid, StartTime: start, GroupID: group}})
 	}
-	runAgentLifecycle(enc, agent, Identity{PID: pid, StartTime: start, GroupID: group}, stop)
+	runAgentLifecycle(enc, agent, Identity{PID: pid, StartTime: start, GroupID: group}, stop, req.FencedDir, req.FencedPermit)
 	return 0
 }
 

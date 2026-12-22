@@ -79,6 +79,7 @@ type Executor struct {
 	settingsRoot     string
 	commandWrapper   func(string, []string) (string, []string)
 	fenced           *fencedLaunch
+	ownershipRoot    string
 }
 
 type fencedLaunch struct {
@@ -92,8 +93,23 @@ var ErrFencedStartup = errors.New("host: fenced startup failed")
 
 // WithFencedLaunch is an internal, trusted-caller option. The permit,
 // directory and probe must come from the runtime, never from agent input.
+// It takes precedence over WithOwnershipRoot for every Run call on this
+// Executor, exactly the way a test needs a fixed, deterministic permit.
 func WithFencedLaunch(dir string, permit ownership.Record, probe func() *exec.Cmd) Option {
 	return func(e *Executor) { e.fenced = &fencedLaunch{dir, permit, probe} }
+}
+
+// WithOwnershipRoot turns on this attempt-scoped ownership and cleanup
+// layer by default, with no WithFencedLaunch required: before each Run
+// that has an AttemptID, the Executor mints a fresh generation and
+// nonce, derives dir as ownership.AttemptDir(root, input.AttemptID),
+// creates it, and launches through the same fenced path WithFencedLaunch
+// uses, with procs.DefaultProbe as the trusted probe. Nothing is minted
+// or persisted until Run actually needs it: the zero value (option not
+// given) keeps today's unfenced path, for every existing test and caller
+// that has not opted in. WithFencedLaunch, when also given, always wins.
+func WithOwnershipRoot(root string) Option {
+	return func(e *Executor) { e.ownershipRoot = root }
 }
 
 // Option configures an Executor.
@@ -246,8 +262,12 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 	if err != nil {
 		return core.StepResult{}, err
 	}
-	if e.fenced != nil {
-		return e.runFenced(ctx, input, cmd, cliVersion)
+	fenced, err := e.resolveFencedLaunch(input)
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	if fenced != nil {
+		return e.runFenced(ctx, input, cmd, cliVersion, fenced)
 	}
 
 	// Plain os.Pipe() pairs, owned entirely by us, rather than

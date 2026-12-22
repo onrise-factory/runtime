@@ -552,3 +552,46 @@ func closedControl() <-chan struct{} {
 	close(ch)
 	return ch
 }
+
+// TestFencedLaunchRecordsCompleteOnlyAfterVerifiedEmptyGroup is this
+// package's own durable half of "verified cleanup before replay": a
+// restart has no in-memory LifecycleOutcome to read, only whatever this
+// attempt's own ownership record says. Before this, nothing in
+// production ever wrote the record's Complete phase at all -- a
+// restart's ownership.Recover had no way to ever see anything but
+// Reserved, Launching or Running for an attempt that actually finished
+// cleanly. This proves Complete is now durably recorded, with the
+// actual agent PID that exited, once -- and only once -- the group is
+// independently confirmed empty, not merely claimed.
+func TestFencedLaunchRecordsCompleteOnlyAfterVerifiedEmptyGroup(t *testing.T) {
+	dir, permit := fencedAttempt(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	agent := helperCommand("mark-start")
+	agent.Env = append(agent.Env, startMarkerEnv+"="+marker)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	pid := h.PID()
+	if _, err := h.ResolveStartup(ctx); err != nil {
+		t.Fatalf("ResolveStartup: %v", err)
+	}
+	if outcome := h.Run(ctx, nil); outcome.CleanupErr != nil {
+		t.Fatalf("cleanup: %+v", outcome)
+	}
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		t.Fatalf("Acquire after completion: %v", err)
+	}
+	defer func() { _ = lock.Close() }()
+	record, err := lock.Read()
+	if err != nil {
+		t.Fatalf("Read after completion: %v", err)
+	}
+	if record.Phase != ownership.Complete || record.AgentPID != pid {
+		t.Fatalf("record = %+v, want phase %q and agent pid %d", record, ownership.Complete, pid)
+	}
+}

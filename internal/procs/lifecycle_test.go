@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 // readEOFBounded asserts f hits EOF without a regression (a leaked
@@ -408,7 +410,7 @@ func TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI(t *test
 	block := make(chan struct{})
 	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
 	var statusBuf bytes.Buffer
-	runAgentLifecycle(json.NewEncoder(&statusBuf), cmd, id, stopR)
+	runAgentLifecycle(json.NewEncoder(&statusBuf), cmd, id, stopR, "", ownership.Record{})
 	cmdWaitFn = orig
 	close(block)
 

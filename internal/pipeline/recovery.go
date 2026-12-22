@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	_ "modernc.org/sqlite"
 )
@@ -52,7 +53,37 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if current.Status == stepResetDone {
 		return nil
 	}
+
+	// Factory #100 Gate 2: an attempt that minted its own ownership
+	// evidence (internal/ownership.AttemptDir, host.Executor's default
+	// fenced launch) is governed by that evidence alone, never the
+	// legacy numeric-group sweep below -- "no numeric restart sweep for
+	// governed attempts" (design notes at c104b9b). ownershipForced is
+	// set only for currentAttempt, the one attempt whose step state
+	// actually drives the decision below; an unproven attempt the
+	// current step record does not name has nothing left to replay or
+	// reconcile on its own.
+	ownershipForced := false
 	for _, attempt := range attempts {
+		dir := ownership.AttemptDir(p.options.Home, attempt)
+		if _, statErr := os.Stat(dir); statErr != nil {
+			if os.IsNotExist(statErr) {
+				continue
+			}
+			return statErr
+		}
+		decision, _ := ownership.Recover(ctx, dir)
+		if decision != ownership.FencedDecision && attempt == currentAttempt {
+			ownershipForced = true
+		}
+	}
+
+	for _, attempt := range attempts {
+		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempt)); statErr == nil {
+			// Governed by ownership alone (above): never signalled by
+			// the legacy sweep, proven-safe or not.
+			continue
+		}
 		path, err := attemptFile(p.options.Home, runID, attempt, identitiesFile)
 		if err != nil {
 			return err
@@ -96,7 +127,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
 		return fmt.Errorf("pipeline: unknown step label for %q", current.Kind)
 	}
-	if value == core.StepReplaySafe {
+	if value == core.StepReplaySafe && !ownershipForced {
 		if err := p.options.Worktrees.Reset(ctx, runID); err != nil {
 			return err
 		}
@@ -104,13 +135,17 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		return writeStep(p.options.Home, runID, currentAttempt, current)
 	}
 	if current.Status != stepNeedsReconcile {
-		status, err := p.options.Worktrees.Status(ctx, runID)
-		if err != nil {
-			return err
-		}
 		current.Status = stepNeedsReconcile
-		current.Reason = "worktree changed by interrupted attempt " + currentAttempt
-		current.Changed, current.Untracked = status.Changed, status.Untracked
+		if ownershipForced {
+			current.Reason = "ownership unverified for interrupted attempt " + currentAttempt
+		} else {
+			status, err := p.options.Worktrees.Status(ctx, runID)
+			if err != nil {
+				return err
+			}
+			current.Reason = "worktree changed by interrupted attempt " + currentAttempt
+			current.Changed, current.Untracked = status.Changed, status.Untracked
+		}
 		if err := writeStep(p.options.Home, runID, currentAttempt, current); err != nil {
 			return err
 		}

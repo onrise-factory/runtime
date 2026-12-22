@@ -2,30 +2,110 @@ package host
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
+// resolveFencedLaunch returns the fencedLaunch this Run call must use, or
+// nil for the legacy unfenced path. e.fenced, an explicit override, always
+// wins. Otherwise, with an ownership root configured and input carrying an
+// AttemptID, it builds a fresh one for this attempt alone: Run never
+// mutates e itself, so two concurrent Run calls sharing one Executor never
+// race over which attempt's generation, nonce or directory is in effect.
+func (e *Executor) resolveFencedLaunch(input core.StepInput) (*fencedLaunch, error) {
+	if e.fenced != nil {
+		return e.fenced, nil
+	}
+	if e.ownershipRoot == "" || input.AttemptID == "" {
+		return nil, nil
+	}
+	return e.defaultFencedLaunch(input)
+}
+
+// defaultFencedLaunch mints this attempt's own generation and nonce,
+// creates its ownership directory under e.ownershipRoot, and uses
+// procs.DefaultProbe as the trusted probe -- the no-flag default launch
+// configuration for every attempt once WithOwnershipRoot is configured,
+// with no separate opt-in required per attempt.
+func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, error) {
+	dir := ownership.AttemptDir(e.ownershipRoot, input.AttemptID)
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return nil, fmt.Errorf("host: prepare ownership directory: %w", err)
+	}
+	generation, err := newOwnershipGeneration()
+	if err != nil {
+		return nil, fmt.Errorf("host: mint ownership generation: %w", err)
+	}
+	nonce, err := newOwnershipNonce()
+	if err != nil {
+		return nil, fmt.Errorf("host: mint ownership nonce: %w", err)
+	}
+	return &fencedLaunch{
+		dir:    dir,
+		permit: ownership.Record{Attempt: input.AttemptID, Generation: generation, Nonce: nonce},
+		probe: func() *exec.Cmd {
+			cmd, err := procs.DefaultProbe()
+			if err != nil {
+				return nil
+			}
+			return cmd
+		},
+	}, nil
+}
+
+// newOwnershipGeneration mints a fresh, non-zero generation:
+// ownership.Record's own contract treats zero as missing proof, never as
+// a legacy attempt, so a zero result here is retried rather than used.
+func newOwnershipGeneration() (uint64, error) {
+	var b [8]byte
+	for range 8 {
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, err
+		}
+		if g := binary.BigEndian.Uint64(b[:]); g != 0 {
+			return g, nil
+		}
+	}
+	return 0, errors.New("host: failed to mint a non-zero ownership generation")
+}
+
+// newOwnershipNonce mints a fresh, unpredictable nonce for one launch.
+func newOwnershipNonce() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 // runFenced owns the caller ends of the launch pipes. The dedicated parent
 // owns the child, and the single Run call below owns its whole lifecycle.
-func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string) (core.StepResult, error) {
-	if e.fenced.dir == "" || e.fenced.probe == nil {
+// fenced is never e.fenced directly: Run resolves it fresh per call (either
+// the caller's explicit override or this attempt's own default), so no
+// Run call ever mutates Executor state another concurrent Run call shares.
+func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, fenced *fencedLaunch) (core.StepResult, error) {
+	if fenced.dir == "" || fenced.probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: missing trusted launch configuration", ErrFencedStartup)
 	}
-	probe := e.fenced.probe()
+	probe := fenced.probe()
 	if probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: nil trusted probe", ErrFencedStartup)
 	}
 	// LaunchFenced rejects attached streams. It constructs its own pipe pairs
 	// and returns the caller ends only after the prepared command is frozen.
 	cmd.Stdin = nil
-	h, startErr := procs.LaunchFenced(ctx, probe, cmd, e.fenced.dir, e.fenced.permit)
+	h, startErr := procs.LaunchFenced(ctx, probe, cmd, fenced.dir, fenced.permit)
 	if h == nil {
 		return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, startErr)
 	}

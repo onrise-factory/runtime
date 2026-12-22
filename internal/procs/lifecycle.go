@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
 // ErrCleanupUncertain wraps CleanupErr when killAndConfirmAgent cannot
@@ -141,15 +143,44 @@ func (h *LaunchHandle) localCause(ctx context.Context, control <-chan struct{}, 
 // that the caller gave up waiting, then hands off to the single
 // cleanup path shared by every outcome, and sends exactly one final
 // "exit" reply carrying that authoritative outcome.
-func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os.File) {
+//
+// When fencedDir is non-empty, a confirmed-empty group (cleanupErr ==
+// nil) is additionally persisted as this attempt's Complete phase
+// before the reply is sent: a disk record saying "complete" that was
+// never actually accompanied by a verified-empty group is exactly the
+// unproven claim internal/ownership's own contract rejects, so this is
+// the one path that may ever write it, and only once killAndConfirmAgent
+// itself has already established the group is gone. A failure to
+// persist that write is folded into cleanupErr -- callers must never
+// learn the group is gone unless the durable record agrees.
+func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os.File, fencedDir string, permit ownership.Record) {
 	outcome := awaitExitOrStop(id, stop)
 	exitAt := time.Now()
 	waitErr, cleanupErr := killAndConfirmAgent(agent, id, waitLimit)
+	if cleanupErr == nil && fencedDir != "" {
+		if err := completeOwnership(fencedDir, permit, id.PID); err != nil {
+			cleanupErr = fmt.Errorf("%w: record verified cleanup: %v", ErrCleanupUncertain, err)
+		}
+	}
 	code := -1
 	if agent.ProcessState != nil {
 		code = agent.ProcessState.ExitCode()
 	}
 	_ = enc.Encode(launchReply{Kind: "exit", PID: id.PID, ExitCode: code, Error: waitErrorExceptExit(waitErr), CleanupError: cleanupErrString(cleanupErr), Outcome: outcome, ExitAt: exitAt})
+}
+
+// completeOwnership records permit (with agentPID filled in) as
+// Complete under fencedDir, re-acquiring the same stable lock the rest
+// of this attempt's launch already serialized through. Called only
+// after killAndConfirmAgent has itself confirmed the group is empty.
+func completeOwnership(fencedDir string, permit ownership.Record, agentPID int) error {
+	l, err := ownership.Acquire(context.Background(), fencedDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = l.Close() }()
+	permit.AgentPID = agentPID
+	return l.Complete(permit)
 }
 
 // awaitExitOrStop blocks until id's own process exits (observed, never

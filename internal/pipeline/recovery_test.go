@@ -13,6 +13,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/worktree"
@@ -309,5 +310,103 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 	record, err = readStep(home, "run1", "attempt1")
 	if err != nil || record.Status != stepResetDone || spy.resets != 2 {
 		t.Fatalf("record=%+v err=%v resets=%d", record, err, spy.resets)
+	}
+}
+
+// beginRunningOwnership mints an ownership record under home for attempt,
+// advanced through Reserved and Launching to Running -- a launch that
+// reached a live agent but never reached verified, durably recorded
+// cleanup (internal/procs's own Complete write, Factory #100). This is
+// the on-disk shape a crash mid-run leaves behind: proof of the attempt
+// is missing, not merely a dirty worktree.
+func beginRunningOwnership(t *testing.T, home, attempt string, agentPID int) {
+	t.Helper()
+	dir := ownership.AttemptDir(home, attempt)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	rec := ownership.Record{Attempt: attempt, Generation: 1, Nonce: "n", HelperPID: os.Getpid(), HelperStart: 1}
+	if err := lock.Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.AgentPID = agentPID
+	if err := lock.Running(rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRecover_ManagedAttemptUnprovenOwnershipForcesReconcileWithoutSignal
+// is Factory #100's own "unproven needs_reconcile, no signal" half of
+// leader-exit proof: attempt1's ownership record is stuck at Running (no
+// durable Complete), so this crash left no proof of cleanup. The run
+// must move to needs_reconcile without ever being replayed, and the
+// still-live process recorded for attempt1 must survive Recover
+// untouched -- the legacy numeric-group sweep, which would otherwise
+// kill it, must never run for a managed attempt.
+func TestRecover_ManagedAttemptUnprovenOwnershipForcesReconcileWithoutSignal(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	live := liveProcess(t)
+	beginRunningOwnership(t, home, "attempt1", live.PID)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (no replay without proof)", spy.resets)
+	}
+	if !procs.IsAlive(live.PID) {
+		t.Fatal("recorded process was signalled without ownership proof")
+	}
+	record, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != stepNeedsReconcile {
+		t.Fatalf("step status = %s, want %s", record.Status, stepNeedsReconcile)
+	}
+	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_ManagedAttemptNeverLaunchedReplaysNormally proves the
+// other half: an attempt whose ownership evidence shows it never
+// crossed launch authorization (still Reserved) is independently safe
+// -- nothing was ever started, so there is nothing to prove cleanup for
+// -- and Recover replays it exactly as an ordinary replay-safe step,
+// the same as TestRecover_ReplaySafeResetsToBaseOnce.
+func TestRecover_ManagedAttemptNeverLaunchedReplaysNormally(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	dir := ownership.AttemptDir(home, "attempt1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.Reserve(context.Background(), dir, ownership.Record{Attempt: "attempt1", Generation: 1, Nonce: "n", HelperPID: os.Getpid(), HelperStart: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (fenced-never-launched attempt still replays)", spy.resets)
+	}
+	if getRecoveryRun(t, p).State != core.RunRunning {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
 	}
 }
