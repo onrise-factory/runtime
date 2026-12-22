@@ -280,17 +280,30 @@ func TestCancelBeforeLaunch_PreventsReplay_UnrelatedWorkflowStillCompletes(t *te
 	// anything ("go func() { c.queueRunner.run(c) }()" comes after it in
 	// dbos.go). That pass is itself one synchronous
 	// UPDATE workflow_status SET status = ENQUEUED ... WHERE status =
-	// PENDING (system_database.go's ReenqueueForRecovery). By the instant
-	// Launch returns, this single write has already either moved a
-	// workflow off PENDING or left it untouched -- there is no later
-	// goroutine still deciding. Checking it here, not after some other
-	// workflow happens to finish, is what makes the suppression check
-	// below a fact about this boundary rather than a guess about timing.
+	// PENDING (system_database.go's ReenqueueForRecovery), which sets
+	// queue_name on every row it moves off bare PENDING. By the instant
+	// Launch returns, that write has already either moved a workflow off
+	// PENDING or left it untouched -- there is no later goroutine still
+	// deciding *that*. But the queue runner goroutine Launch starts right
+	// after is not synchronized with Launch's own return in any way: it
+	// runs concurrently with the rest of Launch's remaining work (auto-
+	// upgrade, background jobs, the scheduler) and may already have
+	// dequeued and claimed the row -- ENQUEUED -> PENDING, via its own
+	// claim UPDATE ... WHERE status = ENQUEUED (system_database.go's
+	// dequeueWorkflows) -- before this check runs. That claim never
+	// touches queue_name, so asserting queue_name is set and status is
+	// one of the two states consistent with recovery (still-ENQUEUED, or
+	// already-claimed-PENDING) is a fact about this boundary; asserting
+	// the exact status is not -- it legitimately races with the queue
+	// runner (confirmed under GOMAXPROCS=1: the analogous check in
+	// TestNoCancelBeforeLaunch_BothWorkflowsReplayNormally below flaked
+	// on exactly this before this fix).
 	if st := retrieveReplayStatus(t, client, cancelTargetID); st.Status != tdbos.WorkflowStatusCancelled {
 		t.Fatalf("cancel target status immediately after Launch = %+v, want unchanged CANCELLED", st)
 	}
-	if st := retrieveReplayStatus(t, client, unrelatedID); st.Status != tdbos.WorkflowStatusEnqueued || st.QueueName == "" {
-		t.Fatalf("unrelated status immediately after Launch = %+v, want ENQUEUED with a queue name", st)
+	if st := retrieveReplayStatus(t, client, unrelatedID); st.QueueName == "" ||
+		(st.Status != tdbos.WorkflowStatusEnqueued && st.Status != tdbos.WorkflowStatusPending) {
+		t.Fatalf("unrelated status immediately after Launch = %+v, want ENQUEUED or already-claimed PENDING with a queue name", st)
 	}
 
 	// The unrelated workflow's body actually running again, and
@@ -383,10 +396,19 @@ func TestNoCancelBeforeLaunch_BothWorkflowsReplayNormally(t *testing.T) {
 	// Same synchronous boundary as the other test, immediately after
 	// Launch: both workflows were PENDING, so recoverPendingWorkflows'
 	// one synchronous UPDATE (system_database.go's ReenqueueForRecovery)
-	// moves both of them, not just one.
+	// moves both of them off bare PENDING and sets queue_name on both,
+	// not just one. Status itself may already have moved past ENQUEUED
+	// for either one: the queue runner goroutine Launch starts afterward
+	// races independently of Launch's own return and can claim a row
+	// (ENQUEUED -> PENDING, dequeueWorkflows' own claim UPDATE, which
+	// leaves queue_name alone) before this check runs -- see the longer
+	// explanation on the analogous check in
+	// TestCancelBeforeLaunch_PreventsReplay_UnrelatedWorkflowStillCompletes
+	// above, which this mirrors.
 	for _, id := range []string{wouldBeCancelTargetID, unrelatedID} {
-		if st := retrieveReplayStatus(t, client, id); st.Status != tdbos.WorkflowStatusEnqueued || st.QueueName == "" {
-			t.Fatalf("%s status immediately after Launch = %+v, want ENQUEUED with a queue name", id, st)
+		if st := retrieveReplayStatus(t, client, id); st.QueueName == "" ||
+			(st.Status != tdbos.WorkflowStatusEnqueued && st.Status != tdbos.WorkflowStatusPending) {
+			t.Fatalf("%s status immediately after Launch = %+v, want ENQUEUED or already-claimed PENDING with a queue name", id, st)
 		}
 	}
 
