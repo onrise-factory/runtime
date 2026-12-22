@@ -15,7 +15,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
-func fake(t *testing.T) string {
+func fake(t *testing.T) (log, envLog string) {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "sbx")
@@ -24,9 +24,88 @@ func fake(t *testing.T) string {
 		t.Fatalf("build fake: %v: %s", err, out)
 	}
 	t.Setenv("PATH", dir)
-	log := filepath.Join(dir, "calls.jsonl")
+	log = filepath.Join(dir, "calls.jsonl")
 	t.Setenv("FAKE_SBX_LOG", log)
-	return log
+	envLog = filepath.Join(dir, "envs.jsonl")
+	t.Setenv("FAKE_SBX_ENV_LOG", envLog)
+	return log, envLog
+}
+
+func envCalls(t *testing.T, path string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(path) //nolint:gosec // test-owned call log under t.TempDir()
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var env []string
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatal(err)
+		}
+		result = append(result, env)
+	}
+	return result
+}
+
+func TestNoSSHAuthSockForwarded(t *testing.T) {
+	log, envLog := fake(t)
+	t.Setenv("SSH_AUTH_SOCK", "/tmp/leak.sock")
+	t.Setenv("ONRISE_TEST_MARKER", "present")
+	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	ctx := context.Background()
+	if err := store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run-noagent", Factory: "test", CreatedAt: time.Now()}); err != nil {
+			return err
+		}
+		return tx.RecordAttemptIntent(ctx, "run-noagent", core.Attempt{ID: "attempt-noagent", StartedAt: time.Now()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(nil, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, core.StepInput{RunID: "run-noagent", StepID: "run_agent", AttemptID: "attempt-noagent", WorkDir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	envs := envCalls(t, envLog)
+	if len(envs) == 0 {
+		t.Fatal("no invocations logged")
+	}
+	for i, env := range envs {
+		foundMarker := false
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "SSH_AUTH_SOCK=") {
+				t.Fatalf("invocation %d forwarded SSH_AUTH_SOCK", i)
+			}
+			if kv == "ONRISE_TEST_MARKER=present" {
+				foundMarker = true
+			}
+		}
+		if !foundMarker {
+			t.Fatalf("invocation %d missing marker variable", i)
+		}
+	}
+	for _, args := range calls(t, log) {
+		if len(args) > 0 && args[0] == "settings" {
+			t.Fatalf("called sbx settings: %v", args)
+		}
+	}
 }
 
 func TestCancelTimeoutAndSweep(t *testing.T) {
@@ -35,7 +114,7 @@ func TestCancelTimeoutAndSweep(t *testing.T) {
 		timeout bool
 	}{{"cancel", false}, {"timeout", true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := fake(t)
+			log, _ := fake(t)
 			t.Setenv("FAKE_SBX_NAMES", "onrise-old\nforeign\n")
 			t.Setenv("FAKE_SBX_HANG", "1")
 			store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
@@ -123,7 +202,7 @@ func TestSbxDependencyAndDeniedNetwork(t *testing.T) {
 		}
 	})
 	t.Run("denied", func(t *testing.T) {
-		log := fake(t)
+		log, _ := fake(t)
 		t.Setenv("FAKE_SBX_DENY", "1")
 		store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
 		if err != nil {
@@ -183,7 +262,7 @@ func calls(t *testing.T, path string) [][]string {
 }
 
 func TestRunSandboxLifecycle(t *testing.T) {
-	log := fake(t)
+	log, _ := fake(t)
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)

@@ -52,7 +52,7 @@ func watchCredential(t *testing.T, path string) func() {
 }
 
 func TestRunStreamsAndForwardsCredentials(t *testing.T) {
-	log := fake(t)
+	log, _ := fake(t)
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
