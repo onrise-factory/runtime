@@ -71,7 +71,13 @@ type DrainProofRequest struct {
 }
 
 // DrainProofReply is the helper's answer. Identity, HelperPID, HelperStart,
-// Outcome and ExitAt are populated only when Status is DrainProofDrained.
+// Outcome, ExitAt and DrainSecret are populated only when Status is
+// DrainProofDrained. DrainSecret echoes back the same value the launching
+// parent generated and threaded to this exact helper over its own launch
+// pipe (see procs.launch), never derivable from the request's own fields:
+// only a reply from the genuine, still-live helper this request names can
+// ever carry it, which is what lets ownership.FenceDrained tell a real
+// drain confirmation apart from a caller merely asserting one.
 type DrainProofReply struct {
 	Status      DrainProofStatus `json:"status"`
 	Identity    Identity         `json:"identity,omitempty"`
@@ -79,6 +85,7 @@ type DrainProofReply struct {
 	HelperStart int64            `json:"helper_start,omitempty"`
 	Outcome     string           `json:"outcome,omitempty"`
 	ExitAt      time.Time        `json:"exit_at,omitempty"`
+	DrainSecret string           `json:"drain_secret,omitempty"`
 }
 
 // drainProofServer is this helper's own, in-memory, passive record of the
@@ -92,6 +99,7 @@ type drainProofServer struct {
 	helperStart int64
 	generation  uint64
 	nonce       string
+	secret      string
 
 	// fullCoverage is drainProofFullCoverage read in the original
 	// (pre-re-exec) process and threaded in via launchRequest -- never
@@ -162,6 +170,7 @@ func (s *drainProofServer) handle(req DrainProofRequest) DrainProofReply {
 		HelperStart: s.helperStart,
 		Outcome:     s.outcome,
 		ExitAt:      s.exitAt,
+		DrainSecret: s.secret,
 	}
 }
 
@@ -204,6 +213,7 @@ func startDrainProofServer(fencedDir string, permit ownership.Record, fullCovera
 		helperStart:  permit.HelperStart,
 		generation:   permit.Generation,
 		nonce:        permit.Nonce,
+		secret:       permit.DrainSecret,
 		fullCoverage: fullCoverage,
 	}
 	go srv.serve(ln)
@@ -327,5 +337,9 @@ func VerifyLaunchReplaySafe(ctx context.Context, dir string) (ownership.Decision
 	if derr != nil || reply.Status != DrainProofDrained {
 		return ownership.Reconcile, err
 	}
-	return ownership.FenceDrained(ctx, dir, record)
+	proof, perr := ownership.NewDrainProof(record.Attempt, record.Generation, record.Nonce, record.HelperPID, record.HelperStart, record.AgentPID, reply.DrainSecret, reply.Outcome, reply.ExitAt)
+	if perr != nil {
+		return ownership.Reconcile, err
+	}
+	return ownership.FenceDrained(ctx, dir, proof)
 }

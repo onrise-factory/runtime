@@ -287,6 +287,193 @@ func TestRecoveryAcrossActorCrash(t *testing.T) {
 	}
 }
 
+// TestFenceDrained_RequiresVerifiedProofNotBareRecord proves
+// RecoverAuthorized's own Record can never be turned into proof by
+// itself: NewDrainProof refuses an empty outcome/zero exit time, and
+// only a real reported outcome and exit time ever fences the launch.
+func TestFenceDrained_RequiresVerifiedProofNotBareRecord(t *testing.T) {
+	dir := attemptDir(t)
+	r := attempt()
+	r.DrainSecret = "real-helper-secret"
+	if err := Reserve(context.Background(), dir, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, r, func() (int, error) { return 4242, nil }); err != nil {
+		t.Fatal(err)
+	}
+	proven, err := RecoverAuthorized(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proven.DrainSecret != "" {
+		t.Fatalf("RecoverAuthorized returned the secret: %+v", proven)
+	}
+	if _, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, "", "", time.Time{}); err == nil {
+		t.Fatal("empty secret/outcome/exitAt accepted as proof")
+	}
+	proof, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, r.DrainSecret, "exited", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := FenceDrained(context.Background(), dir, proof)
+	if err != nil || decision != FencedDecision {
+		t.Fatalf("FenceDrained: %v %v", decision, err)
+	}
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	final, err := lock.Read()
+	if err != nil || final.Phase != Fenced || final.AgentPID != 4242 {
+		t.Fatalf("not durably fenced: %+v %v", final, err)
+	}
+}
+
+// TestFenceDrained_CallerWithoutRealHelperSecretNeverFences proves the
+// deeper form of the same bypass: a caller who has a valid
+// RecoverAuthorized record (DrainSecret always redacted from it) and
+// invents a plausible "success" outcome and current timestamp, but
+// never actually queried the live helper and so never learned its real
+// DrainSecret, can never fence the launch -- construction is refused
+// outright (empty secret), and even a guessed non-empty secret is
+// refused because it can never match the value durably stored here.
+func TestFenceDrained_CallerWithoutRealHelperSecretNeverFences(t *testing.T) {
+	dir := attemptDir(t)
+	r := attempt()
+	r.DrainSecret = "real-helper-secret"
+	if err := Reserve(context.Background(), dir, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, r, func() (int, error) { return 4242, nil }); err != nil {
+		t.Fatal(err)
+	}
+	proven, err := RecoverAuthorized(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, "", "exited", time.Now()); err == nil {
+		t.Fatal("no-secret fabricated proof accepted by NewDrainProof")
+	}
+	guessed, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, "guessed-secret", "exited", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision, err := FenceDrained(context.Background(), dir, guessed); decision != Reconcile || !errors.Is(err, ErrTransition) {
+		t.Fatalf("guessed secret fenced a live launch: %v %v", decision, err)
+	}
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	final, err := lock.Read()
+	if err != nil || final.Phase != RunningPhase {
+		t.Fatalf("record changed by an unauthenticated claim: %+v %v", final, err)
+	}
+}
+
+// TestFenceDrained_StaleProofNeverFalselySucceedsAgainstReplacement
+// proves the already-fenced shortcut compares evidence first: once
+// launch A is fenced and a fresh Reserve supersedes it with launch B,
+// which is itself fenced, replaying A's own (stale but internally
+// valid) proof against B's now-current Fenced record must never be
+// mistaken for success.
+func TestFenceDrained_StaleProofNeverFalselySucceedsAgainstReplacement(t *testing.T) {
+	dir := attemptDir(t)
+	a := attempt()
+	a.DrainSecret = "a-secret"
+	if err := Reserve(context.Background(), dir, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, a, func() (int, error) { return 111, nil }); err != nil {
+		t.Fatal(err)
+	}
+	provenA, err := RecoverAuthorized(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofA, err := NewDrainProof(provenA.Attempt, provenA.Generation, provenA.Nonce, provenA.HelperPID, provenA.HelperStart, provenA.AgentPID, a.DrainSecret, "exited", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision, err := FenceDrained(context.Background(), dir, proofA); err != nil || decision != FencedDecision {
+		t.Fatalf("fence A: %v %v", decision, err)
+	}
+
+	b := attempt()
+	b.Generation, b.Nonce, b.DrainSecret = a.Generation+1, "b-nonce", "b-secret"
+	if err := Reserve(context.Background(), dir, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, b, func() (int, error) { return 222, nil }); err != nil {
+		t.Fatal(err)
+	}
+	provenB, err := RecoverAuthorized(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofB, err := NewDrainProof(provenB.Attempt, provenB.Generation, provenB.Nonce, provenB.HelperPID, provenB.HelperStart, provenB.AgentPID, b.DrainSecret, "exited", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision, err := FenceDrained(context.Background(), dir, proofB); err != nil || decision != FencedDecision {
+		t.Fatalf("fence B: %v %v", decision, err)
+	}
+
+	if decision, err := FenceDrained(context.Background(), dir, proofA); decision != Reconcile || !errors.Is(err, ErrTransition) {
+		t.Fatalf("stale proof for A against B's fenced record: %v %v", decision, err)
+	}
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	final, err := lock.Read()
+	if err != nil || final.AgentPID != 222 {
+		t.Fatalf("B's fenced record corrupted: %+v %v", final, err)
+	}
+}
+
+// TestFenceDrained_RespectsCancellationBeforeCommit proves cancellation
+// between proof's match check and the only write never reports success,
+// and never commits.
+func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
+	dir := attemptDir(t)
+	r := attempt()
+	r.DrainSecret = "real-helper-secret"
+	if err := Reserve(context.Background(), dir, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, r, func() (int, error) { return 4242, nil }); err != nil {
+		t.Fatal(err)
+	}
+	proven, err := RecoverAuthorized(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := NewDrainProof(proven.Attempt, proven.Generation, proven.Nonce, proven.HelperPID, proven.HelperStart, proven.AgentPID, r.DrainSecret, "exited", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	afterFenceDrainedMatch = cancel
+	defer func() { afterFenceDrainedMatch = nil }()
+	decision, err := FenceDrained(ctx, dir, proof)
+	if decision != Reconcile || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled fence reported success: %v %v", decision, err)
+	}
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	final, err := lock.Read()
+	if err != nil || final.Phase != RunningPhase {
+		t.Fatalf("record committed despite cancellation: %+v %v", final, err)
+	}
+}
+
 func TestCoordinationActor(t *testing.T) {
 	mode := os.Getenv("OWNERSHIP_ACTOR")
 	if mode == "" {
