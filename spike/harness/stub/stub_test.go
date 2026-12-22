@@ -1,18 +1,78 @@
 package stub
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
+
+func TestRunAgent_TrackingFailureStopsAndReapsSpawn(t *testing.T) {
+	for _, failLookup := range []bool{false, true} {
+		name := "recording"
+		if failLookup {
+			name = "lookup"
+		}
+		t.Run(name, func(t *testing.T) { testRunAgentTrackingFailure(t, failLookup) })
+	}
+}
+
+func testRunAgentTrackingFailure(t *testing.T, failLookup bool) {
+	home := t.TempDir()
+	worktree := newWorktreeUnderHome(t, home)
+	if !failLookup {
+		if err := os.Mkdir(filepath.Join(home, "procs.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrapper := filepath.Join(home, "agent-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\nexec %q \"$@\" -child-sleep=5s\n", buildFakeAgent(t))
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // executable test fixture in a private temporary directory
+		t.Fatal(err)
+	}
+	env := &harness.Env{Home: home, WorktreeDir: worktree, AgentBinary: wrapper}
+	var started *exec.Cmd
+	start := func(env *harness.Env) (*exec.Cmd, *bufio.Scanner, error) {
+		cmd, scanner, err := startAgent(env)
+		started = cmd
+		return cmd, scanner, err
+	}
+	t.Cleanup(func() {
+		if started != nil && started.ProcessState == nil {
+			_ = syscall.Kill(-started.Process.Pid, syscall.SIGKILL)
+			_ = started.Wait()
+		}
+	})
+	lookup := procs.DefaultLookup
+	if failLookup {
+		lookup = func(int) (procs.Identity, error) { return procs.Identity{}, errors.New("injected lookup failure") }
+	}
+	if _, err := (&engine{}).runAgentWithStart(env, "", start, lookup); err == nil {
+		t.Fatal("tracking failure was lost")
+	}
+	if started == nil {
+		t.Fatal("agent was not started")
+	}
+	pid := started.Process.Pid
+	if harness.ProcessGroupAlive(pid) {
+		t.Fatalf("spawned group %d survived tracking failure", pid)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("leader %d was not reaped: %v", pid, err)
+	}
+}
 
 func TestStub_AllFourNamesRegistered(t *testing.T) {
 	for _, name := range []string{"stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"} {

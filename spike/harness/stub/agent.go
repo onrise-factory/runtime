@@ -18,6 +18,8 @@ import (
 // caller that leaves it running is responsible for killing it.
 const agentChildSleep = "24h"
 
+type agentStarter func(*harness.Env) (*exec.Cmd, *bufio.Scanner, error)
+
 // startAgent launches env.AgentBinary against env.WorktreeDir in its own
 // process group (so the whole tree it starts can be stopped later with one
 // signal to -pgid, even from a process that never held a live handle to
@@ -29,6 +31,7 @@ func startAgent(env *harness.Env) (*exec.Cmd, *bufio.Scanner, error) {
 		"-sleep=1ms",
 		"-child-sleep="+agentChildSleep,
 		"-child-exit=0",
+		"-child-record-dir="+env.Home,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

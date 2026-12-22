@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -23,6 +24,67 @@ import (
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
+
+func TestShimRunAgent_TrackingFailureStopsAndReapsSpawn(t *testing.T) {
+	for _, failLookup := range []bool{false, true} {
+		name := "recording"
+		if failLookup {
+			name = "lookup"
+		}
+		t.Run(name, func(t *testing.T) { testShimTrackingFailure(t, failLookup) })
+	}
+}
+
+func testShimTrackingFailure(t *testing.T, failLookup bool) {
+	home := t.TempDir()
+	worktree := filepath.Join(home, "worktree")
+	if err := os.Mkdir(worktree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !failLookup {
+		if err := os.Mkdir(filepath.Join(home, "procs.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin, err := harness.BuildBinary("github.com/onrise-factory/runtime/internal/testkit/fakeagent/cmd/fakeagent", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(home, "agent-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\nexec %q \"$@\" -child-sleep=5s\n", bin)
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // executable fixture in private temporary directory
+		t.Fatal(err)
+	}
+	var started *exec.Cmd
+	start := func(env *harness.Env, dir string) (*exec.Cmd, *bufio.Scanner, error) {
+		cmd, scanner, err := shimStartAgent(env, dir)
+		started = cmd
+		return cmd, scanner, err
+	}
+	t.Cleanup(func() {
+		if started != nil && started.ProcessState == nil {
+			_ = syscall.Kill(-started.Process.Pid, syscall.SIGKILL)
+			_ = started.Wait()
+		}
+	})
+	lookup := procs.DefaultLookup
+	if failLookup {
+		lookup = func(int) (procs.Identity, error) { return procs.Identity{}, errors.New("injected lookup failure") }
+	}
+	if err := shimRunAgentWithStart(&harness.Env{Home: home, AgentBinary: wrapper}, worktree, start, lookup); err == nil {
+		t.Fatal("tracking failure was lost")
+	}
+	if started == nil {
+		t.Fatal("agent was not started")
+	}
+	pid := started.Process.Pid
+	if harness.ProcessGroupAlive(pid) {
+		t.Fatalf("spawned group %d survived tracking failure", pid)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("leader %d was not reaped: %v", pid, err)
+	}
+}
 
 // harnessEngineName is the name this package's shimEngine registers
 // under, for harness.Lookup to find from the re-exec'd child process
@@ -479,6 +541,7 @@ func shimStartAgent(env *harness.Env, workDir string) (*exec.Cmd, *bufio.Scanner
 		"-sleep=1ms",
 		"-child-sleep=" + harnessAgentChildSleep,
 		"-child-exit=0",
+		"-child-record-dir=" + env.Home,
 	}
 	if role := os.Getenv("ONRISE_K2_AGENT_EDIT_ROLE"); role == "original" || role == "replay" {
 		args = append(args, "-edit-role="+role)
@@ -535,18 +598,34 @@ func shimDrainAndReap(cmd *exec.Cmd, scanner *bufio.Scanner) {
 // and only place that writes a process record, and it is the
 // executor's own responsibility to write it, not the harness
 // orchestrating around it (fix round 4 pass 2, issue 4).
-func shimRunAgent(env *harness.Env, workDir string) error {
-	cmd, scanner, err := shimStartAgent(env, workDir)
+func shimRunAgent(env *harness.Env, workDir string) (err error) {
+	return shimRunAgentWithStart(env, workDir, shimStartAgent, procs.DefaultLookup)
+}
+
+func shimRunAgentWithStart(env *harness.Env, workDir string, start func(*harness.Env, string) (*exec.Cmd, *bufio.Scanner, error), lookup func(int) (procs.Identity, error)) (err error) {
+	cmd, scanner, err := start(env, workDir)
 	if err != nil {
 		return err
 	}
+	tracked := false
+	defer func() {
+		if !tracked {
+			cleanupErr := harness.KillProcessGroupUntilDead(cmd.Process.Pid, 5*time.Second)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
 	existing, err := shimReadProcs(env.Home)
 	if err != nil {
 		return err
 	}
-	id, err := procs.DefaultLookup(cmd.Process.Pid)
+	id, err := lookup(cmd.Process.Pid)
 	if err != nil {
 		return fmt.Errorf("reading identity of just-started agent pid %d: %w", cmd.Process.Pid, err)
+	}
+	if id.StartTime <= 0 || id.GroupID != cmd.Process.Pid {
+		return fmt.Errorf("invalid identity of just-started agent pid %d", cmd.Process.Pid)
 	}
 	// Executor-owned evidence (design.md "Orchestrator correction 3"):
 	// the process the executor started, written only here.
@@ -554,6 +633,7 @@ func shimRunAgent(env *harness.Env, workDir string) error {
 	if err := shimWriteProcs(env.Home, append(existing, entry)); err != nil {
 		return err
 	}
+	tracked = true
 	if err := env.Announce(harness.KillPoint("K2")); err != nil {
 		return err
 	}
@@ -570,7 +650,9 @@ func shimRunAgent(env *harness.Env, workDir string) error {
 	}
 
 	if err := harness.KillProcessGroupUntilDead(cmd.Process.Pid, 5*time.Second); err != nil {
-		return err
+		if cleanupErr := harness.KillLeftoverProcesses(harness.ProcsPath(env.Home), 5*time.Second); cleanupErr != nil {
+			return errors.Join(err, cleanupErr)
+		}
 	}
 	shimDrainAndReap(cmd, scanner)
 	return nil

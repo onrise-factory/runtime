@@ -17,7 +17,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/onrise-factory/runtime/spike/harness"
@@ -365,112 +364,17 @@ func readProcs(env *harness.Env) ([]procEntry, error) {
 	return entries, nil
 }
 
-// killGroup sends SIGKILL to every process in pgid's process group (a
-// negative PID targets the group), treating "no such process" as success.
-// Because the agent is started with Setpgid (see agent.go), pgid equals
-// the agent's own PID, so this one syscall stops the agent and every
-// process it spawned -- including one that forks after the signal is
-// sent, and including after a restart, since procs.json persists the PID
-// in Env.Home rather than relying on an in-process handle that a fresh
-// process would not have.
-func killGroup(pgid int) error {
-	if pgid <= 0 {
-		return nil
-	}
-	err := syscall.Kill(-pgid, syscall.SIGKILL)
-	if err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	return nil
-}
-
-// killGroupUntilDead sends SIGKILL to pgid's process group and keeps
-// re-sending it, on every poll tick, until harness.ProcessGroupAlive(pgid)
-// reports false or timeout elapses. A single kill is not always enough:
-// the agent forks its own child before logging spawn_child, so by the
-// time this is called the fork has already happened and the child is
-// already a group member -- but a busy machine can still delay that
-// child's own scheduling or exit past a single confirmation poll, and
-// re-sending SIGKILL every tick (harmless once a target is already dead;
-// killGroup treats ESRCH as success) closes that gap instead of leaving
-// the child to exit, unkilled, whenever the machine gets around to it.
+// killGroupUntilDead stops a group owned by the live, just-started agent.
 func killGroupUntilDead(pgid int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		// Checked before every signal, not just after: a group whose
-		// only members are zombies awaiting reap still exists as a
-		// kernel object, and on Darwin/XNU, kill(-pgid, SIGKILL)
-		// against such a group can return EPERM (not ESRCH) because
-		// killpg1 excludes zombies from eligible targets. Never
-		// signalling a group already confirmed empty avoids depending
-		// on that errno distinction.
-		if !harness.ProcessGroupAlive(pgid) {
-			return nil
-		}
-		if err := killGroup(pgid); err != nil {
-			return err
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	return harness.KillProcessGroupUntilDead(pgid, timeout)
 }
 
-// killLeftoverGroupUntilDead is killGroupUntilDead's counterpart for
-// cleanupLeftoverProcesses: pgid and startTime come from a procs.json
-// record this process did not itself just create, possibly read back
-// after a restart, never from a live in-process handle, so pgid is a
-// bare number that may no longer name the group it once did. Unlike
-// killGroupUntilDead, it re-verifies identity, via
-// harness.VerifyGroupLeftover, immediately before every signal it
-// sends, including retries.
-func killLeftoverGroupUntilDead(pgid int, startTime int64, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		alive, err := harness.VerifyGroupLeftover(pgid, startTime)
-		if err != nil {
-			return err
-		}
-		if !alive {
-			return nil
-		}
-		if err := killGroup(pgid); err != nil {
-			return err
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
-// cleanupLeftoverProcesses kills, best-effort, the whole process group of
-// every agent entry recorded in procs.json. It is idempotent and safe to
-// call whether or not anything is actually running (e.g. the agent's own
-// group was already stopped once its edit was captured, the ordinary
-// case; this is only the fallback for a process an earlier, interrupted
-// attempt left running). It does not first check whether the recorded
-// PID itself is still alive: that PID is the group's leader, and the
-// leader can have already exited (e.g. its stdout pipe broke when the
-// runtime that started it was killed) while a child it spawned, sharing
-// the same group, is still running -- the group is what must be killed,
-// regardless of the leader's own fate. killGroupUntilDead re-verifies
-// identity via harness.VerifyGroupLeftover before every signal; killing
-// a process group id the OS has since reused for an unrelated group is
-// the narrower residual risk that function's own doc describes.
+// cleanupLeftoverProcesses uses the shared identity-checked cleanup for
+// every recorded agent. When its leader is gone, only an individually
+// recorded surviving child can be signalled.
 func cleanupLeftoverProcesses(env *harness.Env) error {
-	entries, err := readProcs(env)
-	if err != nil {
+	if err := validEnvHome(env); err != nil {
 		return err
 	}
-	for _, p := range entries {
-		if p.Role != "agent" {
-			continue
-		}
-		if err := killLeftoverGroupUntilDead(p.PID, p.StartTime, 5*time.Second); err != nil {
-			return err
-		}
-	}
-	return nil
+	return harness.KillLeftoverProcesses(procsPath(env), 5*time.Second)
 }
