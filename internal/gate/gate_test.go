@@ -191,3 +191,74 @@ func TestRunCheck_CancelDuringBackoff(t *testing.T) {
 		t.Fatalf("result=%+v err=%v", got, err)
 	}
 }
+
+func TestRunCommand_CancellationStopsChild(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "child")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	type outcome struct {
+		attempt Attempt
+		err     error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		attempt, err := New(WithStopGrace(100*time.Millisecond)).RunCommand(ctx, Command{Argv: []string{"sleep 30 & echo $! > child; wait"}, IsString: true}, dir, 0)
+		done <- outcome{attempt, err}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	var data []byte
+	for time.Now().Before(deadline) {
+		var err error
+		data, err = os.ReadFile(marker)
+		if err == nil {
+			break
+		}
+		select {
+		case result := <-done:
+			t.Fatalf("command ended before child started: %+v", result)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if len(data) == 0 {
+		t.Fatal("child did not start")
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	cancel()
+	select {
+	case result := <-done:
+		if !errors.Is(result.err, context.Canceled) || !result.attempt.Cancelled || result.attempt.TimedOut || result.attempt.ExitCode != -1 {
+			t.Fatalf("outcome = %+v", result)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("command did not stop")
+	}
+	if procs.IsAlive(pid) {
+		t.Fatalf("child %d still alive", pid)
+	}
+}
+
+func TestRunCheck_RecheckWorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "nested")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	waits := 0
+	runner := New(WithClock(nil, func(context.Context, time.Duration) error {
+		waits++
+		if err := os.Rename(nested, filepath.Join(root, "moved")); err != nil {
+			return err
+		}
+		return os.Symlink(t.TempDir(), nested)
+	}))
+	check := csfs.Check{Command: []string{"exit 1"}, CommandIsString: true, WorkingDirectory: "nested", RetriesMax: 1}
+	got, err := runner.RunCheck(context.Background(), check, root)
+	if !errors.Is(err, ErrWorkingDirectory) || len(got.Attempts) != 1 || waits != 1 {
+		t.Fatalf("result=%+v err=%v waits=%d", got, err, waits)
+	}
+}
