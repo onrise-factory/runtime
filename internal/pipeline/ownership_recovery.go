@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // ownershipReplaySafe inspects attemptID's own durable launch evidence --
@@ -24,20 +25,21 @@ import (
 // blocks replay just as the current attempt's own would.
 //
 // A launch whose own record proves it never crossed authorization
-// (ownership.Recover's FencedDecision, covering both an already-fenced
-// record and a Reserved one it fences on the spot) is safe. One that did
-// cross authorization -- Launching, running or complete -- always fails
-// closed, (false, nil): never a guess, never a signal. A crash between
-// ownership.Launch's spawn callback returning a PID and that PID being
-// durably written can leave a live agent this package has no provable
-// identity for yet (Record carries no start time for the agent itself,
-// so a fresh lookup at a recorded or candidate PID cannot tell that
-// agent apart from an unrelated process that later reused the same
-// PID); resetting or signalling on a guess there is exactly the unsafe
-// shortcut this package refuses to take. Proving cleanup for an
-// authorized launch requires persisting the agent's own original
-// identity at launch time, not guessing it, and is tracked separately
-// (the K2 I5 gap) rather than attempted here.
+// (procs.VerifyLaunchReplaySafe's FencedDecision, covering an
+// already-fenced record and a Reserved one it fences on the spot) is
+// safe. One that did cross authorization -- Launching, running or
+// complete -- is safe only when that same call also obtained
+// independent drain proof (procs.RequestDrainProof, verified against
+// the exact helper and agent identity the record names) that the
+// agent and its full group already finished draining; otherwise it
+// fails closed, (false, nil): never a guess, never a signal. A crash
+// between ownership.Launch's spawn callback returning a PID and that
+// PID being durably written can leave a live agent with no persisted
+// identity to query drain proof about at all (Phase Launching,
+// AgentPID still 0); resetting or signalling on a guess there is
+// exactly the unsafe shortcut this package refuses to take, and
+// remains the one gap procs.VerifyLaunchReplaySafe does not close
+// (the K2 I5 gap).
 func ownershipReplaySafe(ctx context.Context, home, attemptID string) (bool, error) {
 	dir := filepath.Join(ownership.AttemptDir(home, attemptID), ownership.LaunchesSubdir)
 	entries, err := os.ReadDir(dir)
@@ -63,18 +65,20 @@ func ownershipReplaySafe(ctx context.Context, home, attemptID string) (bool, err
 }
 
 // reconcileLaunch decides one launch directory's own replay safety.
-// ownership.Recover already durably fences a never-launched record and
-// reports that decision; any error it returns -- a malformed record, one
-// whose phase proves the launch crossed authorization, or this call's own
-// inability to acquire the lock at all (exactly what a live leader
-// holding that same lock looks like, within Acquire's own bounded wait)
-// -- is treated the same way: not safe, and not propagated as a fatal
-// error, since the caller's own response to "not safe" is to park the
-// run at needs_reconcile rather than guess. This package deliberately
-// does not attempt any further liveness check or signal for a launch
-// that crossed authorization; see ownershipReplaySafe's doc for why.
+// procs.VerifyLaunchReplaySafe already durably fences a never-launched
+// record, and independently verifies drain proof for one that crossed
+// authorization, reporting that decision; any error it returns -- a
+// malformed record, one still unproven even after seeking drain proof,
+// or this call's own inability to acquire the lock at all (exactly what
+// a live leader holding that same lock looks like, within Acquire's own
+// bounded wait) -- is treated the same way: not safe, and not
+// propagated as a fatal error, since the caller's own response to "not
+// safe" is to park the run at needs_reconcile rather than guess. This
+// package itself never signals a process or resets a worktree on the
+// strength of this call alone; see ownershipReplaySafe's doc for the
+// one gap drain proof cannot close.
 func reconcileLaunch(ctx context.Context, launchDir string) (bool, error) {
-	decision, err := ownership.Recover(ctx, launchDir)
+	decision, err := procs.VerifyLaunchReplaySafe(ctx, launchDir)
 	if err != nil {
 		return false, nil
 	}

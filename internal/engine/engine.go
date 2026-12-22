@@ -26,6 +26,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // appName is DBOS Config.AppName: required, and must match
@@ -299,7 +300,14 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 		opt(e)
 	}
 	if e.ownershipRecover == nil {
-		e.ownershipRecover = ownership.Recover
+		// procs.VerifyLaunchReplaySafe is ownership.Recover, extended
+		// with this exact attempt's own drain proof when (and only
+		// when) Recover itself reports a launch that crossed
+		// authorization. Production always goes through this one
+		// function -- the same internal/pipeline.Pipeline.Recover
+		// calls -- so the two packages' replay-safety verdicts for
+		// identical launch evidence can never diverge.
+		e.ownershipRecover = procs.VerifyLaunchReplaySafe
 	}
 	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
@@ -955,17 +963,20 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 // second (AC4).
 //
 // Before touching any managed, unadmitted attempt, Recover first asks the
-// verified ownership layer (ownership.Recover, over the launch directory
-// its own real launch reserved) whether that attempt's launch evidence
-// proves replay is safe. Only a launch that never crossed authorization
-// (ownership.FencedDecision) admits it, in this process only, exactly as
-// AdmitManagedAttempt would; any other answer -- including no evidence at
-// all, a live launch still outstanding, or a lock this call cannot
-// acquire -- changes nothing here, so the attempt stays parked (a workflow
-// with no DBOS record yet is moved to needs_reconcile below; one already
-// mid-flight keeps parking itself at its own awaitAdmission call). Nothing
-// here ever signals the attempt or its process: admitting only lets the
-// existing replay path proceed on its own.
+// verified ownership layer (e.ownershipRecover, over the launch directory
+// its own real launch reserved -- procs.VerifyLaunchReplaySafe in
+// production, which itself independently proves drain for a launch that
+// crossed authorization before ever agreeing with ownership.Recover's own
+// FencedDecision) whether that attempt's launch evidence proves replay is
+// safe. Only that verified answer admits it, in this process only, exactly
+// as AdmitManagedAttempt would; any other answer -- including no evidence
+// at all, a live launch still outstanding, inconclusive drain proof, or a
+// lock this call cannot acquire -- changes nothing here, so the attempt
+// stays parked (a workflow with no DBOS record yet is moved to
+// needs_reconcile below; one already mid-flight keeps parking itself at
+// its own awaitAdmission call). Nothing here ever signals the attempt or
+// its process: admitting only lets the existing replay path proceed on
+// its own.
 func (e *Engine) Recover(ctx context.Context) error {
 	if err := e.ensureLaunched(); err != nil {
 		return err
