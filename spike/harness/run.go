@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -860,21 +861,18 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 // the runtime-under-test killed at killPoint (via an uninterrupted Start
 // first, for K6/K7), a restart tracked for I4 and latency, and all five
 // invariant checks against the resulting on-disk state.
-func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int) (*RunRecord, error) {
+func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int) (record *RunRecord, runErr error) {
 	seed := deriveSeed(p.Seed, kp, iteration)
 
 	home, err := os.MkdirTemp("", "recovery-home-")
 	if err != nil {
 		return nil, err
 	}
-	// Deferred in this order so os.RemoveAll (LIFO: runs last) never
-	// deletes procs.json out from under KillLeftoverProcesses (runs
-	// first): a safety net on top of whatever the child processes' own
-	// cleanup already did, so a process recorded under home never
-	// outlives this function, on any return path -- success, an
-	// invariant failure, or an error partway through the attempt.
-	defer func() { _ = os.RemoveAll(home) }()
-	defer func() { _ = KillLeftoverProcesses(ProcsPath(home), 5*time.Second) }()
+	// Always check recorded processes before removing their identity records.
+	// Keep those records and report the error if cleanup cannot prove absence.
+	defer func() {
+		runErr = errors.Join(runErr, cleanupAttemptHome(home))
+	}()
 
 	worktreeDir := filepath.Join(home, "worktree")
 	if err := os.MkdirAll(worktreeDir, 0o750); err != nil {
@@ -944,6 +942,16 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 		fmt.Fprintln(os.Stderr, k2FailureEvidence(rec, home, worktreeDir))
 	}
 	return rec, nil
+}
+
+func cleanupAttemptHome(home string) error {
+	if err := KillLeftoverProcesses(ProcsPath(home), 5*time.Second); err != nil {
+		return fmt.Errorf("cleanup recorded processes: %w", err)
+	}
+	if err := os.RemoveAll(home); err != nil {
+		return fmt.Errorf("remove attempt home: %w", err)
+	}
+	return nil
 }
 
 // k2FailureEvidence reads only the fake agent's known edit file and the

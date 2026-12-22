@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
 
@@ -340,6 +341,15 @@ func CheckI4(poll func() (status string, err error), timeout time.Duration) (ok 
 type procEntry struct {
 	PID  int    `json:"pid"`
 	Role string `json:"role"`
+	// StartTime is the process's internal/procs.Identity.StartTime,
+	// recorded by the Engine at the moment it started the process (via
+	// internal/procs.DefaultLookup). It is the only thing that lets
+	// KillLeftoverProcesses tell a genuine leftover from an unrelated
+	// process the OS has since handed this same numeric PID to: zero
+	// means the record predates start-time tracking or is otherwise
+	// malformed, and is never trusted enough to signal (see
+	// verifyLeftover).
+	StartTime int64 `json:"start_time,omitempty"`
 }
 
 // classifyRole reduces procEntry's Role field -- read back from a JSON
@@ -412,26 +422,47 @@ func CheckI5(procsPath string) (ok bool, detail string) {
 	return true, ""
 }
 
-// KillProcessGroupUntilDead sends SIGKILL to pgid's process group and
-// keeps re-sending it, on every poll tick, until ProcessGroupAlive(pgid)
-// reports false or timeout elapses. A single kill is not always enough:
-// a process can fork its own child between the kill and the confirmation
-// poll, so re-sending SIGKILL every tick (harmless once a target is
-// already dead; killPID treats ESRCH as success) closes that gap instead
-// of leaving a straggler unkilled. This is the harness-level orchestrator
-// path's equivalent of the stub package's own killGroupUntilDead, used
-// when the orchestrator itself (not an Engine) must guarantee a process
-// it started is really gone -- e.g. before calling AnnouncingProcess.Wait
-// on a child that might otherwise be blocked forever on its ack read, if
-// the announcement stream it was being read from broke first.
+// KillProcessGroupUntilDead stops a just-started group while its leader's
+// start-time identity remains verifiable. It checks the leader before
+// every signal and accepts absence only after the leader has exited and
+// a fresh group scan sees no live members. A surviving group with no
+// verifiable leader requires individually recorded child identities.
 func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
+	if err := unsafePID(pgid); err != nil {
+		return err
+	}
+	first, err := procs.DefaultLookup(pgid)
+	if errors.Is(err, procs.ErrProcessNotFound) {
+		alive, probeErr := processGroupLiveness(pgid)
+		if probeErr == nil && !alive {
+			return nil
+		}
+		return fmt.Errorf("group %d has live or unknown members but no verifiable leader", pgid)
+	}
+	if err != nil {
+		return err
+	}
+	if first.StartTime <= 0 || first.GroupID != pgid {
+		return fmt.Errorf("group %d has no valid leader identity", pgid)
+	}
 	deadline := time.Now().Add(timeout)
 	for {
+		leader, lookupErr := procs.DefaultLookup(pgid)
+		if errors.Is(lookupErr, procs.ErrProcessNotFound) {
+			alive, probeErr := processGroupLiveness(pgid)
+			if probeErr == nil && !alive {
+				return nil
+			}
+			return fmt.Errorf("group %d has live or unknown members but its verified leader has exited", pgid)
+		}
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if leader.StartTime != first.StartTime || leader.GroupID != pgid {
+			return fmt.Errorf("group %d leader identity changed during cleanup", pgid)
+		}
 		if err := killPID(-pgid); err != nil {
 			return wrapKillErr(err, pgid, "group")
-		}
-		if !ProcessGroupAlive(pgid) {
-			return nil
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
@@ -440,15 +471,10 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 	}
 }
 
-// KillLeftoverProcesses reads procsPath (the same file CheckI5 checks) and
-// SIGKILLs, best-effort, every process or process group it names, waiting
-// to confirm each is actually gone before returning. It is runOneAttempt's
-// own safety net, called unconditionally (success or failure) before an
-// attempt's home directory is removed, on top of whatever cleanup the
-// child process it ran already did: a process started under a home about
-// to be deleted must never outlive that home, regardless of why the
-// child's own cleanup did or didn't already handle it. A missing file is
-// not an error: it means nothing was ever recorded as started.
+// KillLeftoverProcesses reads procsPath and stops only processes with
+// verified start-time identities. It targets a group while its leader
+// remains verifiable; after leader exit it can stop a separately recorded
+// child by its own identity. Unverifiable survivors produce an error.
 func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 	f, err := os.Open(procsPath) //nolint:gosec // procsPath is a harness-controlled path under ONRISE_HOME, never external input
 	if err != nil {
@@ -475,19 +501,26 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 		role := classifyRole(e.Role)
 		isGroup := role == "agent"
 		for {
+			alive, verr := verifyLeftover(e)
+			if verr != nil {
+				if isGroup && errors.Is(verr, errGroupLeaderAbsent) {
+					if err := stopRecordedChild(filepath.Dir(procsPath), e.PID, deadline); err != nil {
+						return err
+					}
+					continue
+				}
+				return verr
+			}
+			if !alive {
+				break
+			}
 			if isGroup {
 				if err := killPID(-e.PID); err != nil {
 					return wrapKillErr(err, e.PID, role)
 				}
-				if !ProcessGroupAlive(e.PID) {
-					break
-				}
 			} else {
 				if err := killPID(e.PID); err != nil {
 					return wrapKillErr(err, e.PID, role)
-				}
-				if !ProcessAlive(e.PID) {
-					break
 				}
 			}
 			if time.Now().After(deadline) {
@@ -499,18 +532,174 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 	return nil
 }
 
+var errGroupLeaderAbsent = errors.New("recorded group leader is absent")
+
+// stopRecordedChild uses the child process's own persisted identity. It
+// never sends a group signal when the original leader cannot be verified.
+func stopRecordedChild(home string, pgid int, deadline time.Time) error {
+	path := filepath.Join(home, fmt.Sprintf("child-%d.json", pgid))
+	for {
+		data, err := os.ReadFile(path) //nolint:gosec // path is derived from a harness-owned home and numeric pid
+		if err == nil {
+			var id procs.Identity
+			if json.Unmarshal(data, &id) == nil && id.PID > 1 && id.StartTime > 0 && id.GroupID == pgid {
+				alive, verifyErr := VerifySingleLeftover(id.PID, id.StartTime)
+				if verifyErr != nil {
+					return verifyErr
+				}
+				if !alive {
+					groupAlive, groupErr := processGroupLiveness(pgid)
+					if groupErr == nil && !groupAlive {
+						return nil
+					}
+					if groupErr != nil {
+						return fmt.Errorf("checking group %d after recorded child exit: %w", pgid, groupErr)
+					}
+					return fmt.Errorf("recorded child %d is gone while group %d remains live", id.PID, pgid)
+				}
+				if !time.Now().Before(deadline) {
+					return fmt.Errorf("recorded child %d in group %d did not exit before cleanup deadline", id.PID, pgid)
+				}
+				if err := killPID(id.PID); err != nil {
+					return wrapKillErr(err, id.PID, "agent-child")
+				}
+				time.Sleep(2 * time.Millisecond)
+				return nil
+			}
+			return fmt.Errorf("invalid child identity for group %d", pgid)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			groupAlive, groupErr := processGroupLiveness(pgid)
+			if groupErr == nil && !groupAlive {
+				return nil
+			}
+			if groupErr != nil {
+				return fmt.Errorf("checking group %d without a child record: %w", pgid, groupErr)
+			}
+			return fmt.Errorf("no attributable child identity for live group %d", pgid)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// unsafePID reports whether pid must never be signalled, regardless of
+// what procs.json claims: not a real process-identifying number (<= 1,
+// which as a negated group id would be kill(-1, sig) or kill(0, sig) --
+// "every process this caller may signal", not one leftover process), or
+// this process's own PID or process group. A malformed or corrupted
+// procs.json record naming any of these is exactly the case
+// verifyLeftover must fail closed on, since signalling it would not be
+// cleaning up a leftover process at all.
+func unsafePID(pid int) error {
+	if pid <= 1 {
+		return fmt.Errorf("refusing to signal pid %d from procs.json: not a valid leftover-process record", pid)
+	}
+	if pid == os.Getpid() {
+		return fmt.Errorf("refusing to signal pid %d from procs.json: it is this process's own pid", pid)
+	}
+	if pid == syscall.Getpgrp() {
+		return fmt.Errorf("refusing to signal pid %d from procs.json: it is this process's own process group", pid)
+	}
+	return nil
+}
+
+// verifyLeftover reports whether e's recorded process (or, for a group
+// entry, its process group) is still alive and still safe to signal.
+// alive is false, with err nil, once nothing remains to kill -- not a
+// failure, the ordinary end of a cleanup poll loop. err is non-nil, with
+// nothing signalled, when the record cannot be trusted at all: an unsafe
+// pid (unsafePID), a record from before start-time tracking or otherwise
+// malformed (StartTime == 0), or a live process whose start time no
+// longer matches what was recorded -- the OS has reused e.PID for an
+// unrelated process since this entry was written. Called immediately
+// before every signal KillLeftoverProcesses sends, including retries
+// within the same entry's poll loop, so a PID that changes hands mid-loop
+// is caught on the very next iteration rather than only once up front.
+func verifyLeftover(e procEntry) (alive bool, err error) {
+	if e.Role == "agent" {
+		return VerifyGroupLeftover(e.PID, e.StartTime)
+	}
+	return VerifySingleLeftover(e.PID, e.StartTime)
+}
+
+// VerifySingleLeftover reports whether a plain non-group leftover
+// process is still alive and safe to signal: only once unsafePID has
+// cleared pid, startTime is non-zero, and a live process still exists
+// under pid with exactly that start time. Exported so another engine's
+// own leftover-process cleanup can apply the same identity check this
+// package's KillLeftoverProcesses applies, instead of signalling a
+// recorded PID on its numeric value alone.
+func VerifySingleLeftover(pid int, startTime int64) (alive bool, err error) {
+	if err := unsafePID(pid); err != nil {
+		return false, err
+	}
+	live, err := procs.DefaultLookup(pid)
+	if errors.Is(err, procs.ErrProcessNotFound) {
+		return false, nil // already gone -- nothing to signal, not a failure, regardless of startTime
+	}
+	if err != nil {
+		return false, fmt.Errorf("looking up pid %d: %w", pid, err)
+	}
+	if startTime <= 0 {
+		return false, fmt.Errorf("pid %d is alive but has no recorded start time to verify against: refusing to signal it", pid)
+	}
+	if live.StartTime != startTime {
+		return false, fmt.Errorf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal it", pid, live.StartTime, startTime)
+	}
+	return true, nil
+}
+
+// VerifyGroupLeftover authorizes a group signal only while the recorded
+// leader is live, leads that group, and has its recorded start-time token.
+// An absent leader with surviving members requires individual child
+// identity evidence; a numeric group id alone never proves ownership.
+func VerifyGroupLeftover(pid int, startTime int64) (alive bool, err error) {
+	if err := unsafePID(pid); err != nil {
+		return false, err
+	}
+	if startTime <= 0 {
+		alive, probeErr := processGroupLiveness(pid)
+		if probeErr == nil && !alive {
+			return false, nil
+		}
+		if probeErr != nil {
+			return false, fmt.Errorf("checking group %d with invalid start time: %w", pid, probeErr)
+		}
+		return false, fmt.Errorf("group %d has no valid recorded start time: refusing to signal", pid)
+	}
+	live, err := procs.DefaultLookup(pid)
+	if errors.Is(err, procs.ErrProcessNotFound) {
+		alive, probeErr := processGroupLiveness(pid)
+		if probeErr != nil {
+			return false, probeErr
+		}
+		if alive {
+			return false, fmt.Errorf("group %d has live members but its recorded leader is absent: %w", pid, errGroupLeaderAbsent)
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("looking up group leader pid %d: %w", pid, err)
+	}
+	if live.StartTime != startTime {
+		return false, fmt.Errorf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal process group %d", pid, live.StartTime, startTime, pid)
+	}
+	if live.GroupID != pid {
+		return false, fmt.Errorf("pid %d is alive but no longer leads process group %d: refusing to signal it", pid, pid)
+	}
+	return true, nil
+}
+
 // wrapKillErr names the pid and role a signal failure -- already
-// filtered for ESRCH ("no such process") by the caller -- tried to
+// resolved for ESRCH ("no such process") by the caller -- tried to
 // reach, so a failure such as EPERM says which of procs.json's possibly
 // several recorded entries it came from instead of surfacing a bare
 // "operation not permitted" with no way to tell which PID, or whether it
-// was a lone process or a process group, triggered it. EPERM here is
-// exactly the documented residual risk of signaling a PID the OS has
-// since reused for an unrelated process or process group (see
-// KillLeftoverProcesses and spike/harness/stub's cleanupLeftoverProcesses):
-// this only annotates that failure for diagnosis, it never suppresses or
-// retries it -- the caller still fails closed, propagating err unchanged
-// apart from this context.
+// was a lone process or a process group, triggered it. The caller verifies
+// identity before every signal; this only annotates an unresolved failure.
 func wrapKillErr(err error, pid int, role string) error {
 	if err == nil {
 		return nil
@@ -524,11 +713,38 @@ func killPID(pid int) error {
 	if pid == 0 {
 		return nil
 	}
-	err := syscall.Kill(pid, syscall.SIGKILL)
+	err := signalPID(pid, syscall.SIGKILL)
+	if pid < 0 {
+		return ResolveGroupSignalError(-pid, err)
+	}
 	if err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
 	return nil
+}
+
+var signalPID = syscall.Kill
+
+// ResolveGroupSignalError accepts EPERM only when a fresh process-table
+// reading proves the group has no live members after the failed signal.
+func ResolveGroupSignalError(pgid int, signalErr error) error {
+	if errors.Is(signalErr, syscall.ESRCH) || signalErr == nil {
+		return nil
+	}
+	if !errors.Is(signalErr, syscall.EPERM) {
+		return signalErr
+	}
+	if _, lookupErr := procs.DefaultLookup(pgid); !errors.Is(lookupErr, procs.ErrProcessNotFound) {
+		return signalErr
+	}
+	alive, probeErr := processGroupLiveness(pgid)
+	if probeErr == nil && !alive {
+		return nil
+	}
+	if probeErr != nil {
+		return fmt.Errorf("group %d signal denied and absence could not be proved: %w", pgid, probeErr)
+	}
+	return signalErr
 }
 
 // ProcessGroupAlive reports whether any genuinely running (not merely
@@ -546,48 +762,99 @@ func killPID(pid int) error {
 // group membership and state, as this does, is the only way to tell the
 // two apart.
 func ProcessGroupAlive(pgid int) bool {
-	if pgid <= 0 {
-		return false
+	alive, err := processGroupLiveness(pgid)
+	if err != nil {
+		// processGroupLiveness could not determine an answer either way
+		// (both the /proc scan and the ps fallback failed): never
+		// conflate "could not tell" with "confirmed gone". Reporting
+		// alive here is the conservative choice for every existing
+		// caller of this bool-returning function -- CheckI5 then
+		// reports a (possibly false) leftover instead of silently
+		// passing, and a kill-until-dead poll loop keeps retrying
+		// instead of declaring success early. VerifyGroupLeftover does
+		// not go through this: it calls processGroupLiveness directly
+		// so it sees the error itself and fails closed rather than
+		// guessing "alive" and proceeding to signal an unverified group.
+		return true
 	}
-	if alive, ok := processGroupAliveViaProc(pgid); ok {
-		return alive
+	return alive
+}
+
+// processGroupLiveness is ProcessGroupAlive's own logic, but honest
+// about the case neither detection method can answer at all: err is
+// non-nil only when both the /proc scan (Linux) and the ps fallback
+// (e.g. macOS) failed to produce a reading, never when they succeeded
+// in reporting zero live members -- that is alive=false, err=nil, a
+// confirmed answer, not a failure. Kept separate from ProcessGroupAlive
+// so a caller that must never treat "could not tell" as "confirmed
+// absent" (VerifyGroupLeftover) can see the distinction.
+var processGroupLiveness = readProcessGroupLiveness
+
+func readProcessGroupLiveness(pgid int) (alive bool, err error) {
+	if pgid <= 0 {
+		return false, nil
+	}
+	if alive, ok, err := processGroupAliveViaProc(pgid); err != nil {
+		return false, err
+	} else if ok {
+		return alive, nil
 	}
 	return processGroupAliveViaPS(pgid)
 }
 
-// processGroupAliveViaProc answers ProcessGroupAlive by reading every
+// processGroupAliveViaProc answers processGroupLiveness by reading every
 // /proc/<pid>/stat line (Linux only; ok is false elsewhere, or if /proc
 // cannot be listed at all, so the caller falls back to ps).
-func processGroupAliveViaProc(pgid int) (alive, ok bool) {
+var readProcStatFile = os.ReadFile
+
+func processGroupAliveViaProc(pgid int) (alive, ok bool, scanErr error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return false, false
+		return false, false, nil
 	}
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
 		if err != nil {
 			continue
 		}
-		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)) //nolint:gosec // pid comes from reading /proc's own directory listing
+		data, err := readProcStatFile(fmt.Sprintf("/proc/%d/stat", pid)) //nolint:gosec // pid comes from reading /proc's own directory listing
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ESRCH) {
+				scanErr = fmt.Errorf("reading /proc/%d/stat: %w", pid, err)
+			}
 			continue
 		}
 		state, gotPgrp, parsed := parseProcStat(data)
-		if parsed && gotPgrp == pgid && state != 'Z' {
-			return true, true
+		if !parsed {
+			scanErr = fmt.Errorf("parsing /proc/%d/stat: incomplete process-table reading", pid)
+		}
+		if parsed && gotPgrp == pgid && state != 'Z' && state != 'X' {
+			return true, true, nil
 		}
 	}
-	return false, true
+	return false, true, scanErr
 }
 
-// processGroupAliveViaPS answers ProcessGroupAlive on platforms without
-// /proc (e.g. macOS) by shelling out to the standard `ps` utility,
-// present by default on macOS and other Unixes, so this stays
-// stdlib-only: no new go.mod dependency.
-func processGroupAliveViaPS(pgid int) bool {
-	out, err := exec.Command("ps", "-axo", "pgid=,state=").Output() //nolint:gosec // fixed arguments, no external input
+// psGroupSnapshot runs the ps command processGroupAliveViaPS parses,
+// overridden by tests that need to inject a failure without depending on
+// a real ps error (e.g. a nonexistent binary).
+var psGroupSnapshot = func() ([]byte, error) {
+	return exec.Command("ps", "-axo", "pgid=,state=").Output() //nolint:gosec // fixed arguments, no external input
+}
+
+// processGroupAliveViaPS answers processGroupLiveness on platforms
+// without /proc (e.g. macOS) by shelling out to the standard `ps`
+// utility, present by default on macOS and other Unixes, so this stays
+// stdlib-only: no new go.mod dependency. A ps failure is reported as an
+// error, never as alive=false: conflating "ps itself failed" with
+// "confirmed no live members" is exactly the mistake that would let
+// VerifyGroupLeftover treat an unreadable process table as reliable
+// absence proof and signal a group it never actually confirmed was
+// empty.
+func processGroupAliveViaPS(pgid int) (alive bool, err error) {
+	out, err := psGroupSnapshot()
 	if err != nil {
-		return false
+		return false, fmt.Errorf("running ps to check process group %d: %w", pgid, err)
 	}
 	want := strconv.Itoa(pgid)
 	for _, line := range strings.Split(string(out), "\n") {
@@ -595,11 +862,11 @@ func processGroupAliveViaPS(pgid int) bool {
 		if len(fields) < 2 || fields[0] != want {
 			continue
 		}
-		if !strings.HasPrefix(fields[1], "Z") {
-			return true
+		if !strings.HasPrefix(fields[1], "Z") && !strings.HasPrefix(fields[1], "X") {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // ProcessAlive reports whether pid names a process that is genuinely still
@@ -619,9 +886,9 @@ func ProcessAlive(pid int) bool {
 // (present on macOS and other Unixes by default, so this stays
 // stdlib-only: no new go.mod dependency).
 func isZombie(pid int) bool {
-	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil { //nolint:gosec // pid is a harness-controlled integer, and this path only exists on Linux's /proc
+	if data, err := readProcStatFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil { //nolint:gosec // pid is a harness-controlled integer, and this path only exists on Linux's /proc
 		state, _, ok := parseProcStat(data)
-		return ok && state == 'Z'
+		return ok && (state == 'Z' || state == 'X')
 	}
 
 	out, err := exec.Command("ps", "-o", "state=", "-p", fmt.Sprintf("%d", pid)).Output() //nolint:gosec // pid is a harness-controlled integer, not external input
@@ -629,7 +896,7 @@ func isZombie(pid int) bool {
 		return false
 	}
 	state := strings.TrimSpace(string(out))
-	return strings.HasPrefix(state, "Z")
+	return strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X")
 }
 
 // parseProcStat parses the state character (field 3) and the process

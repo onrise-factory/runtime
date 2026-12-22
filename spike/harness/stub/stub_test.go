@@ -1,8 +1,10 @@
 package stub
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -13,8 +15,64 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/spike/harness"
 )
+
+func TestRunAgent_TrackingFailureStopsAndReapsSpawn(t *testing.T) {
+	for _, failLookup := range []bool{false, true} {
+		name := "recording"
+		if failLookup {
+			name = "lookup"
+		}
+		t.Run(name, func(t *testing.T) { testRunAgentTrackingFailure(t, failLookup) })
+	}
+}
+
+func testRunAgentTrackingFailure(t *testing.T, failLookup bool) {
+	home := t.TempDir()
+	worktree := newWorktreeUnderHome(t, home)
+	if !failLookup {
+		if err := os.Mkdir(filepath.Join(home, "procs.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrapper := filepath.Join(home, "agent-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\nexec %q \"$@\" -child-sleep=5s\n", buildFakeAgent(t))
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // executable test fixture in a private temporary directory
+		t.Fatal(err)
+	}
+	env := &harness.Env{Home: home, WorktreeDir: worktree, AgentBinary: wrapper}
+	var started *exec.Cmd
+	start := func(env *harness.Env) (*exec.Cmd, *bufio.Scanner, error) {
+		cmd, scanner, err := startAgent(env)
+		started = cmd
+		return cmd, scanner, err
+	}
+	t.Cleanup(func() {
+		if started != nil && started.ProcessState == nil {
+			_ = syscall.Kill(-started.Process.Pid, syscall.SIGKILL)
+			_ = started.Wait()
+		}
+	})
+	lookup := procs.DefaultLookup
+	if failLookup {
+		lookup = func(int) (procs.Identity, error) { return procs.Identity{}, errors.New("injected lookup failure") }
+	}
+	if _, err := (&engine{}).runAgentWithStart(env, "", start, lookup); err == nil {
+		t.Fatal("tracking failure was lost")
+	}
+	if started == nil {
+		t.Fatal("agent was not started")
+	}
+	pid := started.Process.Pid
+	if harness.ProcessGroupAlive(pid) {
+		t.Fatalf("spawned group %d survived tracking failure", pid)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("leader %d was not reaped: %v", pid, err)
+	}
+}
 
 func TestStub_AllFourNamesRegistered(t *testing.T) {
 	for _, name := range []string{"stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"} {
@@ -432,25 +490,16 @@ func TestRecordIntent_EmptyEnvHome_ErrorsAndWritesNothingToCWD(t *testing.T) {
 	}
 }
 
-// TestWrapKillErr_NilPassesThrough confirms the diagnostic wrapper added
-// to killGroup/cleanupLeftoverProcesses never turns a nil error (the
-// ESRCH-tolerant, no-op success case killGroup already filters for) into
-// a non-nil one.
+// TestWrapKillErr_NilPassesThrough confirms the just-started group cleanup
+// wrapper never turns a successful signal into an error.
 func TestWrapKillErr_NilPassesThrough(t *testing.T) {
 	if err := wrapKillErr(nil, 4242); err != nil {
 		t.Fatalf("wrapKillErr(nil, ...) = %v, want nil", err)
 	}
 }
 
-// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError is a fixture-only
-// (no real signal sent) regression for the stub-missing-marker/K2
-// "Resume (fresh instance): operation not permitted" CI failure: a bare
-// EPERM out of cleanupLeftoverProcesses gave no way to tell which
-// recorded pgid it came from. wrapKillErr must add that context while
-// still satisfying errors.Is against the original syscall error, and
-// must still propagate the failure -- never swallow it -- so an
-// uncertain cleanup still fails closed instead of silently continuing
-// Resume as though the leftover process were confirmed gone.
+// TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError checks that
+// just-started group cleanup labels a signal failure without hiding EPERM.
 func TestWrapKillErr_AnnotatesWithoutLosingUnderlyingError(t *testing.T) {
 	err := wrapKillErr(syscall.EPERM, 4242)
 	if err == nil {

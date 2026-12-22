@@ -14,6 +14,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"time"
+
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // Run implements the fakeagent binary's behavior against args (excluding
@@ -43,12 +45,31 @@ func Run(args []string, stdout io.Writer) int {
 	sleep := fs.Duration("sleep", 0, "duration to sleep before proceeding")
 	childSleep := fs.Duration("child-sleep", 0, "duration the spawned child sleeps (agent mode)")
 	childExit := fs.Int("child-exit", 0, "exit code the spawned child uses (agent mode)")
+	childRecordDir := fs.String("child-record-dir", "", "directory for the owned child identity")
+	childIdentityPath := fs.String("child-identity-path", "", "identity record written by child before sleeping")
 	exitCode := fs.Int("exit", 0, "exit code this process uses (child mode)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
 	if *worktree == "" {
+		if *childIdentityPath != "" {
+			id, err := procs.DefaultLookup(os.Getpid())
+			if err != nil {
+				return 1
+			}
+			data, err := json.Marshal(id)
+			if err != nil {
+				return 1
+			}
+			tmp := *childIdentityPath + ".tmp"
+			if err := os.WriteFile(tmp, data, 0o600); err != nil {
+				return 1
+			}
+			if err := os.Rename(tmp, *childIdentityPath); err != nil {
+				return 1
+			}
+		}
 		time.Sleep(*sleep)
 		return *exitCode
 	}
@@ -69,6 +90,9 @@ func Run(args []string, stdout io.Writer) int {
 		fmt.Sprintf("-sleep=%s", childSleep.String()),
 		fmt.Sprintf("-exit=%d", *childExit),
 	)
+	if *childRecordDir != "" {
+		cmd.Args = append(cmd.Args, "-child-identity-path="+filepath.Join(*childRecordDir, fmt.Sprintf("child-%d.json", os.Getpid())))
+	}
 	if err := cmd.Start(); err != nil {
 		return 1
 	}
