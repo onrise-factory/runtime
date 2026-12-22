@@ -628,8 +628,32 @@ func (p *Pipeline) crossRunRecoveryAdmissionCheck(runID string, eng **engine.Eng
 // once independently proven safe, with no caller ever invoking
 // AdmitManagedAttempt by hand.
 func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, runID string) error {
+	// acquireRecoveryGate (pass 5 review, blocker 1) serializes this
+	// call against every other reconcileManagedEngine call sharing
+	// runID: a second Recover arriving while an earlier call's own
+	// Engine is still active -- genuinely mid-step past
+	// recoveryStepAwaitBound's own ceiling, its eng.Close handed off to
+	// the detached goroutine below instead of having already run --
+	// must block here rather than open a second, competing Engine for
+	// the same attempt before the first one actually closes and proves
+	// (via that Engine's own durable checkpoint) what, if anything, it
+	// actually reached. Released exactly once below, synchronously if
+	// this call's own eng.Close already ran, or by that same detached
+	// goroutine once it does.
+	if err := p.acquireRecoveryGate(ctx, runID); err != nil {
+		return err
+	}
+	gateReleased := false
+	releaseGate := func() {
+		if !gateReleased {
+			gateReleased = true
+			p.releaseRecoveryGate(runID)
+		}
+	}
+
 	attempts, err := p.attempts(ctx, runID)
 	if err != nil {
+		releaseGate()
 		return err
 	}
 	var attemptID string
@@ -640,6 +664,7 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 		}
 	}
 	if attemptID == "" {
+		releaseGate()
 		return nil
 	}
 
@@ -661,17 +686,20 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 		engine.WithRecoveryAdmissionCheck(p.crossRunRecoveryAdmissionCheck(runID, &eng)),
 	)
 	if err != nil {
+		releaseGate()
 		return fmt.Errorf("pipeline: open engine for recovery: %w", err)
 	}
 	// closeOwned is false once this call hands eng's Close off to the
 	// detached goroutine below (recoveryStepAwaitBound's own ceiling
 	// elapsed while the step was still genuinely executing): that
-	// goroutine, not this defer, becomes the one place Close ever runs
-	// for this eng, so it is never run twice and never run early.
+	// goroutine, not this defer, becomes the one place Close (and this
+	// run's own recovery gate release) ever runs for this eng, so
+	// neither is ever run twice and neither is ever run early.
 	closeOwned := true
 	defer func() {
 		if closeOwned {
 			_ = eng.Close()
+			releaseGate()
 		}
 	}()
 	if err := eng.Recover(ctx); err != nil {
@@ -738,9 +766,21 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 			// or not) and runs exactly once, never left to race the
 			// defer above.
 			closeOwned = false
+			// recoveryWG.Add, synchronously here rather than inside the
+			// goroutine, is what makes Close's own recoveryWG.Wait never
+			// race a goroutine that has been scheduled but has not yet
+			// reached its own Add (pass 5 review, blocker 2: a finite,
+			// explicitly joinable lifecycle, never an untracked one).
+			p.recoveryWG.Add(1)
 			go func() { //nolint:gosec // deliberately context.Background(), not ctx: ctx may already be done, and this wait must outlive this call's own return
+				defer p.recoveryWG.Done()
 				_ = eng.AwaitStepExecutionDone(context.Background(), attemptID)
 				_ = eng.Close()
+				// Only now -- after eng itself has actually closed, never
+				// before -- does this run's own recovery gate (pass 5
+				// review, blocker 1) admit a next reconcileManagedEngine
+				// call for runID.
+				releaseGate()
 				if p.onDeferredRecoveryCloseForTest != nil {
 					p.onDeferredRecoveryCloseForTest()
 				}

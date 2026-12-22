@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -63,6 +64,96 @@ type Pipeline struct {
 	// this package can no longer wait for synchronously (pass 4 review,
 	// finding 2). Always nil in production.
 	onDeferredRecoveryCloseForTest func()
+
+	// recoveryGatesMu guards recoveryGates, lazily-created per-run
+	// one-slot channels that serialize every reconcileManagedEngine call
+	// sharing a runID (pass 5 review, blocker 1): a second Recover for
+	// the same run, arriving while an earlier call's own Engine is still
+	// active -- genuinely mid-step past recoveryStepAwaitBound's own
+	// ceiling, its eng.Close handed off to the detached goroutine below
+	// instead of having already run -- must never open a second,
+	// competing Engine for that run's same attempt before the first one
+	// actually closes. acquireRecoveryGate/releaseRecoveryGate are the
+	// only things that ever touch these channels.
+	recoveryGatesMu sync.Mutex
+	recoveryGates   map[string]chan struct{}
+
+	// recoveryWG tracks every detached reconcileManagedEngine goroutine
+	// this Pipeline has ever handed its own eng.Close off to, so Close
+	// gives that otherwise untracked "fire and forget" goroutine a
+	// finite, explicitly joinable lifecycle (pass 5 review, blocker 2)
+	// instead of letting it run with no caller ever able to wait for or
+	// account for it.
+	recoveryWG sync.WaitGroup
+}
+
+// Close waits, bounded by ctx, for every detached reconcileManagedEngine
+// goroutine this Pipeline has ever handed its own eng.Close off to
+// (recoveryStepAwaitBound's own ceiling elapsed while a step was still
+// genuinely executing) to actually finish closing its Engine. It never
+// closes anything itself and never raises recoveryStepAwaitBound's own
+// ceiling -- either would risk the exact premature-Close/duplicate-replay
+// bug that detached goroutine exists to prevent -- it only turns that
+// goroutine's previously unjoinable lifecycle into one a caller can wait
+// out (e.g. before the process itself exits) rather than leaving
+// outstanding indefinitely with no way to tell (pass 5 review, blocker
+// 2: "finite managed lifecycle with explicit stop/join"). A nil ctx is
+// never valid; pass context.Background() for an unbounded wait.
+func (p *Pipeline) Close(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		p.recoveryWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// acquireRecoveryGate blocks, bounded by ctx, until no other
+// reconcileManagedEngine call for runID is still holding runID's own
+// one-slot gate -- in particular, until an earlier call's own Engine,
+// handed off to the detached goroutine the 30s recoveryStepAwaitBound
+// ceiling can trigger, has actually closed. Every caller that acquires
+// the gate must release it exactly once, synchronously if this call's
+// own eng.Close already ran, or via that same detached goroutine once it
+// does, never both and never neither.
+func (p *Pipeline) acquireRecoveryGate(ctx context.Context, runID string) error {
+	p.recoveryGatesMu.Lock()
+	if p.recoveryGates == nil {
+		p.recoveryGates = make(map[string]chan struct{})
+	}
+	ch, ok := p.recoveryGates[runID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		ch <- struct{}{}
+		p.recoveryGates[runID] = ch
+	}
+	p.recoveryGatesMu.Unlock()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// releaseRecoveryGate returns runID's gate slot, admitting the next
+// waiting (or future) acquireRecoveryGate call for the same run.
+func (p *Pipeline) releaseRecoveryGate(runID string) {
+	p.recoveryGatesMu.Lock()
+	ch := p.recoveryGates[runID]
+	p.recoveryGatesMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default: // never blocks: the slot is always free to return here
+	}
 }
 
 type RunResult struct {
