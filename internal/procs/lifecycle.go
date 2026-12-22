@@ -158,7 +158,7 @@ func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os
 	exitAt := time.Now()
 	waitErr, cleanupErr := killAndConfirmAgent(agent, id, waitLimit)
 	if cleanupErr == nil && fencedDir != "" {
-		if err := completeOwnership(fencedDir, permit, id.PID); err != nil {
+		if err := completeOwnership(fencedDir, permit, id); err != nil {
 			cleanupErr = fmt.Errorf("%w: record verified cleanup: %v", ErrCleanupUncertain, err)
 		}
 	}
@@ -169,17 +169,20 @@ func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os
 	_ = enc.Encode(launchReply{Kind: "exit", PID: id.PID, ExitCode: code, Error: waitErrorExceptExit(waitErr), CleanupError: cleanupErrString(cleanupErr), Outcome: outcome, ExitAt: exitAt})
 }
 
-// completeOwnership records permit (with agentPID filled in) as
-// Complete under fencedDir, re-acquiring the same stable lock the rest
-// of this attempt's launch already serialized through. Called only
-// after killAndConfirmAgent has itself confirmed the group is empty.
-func completeOwnership(fencedDir string, permit ownership.Record, agentPID int) error {
+// completeOwnership records permit (with the agent's PID and its own
+// start time filled in from id, the same identity killAndConfirmAgent
+// just independently confirmed gone) as Complete under fencedDir,
+// re-acquiring the same stable lock the rest of this attempt's launch
+// already serialized through. Called only after killAndConfirmAgent has
+// itself confirmed the group is empty.
+func completeOwnership(fencedDir string, permit ownership.Record, id Identity) error {
 	l, err := ownership.Acquire(context.Background(), fencedDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = l.Close() }()
-	permit.AgentPID = agentPID
+	permit.AgentPID = id.PID
+	permit.AgentStart = id.StartTime
 	return l.Complete(permit)
 }
 

@@ -319,7 +319,7 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 // cleanup (internal/procs's own Complete write, Factory #100). This is
 // the on-disk shape a crash mid-run leaves behind: proof of the attempt
 // is missing, not merely a dirty worktree.
-func beginRunningOwnership(t *testing.T, home, attempt string, agentPID int) {
+func beginRunningOwnership(t *testing.T, home, attempt string, agent procs.Identity) {
 	t.Helper()
 	dir := ownership.AttemptDir(home, attempt)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -334,7 +334,8 @@ func beginRunningOwnership(t *testing.T, home, attempt string, agentPID int) {
 	if err := lock.Begin(rec); err != nil {
 		t.Fatal(err)
 	}
-	rec.AgentPID = agentPID
+	rec.AgentPID = agent.PID
+	rec.AgentStart = agent.StartTime
 	if err := lock.Running(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +357,7 @@ func TestRecover_ManagedAttemptUnprovenOwnershipForcesReconcileWithoutSignal(t *
 		t.Fatal(err)
 	}
 	live := liveProcess(t)
-	beginRunningOwnership(t, home, "attempt1", live.PID)
+	beginRunningOwnership(t, home, "attempt1", live)
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)

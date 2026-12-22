@@ -40,7 +40,16 @@ type Record struct {
 	HelperPID   int    `json:"helper_pid"`
 	HelperStart int64  `json:"helper_start"`
 	AgentPID    int    `json:"agent_pid,omitempty"`
-	Phase       string `json:"phase"`
+	// AgentStart is the agent process's own start time, recorded in the
+	// same atomic write as AgentPID (Launch). Without it, a restart
+	// reading AgentPID back could only match a live process by PID
+	// alone -- exactly the reused-PID ambiguity this package's own
+	// callers (procs.FindStale/StopIdentity) already refuse to trust
+	// for any other identity. A record is never independent proof by
+	// itself; this field is what lets a caller independently re-verify
+	// one, the same safe way, instead of trusting Phase alone.
+	AgentStart int64  `json:"agent_start,omitempty"`
+	Phase      string `json:"phase"`
 }
 
 type Lock struct {
@@ -156,7 +165,7 @@ func validateRecordFields(data []byte) error {
 		}
 		seen[key] = true
 		switch key {
-		case "attempt", "generation", "nonce", "helper_pid", "helper_start", "agent_pid", "phase":
+		case "attempt", "generation", "nonce", "helper_pid", "helper_start", "agent_pid", "agent_start", "phase":
 		default:
 			return fmt.Errorf("ownership: unknown record field %q", key)
 		}
@@ -177,8 +186,8 @@ func validateRecordFields(data []byte) error {
 func valid(r Record) bool {
 	return r.Attempt != "" && r.Generation != 0 && r.Nonce != "" &&
 		r.HelperPID > 0 && r.HelperStart != 0 &&
-		((r.Phase == Reserved || r.Phase == Launching || r.Phase == Fenced) && r.AgentPID == 0 ||
-			(r.Phase == RunningPhase || r.Phase == Complete) && r.AgentPID > 0)
+		((r.Phase == Reserved || r.Phase == Launching || r.Phase == Fenced) && r.AgentPID == 0 && r.AgentStart == 0 ||
+			(r.Phase == RunningPhase || r.Phase == Complete) && r.AgentPID > 0 && r.AgentStart != 0)
 }
 
 func sameLaunch(a, b Record) bool {
@@ -215,7 +224,7 @@ func (l *Lock) advance(r Record, from, to string) error {
 	}
 	r.Phase = to
 	if !valid(r) || old.Phase != from || !sameLaunch(old, r) ||
-		(from == RunningPhase && old.AgentPID != r.AgentPID) {
+		(from == RunningPhase && (old.AgentPID != r.AgentPID || old.AgentStart != r.AgentStart)) {
 		return ErrTransition
 	}
 	return l.write(r)

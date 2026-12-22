@@ -482,11 +482,15 @@ func runLaunchParent() int {
 	agent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var startErr error
 	if req.FencedDir != "" {
-		startErr = ownership.Launch(context.Background(), req.FencedDir, req.FencedPermit, func() (int, error) {
+		startErr = ownership.Launch(context.Background(), req.FencedDir, req.FencedPermit, func() (int, int64, error) {
 			if err := agent.Start(); err != nil {
-				return 0, err
+				return 0, 0, err
 			}
-			return agent.Process.Pid, nil
+			agentStart, err := readStartTime(agent.Process.Pid)
+			if err != nil {
+				return agent.Process.Pid, 0, err
+			}
+			return agent.Process.Pid, agentStart, nil
 		})
 	} else {
 		startErr = agent.Start()

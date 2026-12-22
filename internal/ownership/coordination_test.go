@@ -63,7 +63,7 @@ func TestRecoveryFencesDelayedInterprocessLaunch(t *testing.T) {
 	if err != nil || decision != FencedDecision {
 		t.Fatalf("reopen recovery: %v %v", decision, err)
 	}
-	if err := Launch(context.Background(), dir, attempt(), func() (int, error) { t.Fatal("stale callback invoked"); return 0, nil }); !errors.Is(err, ErrTransition) {
+	if err := Launch(context.Background(), dir, attempt(), func() (int, int64, error) { t.Fatal("stale callback invoked"); return 0, 0, nil }); !errors.Is(err, ErrTransition) {
 		t.Fatalf("resurrected: %v", err)
 	}
 }
@@ -76,7 +76,7 @@ func TestLauncherWinsRecoveryCannotOverwrite(t *testing.T) {
 	started := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- Launch(context.Background(), dir, attempt(), func() (int, error) { close(started); time.Sleep(90 * time.Millisecond); return 999, nil })
+		done <- Launch(context.Background(), dir, attempt(), func() (int, int64, error) { close(started); time.Sleep(90 * time.Millisecond); return 999, 111, nil })
 	}()
 	<-started
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
@@ -149,6 +149,7 @@ func TestRecoveryRequiresActionForUnprovenCleanup(t *testing.T) {
 			r.Phase = phase
 			if phase != Launching {
 				r.AgentPID = 999
+				r.AgentStart = 111
 			}
 			lock, err := Acquire(context.Background(), dir)
 			if err != nil {
@@ -190,7 +191,7 @@ func TestInterruptedLaunchWriteDoesNotAuthorizeDelayedSpawn(t *testing.T) {
 		t.Fatalf("interrupted transition: %v %v", decision, err)
 	}
 	called := false
-	err = Launch(context.Background(), dir, r, func() (int, error) { called = true; return 999, nil })
+	err = Launch(context.Background(), dir, r, func() (int, int64, error) { called = true; return 999, 111, nil })
 	if called || !errors.Is(err, ErrTransition) {
 		t.Fatalf("old launch authorized: called=%t err=%v", called, err)
 	}
@@ -253,18 +254,18 @@ func TestCoordinationActor(t *testing.T) {
 		return
 	}
 	if mode == "registered" {
-		if err := Launch(context.Background(), dir, attempt(), func() (int, error) { return 999, nil }); err != nil {
+		if err := Launch(context.Background(), dir, attempt(), func() (int, int64, error) { return 999, 111, nil }); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
 	if mode == "launching" {
-		_ = Launch(context.Background(), dir, attempt(), func() (int, error) { return 0, errors.New("spawn uncertain") })
+		_ = Launch(context.Background(), dir, attempt(), func() (int, int64, error) { return 0, 0, errors.New("spawn uncertain") })
 		return
 	}
 	_, _ = os.Stdout.WriteString("reserved\n")
 	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
-	err := Launch(context.Background(), dir, attempt(), func() (int, error) { return 999, os.WriteFile(filepath.Join(dir, "spawned"), []byte("yes"), 0o600) }) //nolint:gosec // fixed test marker in TempDir
+	err := Launch(context.Background(), dir, attempt(), func() (int, int64, error) { return 999, 111, os.WriteFile(filepath.Join(dir, "spawned"), []byte("yes"), 0o600) }) //nolint:gosec // fixed test marker in TempDir
 	if !errors.Is(err, ErrTransition) {
 		t.Fatal(err)
 	}

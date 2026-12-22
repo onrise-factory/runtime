@@ -28,6 +28,7 @@ func TestAttemptTransitions(t *testing.T) {
 		t.Fatalf("premature completion: %v", err)
 	}
 	r.AgentPID = 789
+	r.AgentStart = 321
 	if err := lock.Running(r); err != nil {
 		t.Fatal(err)
 	}

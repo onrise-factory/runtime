@@ -38,7 +38,11 @@ func Reserve(ctx context.Context, dir string, r Record) error {
 // lock spans the durable launch transition, spawn callback and registration.
 // If the callback or registration fails, launching evidence remains and
 // recovery must reconcile. Callers must retain the spawned child's handle.
-func Launch(ctx context.Context, dir string, permit Record, spawn func() (int, error)) error {
+// spawn returns the agent's own start time together with its PID, in the
+// one atomic write that also records AgentPID: a restart can then
+// independently re-verify this exact process by PID and start time
+// together, never by a possibly-reused PID alone.
+func Launch(ctx context.Context, dir string, permit Record, spawn func() (pid int, startTime int64, err error)) error {
 	l, err := Acquire(ctx, dir)
 	if err != nil {
 		return err
@@ -58,14 +62,18 @@ func Launch(ctx context.Context, dir string, permit Record, spawn func() (int, e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pid, err := spawn()
+	pid, startTime, err := spawn()
 	if err != nil {
 		return err
 	}
 	if pid <= 0 {
 		return fmt.Errorf("ownership: invalid spawned PID")
 	}
+	if startTime == 0 {
+		return fmt.Errorf("ownership: invalid spawned start time")
+	}
 	r.AgentPID = pid
+	r.AgentStart = startTime
 	return l.Running(r)
 }
 
