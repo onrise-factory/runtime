@@ -199,3 +199,24 @@ func TestRecoverManagedAttempt_DeadLeaderLiveDescendantIsReconcileRequiredWithou
 		t.Fatal("descendant was signalled with no stable authority over its group")
 	}
 }
+
+// TestRecoverManagedAttempt_LiveHelperDeadLeaderLiveDescendantIsReconcileRequiredWithoutSignal
+// is restart called into the exact window between an agent leader's own
+// crash and its still-live, real dedicated helper's own cleanup of it --
+// leader already dead, its descendant still alive, cleanup not yet
+// started -- constructed deterministically (leaderExitsLeavingDescendant's
+// own "exit 0" already fully reaped the leader before this ever runs, no
+// race against a background cleanup to win) rather than raced against a
+// real helper's own unpredictable timing. The live-helper gate must still
+// fire first, before this package's own group check is ever reached, and
+// send nothing to the leader's own surviving descendant either.
+func TestRecoverManagedAttempt_LiveHelperDeadLeaderLiveDescendantIsReconcileRequiredWithoutSignal(t *testing.T) {
+	leader, descendantPID := leaderExitsLeavingDescendant(t)
+	dir := t.TempDir()
+	beginManagedRecord(t, dir, liveManagedRecoveryProcess(t), leader)
+
+	decision, err := RecoverManagedAttempt(context.Background(), dir)
+	if decision != ReconcileRequired || !errors.Is(err, ErrLiveHelper) || !IsAlive(descendantPID) {
+		t.Fatalf("decision=%v err=%v descendantAlive=%v, want ReconcileRequired/ErrLiveHelper/true", decision, err, IsAlive(descendantPID))
+	}
+}
