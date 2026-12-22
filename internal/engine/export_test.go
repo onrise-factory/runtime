@@ -40,6 +40,18 @@ func SetLaunchAttemptHookForTest(e *Engine, hook func()) {
 	e.onLaunchAttempt = hook
 }
 
+func SetWaitSignalHookForTest(e *Engine, hook func(string, bool)) {
+	e.onWaitSignal = func(id string, signal waitSignal) { hook(id, signal.waitingApproval) }
+}
+
+func SetWaitSignalDoneHookForTest(e *Engine, hook func(string, bool)) {
+	e.onWaitSignalDone = func(id string, signal waitSignal) { hook(id, signal.waitingApproval) }
+}
+
+func SetWaitRegisteredHookForTest(e *Engine, hook func(string)) {
+	e.onWaitRegistered = hook
+}
+
 // RecordIntentOnlyAttemptForTest records exactly the bookkeeping row Start
 // would have written before ever calling RunWorkflow, so
 // TestRecover_IntentWithoutWorkflow_Resumes can simulate a crash in the

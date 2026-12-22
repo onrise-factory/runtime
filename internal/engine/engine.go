@@ -116,10 +116,13 @@ type Engine struct {
 	// to exercise the "still active" path without a real multi-second wait.
 	shutdownTimeout time.Duration
 
-	launchOnce      sync.Once
-	launchErr       error
-	prelaunchCheck  func() error
-	onLaunchAttempt func()
+	launchOnce       sync.Once
+	launchErr        error
+	prelaunchCheck   func() error
+	onLaunchAttempt  func()
+	onWaitSignal     func(string, waitSignal)
+	onWaitSignalDone func(string, waitSignal)
+	onWaitRegistered func(string)
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
@@ -374,7 +377,7 @@ func (e *Engine) ensureLaunched() error {
 // older executor before explicitly recovering its workflows; an active peer
 // retains its lock through Close, so its PENDING rows are left untouched.
 func (e *Engine) recoverInactiveExecutors() error {
-	rows, err := e.db.Query("SELECT DISTINCT executor_id FROM workflow_status WHERE status = 'PENDING' AND executor_id IS NOT NULL AND executor_id <> ?", e.ctx.GetExecutorID())
+	rows, err := e.db.Query("SELECT DISTINCT executor_id FROM workflow_status WHERE status = 'PENDING' AND executor_id IS NOT NULL AND executor_id <> ? AND (application_name = ? OR application_name IS NULL)", e.ctx.GetExecutorID(), appName)
 	if err != nil {
 		return fmt.Errorf("engine: list pending executors: %w", err)
 	}
@@ -394,6 +397,7 @@ func (e *Engine) recoverInactiveExecutors() error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	var recoveryErr error
 	for _, id := range ids {
 		owner, acquired, err := tryExecutorLock(e.home, id)
 		if err != nil {
@@ -402,13 +406,45 @@ func (e *Engine) recoverInactiveExecutors() error {
 		if !acquired {
 			continue
 		}
+		// The exported DBOS recovery call accepts executor IDs, but not an
+		// application version. It moves every pending version of an executor.
+		// Hold the executor lock while checking the complete eligible set.
+		pending, queryErr := e.db.Query("SELECT workflow_uuid, application_version FROM workflow_status WHERE status = 'PENDING' AND executor_id = ? AND (application_name = ? OR application_name IS NULL)", id, appName)
+		if queryErr != nil {
+			return errors.Join(queryErr, unlockExecutor(owner))
+		}
+		var incompatible string
+		for pending.Next() {
+			var workflowID string
+			var version sql.NullString
+			if queryErr = pending.Scan(&workflowID, &version); queryErr != nil {
+				break
+			}
+			if !version.Valid || version.String != e.ctx.GetApplicationVersion() {
+				incompatible = workflowID
+			}
+		}
+		if queryErr == nil {
+			queryErr = pending.Err()
+		}
+		queryErr = errors.Join(queryErr, pending.Close())
+		if queryErr != nil {
+			return errors.Join(queryErr, unlockExecutor(owner))
+		}
+		if incompatible != "" {
+			recoveryErr = errors.Join(recoveryErr, fmt.Errorf("engine: incompatible pending workflow %s on executor %s; recovery left pending", incompatible, id))
+			if err := unlockExecutor(owner); err != nil {
+				return errors.Join(recoveryErr, err)
+			}
+			continue
+		}
 		_, err = tdbos.RecoverWorkflows[attemptResult](e.ctx, []string{id})
 		closeErr := unlockExecutor(owner)
 		if err != nil || closeErr != nil {
 			return errors.Join(err, closeErr)
 		}
 	}
-	return nil
+	return recoveryErr
 }
 
 // Start begins a new run: it records this package's own attempt
@@ -923,10 +959,19 @@ func (e *Engine) beginStepExec(attemptID string) (context.Context, func()) {
 func (e *Engine) registerWaiter(attemptID string) chan waitSignal {
 	ch := make(chan waitSignal, 2)
 	e.waiters.Store(attemptID, ch)
+	if e.onWaitRegistered != nil {
+		e.onWaitRegistered(attemptID)
+	}
 	return ch
 }
 
 func (e *Engine) signalWaiter(attemptID string, s waitSignal) {
+	if e.onWaitSignalDone != nil {
+		defer e.onWaitSignalDone(attemptID, s)
+	}
+	if e.onWaitSignal != nil {
+		e.onWaitSignal(attemptID, s)
+	}
 	v, ok := e.waiters.Load(attemptID)
 	if !ok {
 		return

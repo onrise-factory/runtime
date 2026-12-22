@@ -364,15 +364,84 @@ func TestWaitForEvent_ManagedAttemptMidFlight_TimesOutRatherThanReportingDone(t 
 	root, store := openRootedStore(t)
 	run, attempt := startManagedMidFlight(t, root, store, "wait-managed-midflight")
 
-	second := reopenAndRecover(t, root, store, &countedExecutor{})
+	second, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed := make(chan struct{}, 1)
+	engine.SetWaitSignalDoneHookForTest(second, func(id string, waiting bool) {
+		if id == string(attempt.ID) && waiting {
+			replayed <- struct{}{}
+		}
+	})
+	if err := second.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = second.Close() })
-	time.Sleep(300 * time.Millisecond) // let the async replay fully settle
+	select {
+	case <-replayed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replay did not emit waiting approval")
+	}
 
 	if err := second.WaitForEvent(context.Background(), run.ID, string(attempt.ID)); err == nil {
 		t.Fatal("WaitForEvent on an already-settled parked attempt: want a timeout error, got nil (falsely reported done)")
 	}
 	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
 		t.Fatalf("run state after WaitForEvent = %q, want unchanged %q", got, core.RunWaitingApproval)
+	}
+}
+
+func TestWaitForEvent_ManagedAttemptMidFlight_FreshApprovalWaitReturnsNil(t *testing.T) {
+	root, store := openRootedStore(t)
+	run, attempt := startManagedMidFlight(t, root, store, "wait-managed-fresh")
+	second, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWait := func() { releaseOnce.Do(func() { close(release) }) }
+	registered := make(chan struct{}, 1)
+	engine.SetWaitSignalHookForTest(second, func(id string, waiting bool) {
+		if id == string(attempt.ID) && waiting {
+			close(arrived)
+			<-release
+		}
+	})
+	engine.SetWaitRegisteredHookForTest(second, func(id string) {
+		if id == string(attempt.ID) {
+			registered <- struct{}{}
+		}
+	})
+	defer func() { releaseWait(); _ = second.Close() }()
+	if err := second.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replay did not reach approval wait")
+	}
+	result := make(chan error, 1)
+	go func() { result <- second.WaitForEvent(context.Background(), run.ID, string(attempt.ID)) }()
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForEvent did not register")
+	}
+	releaseWait()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("fresh approval wait = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForEvent did not return")
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("run state = %q", got)
 	}
 }
 
