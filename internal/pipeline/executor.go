@@ -27,6 +27,12 @@ type compositeExecutor struct {
 	runID   string
 	attempt core.Attempt
 	reason  string
+	// managed records Pipeline.Run's own admission decision for this
+	// exact attempt, taken once before engine.Open. StepRunAgent
+	// re-checks it against the real executor below, as a second,
+	// independent guard against ever running a real fenced host launch
+	// under an engine that was not told to self-admit it.
+	managed bool
 }
 
 // ManagedLaunchSteps is the durable stage order the engine records before
@@ -76,6 +82,18 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 			case core.StepRunAgent:
 				if committed {
 					continue
+				}
+				// Fail closed, here at actual execution, rather than
+				// silently running a real fenced host launch -- plain
+				// or wrapped -- under an engine Pipeline.Run never told
+				// to self-admit it.
+				if !e.managed {
+					if fha, ok := e.options.Agent.(FencedHostAgent); ok && fha.fencedHome() == e.options.Home {
+						return core.StepResult{}, fmt.Errorf("pipeline: refusing to run fenced host agent for home %q under an unmanaged engine", fha.fencedHome())
+					}
+					if hidden, found := findHiddenFencedHost(e.options.Agent); found && hidden.FencedHome() == e.options.Home {
+						return core.StepResult{}, fmt.Errorf("pipeline: refusing to run a wrapped fenced host agent for home %q under an unmanaged engine", hidden.FencedHome())
+					}
 				}
 				agentCtx, cancel := context.WithCancel(ctx)
 				var saveErr error

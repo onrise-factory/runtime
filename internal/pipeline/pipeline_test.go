@@ -15,6 +15,7 @@ import (
 	blobfs "github.com/onrise-factory/runtime/internal/blob/fs"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/executor"
 	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/ownership"
@@ -227,30 +228,45 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	}
 }
 
-// hostManagedAgent embeds *host.Executor concretely so FencedHome stays visible to pipeline.Run's check.
-type hostManagedAgent struct{ *host.Executor }
-
-func (a hostManagedAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
-	return a.Executor.Run(ctx, input)
-}
-
-// TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes proves a real
-// WithFencedHome host.Executor self-admits, completes, and really fenced -- not a stub.
-func TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes(t *testing.T) {
-	home, _, manager := repoFixture(t)
-	launcher := filepath.Join(t.TempDir(), "claude")
+// newSelectedHostAgent runs the real production entry point --
+// executor.Select(0, ...), exactly as a real caller would pick the
+// host sandbox level -- then wraps its own result with this package's
+// one sanctioned bridge, NewFencedHostAgent. No test ever constructs
+// host.New or host.WithFencedHome directly for this: the fake claude
+// launcher goes on PATH, the only lever Select itself exposes.
+func newSelectedHostAgent(t *testing.T, home string, blobs core.BlobStore) FencedHostAgent {
+	t.Helper()
+	launcherDir := t.TempDir()
 	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
 		"echo changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
-	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil { //nolint:gosec // this temporary launcher must be executable and contains no credential
+	if err := os.WriteFile(filepath.Join(launcherDir, "claude"), []byte(script), 0o700); err != nil { //nolint:gosec // this temporary launcher must be executable and contains no credential
 		t.Fatal(err)
 	}
+	t.Setenv("PATH", launcherDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	selected, err := executor.Select(0, blobs, home)
+	if err != nil {
+		t.Fatalf("executor.Select(0): %v", err)
+	}
+	hostExec, ok := selected.(*host.Executor)
+	if !ok {
+		t.Fatalf("executor.Select(0) returned %T, want *host.Executor", selected)
+	}
+	return NewFencedHostAgent(hostExec)
+}
+
+// TestRun_SelectedHostExecutor_UsesRealProductionBridge proves the real
+// production path end to end: executor.Select(0, ...)'s own result,
+// wrapped only with NewFencedHostAgent, self-admits, completes, and
+// really fenced -- not a stub, and not a test-only bridge.
+func TestRun_SelectedHostExecutor_UsesRealProductionBridge(t *testing.T) {
+	home, _, manager := repoFixture(t)
 	blobs, err := blobfs.New(blobfs.WithRoot(home))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = blobs.Close() })
-	agent := host.New(blobs, host.WithClaudePath(launcher), host.WithFencedHome(home))
-	p := newIntegrationPipeline(t, home, manager, hostManagedAgent{agent}, &recordingGitHub{})
+	agent := newSelectedHostAgent(t, home, blobs)
+	p := newIntegrationPipeline(t, home, manager, agent, &recordingGitHub{})
 
 	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
 	if err != nil || result.Run.State != core.RunSucceeded {
@@ -269,6 +285,69 @@ func TestRun_DefaultManagedHostLaunch_AdmitsAndCompletes(t *testing.T) {
 	rec, err := lock.Read()
 	if err != nil || rec.Generation == 0 || rec.AgentPID <= 0 || rec.Phase != ownership.RunningPhase {
 		t.Fatalf("ownership record = %+v, err %v, want a bound generation, a real agent PID, phase=%q (the default host launch never fenced)", rec, err, ownership.RunningPhase)
+	}
+}
+
+// wrappedFencedHost disguises a real fenced *host.Executor behind the
+// plain core.Executor interface -- exactly the shape the removed
+// pipeline.HostAgent bridge and this package's own former
+// executorAdapter test helper both had. Pipeline.Run must refuse to run
+// it rather than silently reach the real fenced launch unmanaged.
+type wrappedFencedHost struct{ core.Executor }
+
+func (a wrappedFencedHost) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	return a.Executor.Run(ctx, input)
+}
+
+// TestRun_WrappedFencedHostExecutor_FailsClosedInsteadOfRunningUnmanaged
+// proves a real fenced host, reachable only by wrapping, is refused
+// outright: Pipeline.Run never silently lets a genuinely fenced launch
+// run under an engine it never told to self-admit it.
+func TestRun_WrappedFencedHostExecutor_FailsClosedInsteadOfRunningUnmanaged(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	agent := newSelectedHostAgent(t, home, blobs)
+	p := newIntegrationPipeline(t, home, manager, wrappedFencedHost{agent.exec}, &recordingGitHub{})
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err == nil {
+		t.Fatalf("Run with a wrapped fenced host agent succeeded (result = %+v); want a fail-closed error", result)
+	}
+}
+
+// lookalikeFencedAgent claims a matching FencedHome string without
+// being backed by any real fenced host executor at all. Admission must
+// depend on the real executor's own concrete identity, never on a
+// claimed, duck-typed method any unrelated type could also implement.
+type lookalikeFencedAgent struct{ home string }
+
+func (a lookalikeFencedAgent) Run(_ context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	if err := os.WriteFile(filepath.Join(input.WorkDir, "change.txt"), []byte("changed"), 0o600); err != nil {
+		return core.StepResult{}, err
+	}
+	return core.StepResult{Status: core.StepSucceeded}, nil
+}
+func (a lookalikeFencedAgent) FencedHome() string { return a.home }
+
+// TestRun_LookalikeFencedHomeAgent_RunsUnmanagedNeverAdmitted proves a
+// lookalike never gets fresh-launch admission and never trips the
+// fail-closed guard either: it performs no real fenced launch, so
+// running it through the ordinary unmanaged path is exactly correct,
+// and genuine non-host agents must keep working.
+func TestRun_LookalikeFencedHomeAgent_RunsUnmanagedNeverAdmitted(t *testing.T) {
+	home, _, manager := repoFixture(t)
+	p := newIntegrationPipeline(t, home, manager, lookalikeFencedAgent{home: home}, &recordingGitHub{})
+
+	result, err := p.Run(context.Background(), LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}, "run1", "HEAD")
+	if err != nil || result.Run.State != core.RunSucceeded {
+		t.Fatalf("result = %+v, err %v", result, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(ownership.AttemptDir(home, string(result.Attempt.ID)), ownership.LaunchesSubdir)); !os.IsNotExist(statErr) {
+		t.Fatalf("lookalike agent produced real fenced launch evidence (stat err = %v); it never performed a real fenced launch", statErr)
 	}
 }
 

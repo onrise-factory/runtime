@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/engine"
+	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
@@ -39,10 +41,77 @@ type Agent interface {
 	Run(context.Context, core.StepInput, func(procs.Identity)) (core.StepResult, error)
 }
 
-// managedFencedAgent is implemented by executor/host.Executor; checking it
-// via this interface avoids importing internal/executor/host here.
-type managedFencedAgent interface {
-	FencedHome() string
+// FencedHostAgent is the only sanctioned production bridge from a
+// selected *host.Executor (executor.Select(0, ...) always returns one)
+// into Options.Agent. Pipeline.Run recognizes it by its own concrete
+// type, never by a duck-typed method another package could also
+// implement: embedding it and overriding Run produces a different
+// concrete type, which the type assertion below does not match, so
+// embed-and-override can only fall back to the legacy unmanaged path,
+// never forge fresh-launch admission for a launch it does not actually
+// perform. Identity reporting is not wired through yet (the K2 I5 gap,
+// tracked separately); exec still performs the real launch whenever it
+// is configured with host.WithFencedHome.
+type FencedHostAgent struct{ exec *host.Executor }
+
+// NewFencedHostAgent wraps exec for use as Options.Agent.
+func NewFencedHostAgent(exec *host.Executor) FencedHostAgent { return FencedHostAgent{exec: exec} }
+
+func (a FencedHostAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
+	return a.exec.Run(ctx, input)
+}
+
+// fencedHome reports the wrapped executor's own FencedHome, never a
+// claimed or duck-typed string: empty when exec was never configured
+// with host.WithFencedHome.
+func (a FencedHostAgent) fencedHome() string { return a.exec.FencedHome() }
+
+// findHiddenFencedHost looks, by reflection, for a real *host.Executor
+// with a non-empty FencedHome anywhere agent embeds one behind an
+// exported interface field (exactly the shape a naive core.Executor
+// wrapper has) -- never through an unexported field, which reflection
+// cannot read the value of, so an override that replaces Run entirely
+// (rather than merely forwarding to it) is never followed here. This
+// exists only to fail closed on a real fenced host hiding behind a
+// wrapper that defeats FencedHostAgent's own concrete-type check,
+// never to grant admission: only that exact type does that.
+func findHiddenFencedHost(agent Agent) (*host.Executor, bool) {
+	if h, ok := any(agent).(*host.Executor); ok {
+		if h.FencedHome() != "" {
+			return h, true
+		}
+		return nil, false
+	}
+	rv := reflect.ValueOf(agent)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return nil, false
+	}
+	rt := rv.Type()
+	for i := 0; i < rv.NumField(); i++ {
+		if !rt.Field(i).Anonymous {
+			continue
+		}
+		fv := rv.Field(i)
+		if !fv.CanInterface() {
+			continue
+		}
+		inner, ok := fv.Interface().(core.Executor)
+		if !ok {
+			continue
+		}
+		if h, ok := inner.(*host.Executor); ok {
+			if h.FencedHome() != "" {
+				return h, true
+			}
+		}
+	}
+	return nil, false
 }
 
 type Options struct {
@@ -118,21 +187,34 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 		return RunResult{}, fmt.Errorf("pipeline: create worktree: %w", err)
 	}
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
-	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
 	attemptID := string(attempt.ID)
+	// Factory #100's activation: managed admission is offered only when
+	// Options.Agent is this package's own FencedHostAgent, wrapping the
+	// real default host launcher (host.WithFencedHome) for this exact
+	// home -- never a wrapped, lookalike, or other-sandbox-level agent
+	// -- so every other agent keeps the legacy unmanaged path, never
+	// parked on admission it cannot supply. compositeExecutor's own
+	// managed field re-checks this same fact at actual execution time.
+	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
+	managed := isFencedHost && fha.fencedHome() == p.options.Home
+	if !managed {
+		// A real fenced host hiding behind a wrapper that defeats the
+		// concrete-type check above must never silently run unmanaged:
+		// that is precisely the unprotected double-launch DBOS replay
+		// hazard Factory #100 exists to close.
+		if hidden, found := findHiddenFencedHost(p.options.Agent); found && hidden.FencedHome() == p.options.Home {
+			return RunResult{}, fmt.Errorf("pipeline: Options.Agent wraps a real fenced host executor (home %q) that it does not expose as pipeline.FencedHostAgent; wrap it with pipeline.NewFencedHostAgent instead of running it unmanaged", hidden.FencedHome())
+		}
+	}
+	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt, managed: managed}
 	// Bind the generation before Open, so the engine and the host launch
 	// read back this same value instead of minting independent ones.
 	generation, err := ownership.BindGeneration(p.options.Home, attemptID)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: bind attempt generation: %w", err)
 	}
-	// Factory #100's activation: managed admission is offered only when
-	// Options.Agent proves itself the real default host launcher
-	// (host.WithFencedHome) for this exact home -- never a test double
-	// or another sandbox level -- so every other agent keeps the legacy
-	// unmanaged path, never parked on admission it cannot supply.
 	var opts []engine.Option
-	if mf, ok := p.options.Agent.(managedFencedAgent); ok && mf.FencedHome() == p.options.Home {
+	if managed {
 		opts = []engine.Option{engine.WithManagedGeneration(generation), engine.WithFreshLaunchAdmission()}
 	}
 	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, opts...)
