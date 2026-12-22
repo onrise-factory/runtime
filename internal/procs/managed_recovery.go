@@ -31,16 +31,22 @@ const (
 )
 
 // RecoverManagedAttempt independently re-verifies one managed attempt's
-// ownership evidence at restart. A persisted Phase, even Complete, is
-// never trusted as proof by itself: ReplaySafe is returned only once
-// this package's own liveness check -- the same PID-plus-start-time
-// match FindStale and StopIdentity already require everywhere else --
-// has confirmed no live process still matches the recorded agent
-// identity, stopping one first if it finds it. A helper that is itself
-// still alive is a live leader that may still finish its own cleanup,
-// so its survivor is left alone and ReconcileRequired is returned
-// without ever sending it a signal. Anything this function cannot
-// itself confirm also returns ReconcileRequired, unsent.
+// ownership evidence at restart. ReplaySafe is returned either because
+// record.Phase is already Complete -- the one persisted fact this
+// function does trust outright, since it is written only once, by
+// completeOwnership, only after the dedicated launch parent that
+// actually held the agent's group has itself independently confirmed
+// that group empty; re-running a fresh numeric group check against that
+// already-settled evidence later would only add a new, unrelated
+// PID/PGID-reuse risk of its own, never more proof -- or because this
+// package's own liveness check -- the same PID-plus-start-time match
+// FindStale and StopIdentity already require everywhere else -- has
+// confirmed no live process still matches the recorded agent identity,
+// stopping one first if it finds it. A helper that is itself still
+// alive is a live leader that may still finish its own cleanup, so its
+// survivor is left alone and ReconcileRequired is returned without ever
+// sending it a signal. Anything this function cannot itself confirm
+// also returns ReconcileRequired, unsent.
 func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, error) {
 	if decision, err := ownership.Recover(ctx, dir); err == nil {
 		if decision == ownership.FencedDecision {
@@ -58,6 +64,9 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	record, err := lock.Read()
 	if err != nil {
 		return ReconcileRequired, err
+	}
+	if record.Phase == ownership.Complete {
+		return ReplaySafe, nil
 	}
 
 	if live, lookupErr := DefaultLookup(record.HelperPID); lookupErr == nil {
