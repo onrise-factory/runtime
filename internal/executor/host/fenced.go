@@ -14,18 +14,22 @@ import (
 
 // runFenced owns the caller ends of the launch pipes. The dedicated parent
 // owns the child, and the single Run call below owns its whole lifecycle.
-func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string) (core.StepResult, error) {
-	if e.fenced.dir == "" || e.fenced.probe == nil {
+// fenced is this call's own dir/permit/probe -- either e.fenced (fixed at
+// construction, WithFencedLaunch) or this call's own deriveFencedLaunch
+// result (WithFencedHome) -- never read from e directly, so a fresh
+// per-attempt derivation can never be confused with another call's.
+func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, fenced *fencedLaunch) (core.StepResult, error) {
+	if fenced.dir == "" || fenced.probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: missing trusted launch configuration", ErrFencedStartup)
 	}
-	probe := e.fenced.probe()
+	probe := fenced.probe()
 	if probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: nil trusted probe", ErrFencedStartup)
 	}
 	// LaunchFenced rejects attached streams. It constructs its own pipe pairs
 	// and returns the caller ends only after the prepared command is frozen.
 	cmd.Stdin = nil
-	h, startErr := procs.LaunchFenced(ctx, probe, cmd, e.fenced.dir, e.fenced.permit)
+	h, startErr := procs.LaunchFenced(ctx, probe, cmd, fenced.dir, fenced.permit)
 	if h == nil {
 		return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, startErr)
 	}

@@ -18,7 +18,12 @@ import (
 func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
-		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
+		// Factory #100 activation: level 0's real host launch is fenced by
+		// default, no flag -- host.WithFencedHome derives a fresh
+		// ownership dir/permit per attempt/step from home, the same home
+		// the engine's own managed-attempt admission (Engine.Recover)
+		// reads its launch evidence back from.
+		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs")), host.WithFencedHome(home)), nil
 	case 1:
 		store, err := config.Load(config.WithHome(home))
 		if err != nil {
