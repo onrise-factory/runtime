@@ -309,39 +309,94 @@ func TestBoundedBuffer_DiscardsPastLimit_KeepsPrefix(t *testing.T) {
 	}
 }
 
+// closedDone returns an already-closed channel, for a capturedStderr
+// test fixture whose drain is meant to read as already finished.
+func closedDone() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
 func TestStderrSuffix_EmptyBufferYieldsEmptyString(t *testing.T) {
-	if got := stderrSuffix(&boundedBuffer{limit: 64}); got != "" {
+	stderr := &capturedStderr{buf: &boundedBuffer{limit: 64}, done: closedDone()}
+	if got := stderrSuffix(stderr); got != "" {
 		t.Errorf("stderrSuffix(empty) = %q, want \"\" so a failure with no captured stderr reads exactly as before this diagnostic existed", got)
 	}
 }
 
-// TestClassifyChildStderr_KnownDiagnosticPrefixPassesThroughVerbatim is
-// the positive case: the one-line "recovery: ..."/"engine-harness: ..."
-// diagnostic the runtime-under-test's own child mode is documented to
-// write on a handled failure (see maxCapturedChildStderrBytes) must
-// still be surfaced, since it is the whole point of capturing stderr at
-// all.
-func TestClassifyChildStderr_KnownDiagnosticPrefixPassesThroughVerbatim(t *testing.T) {
-	b := &boundedBuffer{limit: maxCapturedChildStderrBytes}
-	_, _ = b.Write([]byte("recovery: unknown engine \"bogus\"\nwhatever else followed\n"))
-	want := `recovery: unknown engine "bogus"`
-	if got := classifyChildStderr(b); got != want {
-		t.Errorf("classifyChildStderr(%q) = %q, want %q", b.String(), got, want)
+// TestClassifyChildStderr_KnownStaticLine_ClassifiedExactly is the
+// positive case for a diagnostic with no dynamic suffix at all: it must
+// still classify to its fixed label.
+func TestClassifyChildStderr_KnownStaticLine_ClassifiedExactly(t *testing.T) {
+	got := classifyChildStderr("recovery: child mode must be started by the parent process, not invoked directly\n")
+	want := "recovery: child mode invoked directly"
+	if got != want {
+		t.Errorf("classifyChildStderr(...) = %q, want %q", got, want)
 	}
 }
 
-// TestClassifyChildStderr_UnrecognizedOutput_NeverEchoesRawBytes is the
-// regression for the actual review blocker: a runtime-under-test child's
-// stderr is not limited to this package's own known diagnostic lines --
-// it is whatever the real agent process or command that child launched
-// wrote, which can include secrets, filesystem paths, or terminal
-// control sequences. None of that may be reproduced, even bounded, in a
-// harness-level error or CI log; only a safe classification may.
+// TestClassifyChildStderr_KnownPrefix_NeverEchoesDynamicSuffix is the
+// regression for the actual review blocker: classifyChildStderr used to
+// return a recognized line verbatim once it matched an allowed prefix
+// and was printable ASCII, but the dynamic suffix a real diagnostic
+// carries after that prefix -- an engine or action name, or (worst
+// case) an arbitrary error from a real Engine's Start/Resume/Approve/
+// Cancel -- is not under this package's control and can itself be a
+// secret, a path, or merely look like one. A matched prefix must yield
+// only its fixed label, the dynamic suffix never any part of it.
+func TestClassifyChildStderr_KnownPrefix_NeverEchoesDynamicSuffix(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want string
+	}{
+		{"unknown engine", `recovery: unknown engine "sk-super-secret-token/etc/passwd"` + "\n", "recovery: unknown engine"},
+		{"unknown action", `recovery: unknown action "../../.ssh/id_rsa"` + "\n", "recovery: unknown action"},
+		{"action failed", `recovery: action "start" on engine "stub" failed: open /home/user/.ssh/id_rsa: API_KEY=sk-secret: permission denied` + "\n", "recovery: action failed"},
+		{"engine-harness unknown engine", `engine-harness: unknown engine "sk-super-secret-token"` + "\n", "engine-harness: unknown engine"},
+		{"engine-harness action failed", `engine-harness: action "resume" on engine "stub" failed: /etc/shadow leaked` + "\n", "engine-harness: action failed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := classifyChildStderr(c.line)
+			if got != c.want {
+				t.Errorf("classifyChildStderr(%q) = %q, want %q", c.line, got, c.want)
+			}
+			if strings.Contains(got, "secret") || strings.Contains(got, "passwd") || strings.Contains(got, "shadow") || strings.Contains(got, "id_rsa") {
+				t.Errorf("classifyChildStderr(%q) = %q, leaked part of the dynamic suffix", c.line, got)
+			}
+		})
+	}
+}
+
+// TestClassifyChildStderr_TruncatedAfterValidPrefix_StillNeverLeaks
+// covers the bounded-capture interaction the review called out:
+// boundedBuffer can cut a line off mid-secret. Whether the cut lands
+// inside the dynamic suffix (prefix still intact: still classifies, and
+// the truncated secret fragment still never appears) or inside the
+// static prefix itself (prefix incomplete: HasPrefix correctly no
+// longer matches, falling back to the generic byte-count diagnostic),
+// no fragment of the secret ever surfaces either way.
+func TestClassifyChildStderr_TruncatedAfterValidPrefix_StillNeverLeaks(t *testing.T) {
+	full := `recovery: unknown engine "sk-super-secret-leaked-token"` + "\n"
+	for cut := 1; cut < len(full); cut++ {
+		truncated := full[:cut]
+		got := classifyChildStderr(truncated)
+		if strings.Contains(got, "secret") || strings.Contains(got, "leaked") || strings.Contains(got, "token") {
+			t.Fatalf("classifyChildStderr(%q) = %q, leaked a fragment of the truncated secret", truncated, got)
+		}
+	}
+}
+
+// TestClassifyChildStderr_UnrecognizedOutput_NeverEchoesRawBytes covers
+// output that is not one of this package's own known diagnostics at
+// all -- the real agent process or command a runtime-under-test child
+// launched wrote it, which can include secrets, filesystem paths, or
+// terminal control sequences. None of that may be reproduced, even
+// bounded, in a harness-level error or CI log; only a byte count may.
 func TestClassifyChildStderr_UnrecognizedOutput_NeverEchoesRawBytes(t *testing.T) {
-	b := &boundedBuffer{limit: maxCapturedChildStderrBytes}
 	secret := "API_KEY=sk-super-secret-token at /home/user/.ssh/id_rsa" //nolint:gosec // fixture text standing in for a leaked secret, not a real credential
-	_, _ = b.Write([]byte(secret))
-	got := classifyChildStderr(b)
+	got := classifyChildStderr(secret)
 	if strings.Contains(got, "sk-super-secret-token") || strings.Contains(got, "id_rsa") {
 		t.Fatalf("classifyChildStderr(%q) = %q, want the raw unrecognized bytes never echoed", secret, got)
 	}
@@ -350,15 +405,20 @@ func TestClassifyChildStderr_UnrecognizedOutput_NeverEchoesRawBytes(t *testing.T
 	}
 }
 
-// TestClassifyChildStderr_PrefixWithControlCharacters_NotTrustedVerbatim
-// guards against a child crafting a line that merely starts with an
-// allowed prefix to smuggle terminal escape sequences or other control
-// characters past the allowlist.
-func TestClassifyChildStderr_PrefixWithControlCharacters_NotTrustedVerbatim(t *testing.T) {
-	b := &boundedBuffer{limit: maxCapturedChildStderrBytes}
-	_, _ = b.Write([]byte("recovery: \x1b[31minjected\x1b[0m\n"))
-	if got := classifyChildStderr(b); strings.ContainsAny(got, "\x1b") {
-		t.Errorf("classifyChildStderr(%q) = %q, want control characters never passed through verbatim", b.String(), got)
+// TestClassifyChildStderr_PrefixLookalike_DoesNotFalselyClassify checks
+// that merely starting with "recovery: " is not enough to match one of
+// the specific known shapes: a crafted line that only shares the
+// generic prefix, not a full known static prefix, still falls through
+// to the generic byte-count diagnostic rather than being classified (and
+// so it is never echoed either way).
+func TestClassifyChildStderr_PrefixLookalike_DoesNotFalselyClassify(t *testing.T) {
+	line := "recovery: \x1b[31minjected-control-chars\x1b[0m\n"
+	got := classifyChildStderr(line)
+	if strings.ContainsAny(got, "\x1b") {
+		t.Errorf("classifyChildStderr(%q) = %q, want control characters never passed through", line, got)
+	}
+	if !strings.Contains(got, "unrecognized diagnostic") {
+		t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback for a line that is not one of the known static shapes", line, got)
 	}
 }
 
@@ -405,6 +465,101 @@ exit 0
 	case <-time.After(2 * time.Second):
 		t.Fatal("ap.Wait() did not return within 2s -- a descendant inheriting the stderr pipe must never block Cmd.Wait()")
 	}
+
+	if err := KillProcessGroupUntilDead(pid, 5*time.Second); err != nil {
+		t.Errorf("KillProcessGroupUntilDead: %v", err)
+	}
+	if ProcessGroupAlive(pid) {
+		t.Errorf("process group %d (the background sleep) is still alive after cleanup -- leaked", pid)
+	}
+}
+
+// TestCapturedStderr_DrainGoroutine_BoundedWhenDescendantHoldsPipeOpen is
+// the regression for the second half of the review blocker: draining
+// stderr through our own goroutine stops Cmd.Wait() from hanging, but
+// without a bound of its own that goroutine (and its open read end of
+// the pipe) would leak indefinitely whenever a descendant inherits the
+// write end -- one leaked goroutine and fd per such invocation, forever,
+// across a long-running harness loop. drain must close its pipe and
+// signal done within childStderrDrainTimeout regardless, and whatever
+// it did capture before giving up must still be exactly what the direct
+// child itself wrote.
+func TestCapturedStderr_DrainGoroutine_BoundedWhenDescendantHoldsPipeOpen(t *testing.T) {
+	script := `
+exec 3>&- 4>&-
+(sleep 30 </dev/null >/dev/null &)
+echo partial-output 1>&2
+exit 0
+`
+	ap, stderr, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", script})
+	if err != nil {
+		t.Fatalf("newAnnouncingChild: %v", err)
+	}
+	pid := ap.Cmd.Process.Pid
+	t.Cleanup(func() { _ = KillProcessGroupUntilDead(pid, 5*time.Second) })
+
+	for {
+		_, ok, err := ap.Events.Next()
+		if err != nil {
+			t.Fatalf("reading announcements: %v", err)
+		}
+		if !ok {
+			break
+		}
+	}
+	if err := ap.Wait(); err != nil {
+		t.Errorf("ap.Wait() = %v, want nil", err)
+	}
+
+	select {
+	case <-stderr.done:
+	case <-time.After(childStderrDrainTimeout + 2*time.Second):
+		t.Fatal("capturedStderr.drain did not stop within childStderrDrainTimeout even though a descendant still holds the pipe open -- goroutine/fd leak")
+	}
+	if got := stderr.buf.String(); got != "partial-output" {
+		t.Errorf("stderr.buf.String() = %q, want %q (exactly what the direct child itself wrote before the descendant kept the fd open)", got, "partial-output")
+	}
+
+	if err := KillProcessGroupUntilDead(pid, 5*time.Second); err != nil {
+		t.Errorf("KillProcessGroupUntilDead: %v", err)
+	}
+	if ProcessGroupAlive(pid) {
+		t.Errorf("process group %d (the background sleep) is still alive after cleanup -- leaked", pid)
+	}
+}
+
+// TestCapturedStderr_Awaited_NeverRacesEarlyReadAcrossManyRuns is the
+// regression for the other half of the review blocker: with no
+// synchronization beyond boundedBuffer's own mutex, a read of the
+// captured text right after Wait() returns can run ahead of drain's
+// last Write -- not a data race (the mutex rules that out), but a real
+// logical race that can under-report a diagnostic that was genuinely
+// available moments later. awaited()'s bounded grace period closes that
+// window in the common (no misbehaving descendant) case; run many
+// iterations, intended to also be run under -race and -count>1, to
+// make that reliable rather than incidental.
+func TestCapturedStderr_Awaited_NeverRacesEarlyReadAcrossManyRuns(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		ap, stderr, err := newAnnouncingChild(context.Background(), "/bin/sh", []string{"-c", "echo boom-diagnostic 1>&2; exit 7"})
+		if err != nil {
+			t.Fatalf("iteration %d: newAnnouncingChild: %v", i, err)
+		}
+		for {
+			_, ok, err := ap.Events.Next()
+			if err != nil {
+				t.Fatalf("iteration %d: reading announcements: %v", i, err)
+			}
+			if !ok {
+				break
+			}
+		}
+		if err := ap.Wait(); err == nil {
+			t.Fatalf("iteration %d: ap.Wait() = nil, want the script's exit status 7", i)
+		}
+		if got := stderr.awaited(); got != "boom-diagnostic" {
+			t.Fatalf("iteration %d: awaited() = %q, want %q -- an early, unsynchronized read must never race drain's last write", i, got, "boom-diagnostic")
+		}
+	}
 }
 
 // TestNewAnnouncingChild_CapturesStderr_ReportedOnFailure is the
@@ -437,8 +592,8 @@ func TestNewAnnouncingChild_CapturesStderr_ReportedOnFailure(t *testing.T) {
 	if err := ap.Wait(); err == nil {
 		t.Fatal("ap.Wait() = nil, want the script's exit status 7")
 	}
-	if got := stderr.String(); got != "boom-diagnostic" {
-		t.Errorf("stderr.String() = %q, want %q: newAnnouncingChild must capture the child's stderr for diagnosis", got, "boom-diagnostic")
+	if got := stderr.awaited(); got != "boom-diagnostic" {
+		t.Errorf("stderr.awaited() = %q, want %q: newAnnouncingChild must capture the child's stderr for diagnosis", got, "boom-diagnostic")
 	}
 }
 

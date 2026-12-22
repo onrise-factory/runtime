@@ -134,6 +134,72 @@ func (f childFlags) args() []string {
 // output from a process a harness run does not otherwise inspect.
 const maxCapturedChildStderrBytes = 4096
 
+// childStderrDrainTimeout bounds how long newAnnouncingChild's own
+// stderr-draining goroutine (see capturedStderr.drain) keeps reading
+// after it starts. A descendant the runtime-under-test child forked,
+// without itself closing the fd on exec, can hold this pipe's write end
+// open long after the directly-exec'd child has exited; without a
+// bound, that would leak one goroutine and one open file descriptor per
+// such invocation, indefinitely, across every run a harness loop (Run,
+// the recovery matrix, ...) drives. Deliberately independent of, and far
+// shorter than, Cmd.Wait()'s own kill-point/I4 timeouts: this only
+// bounds a best-effort diagnostic capture, never any real cleanup,
+// kill-point or recovery timing elsewhere in this package.
+const childStderrDrainTimeout = 2 * time.Second
+
+// childStderrReadGrace bounds how long stderrSuffix's caller waits for
+// capturedStderr.drain to finish before reading whatever it captured so
+// far. Cmd.Wait() returning and drain's goroutine reaching EOF on its
+// pipe are two independently scheduled completions (process reaping vs.
+// the kernel noticing the last write-end copy closed) with no ordering
+// between them; reading immediately on the common, well-behaved path --
+// no descendant inheriting the pipe -- can race ahead of a copy that in
+// fact finishes a moment later, under-reporting a diagnostic that was
+// genuinely available. Unlike childStderrDrainTimeout this is paid on
+// every diagnostic read, so it stays short.
+const childStderrReadGrace = 200 * time.Millisecond
+
+// capturedStderr is a child's captured, bounded stderr together with a
+// signal for when capturing it is done -- EOF, a read error, or
+// childStderrDrainTimeout, whichever comes first (see drain). done lets
+// awaited give the common case a real chance to finish before reading,
+// without ever blocking indefinitely on a misbehaving descendant.
+type capturedStderr struct {
+	buf  *boundedBuffer
+	done chan struct{}
+}
+
+func newCapturedStderr(limit int) *capturedStderr {
+	return &capturedStderr{buf: &boundedBuffer{limit: limit}, done: make(chan struct{})}
+}
+
+// drain copies r into c.buf until EOF, a read error, or
+// childStderrDrainTimeout elapses, then closes r and signals c.done. It
+// must always run in its own goroutine, one newAnnouncingChild never
+// joins with Cmd.Wait() (see that function's doc for why), and it always
+// closes r itself -- on every exit, including the deadline -- so no path
+// through it leaks the file descriptor.
+func (c *capturedStderr) drain(r *os.File) {
+	defer close(c.done)
+	defer func() { _ = r.Close() }()
+	_ = r.SetReadDeadline(time.Now().Add(childStderrDrainTimeout))
+	_, _ = io.Copy(c.buf, r)
+}
+
+// awaited reports c's captured text, first giving drain up to
+// childStderrReadGrace to finish normally -- the common case, where the
+// direct child already exited and so already closed its only copy of
+// the pipe's write end -- rather than reading whatever happened to have
+// arrived by whatever moment the caller got here (see
+// childStderrReadGrace).
+func (c *capturedStderr) awaited() string {
+	select {
+	case <-c.done:
+	case <-time.After(childStderrReadGrace):
+	}
+	return c.buf.String()
+}
+
 // boundedBuffer retains at most limit bytes written to it, silently
 // discarding the rest, so capturing a child's stderr for diagnostics can
 // never grow unbounded from a process this package does not control the
@@ -172,26 +238,46 @@ func (b *boundedBuffer) String() string {
 	return strings.TrimSpace(b.buf.String())
 }
 
-// allowedChildStderrPrefixes are the exact one-line diagnostic prefixes
-// a runtime-under-test child is documented (maxCapturedChildStderrBytes)
-// to write to stderr on a known, handled failure: see
+// knownChildStderrLines maps the static portion of each one-line
+// diagnostic a runtime-under-test child's own code is documented to
+// write to stderr on a known, handled failure (see
 // spike/cmd/recovery/main.go's runChild and internal/engine's
-// runHarnessChild. Only a line starting with one of these is ever
-// surfaced verbatim in a harness-level error.
-var allowedChildStderrPrefixes = []string{"recovery: ", "engine-harness: "}
+// harness_shim_test.go child mode) to a fixed, safe classification.
+// Every label here is a compile-time constant: none ever embeds any
+// byte this package read from a child. The dynamic suffix some of
+// these lines carry -- an engine or action name this process does not
+// recognize, or (worst case) an arbitrary error from a real Engine
+// implementation's Start/Resume/Approve/Cancel -- is exactly the part
+// a prefix match stops short of, however that suffix is spelled,
+// including any secret, path, or control character it might contain,
+// and however the bounded capture happened to truncate it.
+var knownChildStderrLines = []struct {
+	prefix string
+	label  string
+}{
+	{"recovery: child mode must be started by the parent process, not invoked directly", "recovery: child mode invoked directly"},
+	{"recovery: unknown engine ", "recovery: unknown engine"},
+	{"recovery: unknown action ", "recovery: unknown action"},
+	{"recovery: action ", "recovery: action failed"},
+	{"engine-harness: child mode requires -runtime-under-test", "engine-harness: missing -runtime-under-test flag"},
+	{"engine-harness: child mode must be started by the harness, not invoked directly", "engine-harness: child mode invoked directly"},
+	{"engine-harness: unknown engine ", "engine-harness: unknown engine"},
+	{"engine-harness: unknown action ", "engine-harness: unknown action"},
+	{"engine-harness: action ", "engine-harness: action failed"},
+}
 
-// classifyChildStderr reduces a captured, bounded child-stderr buffer to
-// a diagnostic string safe to embed in a harness-level error or CI log:
-// the first line, verbatim, if and only if it starts with one of
-// allowedChildStderrPrefixes and contains nothing but printable ASCII;
-// otherwise a byte count, never the content. A runtime-under-test
-// child's stderr is not limited to this package's own known diagnostic
-// lines -- it is whatever the real agent process or command that child
-// launched wrote, which can include secrets, filesystem paths, or
-// terminal control sequences, none of which this package has any
-// business reproducing.
-func classifyChildStderr(stderr *boundedBuffer) string {
-	s := stderr.String()
+// classifyChildStderr reduces s -- a captured, bounded child-stderr
+// string -- to a diagnostic safe to embed in a harness-level error or CI
+// log: a fixed label if s's first line starts with one of
+// knownChildStderrLines's prefixes, or a byte count otherwise. Never the
+// content. A runtime-under-test child's stderr is not limited to this
+// package's own known diagnostic lines -- it is whatever the real agent
+// process or command that child launched wrote, which can include
+// secrets, filesystem paths, or terminal control sequences, none of
+// which this package has any business reproducing, and a line that
+// merely starts with a recognized prefix is no exception: only the
+// fixed label is ever returned, never the prefix-matched line itself.
+func classifyChildStderr(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -199,32 +285,19 @@ func classifyChildStderr(stderr *boundedBuffer) string {
 	if i := strings.IndexByte(line, '\n'); i >= 0 {
 		line = line[:i]
 	}
-	for _, prefix := range allowedChildStderrPrefixes {
-		if strings.HasPrefix(line, prefix) && isPrintableASCII(line) {
-			return line
+	for _, k := range knownChildStderrLines {
+		if strings.HasPrefix(line, k.prefix) {
+			return k.label
 		}
 	}
 	return fmt.Sprintf("unrecognized diagnostic (%d bytes)", len(s))
 }
 
-// isPrintableASCII reports whether s contains only ASCII bytes in the
-// printable range (space through '~'), so a line that merely starts
-// with an allowed prefix cannot smuggle terminal control sequences or
-// non-ASCII bytes past classifyChildStderr's allowlist.
-func isPrintableASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
 // stderrSuffix formats stderr's classified diagnostic for appending to
 // an error message, or "" if nothing was captured, so a failure with no
 // stderr output reads exactly as it did before this diagnostic existed.
-func stderrSuffix(stderr *boundedBuffer) string {
-	s := classifyChildStderr(stderr)
+func stderrSuffix(stderr *capturedStderr) string {
+	s := classifyChildStderr(stderr.awaited())
 	if s == "" {
 		return ""
 	}
@@ -237,7 +310,7 @@ func stderrSuffix(stderr *boundedBuffer) string {
 // goes through, kept separate so it can be driven directly, against an
 // arbitrary binary and argument list, without needing a full childFlags
 // value.
-func newAnnouncingChild(ctx context.Context, binary string, args []string) (*AnnouncingProcess, *boundedBuffer, error) {
+func newAnnouncingChild(ctx context.Context, binary string, args []string) (*AnnouncingProcess, *capturedStderr, error) {
 	cmd := exec.CommandContext(ctx, binary, args...) //nolint:gosec // binary/args are harness-controlled, never external input
 	// Its own process group (pgid == its own PID), distinct from this test
 	// process's group, so that a harness-level failure elsewhere in this
@@ -258,10 +331,10 @@ func newAnnouncingChild(ctx context.Context, binary string, args []string) (*Ann
 	// the write end open, even long after the directly-exec'd child has
 	// exited. Reading stderrR ourselves, in a goroutine Wait() never
 	// joins, means Wait() returns the moment the direct child exits,
-	// whatever any inherited descendant still has open; that goroutine
-	// may then keep blocking on Read (bounded only by boundedBuffer's
-	// memory, never by time), which is an accepted, harmless leak next to
-	// the alternative of Wait() itself hanging.
+	// whatever any inherited descendant still has open; capturedStderr.
+	// drain bounds that goroutine's (and stderrR's) own lifetime via
+	// childStderrDrainTimeout, so a misbehaving descendant can delay,
+	// never prevent, both from ending.
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
 		return nil, nil, err
@@ -275,16 +348,13 @@ func newAnnouncingChild(ctx context.Context, binary string, args []string) (*Ann
 		return nil, nil, err
 	}
 
-	stderr := &boundedBuffer{limit: maxCapturedChildStderrBytes}
-	go func() {
-		_, _ = io.Copy(stderr, stderrR)
-		_ = stderrR.Close()
-	}()
+	stderr := newCapturedStderr(maxCapturedChildStderrBytes)
+	go stderr.drain(stderrR)
 
 	return ap, stderr, nil
 }
 
-func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingProcess, *boundedBuffer, error) {
+func startChild(ctx context.Context, binary string, f childFlags) (*AnnouncingProcess, *capturedStderr, error) {
 	return newAnnouncingChild(ctx, binary, f.args())
 }
 
