@@ -195,6 +195,7 @@ func mapCheck(name string, n *yaml.Node) Check {
 	if cmd := mappingChild(n, "command"); cmd != nil {
 		if isScalarString(cmd) {
 			c.Command = []string{cmd.Value}
+			c.CommandIsString = true
 		} else {
 			var argv []string
 			if err := cmd.Decode(&argv); err == nil {
