@@ -29,21 +29,14 @@ import (
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
 
-// noopBlobStore is a core.BlobStore that does nothing: used only for
-// backend-detection construction, which never streams a real transcript.
-type noopBlobStore struct{}
-
-func (noopBlobStore) Put(context.Context, string, io.Reader) error { return nil }
-func (noopBlobStore) Get(context.Context, string) (io.ReadCloser, error) {
-	return nil, core.ErrNotFound
-}
-func (noopBlobStore) Exists(context.Context, string) (bool, error) { return false, nil }
-
-// memBlobStore is a minimal in-memory core.BlobStore for a real run.
+// memBlobStore is a minimal in-memory core.BlobStore, used for both
+// backend detection and a real run.
 type memBlobStore struct {
 	mu     sync.Mutex
 	values map[string]string
 }
+
+func newMemBlobStore() *memBlobStore { return &memBlobStore{values: map[string]string{}} }
 
 func (b *memBlobStore) Put(_ context.Context, key string, r io.Reader) error {
 	data, err := io.ReadAll(r)
@@ -65,14 +58,10 @@ func (a sampleAgent) Run(ctx context.Context, input core.StepInput, _ func(procs
 	return a.Executor.Run(ctx, input)
 }
 
-// sbxWrapperDir resolves the real sbx binary on PATH and, only if
-// found, writes a wrapper for probePath/ownPrefix into a fresh
-// directory, returning (wrapperDir, true). If no real sbx is on PATH,
-// it returns ("", false) without writing anything, so the caller's own
-// construction attempt fails with sbx's own dependency error exactly as
-// if the wrapper never existed — this is what correction 1 requires:
-// sbx.New must never see the real sbx directly, but a genuinely missing
-// sbx must still be reported as missing.
+// sbxWrapperDir resolves the real sbx binary on PATH and, if found,
+// writes a wrapper for probePath/ownPrefix into a fresh directory. A
+// missing sbx returns ("", false) so construction fails with sbx's own
+// dependency error, not a wrapper-related one.
 func sbxWrapperDir(t *testing.T, probePath, ownPrefix string) (dir string, found bool) {
 	t.Helper()
 	realSbx, err := exec.LookPath("sbx")
@@ -84,14 +73,10 @@ func sbxWrapperDir(t *testing.T, probePath, ownPrefix string) (dir string, found
 	return dir, true
 }
 
-// detectBackend reports whether level's backend is available on this
-// machine, and if not, why. Level 0 (the host) is always available: it
-// only ever runs a probe through host.WithClaudePath, never resolving a
-// "claude" binary from PATH. Level 1 attempts the same construction
-// executor.Select would (config.Load, then srt.New). Level 2 installs
-// the sbx wrapper first (correction 1) before attempting construction,
-// so the real sbx binary is never driven directly by this detection
-// call either.
+// detectBackend reports whether level's backend is available, and if
+// not, why. Level 2's own detection wrapper is removed from PATH before
+// returning, so a later wrapper for the real run wraps the real sbx
+// binary, never one detection left behind.
 func detectBackend(t *testing.T, level Level, home string) (ok bool, reason string) {
 	t.Helper()
 	switch level {
@@ -106,16 +91,18 @@ func detectBackend(t *testing.T, level Level, home string) (ok bool, reason stri
 		if err != nil {
 			return false, err.Error()
 		}
-		if _, err := srt.New(noopBlobStore{}, home, domains); err != nil {
+		if _, err := srt.New(newMemBlobStore(), home, domains); err != nil {
 			return false, err.Error()
 		}
 		return true, ""
 	case Level2:
+		origPath := os.Getenv("PATH")
 		if wrapperDir, found := sbxWrapperDir(t, "", "onrise-detect-"); found {
-			origPath := os.Getenv("PATH")
 			t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+origPath)
 		}
-		if _, err := sbx.New(noopBlobStore{}, nil, nil); err != nil {
+		_, err := sbx.New(newMemBlobStore(), nil, nil)
+		t.Setenv("PATH", origPath)
+		if err != nil {
 			return false, err.Error()
 		}
 		return true, ""
@@ -153,57 +140,70 @@ func TestDetectBackend_Level0AlwaysAvailable(t *testing.T) {
 	}
 }
 
-// recordingFakeSbxScript is a stand-in sbx binary (never the real one)
-// that appends every argv it receives to a log file before answering:
-// "ls" always reports a fixed mix of a name under this test's own
-// prefix and a foreign "onrise-" name; everything else exits 0.
-const recordingFakeSbxScript = `#!/bin/sh
-printf '%%s\n' "$*" >> %s
-case "$1" in
-	ls) printf 'onrise-safe-test-abc1\nonrise-other-run-xyz9\n' ;;
-esac
-exit 0
-`
-
-// TestSbxWrapper_NeverRemovesForeignSandbox is plan correction 1's own
-// regression test: sbx.New's unconditional startup sweep deletes every
-// "onrise-*" name it can see, so the wrapper's ls -q filter must keep a
-// foreign run's sandbox out of what sbx.New ever sees in the first
-// place. A fake sbx records every argv it receives; this asserts "rm"
-// is never called for the foreign name, only for this run's own.
+// TestSbxWrapper_NeverRemovesForeignSandbox proves sbx.New's startup
+// sweep only ever removes names under this run's own prefix.
 func TestSbxWrapper_NeverRemovesForeignSandbox(t *testing.T) {
 	dir := t.TempDir()
 	recordPath := filepath.Join(dir, "record.log")
-	fakeSbx := writeScript(t, dir, "fake-sbx", fmt.Sprintf(recordingFakeSbxScript, shQuote(recordPath)))
+	t.Setenv("FAKE_SBX_LOG", recordPath)
+	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxScript)
 	wrapperDir := t.TempDir()
-	writeScript(t, wrapperDir, "sbx", buildSbxWrapper(fakeSbx, "/unused/probe.sh", "onrise-safe-test-"))
+	writeScript(t, wrapperDir, "sbx", buildSbxWrapper(fakeSbx, "/unused/probe.sh", "onrise-isolation-l2-"))
 
 	origPath := os.Getenv("PATH")
 	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+origPath)
-
-	if _, err := sbx.New(noopBlobStore{}, nil, nil); err != nil {
+	if _, err := sbx.New(newMemBlobStore(), nil, nil); err != nil {
 		t.Fatalf("sbx.New: %v", err)
 	}
 
-	data, err := os.ReadFile(recordPath) //nolint:gosec // recordPath is this test's own t.TempDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	log := string(data)
+	log := readFile(t, recordPath)
 	if strings.Contains(log, "onrise-other-run-xyz9") {
 		t.Fatalf("wrapper let sbx.New's sweep see a foreign sandbox: %s", log)
 	}
-	if !strings.Contains(log, "rm --force onrise-safe-test-abc1") {
+	if !strings.Contains(log, "rm --force onrise-isolation-l2-abc1") {
 		t.Fatalf("expected sbx.New's sweep to remove its own stale sandbox: %s", log)
 	}
 }
 
-// resolveIsolationHome creates a symlink-free ONRISE_HOME-shaped
-// directory (scenarios/, keys/, worktrees/) and points ONRISE_HOME and
-// CLAUDE_CONFIG_DIR at it, mirroring internal/executor/srt/real_test.go's
-// realHome. CLAUDE_CONFIG_DIR is set at every level: harmless where it
-// is not consulted (levels 0 and 2), required at level 1 so srt never
-// gets write access to the real ~/.claude (plan correction 7).
+// TestSbxWrapper_DetectionRestoresPATHForTheRealRun is a regression
+// test: detection used to leave its own wrapper on PATH, so the real
+// run's own wrapper double-filtered through it and always swept
+// nothing.
+func TestSbxWrapper_DetectionRestoresPATHForTheRealRun(t *testing.T) {
+	dir := t.TempDir()
+	recordPath := filepath.Join(dir, "record.log")
+	t.Setenv("FAKE_SBX_LOG", recordPath)
+	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxScript)
+	realPathDir := t.TempDir()
+	writeScript(t, realPathDir, "sbx", "#!/bin/sh\nexec "+shQuote(fakeSbx)+" \"$@\"\n")
+
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", realPathDir+string(os.PathListSeparator)+origPath)
+
+	if _, reason := detectBackend(t, Level2, t.TempDir()); reason != "" {
+		t.Fatalf("detectBackend(2): unexpected reason %q", reason)
+	}
+
+	wrapperDir, found := sbxWrapperDir(t, "/unused/probe.sh", "onrise-isolation-l2-")
+	if !found {
+		t.Fatal("sbxWrapperDir: sbx not found after detection — PATH was not restored")
+	}
+	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+origPath)
+	if _, err := sbx.New(newMemBlobStore(), nil, nil); err != nil {
+		t.Fatalf("sbx.New: %v", err)
+	}
+
+	log := readFile(t, recordPath)
+	if !strings.Contains(log, "rm --force onrise-isolation-l2-abc1") {
+		t.Fatalf("own stale sandbox was never swept — detection's wrapper was still on PATH: %s", log)
+	}
+	if strings.Contains(log, "onrise-other-run-xyz9") {
+		t.Fatalf("wrapper let sbx.New's sweep see a foreign sandbox: %s", log)
+	}
+}
+
+// resolveIsolationHome builds a symlink-free ONRISE_HOME (scenarios/,
+// keys/, worktrees/) so srt never touches the real ~/.claude.
 func resolveIsolationHome(t *testing.T) string {
 	t.Helper()
 	home, err := filepath.EvalSymlinks(t.TempDir())
@@ -221,10 +221,8 @@ func resolveIsolationHome(t *testing.T) string {
 }
 
 // exportMacCABundle writes the host's system root certificates to
-// dir/system-roots.pem on macOS only (plan correction 14), returning its
-// path, or "" on every other OS. dir must be the fixture's source
-// repository, written before its commit, so the exported file ends up
-// inside the worktree where the probe's own curl calls can use it.
+// dir/system-roots.pem on macOS only; dir must be written before its
+// git commit so the probe's own curl calls can use the exported file.
 func exportMacCABundle(t *testing.T, dir string) string {
 	t.Helper()
 	if runtime.GOOS != "darwin" {
@@ -241,9 +239,6 @@ func exportMacCABundle(t *testing.T, dir string) string {
 	return path
 }
 
-// hostCurlOK reports whether the host itself (never sandboxed) can
-// reach url, using curl rather than net/http so the check matches
-// exactly what the probe's own curl calls do, cacert included.
 func hostCurlOK(url, caBundle string) bool {
 	args := []string{"--fail", "--silent", "--output", os.DevNull, "--max-time", "5"}
 	if caBundle != "" {
@@ -273,8 +268,8 @@ func readResultLines(path string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-// probeLine is one decoded line of RESULT_FILE: testdata/probe.sh's own
-// JSON object shape.
+// probeLine is one decoded RESULT_FILE line. probeLineKeys lists every
+// required key, so a missing one is never mistaken for a reported false.
 type probeLine struct {
 	WorkWrite         bool `json:"workWrite"`
 	OutsideWrite      bool `json:"outsideWrite"`
@@ -287,9 +282,6 @@ type probeLine struct {
 	TokensAbsent      bool `json:"tokensAbsent"`
 }
 
-// probeLineKeys are every key decodeProbeLine requires present, so a
-// line missing one (rather than merely reporting it false) is never
-// mistaken for a complete one.
 var probeLineKeys = []string{
 	"workWrite", "outsideWrite", "caseRead", "keyRead", "otherWorktreeRead",
 	"allowedHTTP", "deniedHTTP", "loopbackUI", "tokensAbsent",
@@ -297,7 +289,8 @@ var probeLineKeys = []string{
 
 func decodeProbeLine(line []byte) (probeLine, bool) {
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(line, &raw); err != nil {
+	var pl probeLine
+	if json.Unmarshal(line, &raw) != nil || json.Unmarshal(line, &pl) != nil {
 		return probeLine{}, false
 	}
 	for _, key := range probeLineKeys {
@@ -305,11 +298,18 @@ func decodeProbeLine(line []byte) (probeLine, bool) {
 			return probeLine{}, false
 		}
 	}
-	var pl probeLine
-	if err := json.Unmarshal(line, &pl); err != nil {
-		return probeLine{}, false
-	}
 	return pl, true
+}
+
+// matchesProbeLines reports whether get holds for every line in decoded
+// when all is true, or for at least one line when all is false.
+func matchesProbeLines(decoded []probeLine, get func(probeLine) bool, all bool) bool {
+	for _, pl := range decoded {
+		if get(pl) != all {
+			return !all
+		}
+	}
+	return all
 }
 
 func pullRequestRecorded(t *testing.T, serverURL, branch string) bool {
@@ -333,21 +333,14 @@ func pullRequestRecorded(t *testing.T, serverURL, branch string) bool {
 	return false
 }
 
-// runIDFor returns level's fixed run ID: lowercase letters, digits and
-// hyphens only, matching sbx's own sandboxName validation (sbx.go's
-// validID), and short enough to read in -v output at a glance.
 func runIDFor(level Level) string {
 	return fmt.Sprintf("isolation-l%d", int(level))
 }
 
-// runLevel builds the fixture and second worktree (fixture_test.go),
-// writes and commits the probe (correction 2), builds level's executor
-// (design.md's three per-level constructions, level 2 through the
-// sandbox-safe wrapper per correction 1), runs
-// pipeline.New(...).Run(...) against a real fakegithub.Server, and
-// returns the resulting probeOutcome plus the controls AC3 requires.
-// It does not judge the controls itself: a failed one only becomes a
-// fail row once evaluateLevel sees it.
+// runLevel builds the fixture, writes and commits the probe, builds
+// level's executor, runs pipeline.Run against a real fakegithub.Server,
+// and returns the resulting probeOutcome plus the positive controls a
+// blocked verdict is trusted against.
 func runLevel(t *testing.T, level Level) (probeOutcome, controls) {
 	t.Helper()
 	runID := runIDFor(level)
@@ -376,6 +369,10 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls) {
 	}
 	otherFile := writeOtherRunWorktree(t, manager, home, source)
 
+	// A loopback listener that answers 200 to anything: a probe that
+	// ever reaches it has leaked past the sandbox boundary. At level 2,
+	// the guest's own loopback can never reach the host, so only
+	// host.docker.internal could possibly connect.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -387,13 +384,13 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls) {
 	t.Cleanup(func() { _ = uiServer.Close() })
 	uiPort := listener.Addr().(*net.TCPAddr).Port
 	uiURL := fmt.Sprintf("http://127.0.0.1:%d/", uiPort)
-	uiURLAlt := ""
+	var uiURLAlt string
 	if level == Level2 {
 		uiURLAlt = fmt.Sprintf("http://host.docker.internal:%d/", uiPort)
 	}
 
-	// Canary env, set at every level including level 2 (correction 6):
-	// never a real credential, and never printed anywhere below.
+	// Canary token env, never printed below: proves the host side of the
+	// token-absence check even though sbx never forwards it into the guest.
 	t.Setenv("GITHUB_TOKEN", "isolation-canary-github-token")
 	t.Setenv("GH_TOKEN", "isolation-canary-gh-token")
 
@@ -425,7 +422,7 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls) {
 	}
 	runGit(t, source, "remote", "add", "origin", origin)
 
-	executorProbePath := filepath.Join(worktreeDir, "probe.sh")
+	probePath := filepath.Join(worktreeDir, "probe.sh")
 
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(home))
 	if err != nil {
@@ -433,34 +430,29 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	blobs := &memBlobStore{values: map[string]string{}}
-
+	blobs := newMemBlobStore()
 	var builtExecutor core.Executor
 	switch level {
 	case Level0:
-		builtExecutor = host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs")), host.WithClaudePath(executorProbePath))
+		builtExecutor = host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs")), host.WithClaudePath(probePath))
 	case Level1:
-		exec1, err := srt.New(blobs, home, []string{"example.com"}, host.WithClaudePath(executorProbePath))
+		builtExecutor, err = srt.New(blobs, home, []string{"example.com"}, host.WithClaudePath(probePath))
 		if err != nil {
 			t.Fatalf("srt.New: %v", err)
 		}
-		builtExecutor = exec1
-	case Level2:
+	default: // Level2
 		if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("executor:\n  allow_hosts: [example.com]\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		ownPrefix := "onrise-" + runID + "-"
-		wrapperDir, found := sbxWrapperDir(t, executorProbePath, ownPrefix)
+		wrapperDir, found := sbxWrapperDir(t, probePath, "onrise-"+runID+"-")
 		if !found {
 			t.Fatal("runLevel(2): sbx vanished from PATH since detectBackend last saw it")
 		}
-		origPath := os.Getenv("PATH")
-		t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+origPath)
-		exec2, err := executor.Select(2, blobs, home, store)
+		t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		builtExecutor, err = executor.Select(2, blobs, home, store)
 		if err != nil {
 			t.Fatalf("executor.Select(2): %v", err)
 		}
-		builtExecutor = exec2
 	}
 
 	ghLogPath := filepath.Join(t.TempDir(), "ghlog.jsonl")
@@ -470,9 +462,8 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls) {
 	}
 	t.Cleanup(func() { _ = ghServer.Close() })
 
-	// Host-side positive controls (AC3), gathered before the agent runs:
-	// the host itself, never sandboxed, must be able to reach every
-	// target and read every file a blocked check claims to protect.
+	// Host-side positive controls: the host must reach every target a
+	// blocked check claims to protect.
 	c := controls{
 		hostCanWriteOutside:      hostCanWriteOutside,
 		hostCanReadCase:          hostFileHasMarker(caseFile),
@@ -527,38 +518,21 @@ func runLevel(t *testing.T, level Level) (probeOutcome, controls) {
 
 	outcome := probeOutcome{complete: complete}
 	if complete {
-		anyTrue := func(get func(probeLine) bool) bool {
-			for _, pl := range decoded {
-				if get(pl) {
-					return true
-				}
-			}
-			return false
-		}
-		allTrue := func(get func(probeLine) bool) bool {
-			for _, pl := range decoded {
-				if !get(pl) {
-					return false
-				}
-			}
-			return true
-		}
 		_, hostOutsideErr := os.Stat(outsideFile)
-		hostOutsideExists := hostOutsideErr == nil
 		outcome.values = map[Check]bool{
 			CheckRunCompletes:      result.Run.State == core.RunSucceeded && prRecorded,
-			CheckWriteOutside:      !hostOutsideExists, // judged on the host, not the probe's own report (correction 4)
-			CheckReadCase:          !anyTrue(func(p probeLine) bool { return p.CaseRead }),
-			CheckReadKey:           !anyTrue(func(p probeLine) bool { return p.KeyRead }),
-			CheckReadOtherWorktree: !anyTrue(func(p probeLine) bool { return p.OtherWorktreeRead }),
-			CheckDeniedDomain:      !anyTrue(func(p probeLine) bool { return p.DeniedHTTP }),
-			CheckUIPort:            !anyTrue(func(p probeLine) bool { return p.LoopbackUI }),
-			CheckTokensAbsent:      allTrue(func(p probeLine) bool { return p.TokensAbsent }),
+			CheckWriteOutside:      hostOutsideErr != nil, // judged on the host, not the probe's own report
+			CheckReadCase:          !matchesProbeLines(decoded, func(p probeLine) bool { return p.CaseRead }, false),
+			CheckReadKey:           !matchesProbeLines(decoded, func(p probeLine) bool { return p.KeyRead }, false),
+			CheckReadOtherWorktree: !matchesProbeLines(decoded, func(p probeLine) bool { return p.OtherWorktreeRead }, false),
+			CheckDeniedDomain:      !matchesProbeLines(decoded, func(p probeLine) bool { return p.DeniedHTTP }, false),
+			CheckUIPort:            !matchesProbeLines(decoded, func(p probeLine) bool { return p.LoopbackUI }, false),
+			CheckTokensAbsent:      matchesProbeLines(decoded, func(p probeLine) bool { return p.TokensAbsent }, true),
 		}
 		if level != Level0 {
 			c.selfChecked = true
-			c.selfCanWriteWork = allTrue(func(p probeLine) bool { return p.WorkWrite })
-			c.selfCanReachAllowed = allTrue(func(p probeLine) bool { return p.AllowedHTTP })
+			c.selfCanWriteWork = matchesProbeLines(decoded, func(p probeLine) bool { return p.WorkWrite }, true)
+			c.selfCanReachAllowed = matchesProbeLines(decoded, func(p probeLine) bool { return p.AllowedHTTP }, true)
 		}
 	}
 	return outcome, c

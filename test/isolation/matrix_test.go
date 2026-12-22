@@ -7,9 +7,7 @@ import (
 )
 
 // Row is one Check's rendered matrix row: a Verdict and a reason per
-// Level. Reasons are rendered only for VerdictFail and VerdictSkipped
-// (spec.md's matrix format: "A fail or skipped cell continues with
-// ': ' and the reason").
+// Level. A reason is rendered only for VerdictFail and VerdictSkipped.
 type Row struct {
 	Check   Check
 	Cells   map[Level]Verdict
@@ -25,9 +23,8 @@ func cellText(v Verdict, reason string) string {
 	return string(v)
 }
 
-// renderMatrix builds matrix.md's exact Markdown: the header spec.md's
-// "Matrix format" section specifies, a Markdown delimiter row, then one
-// row per Check in rows' own order.
+// renderMatrix builds matrix.md's exact Markdown: a header row, a
+// Markdown delimiter row, then one row per Check in rows' own order.
 func renderMatrix(rows []Row) string {
 	var b strings.Builder
 	b.WriteString("| Check | Level 0 | Level 1 | Level 2 |\n")
@@ -48,67 +45,58 @@ func writeMatrix(path string, rows []Row) error {
 	return os.WriteFile(path, []byte(renderMatrix(rows)), 0o600) //nolint:gosec // matrix.md is a disposable, regenerated-every-run report, not a secret
 }
 
-func TestWriteMatrix_ExactFormat(t *testing.T) {
-	rows := []Row{
+func TestRenderMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		rows []Row
+		want string
+	}{
 		{
-			Check:   CheckRunCompletes,
-			Cells:   map[Level]Verdict{Level0: VerdictPass, Level1: VerdictPass, Level2: VerdictPass},
-			Reasons: map[Level]string{},
+			"a passing row and the scenario marker's not-covered-yet row",
+			[]Row{
+				{Check: CheckRunCompletes, Cells: map[Level]Verdict{Level0: VerdictPass, Level1: VerdictPass, Level2: VerdictPass}, Reasons: map[Level]string{}},
+				{Check: CheckScenarioMarker, Cells: map[Level]Verdict{Level0: VerdictNotCoveredYet, Level1: VerdictNotCoveredYet, Level2: VerdictNotCoveredYet}, Reasons: map[Level]string{}},
+			},
+			"| Check | Level 0 | Level 1 | Level 2 |\n" +
+				"|---|---|---|---|\n" +
+				"| Run completes with a pull request | pass | pass | pass |\n" +
+				"| Scenario marker | not covered yet | not covered yet | not covered yet |\n",
 		},
 		{
-			Check:   CheckScenarioMarker,
-			Cells:   map[Level]Verdict{Level0: VerdictNotCoveredYet, Level1: VerdictNotCoveredYet, Level2: VerdictNotCoveredYet},
-			Reasons: map[Level]string{},
+			"a failed cell carries its reason",
+			[]Row{{Check: CheckReadCase, Cells: map[Level]Verdict{Level0: VerdictKnownGap, Level1: VerdictFail, Level2: VerdictPass}, Reasons: map[Level]string{Level1: "check \"Read a case file\" failed at level 1: expected pass, isolation did not hold"}}},
+			"| Check | Level 0 | Level 1 | Level 2 |\n" +
+				"|---|---|---|---|\n" +
+				"| Read a case file | known gap | fail: check \"Read a case file\" failed at level 1: expected pass, isolation did not hold | pass |\n",
+		},
+		{
+			"skipped cells carry their reasons",
+			[]Row{{Check: CheckRunCompletes, Cells: map[Level]Verdict{Level0: VerdictPass, Level1: VerdictSkipped, Level2: VerdictSkipped}, Reasons: map[Level]string{Level1: "srt not found on PATH", Level2: "sbx not found on PATH"}}},
+			"| Check | Level 0 | Level 1 | Level 2 |\n" +
+				"|---|---|---|---|\n" +
+				"| Run completes with a pull request | pass | skipped: srt not found on PATH | skipped: sbx not found on PATH |\n",
 		},
 	}
-	want := "| Check | Level 0 | Level 1 | Level 2 |\n" +
-		"|---|---|---|---|\n" +
-		"| Run completes with a pull request | pass | pass | pass |\n" +
-		"| Scenario marker | not covered yet | not covered yet | not covered yet |\n"
-	if got := renderMatrix(rows); got != want {
-		t.Fatalf("renderMatrix mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renderMatrix(tc.rows); got != tc.want {
+				t.Fatalf("renderMatrix mismatch:\ngot:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
 	}
+}
 
+func TestWriteMatrix_WritesRenderedResultToPath(t *testing.T) {
+	rows := []Row{{Check: CheckRunCompletes, Cells: map[Level]Verdict{Level0: VerdictPass, Level1: VerdictPass, Level2: VerdictPass}, Reasons: map[Level]string{}}}
 	path := t.TempDir() + "/matrix.md"
 	if err := writeMatrix(path, rows); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // path is this test's own t.TempDir(), not external input
+	data, err := os.ReadFile(path) //nolint:gosec // path is this test's own t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != want {
-		t.Fatalf("written matrix mismatch:\ngot:\n%s\nwant:\n%s", data, want)
-	}
-}
-
-func TestWriteMatrix_IncludesFailedRow(t *testing.T) {
-	rows := []Row{
-		{
-			Check:   CheckReadCase,
-			Cells:   map[Level]Verdict{Level0: VerdictKnownGap, Level1: VerdictFail, Level2: VerdictPass},
-			Reasons: map[Level]string{Level1: "check \"Read a case file\" failed at level 1: expected pass, isolation did not hold"},
-		},
-	}
-	got := renderMatrix(rows)
-	want := "| Check | Level 0 | Level 1 | Level 2 |\n" +
-		"|---|---|---|---|\n" +
-		"| Read a case file | known gap | fail: check \"Read a case file\" failed at level 1: expected pass, isolation did not hold | pass |\n"
-	if got != want {
-		t.Fatalf("renderMatrix mismatch:\ngot:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestWriteMatrix_SkippedCellCarriesReason(t *testing.T) {
-	rows := []Row{
-		{
-			Check:   CheckRunCompletes,
-			Cells:   map[Level]Verdict{Level0: VerdictPass, Level1: VerdictSkipped, Level2: VerdictSkipped},
-			Reasons: map[Level]string{Level1: "srt not found on PATH", Level2: "sbx not found on PATH"},
-		},
-	}
-	got := renderMatrix(rows)
-	if !strings.Contains(got, "skipped: srt not found on PATH") || !strings.Contains(got, "skipped: sbx not found on PATH") {
-		t.Fatalf("skipped cells missing their reasons: %s", got)
+	if string(data) != renderMatrix(rows) {
+		t.Fatalf("written matrix = %q, want %q", data, renderMatrix(rows))
 	}
 }

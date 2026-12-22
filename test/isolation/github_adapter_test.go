@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
-	"testing"
 
 	"github.com/onrise-factory/runtime/internal/github"
 	"github.com/onrise-factory/runtime/internal/pipeline"
-	"github.com/onrise-factory/runtime/internal/testkit/fakegithub"
 )
 
 // fakeGitHubAdapter is a pipeline.GitHub that talks to a real
@@ -75,64 +73,4 @@ func (a fakeGitHubAdapter) PostComment(ctx context.Context, _, _ string, _ int, 
 		return github.Comment{}, false, err
 	}
 	return github.Comment{}, true, nil
-}
-
-func TestFakeGitHubAdapter_RecordsPullRequestAndComment(t *testing.T) {
-	logPath := t.TempDir() + "/ghlog.jsonl"
-	server, err := fakegithub.Listen("127.0.0.1:0", logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = server.Close() }()
-
-	adapter := fakeGitHubAdapter{addr: server.URL}
-	if _, err := adapter.OpenDraftPR(context.Background(), "fixture", "sample", "onrise/isolation-l0", "main", "sample", "body"); err != nil {
-		t.Fatalf("OpenDraftPR: %v", err)
-	}
-	if _, _, err := adapter.PostComment(context.Background(), "fixture", "sample", 1, "isolation-l0", "0/run_agent", "attempt-1", "Stage draft completed"); err != nil {
-		t.Fatalf("PostComment: %v", err)
-	}
-
-	resp, err := http.Get(server.URL + "/pulls") //nolint:gosec // loopback test server URL
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var pulls []struct {
-		ID     string `json:"id"`
-		Branch string `json:"branch"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&pulls); err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, pr := range pulls {
-		if pr.Branch == "onrise/isolation-l0" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("no pull request recorded for branch onrise/isolation-l0: %+v", pulls)
-	}
-
-	resp, err = http.Get(server.URL + "/comments") //nolint:gosec // loopback test server URL
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var comments []struct {
-		Body string `json:"body"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&comments); err != nil {
-		t.Fatal(err)
-	}
-	found = false
-	for _, c := range comments {
-		if c.Body == "Stage draft completed" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("no comment recorded: %+v", comments)
-	}
 }

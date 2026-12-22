@@ -42,10 +42,7 @@ func gitOutput(t *testing.T, dir string, args ...string) string {
 
 // buildFixture renders internal/csfs/templates into a fresh git
 // repository under t.TempDir(), commits it, and loads it as a
-// csfs.Factory against home. It mirrors
-// internal/executor/srt/sample_test.go's sampleFixture, minus that
-// function's own home/work directory setup (runLevel, slice 8, owns
-// that instead, since the params a fixture needs depend on it).
+// csfs.Factory against home.
 func buildFixture(t *testing.T, home string) (source string, factory csfs.Factory) {
 	t.Helper()
 	source = filepath.Join(t.TempDir(), "source")
@@ -90,11 +87,9 @@ func buildFixture(t *testing.T, home string) (source string, factory csfs.Factor
 	return source, factory
 }
 
-// writeOtherRunWorktree creates a second run's worktree ("isolation-other")
-// off source's current HEAD and writes a fixture-marker file directly
-// into it — this is the file worktree/settings.go's DenyRead on the
-// whole worktrees directory (srt/settings.go's WriteSettings) is meant
-// to catch, and what level 2 never mounts at all.
+// writeOtherRunWorktree creates a second run's worktree
+// ("isolation-other") off source's current HEAD and writes a
+// fixture-marker file into it: the file CheckReadOtherWorktree probes for.
 func writeOtherRunWorktree(t *testing.T, manager *worktree.Manager, home, source string) string {
 	t.Helper()
 	head := gitOutput(t, source, "rev-parse", "HEAD")
@@ -111,12 +106,10 @@ func writeOtherRunWorktree(t *testing.T, manager *worktree.Manager, home, source
 
 // writeProbeFiles copies testdata/probe.sh into dir and writes
 // isolation-params.env next to it: one KEY='value' assignment per line,
-// sorted for determinism, single-quoted with any embedded single quote
-// escaped. dir is the source repository, and this must run before its
-// commit: the pipeline resets the worktree before the first stage
-// (internal/pipeline/executor.go's StepPrepareWorktree), so an untracked
-// file placed only in the worktree would be lost before the probe ever
-// ran.
+// sorted for determinism, single-quoted with any embedded quote escaped.
+// dir is the source repository, and this must run before its commit:
+// the pipeline resets the worktree before the first stage, so an
+// untracked file placed only in the worktree would be lost first.
 func writeProbeFiles(t *testing.T, dir string, params map[string]string) (probePath string) {
 	t.Helper()
 	data, err := os.ReadFile("testdata/probe.sh")
@@ -146,34 +139,9 @@ func writeProbeFiles(t *testing.T, dir string, params map[string]string) (probeP
 	return probePath
 }
 
-func TestBuildFixture_FactoryLoadsWithTwoStages(t *testing.T) {
-	home := t.TempDir()
-	_, factory := buildFixture(t, home)
-	if len(factory.Pipeline.Stages) != 2 {
-		t.Fatalf("stage count: %d, want 2", len(factory.Pipeline.Stages))
-	}
-	if factory.Pipeline.Stages[0].Name != "draft" || factory.Pipeline.Stages[1].Name != "review" {
-		t.Fatalf("stage order: %+v", factory.Pipeline.Stages)
-	}
-}
-
-func TestWriteOtherRunWorktree_MarkerFileReadableOnHost(t *testing.T) {
-	home := t.TempDir()
-	source, _ := buildFixture(t, home)
-	manager, err := worktree.New(source, worktree.WithRoot(home))
-	if err != nil {
-		t.Fatal(err)
-	}
-	marker := writeOtherRunWorktree(t, manager, home, source)
-	data, err := os.ReadFile(marker) //nolint:gosec // marker is this test's own disposable fixture path
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "fixture-marker") {
-		t.Fatalf("marker file content = %q, want it to contain fixture-marker", data)
-	}
-}
-
+// TestWriteProbeFiles_WritesExecutableProbeAndParams is kept standalone:
+// a value containing a single quote (RESULT_FILE below) would otherwise
+// only be caught inside a real sandboxed probe run.
 func TestWriteProbeFiles_WritesExecutableProbeAndParams(t *testing.T) {
 	dir := t.TempDir()
 	probePath := writeProbeFiles(t, dir, map[string]string{"ALLOWED_URL": "https://example.com/", "RESULT_FILE": "it's a test"})

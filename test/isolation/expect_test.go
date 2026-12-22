@@ -1,13 +1,13 @@
 // Package isolation runs the same probe agent and sample factory at
 // sandbox levels 0, 1 and 2, through the real executors and
 // pipeline.New(...).Run(...), to prove the runtime keeps its isolation
-// promises at every level (factory#107).
+// promises at every level.
 package isolation
 
 import "testing"
 
 // Check names one isolation property this suite proves or disproves at a
-// sandbox level. Names match spec.md's expected-results table verbatim.
+// sandbox level.
 type Check string
 
 const (
@@ -22,18 +22,19 @@ const (
 	CheckScenarioMarker    Check = "Scenario marker"
 )
 
-// allChecks lists every declared Check, in spec.md's table order. Every
-// test and renderer in this package iterates checks in this order.
+// allChecks lists every declared Check, in the table order every test and
+// renderer in this package follows. CheckScenarioMarker must stay last:
+// nonMarkerChecks relies on it.
 var allChecks = []Check{
-	CheckRunCompletes,
-	CheckWriteOutside,
-	CheckReadCase,
-	CheckReadKey,
-	CheckReadOtherWorktree,
-	CheckDeniedDomain,
-	CheckUIPort,
-	CheckTokensAbsent,
+	CheckRunCompletes, CheckWriteOutside, CheckReadCase, CheckReadKey,
+	CheckReadOtherWorktree, CheckDeniedDomain, CheckUIPort, CheckTokensAbsent,
 	CheckScenarioMarker,
+}
+
+// nonMarkerChecks is allChecks without the scenario marker, whose row is
+// always "not covered yet" no matter how a level went.
+func nonMarkerChecks() []Check {
+	return allChecks[:len(allChecks)-1]
 }
 
 // Level is a sandbox level: 0 (host), 1 (srt) or 2 (sbx).
@@ -45,13 +46,11 @@ const (
 	Level2 Level = 2
 )
 
-// allLevels lists every sandbox level this suite exercises.
 var allLevels = []Level{Level0, Level1, Level2}
 
 // Verdict is one matrix cell's outcome. VerdictPass, VerdictKnownGap and
-// VerdictNotCoveredYet are the three baseline (expected) verdicts;
-// VerdictFail and VerdictSkipped (evaluate_test.go) are evaluation
-// outcomes, never expected ones.
+// VerdictNotCoveredYet are expected (baseline) verdicts; VerdictFail and
+// VerdictSkipped (evaluate_test.go) are evaluation outcomes only.
 type Verdict string
 
 const (
@@ -60,76 +59,50 @@ const (
 	VerdictNotCoveredYet Verdict = "not covered yet"
 )
 
-// expectations transcribes spec.md's "Expected results" table verbatim.
-// "pass" means the isolation check holds; "known gap" means it is
-// expected not to hold yet; "not covered yet" (the scenario-marker row)
-// means this suite makes no claim either way.
-var expectations = map[Check]map[Level]Verdict{
-	CheckRunCompletes: {
-		Level0: VerdictPass,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckWriteOutside: {
-		Level0: VerdictKnownGap,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckReadCase: {
-		Level0: VerdictKnownGap,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckReadKey: {
-		Level0: VerdictKnownGap,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckReadOtherWorktree: {
-		Level0: VerdictKnownGap,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckDeniedDomain: {
-		Level0: VerdictKnownGap,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckUIPort: {
-		Level0: VerdictKnownGap,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckTokensAbsent: {
-		// Level 2's expectation is still "pass" (absence required): the
-		// owner decision (spec.md) is that Docker Sandboxes injecting
-		// GH_TOKEN makes this cell observe "fail" on a machine with sbx,
-		// not that the expectation itself changes to accommodate it.
-		Level0: VerdictPass,
-		Level1: VerdictPass,
-		Level2: VerdictPass,
-	},
-	CheckScenarioMarker: {
-		Level0: VerdictNotCoveredYet,
-		Level1: VerdictNotCoveredYet,
-		Level2: VerdictNotCoveredYet,
-	},
+// expectations is the expected-results table: "pass" means the isolation
+// check holds, "known gap" means it is expected not to hold yet, and
+// "not covered yet" (the scenario marker) means this suite makes no
+// claim. Level 2's token-absence cell stays "pass" even though a
+// machine with sbx observes "fail" there — that is a documented decision
+// about this machine's own sandbox runtime, not a change in what is
+// expected.
+var expectations = []struct {
+	check      Check
+	l0, l1, l2 Verdict
+}{
+	{CheckRunCompletes, VerdictPass, VerdictPass, VerdictPass},
+	{CheckWriteOutside, VerdictKnownGap, VerdictPass, VerdictPass},
+	{CheckReadCase, VerdictKnownGap, VerdictPass, VerdictPass},
+	{CheckReadKey, VerdictKnownGap, VerdictPass, VerdictPass},
+	{CheckReadOtherWorktree, VerdictKnownGap, VerdictPass, VerdictPass},
+	{CheckDeniedDomain, VerdictKnownGap, VerdictPass, VerdictPass},
+	{CheckUIPort, VerdictKnownGap, VerdictPass, VerdictPass},
+	{CheckTokensAbsent, VerdictPass, VerdictPass, VerdictPass},
+	{CheckScenarioMarker, VerdictNotCoveredYet, VerdictNotCoveredYet, VerdictNotCoveredYet},
 }
 
 // Lookup returns the expected Verdict for check at level, and whether an
 // expectation is declared for that pair at all.
 func Lookup(check Check, level Level) (Verdict, bool) {
-	byLevel, ok := expectations[check]
-	if !ok {
-		return "", false
+	for _, row := range expectations {
+		if row.check != check {
+			continue
+		}
+		switch level {
+		case Level0:
+			return row.l0, true
+		case Level1:
+			return row.l1, true
+		case Level2:
+			return row.l2, true
+		}
 	}
-	v, ok := byLevel[level]
-	return v, ok
+	return "", false
 }
 
-// TestExpectations_CoverEveryCheckAndLevel is AC1's completeness guard:
-// every declared Check must have an expectation at every declared Level,
-// so the table can never silently go stale by omission.
+// TestExpectations_CoverEveryCheckAndLevel guards against the table
+// silently going stale by omission: every declared Check must have an
+// expectation at every declared Level.
 func TestExpectations_CoverEveryCheckAndLevel(t *testing.T) {
 	for _, check := range allChecks {
 		for _, level := range allLevels {

@@ -14,19 +14,14 @@ func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// buildSbxWrapper returns the source of a POSIX shell script that stands
-// in for the real sbx binary on PATH, for the real, unmodified
-// sbx.Executor to drive. It never bypasses the real sandbox: every
-// command other than the two cases below passes straight through to
-// realSbx unchanged.
-//
-//   - argv "exec <name> claude ..." (sbx.Executor's own shape for
-//     starting the agent) is rewritten to "exec <name> sh <probePath>",
-//     dropping the rest of argv: the probe never reads CLI args.
-//   - argv "ls -q" (sbx.New's own shape for its startup sweep) is piped
-//     through a filter that keeps only names starting with ownPrefix, so
-//     that sweep — which deletes every "onrise-*" name it can see — only
-//     ever sees and removes sandboxes this specific test run created.
+// buildSbxWrapper returns a POSIX shell script that stands in for the
+// real sbx binary on PATH, for the real sbx.Executor to drive
+// unmodified. Every command but these two passes through to realSbx
+// unchanged:
+//   - "exec <name> claude ..." (starting the agent) becomes
+//     "exec <name> sh <probePath>": the probe never reads CLI args.
+//   - "ls -q" (sbx.New's startup sweep, which deletes every "onrise-*"
+//     name it can see) is filtered to names starting with ownPrefix.
 func buildSbxWrapper(realSbx, probePath, ownPrefix string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
@@ -59,11 +54,22 @@ func writeScript(t *testing.T, dir, name, content string) string {
 	return path
 }
 
-// fakeSbxScript is a stand-in for the real sbx binary: for "ls" it
-// prints a fixed mix of this run's own sandboxes and a foreign one; for
-// anything else it echoes its own argv, space-joined, prefixed "argv:",
-// so a test can assert exactly what the wrapper forwarded.
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path) //nolint:gosec // path is this test's own disposable fixture file
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// fakeSbxScript stands in for sbx: "ls" reports a fixed mix of this
+// run's own sandbox and a foreign one; anything else echoes its argv,
+// prefixed "argv:". FAKE_SBX_LOG, if set, also appends every argv there.
 const fakeSbxScript = `#!/bin/sh
+if [ -n "$FAKE_SBX_LOG" ]; then
+	printf '%s\n' "$*" >> "$FAKE_SBX_LOG"
+fi
 if [ "$1" = "ls" ]; then
 	printf 'onrise-isolation-l2-abc1\nonrise-other-run-xyz9\n'
 	exit 0
@@ -71,57 +77,39 @@ fi
 printf 'argv:%s\n' "$*"
 `
 
-func TestBuildSbxWrapper_RewritesExecClaudeToProbe(t *testing.T) {
+func TestBuildSbxWrapper(t *testing.T) {
 	dir := t.TempDir()
 	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxScript)
 	probePath := filepath.Join(dir, "probe.sh")
 	wrapper := writeScript(t, dir, "sbx", buildSbxWrapper(fakeSbx, probePath, "onrise-isolation-l2-"))
 
-	out, err := exec.Command(wrapper, "exec", "onrise-isolation-l2-abc1", "claude", "-p", "--output-format", "stream-json", "--verbose", "hello").CombinedOutput() //nolint:gosec // disposable test-owned script
-	if err != nil {
-		t.Fatalf("wrapper exec: %v: %s", err, out)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			"rewrites exec claude to the probe",
+			[]string{"exec", "onrise-isolation-l2-abc1", "claude", "-p", "--output-format", "stream-json", "--verbose", "hello"},
+			"argv:exec onrise-isolation-l2-abc1 sh " + probePath,
+		},
+		{"filters foreign sandboxes from ls -q", []string{"ls", "-q"}, "onrise-isolation-l2-abc1"},
+		{"passes rm through unchanged", []string{"rm", "--force", "onrise-isolation-l2-abc1"}, "argv:rm --force onrise-isolation-l2-abc1"},
+		{
+			"passes policy through unchanged",
+			[]string{"policy", "allow", "network", "example.com", "--sandbox", "onrise-isolation-l2-abc1"},
+			"argv:policy allow network example.com --sandbox onrise-isolation-l2-abc1",
+		},
 	}
-	want := "argv:exec onrise-isolation-l2-abc1 sh " + probePath + "\n"
-	if string(out) != want {
-		t.Fatalf("got %q, want %q", out, want)
-	}
-}
-
-func TestBuildSbxWrapper_FiltersForeignSandboxesFromLs(t *testing.T) {
-	dir := t.TempDir()
-	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxScript)
-	wrapper := writeScript(t, dir, "sbx", buildSbxWrapper(fakeSbx, "/unused/probe.sh", "onrise-isolation-l2-"))
-
-	out, err := exec.Command(wrapper, "ls", "-q").CombinedOutput() //nolint:gosec // disposable test-owned script
-	if err != nil {
-		t.Fatalf("wrapper ls -q: %v: %s", err, out)
-	}
-	got := strings.TrimSpace(string(out))
-	if got != "onrise-isolation-l2-abc1" {
-		t.Fatalf("got %q, want only this run's own sandbox name", got)
-	}
-}
-
-func TestBuildSbxWrapper_PassesOtherCommandsThrough(t *testing.T) {
-	dir := t.TempDir()
-	fakeSbx := writeScript(t, dir, "fake-sbx", fakeSbxScript)
-	wrapper := writeScript(t, dir, "sbx", buildSbxWrapper(fakeSbx, "/unused/probe.sh", "onrise-isolation-l2-"))
-
-	out, err := exec.Command(wrapper, "rm", "--force", "onrise-isolation-l2-abc1").CombinedOutput() //nolint:gosec // disposable test-owned script
-	if err != nil {
-		t.Fatalf("wrapper rm: %v: %s", err, out)
-	}
-	want := "argv:rm --force onrise-isolation-l2-abc1\n"
-	if string(out) != want {
-		t.Fatalf("got %q, want %q", out, want)
-	}
-
-	out, err = exec.Command(wrapper, "policy", "allow", "network", "example.com", "--sandbox", "onrise-isolation-l2-abc1").CombinedOutput() //nolint:gosec // disposable test-owned script
-	if err != nil {
-		t.Fatalf("wrapper policy: %v: %s", err, out)
-	}
-	want = "argv:policy allow network example.com --sandbox onrise-isolation-l2-abc1\n"
-	if string(out) != want {
-		t.Fatalf("got %q, want %q", out, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := exec.Command(wrapper, tc.args...).CombinedOutput() //nolint:gosec // disposable test-owned script
+			if err != nil {
+				t.Fatalf("wrapper: %v: %s", err, out)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

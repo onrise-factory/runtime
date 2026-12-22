@@ -45,70 +45,65 @@ func checkRequiredLevels(required []Level, skipped map[Level]string) error {
 	return fmt.Errorf("isolation: required level(s) skipped: %s", strings.Join(missing, "; "))
 }
 
-func TestParseRequireLevels_RejectsUnknownLevel(t *testing.T) {
-	_, err := parseRequireLevels("0,3")
-	if err == nil {
-		t.Fatal("parseRequireLevels(\"0,3\"): want error, got nil")
+func TestParseRequireLevels(t *testing.T) {
+	cases := []struct {
+		name       string
+		in         string
+		wantLevels []Level
+		wantErrSub string
+	}{
+		{"rejects unknown level", "0,3", nil, "3"},
+		{"rejects non-numeric", "0,x", nil, "x"},
+		{"accepts empty", "", nil, ""},
+		{"accepts all three", "0,1,2", []Level{Level0, Level1, Level2}, ""},
 	}
-	if !strings.Contains(err.Error(), "3") {
-		t.Fatalf("error %q does not name the bad token", err)
-	}
-}
-
-func TestParseRequireLevels_RejectsNonNumeric(t *testing.T) {
-	_, err := parseRequireLevels("0,x")
-	if err == nil {
-		t.Fatal("parseRequireLevels(\"0,x\"): want error, got nil")
-	}
-	if !strings.Contains(err.Error(), "x") {
-		t.Fatalf("error %q does not name the bad token", err)
-	}
-}
-
-func TestParseRequireLevels_AcceptsEmpty(t *testing.T) {
-	got, err := parseRequireLevels("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != nil {
-		t.Fatalf("got %v, want nil", got)
-	}
-}
-
-func TestParseRequireLevels_AcceptsAllThree(t *testing.T) {
-	got, err := parseRequireLevels("0,1,2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []Level{Level0, Level1, Level2}
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("got %v, want %v", got, want)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseRequireLevels(tc.in)
+			if tc.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseRequireLevels(%q): %v", tc.in, err)
+			}
+			if len(got) != len(tc.wantLevels) {
+				t.Fatalf("got %v, want %v", got, tc.wantLevels)
+			}
+			for i := range tc.wantLevels {
+				if got[i] != tc.wantLevels[i] {
+					t.Fatalf("got %v, want %v", got, tc.wantLevels)
+				}
+			}
+		})
 	}
 }
 
-func TestCheckRequiredLevels_FailsWhenRequiredLevelSkipped(t *testing.T) {
-	err := checkRequiredLevels([]Level{Level1}, map[Level]string{Level1: "srt not found"})
-	if err == nil {
-		t.Fatal("checkRequiredLevels: want error, got nil")
+func TestCheckRequiredLevels(t *testing.T) {
+	cases := []struct {
+		name       string
+		required   []Level
+		skipped    map[Level]string
+		wantErrSub string
+	}{
+		{"fails when a required level was skipped", []Level{Level1}, map[Level]string{Level1: "srt not found"}, "level 1 skipped: srt not found"},
+		{"passes when none required", nil, map[Level]string{Level0: "anything", Level1: "anything"}, ""},
+		{"passes when the required level ran", []Level{Level0}, map[Level]string{Level1: "srt not found"}, ""},
 	}
-	if !strings.Contains(err.Error(), "level 1") || !strings.Contains(err.Error(), "srt not found") {
-		t.Fatalf("error %q does not name the level and reason", err)
-	}
-}
-
-func TestCheckRequiredLevels_PassesWhenNoneRequired(t *testing.T) {
-	if err := checkRequiredLevels(nil, map[Level]string{Level0: "anything", Level1: "anything"}); err != nil {
-		t.Fatalf("checkRequiredLevels: %v", err)
-	}
-}
-
-func TestCheckRequiredLevels_PassesWhenRequiredLevelRan(t *testing.T) {
-	if err := checkRequiredLevels([]Level{Level0}, map[Level]string{Level1: "srt not found"}); err != nil {
-		t.Fatalf("checkRequiredLevels: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkRequiredLevels(tc.required, tc.skipped)
+			if tc.wantErrSub == "" {
+				if err != nil {
+					t.Fatalf("checkRequiredLevels: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantErrSub)
+			}
+		})
 	}
 }
