@@ -64,6 +64,7 @@ type Approval struct {
 type Check struct {
 	Name                  string
 	Command               []string
+	CommandIsString       bool
 	WorkingDirectory      string
 	TimeoutSeconds        int
 	RetriesMax            int

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	yaml "go.yaml.in/yaml/v3"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -313,5 +314,29 @@ func TestLoad_XKeysSurviveAtRootAndNestedObject(t *testing.T) {
 	}
 	if !bytes.Equal(gotJSON, wantJSON) {
 		t.Errorf("factory JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+}
+
+func TestLoad_CheckCommandForm(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		value    string
+		want     []string
+		isString bool
+	}{
+		{"scalar", "command: echo hello", []string{"echo hello"}, true},
+		{"argv", "command: [echo, hello]", []string{"echo", "hello"}, false},
+		{"single argv", "command: [echo]", []string{"echo"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc yaml.Node
+			if err := yaml.Unmarshal([]byte(tc.value), &doc); err != nil {
+				t.Fatal(err)
+			}
+			got := mapCheck("check", doc.Content[0])
+			if !reflect.DeepEqual(got.Command, tc.want) || got.CommandIsString != tc.isString {
+				t.Fatalf("command = %q, isString = %t; want %q, %t", got.Command, got.CommandIsString, tc.want, tc.isString)
+			}
+		})
 	}
 }
