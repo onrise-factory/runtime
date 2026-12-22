@@ -498,8 +498,7 @@ func TestRecover_ManagedAttemptMissingExpectedLaunchForcesReconcile(t *testing.T
 }
 
 // TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles
-// proves attempt1's agent, surviving its own dead helper, is preserved
-// (no check-then-kill) and the run moves to needs_reconcile instead.
+// proves a surviving agent is preserved (no check-then-kill) and reconciled.
 func TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
@@ -513,20 +512,13 @@ func TestRecover_ManagedAttemptDeadHelperLiveAgentPreservesLeaderAndReconciles(t
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.resets != 0 {
-		t.Fatalf("resets = %d, want 0 (no replay without proof)", spy.resets)
-	}
-	if !procs.IsAlive(survivor.PID) {
-		t.Fatal("a live survivor was signalled with no stable authority over it")
-	}
-	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
-		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	if run := getRecoveryRun(t, p); spy.resets != 0 || run.State != core.RunNeedsReconcile || !procs.IsAlive(survivor.PID) {
+		t.Fatalf("resets=%d state=%s survivorAlive=%v, want 0/needs_reconcile/true", spy.resets, run.State, procs.IsAlive(survivor.PID))
 	}
 }
 
 // TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile proves
-// corrupt old-layout JSON routes to needs_reconcile, not an error that
-// would block this run's own unrelated legacy sweep for attempt2.
+// corrupt old-layout JSON reconciles instead of blocking attempt2's sweep.
 func TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
 	spy := &countingWorktrees{Manager: manager}
@@ -545,14 +537,9 @@ func TestRecover_ManagedAttemptMalformedOldLayoutRecordForcesReconcile(t *testin
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.resets != 0 {
-		t.Fatalf("resets = %d, want 0 (unreadable evidence must never force replay)", spy.resets)
-	}
-	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
-		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
-	}
-	if procs.IsAlive(stale.PID) {
-		t.Fatal("attempt2's own unrelated legacy sweep did not run")
+	run := getRecoveryRun(t, p)
+	if spy.resets != 0 || run.State != core.RunNeedsReconcile || procs.IsAlive(stale.PID) {
+		t.Fatalf("resets=%d state=%s staleAlive=%v, want 0/needs_reconcile/false", spy.resets, run.State, procs.IsAlive(stale.PID))
 	}
 }
 

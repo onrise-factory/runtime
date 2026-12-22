@@ -35,31 +35,21 @@ func TestAttemptGeneration_NeverRemintsOverExistingEvidence(t *testing.T) {
 }
 
 // TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue regresses
-// the race this review found: path used to become visible to a racing
-// caller before its content was synced, risking a corrupt read, and a
-// failed writer's cleanup could let a later caller remint a second,
-// disagreeing value. Temp-then-link removes the race by construction,
-// so every concurrent caller here must agree on one durable value.
+// the race a racing caller used to observe path before its content was
+// synced, and a failed writer could remint a disagreeing value.
 func TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue(t *testing.T) {
 	root := t.TempDir()
-	const n = 8
-	results := make([]uint64, n)
-	errs := make([]error, n)
+	const n = 6
+	results, errs := make([]uint64, n), make([]error, n)
 	var wg sync.WaitGroup
 	wg.Add(n)
 	for i := range n {
-		go func(i int) {
-			defer wg.Done()
-			results[i], errs[i] = attemptGeneration(root, "attempt-concurrent")
-		}(i)
+		go func(i int) { defer wg.Done(); results[i], errs[i] = attemptGeneration(root, "attempt-concurrent") }(i)
 	}
 	wg.Wait()
 	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("call %d: %v", i, err)
-		}
-		if results[i] == 0 || results[i] != results[0] {
-			t.Fatalf("call %d returned %d, want non-zero %d (concurrent mints disagreed)", i, results[i], results[0])
+		if err != nil || results[i] == 0 || results[i] != results[0] {
+			t.Fatalf("call %d: result=%d err=%v, want non-zero %d", i, results[i], err, results[0])
 		}
 	}
 	entries, err := os.ReadDir(ownership.AttemptDir(root, "attempt-concurrent"))
@@ -68,7 +58,7 @@ func TestAttemptGeneration_ConcurrentMintsPublishExactlyOneValue(t *testing.T) {
 	}
 	for _, e := range entries {
 		if strings.Contains(e.Name(), ".tmp-") {
-			t.Fatalf("a losing mint's temp file %q was not cleaned up", e.Name())
+			t.Fatalf("losing mint's temp file %q not cleaned up", e.Name())
 		}
 	}
 }

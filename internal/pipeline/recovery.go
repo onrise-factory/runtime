@@ -176,9 +176,7 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID st
 
 	hasOldRecord, recordErr := hasOwnershipRecord(ctx, attemptDir)
 	if recordErr != nil {
-		// Unreadable evidence is never proof of safety, but it must
-		// not abort this whole Recover call either -- the unrelated
-		// legacy sweep below still needs to run -- so it forces
+		// Never abort Recover on unreadable evidence: force
 		// reconciliation like an unproven launch, not an error.
 		return true, nil
 	}
@@ -224,8 +222,8 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID st
 // hasOwnershipRecord reports whether dir already holds an ownership
 // record (the pre-c794d75 layout's shape), as opposed to an AttemptDir
 // that exists only for its GenerationFile or does not exist at all. Any
-// other error, malformed on-disk evidence included, propagates rather
-// than being read as "no record"; its caller forces reconciliation on it.
+// other error, malformed evidence included, propagates, never read as
+// "no record".
 func hasOwnershipRecord(ctx context.Context, dir string) (bool, error) {
 	lock, err := ownership.Acquire(ctx, dir)
 	if err != nil {

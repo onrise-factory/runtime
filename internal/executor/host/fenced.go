@@ -90,17 +90,13 @@ func (e *Executor) defaultFencedLaunch(input core.StepInput) (*fencedLaunch, err
 
 // attemptGeneration mints and durably persists a generation once per
 // attempt, at ownership.GenerationFile under its own ownership.AttemptDir,
-// reused by every later launch of the same attempt: Factory #100 Gate 2
-// binds one generation to an attempt's whole lifetime, never to each
-// individual launch inside it -- a launch's own nonce is what stays
-// unique per launch instead (newOwnershipNonce). The value is minted and
-// fsynced into a private temp file first, published at the final path
-// only by linking that already-complete file in: path can therefore
-// never hold a partial or unsynced value, and a failed mint never
-// removes an already-published path -- only its own unlinked temp file
-// -- so it can never let a second, disagreeing generation be reminted.
-// Two racing first launches still agree on one generation: the loser's
-// Link fails with ErrExist and reads back what the winner published.
+// reused by every later launch of the same attempt (Factory #100 Gate 2:
+// one generation per attempt lifetime, never per launch). The value is
+// minted and fsynced into a private temp file, published at path only by
+// linking that complete file in, so path never holds a partial or
+// unsynced value and a failed mint never removes an already-published
+// path. A racing loser's Link fails with ErrExist and reads back the
+// winner's value instead of minting its own.
 func attemptGeneration(root, attempt string) (uint64, error) {
 	dir := ownership.AttemptDir(root, attempt)
 	if err := ensureOwnershipDir(root, dir); err != nil {
@@ -121,10 +117,6 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 		_ = tmp.Close()
 		return 0, fmt.Errorf("host: persist ownership generation: %w", writeErr)
 	}
-	// fsync the content before it is ever linked to path: Close alone
-	// guarantees nothing, and an unsynced value becoming visible at path
-	// is exactly the race this whole temp-then-link scheme exists to
-	// close.
 	if syncErr := tmp.Sync(); syncErr != nil {
 		_ = tmp.Close()
 		return 0, fmt.Errorf("host: sync ownership generation: %w", syncErr)
@@ -141,9 +133,8 @@ func attemptGeneration(root, attempt string) (uint64, error) {
 		if readErr != nil {
 			return 0, fmt.Errorf("host: read ownership generation marker: %w", readErr)
 		}
-		// A prior mint can have published this marker but still failed
-		// its own directory sync below: retry it here rather than let
-		// this read report success for unconfirmed durability.
+		// Retry the directory sync: a prior mint can have published
+		// this marker but still failed it.
 		if syncErr := syncDirFunc(dir); syncErr != nil {
 			return 0, fmt.Errorf("host: sync ownership directory: %w", syncErr)
 		}

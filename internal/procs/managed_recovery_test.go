@@ -115,23 +115,15 @@ func TestRecoverManagedAttempt_DeadHelperDeadAgentIsReplaySafe(t *testing.T) {
 }
 
 // TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal
-// proves a surviving agent leader, confirmed alive after its own helper
-// died, is preserved like a live helper: no check-then-kill, replay
-// refused until it exits on its own.
+// proves a surviving agent is preserved like a live helper: no check-then-kill.
 func TestRecoverManagedAttempt_DeadHelperLiveAgentIsReconcileRequiredWithoutSignal(t *testing.T) {
 	dir := t.TempDir()
 	survivor := liveManagedRecoveryProcess(t)
 	beginManagedRecord(t, dir, deadManagedRecoveryProcess(t), survivor)
 
 	decision, err := RecoverManagedAttempt(context.Background(), dir)
-	if decision != ReconcileRequired {
-		t.Fatalf("decision = %v, want ReconcileRequired", decision)
-	}
-	if !errors.Is(err, ErrLiveHelper) {
-		t.Fatalf("err = %v, want ErrLiveHelper", err)
-	}
-	if !IsAlive(survivor.PID) {
-		t.Fatal("a live survivor was signalled with no stable authority over it")
+	if decision != ReconcileRequired || !errors.Is(err, ErrLiveHelper) || !IsAlive(survivor.PID) {
+		t.Fatalf("decision=%v err=%v survivorAlive=%v, want ReconcileRequired/ErrLiveHelper/true", decision, err, IsAlive(survivor.PID))
 	}
 }
 
