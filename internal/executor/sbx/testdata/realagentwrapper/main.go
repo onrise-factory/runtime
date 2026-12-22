@@ -1,0 +1,203 @@
+// Command realagentwrapper is test tooling only. It sits first on PATH during
+// TestRealSbx_NoAgentForwarded, standing in for the real "sbx" binary named
+// by REALSBX_PATH. It fails closed: it forwards rm, exec, policy and stop
+// only for a sandbox name it has itself recorded as created by this test
+// (via a "run ... --name <n>" call it saw), rejects every other name and
+// every "rm --all", rejects every "settings" command outright, and "ls -q"
+// prints only the names it recorded. This keeps the real sbx.New sweep, and
+// every other call the test or the production code makes, from ever
+// touching a sandbox this test did not create itself.
+//
+// For an "exec <name> ..." call whose arguments after <name> contain an
+// exact "claude" or "codex" token (the two model launch commands the
+// production code can run), it substitutes the probe script named by
+// REALSBX_PROBE_SCRIPT in place of the real agent launch. Every other call,
+// including the production code's own "exec <name> sh -c '<check script>'"
+// call, is forwarded unchanged.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+)
+
+func statePath() string {
+	p := os.Getenv("REALSBX_STATE")
+	if p == "" {
+		fmt.Fprintln(os.Stderr, "realagentwrapper: REALSBX_STATE not set")
+		os.Exit(1)
+	}
+	return p
+}
+
+func realSbxPath() string {
+	p := os.Getenv("REALSBX_PATH")
+	if p == "" {
+		fmt.Fprintln(os.Stderr, "realagentwrapper: REALSBX_PATH not set")
+		os.Exit(1)
+	}
+	return p
+}
+
+// loadNames reads the set of sandbox names this test has recorded as its
+// own. A missing or unreadable state file is treated as an empty set, never
+// as "allow everything": every caller of loadNames rejects what it cannot
+// find in the returned set.
+func loadNames(path string) map[string]bool {
+	names := map[string]bool{}
+	data, err := os.ReadFile(path) //nolint:gosec // test-owned state file under t.TempDir()
+	if err != nil {
+		return names
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return names
+	}
+	for _, n := range list {
+		names[n] = true
+	}
+	return names
+}
+
+func recordName(path, name string) {
+	names := loadNames(path)
+	if names[name] {
+		return
+	}
+	names[name] = true
+	list := make([]string, 0, len(names))
+	for n := range names {
+		list = append(list, n)
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "realagentwrapper: marshal state: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "realagentwrapper: write state: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func reject(reason string) {
+	fmt.Fprintf(os.Stderr, "realagentwrapper: refused: %s\n", reason)
+	os.Exit(1)
+}
+
+func flagValue(args []string, flag string) (string, bool) {
+	for i, a := range args {
+		if a == flag && i+1 < len(args) {
+			return args[i+1], true
+		}
+	}
+	return "", false
+}
+
+// positionalAfter returns the first argument in args that is not a flag
+// (does not start with "-"), used to find a sandbox name passed as a bare
+// positional argument, such as "rm --force <name>".
+func positionalAfter(args []string) (string, bool) {
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			return a, true
+		}
+	}
+	return "", false
+}
+
+func forward(args []string) {
+	cmd := exec.Command(realSbxPath(), args...) //nolint:gosec // test-resolved real sbx path, validated argv
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = os.Environ()
+	err := cmd.Run()
+	if err == nil {
+		return
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		os.Exit(exitErr.ExitCode())
+	}
+	fmt.Fprintf(os.Stderr, "realagentwrapper: forward: %v\n", err)
+	os.Exit(1)
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 {
+		forward(args)
+		return
+	}
+	state := statePath()
+	switch args[0] {
+	case "ls":
+		if len(args) == 2 && args[1] == "-q" {
+			for name := range loadNames(state) {
+				fmt.Println(name)
+			}
+			return
+		}
+		reject("unsupported ls invocation")
+	case "run":
+		name, ok := flagValue(args, "--name")
+		if !ok {
+			reject("run without --name")
+		}
+		// Record before forwarding, so a create call that fails partway
+		// still leaves the name cleanable by a later "rm --force".
+		recordName(state, name)
+		forward(args)
+	case "rm":
+		for _, a := range args {
+			if a == "--all" {
+				reject("rm --all")
+			}
+		}
+		name, ok := positionalAfter(args[1:])
+		if !ok || !loadNames(state)[name] {
+			reject("rm of a sandbox this test did not create")
+		}
+		forward(args)
+	case "policy":
+		name, ok := flagValue(args, "--sandbox")
+		if !ok || !loadNames(state)[name] {
+			reject("policy for a sandbox this test did not create")
+		}
+		forward(args)
+	case "stop":
+		name, ok := positionalAfter(args[1:])
+		if !ok || !loadNames(state)[name] {
+			reject("stop of a sandbox this test did not create")
+		}
+		forward(args)
+	case "exec":
+		if len(args) < 2 {
+			reject("exec without a sandbox name")
+		}
+		name := args[1]
+		if !loadNames(state)[name] {
+			reject("exec on a sandbox this test did not create")
+		}
+		for _, a := range args[2:] {
+			if a == "claude" || a == "codex" {
+				probe := os.Getenv("REALSBX_PROBE_SCRIPT")
+				if probe == "" {
+					reject("agent launch with no probe script configured")
+				}
+				forward([]string{"exec", name, "sh", "-c", probe})
+				return
+			}
+		}
+		forward(args)
+	case "settings":
+		reject("settings command")
+	default:
+		reject("unrecognized command")
+	}
+}
