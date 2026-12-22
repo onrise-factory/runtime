@@ -230,3 +230,119 @@ func TestRecover_ManagedAttemptMultiStage_StrayLaunchDirectoryRejectsAdmission(t
 		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
 	}
 }
+
+// TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt
+// proves recovering A through an engine admitting only A never
+// delivers B's already-reserved-but-undelivered decision nor
+// reconciles C's Store-only crash intent: a Reopen scoped to one
+// attempt must never mutate another attempt's side effects, even
+// though Recover's single pass walks every row in the shared store.
+func TestRecover_ScopedExecutorNeverRedeliversOrReconcilesAnUnrelatedAttempt(t *testing.T) {
+	root, store := openRootedStore(t)
+
+	runB := createRun(t, store, "scope-b")
+	attemptB := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	engBSetup, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startDone := make(chan error, 1)
+	go func() { startDone <- engBSetup.Start(context.Background(), runB.ID, attemptB, "g1") }()
+	if err := <-startDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := getRun(t, store, runB.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("run B state = %q, want %q", got, core.RunWaitingApproval)
+	}
+	if _, err := engine.ReserveDecisionForTest(context.Background(), engBSetup, string(attemptB.ID), "alice", true); err != nil {
+		t.Fatal(err)
+	}
+	// engBSetup stays open and holds its executor lock: B is actively
+	// served by its own running engine when A reopens, not a dead one.
+	t.Cleanup(func() { _ = engBSetup.Close() })
+
+	runC := createRun(t, store, "scope-c")
+	attemptC := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	if err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		return tx.RecordAttemptIntent(context.Background(), runC.ID, attemptC)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runA := createRun(t, store, "scope-a")
+	attemptA := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	execA := &gatedExecutor{admit: func(_, attemptID string) bool { return attemptID == string(attemptA.ID) }}
+	engA, err := engine.Open(context.Background(), root, store, execA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engA.Close() }()
+	if err := store.WithTx(context.Background(), func(tx core.StoreTx) error {
+		return tx.RecordAttemptIntent(context.Background(), runA.ID, attemptA)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.RecordIntentOnlyAttemptForTest(engA, runA.ID, attemptA); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := engA.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runA.ID).State })
+
+	if got := getRun(t, store, runB.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("run B state = %q after A's Recover, want unchanged %q (B's decision must never be delivered by A's Reopen)", got, core.RunWaitingApproval)
+	}
+	if n, err := engine.CountApprovalNotificationsForTest(context.Background(), engBSetup, string(attemptB.ID)); err != nil {
+		t.Fatal(err)
+	} else if n != 0 {
+		t.Fatalf("approval notifications for B = %d after A's Recover, want 0 (A must never Send B's reserved decision)", n)
+	}
+	if got := getRun(t, store, runC.ID).State; got != core.RunQueued {
+		t.Fatalf("run C state = %q after A's Recover, want unchanged %q (C's Store-only intent must never be reconciled by A's Reopen)", got, core.RunQueued)
+	}
+}
+
+// TestRecover_LaterStageCommittedWithoutProvenLaunchFailsClosed proves
+// proveManagedLaunches fails closed when row's own worktree history
+// already carries a commit for a stage beyond the proven launch
+// prefix: durable evidence inconsistent with ownership's own evidence
+// must never admit a reset/replay from a stale shorter prefix.
+func TestRecover_LaterStageCommittedWithoutProvenLaunchFailsClosed(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "later-stage-committed")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &multiStepExecutor{steps: []string{"0/run_agent", "1/run_agent"}}
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	workDir := t.TempDir()
+	engine.SetWorkDirForTest(eng, func(string) string { return workDir })
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatal(err)
+	}
+	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
+	if _, err := shimRunGit(workDir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shimRunGit(workDir, "commit", "-q", "--allow-empty", "-m", "Onrise-Attempt: "+string(attempt.ID)+"\n\nOnrise-Stage: 1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n := exec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (an unproven later-stage commit must never admit)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
+	}
+}

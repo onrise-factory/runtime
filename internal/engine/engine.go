@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -577,7 +578,38 @@ func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool 
 			return false
 		}
 	}
+	// A stage beyond the proven prefix already committed means real
+	// progress outran ownership's own evidence -- fail closed rather
+	// than reset/replay from a stale shorter prefix.
+	for i := len(entries); i < len(steps); i++ {
+		if durableStageCommitted(row.WorkDir, row.AttemptID, i) {
+			return false
+		}
+	}
 	return true
+}
+
+// durableStageCommitted checks row's worktree for stage's commit
+// trailers (pipeline/git.go's convention), duplicated here since
+// pipeline imports engine.
+func durableStageCommitted(workDir, attemptID string, stage int) bool {
+	out, err := runGit(workDir, "log", "--format=%B%x00", "HEAD")
+	if err != nil {
+		return false
+	}
+	wantAttempt, wantStage := "Onrise-Attempt: "+attemptID, "Onrise-Stage: "+strconv.Itoa(stage)
+	for _, commit := range strings.Split(out, "\x00") {
+		var foundAttempt, foundStage bool
+		for _, line := range strings.Split(commit, "\n") {
+			line = strings.TrimSpace(line)
+			foundAttempt = foundAttempt || line == wantAttempt
+			foundStage = foundStage || line == wantStage
+		}
+		if foundAttempt && foundStage {
+			return true
+		}
+	}
+	return false
 }
 
 // attemptGate lets an executor refuse a specific attempt before
@@ -1084,7 +1116,8 @@ func (e *Engine) Recover(ctx context.Context) error {
 		// idempotency key (fix round 4 pass 2) makes this safe even if
 		// the earlier, crashed call's own dbos.Send had actually landed
 		// moments before the crash: redelivering adds no second message.
-		if row.Decided && !row.Delivered {
+		// Skip a row this executor isn't scoped to: A's Reopen must not notify B.
+		if row.Decided && !row.Delivered && e.admitsAttempt(row.RunID, row.AttemptID) {
 			run, err := e.getRun(ctx, row.RunID)
 			if err != nil {
 				return err
@@ -1107,7 +1140,9 @@ func (e *Engine) Recover(ctx context.Context) error {
 		return err
 	}
 	for _, sa := range storeAttempts {
-		if known[sa.AttemptID] {
+		// Also skip a row this executor isn't scoped to: A's Reopen
+		// must never reconcile an unrelated B's Store-only intent.
+		if known[sa.AttemptID] || !e.admitsAttempt(sa.RunID, sa.AttemptID) {
 			continue
 		}
 		if err := e.markNeedsReconcile(ctx, sa.RunID); err != nil {
