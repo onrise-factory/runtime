@@ -5,6 +5,7 @@ package ownership
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -29,7 +30,22 @@ const LaunchesSubdir = "launches"
 // durable generation GenerationFile persists. It does not create the
 // directory; a caller that needs it to exist calls os.MkdirAll itself.
 func AttemptDir(home, attempt string) string {
-	return filepath.Join(home, AttemptsSubdir, attempt)
+	return filepath.Join(home, AttemptsSubdir, "a-"+hex.EncodeToString([]byte(attempt)))
+}
+
+// validAttemptID limits caller-supplied IDs to portable, printable tokens.
+// Encoding them in AttemptDir also keeps differently cased IDs distinct on macOS.
+func validAttemptID(attempt string) bool {
+	if attempt == "" || len(attempt) > 100 {
+		return false
+	}
+	for _, c := range attempt {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // GenerationFile is the one file, under AttemptDir, holding the
@@ -43,14 +59,10 @@ func GenerationFile(home, attempt string) string {
 // LaunchDir's own base component, deterministic so a restart of the
 // same step reuses the same directory rather than minting a new one.
 func LaunchID(attempt, stepID string) (string, error) {
-	if attempt == "" || stepID == "" || strings.ContainsAny(attempt+stepID, "\x00\r\n") {
+	if !validAttemptID(attempt) || stepID == "" || len(stepID) > 126 || strings.ContainsAny(stepID, "\x00\r\n") {
 		return "", errors.New("ownership: invalid attempt or step id")
 	}
-	id := attempt + "#" + strings.ReplaceAll(stepID, "/", "_")
-	if id != filepath.Base(id) || id == "." || id == ".." {
-		return "", errors.New("ownership: invalid launch id")
-	}
-	return id, nil
+	return "l-" + hex.EncodeToString([]byte(stepID)), nil
 }
 
 // LaunchDir returns the ownership directory for one launch of attempt's
@@ -95,6 +107,9 @@ func BindGeneration(home, attempt string) (uint64, error) {
 // already-published path. A racing loser's Link fails with ErrExist
 // and reads back the winner's value instead of minting its own.
 func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err error) {
+	if !validAttemptID(attempt) {
+		return 0, false, errors.New("ownership: invalid attempt id")
+	}
 	dir := AttemptDir(home, attempt)
 	if err := ensureGenerationDir(home, dir); err != nil {
 		return 0, false, fmt.Errorf("ownership: prepare attempt directory: %w", err)
@@ -154,7 +169,20 @@ func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err
 // retry that only synced newly-created directories would silently skip
 // retrying that confirmation forever.
 func ensureGenerationDir(home, dir string) error {
+	attemptsDir := filepath.Join(home, AttemptsSubdir)
+	if err := rejectSymlink(attemptsDir); err != nil {
+		return err
+	}
+	if err := rejectSymlink(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return err
+	}
+	if err := rejectSymlink(attemptsDir); err != nil {
+		return err
+	}
+	if err := rejectSymlink(dir); err != nil {
 		return err
 	}
 	for cur := dir; cur != home; {
@@ -166,6 +194,20 @@ func ensureGenerationDir(home, dir string) error {
 			break
 		}
 		cur = parent
+	}
+	return nil
+}
+
+func rejectSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("ownership: symlink in attempt path: %s", path)
 	}
 	return nil
 }

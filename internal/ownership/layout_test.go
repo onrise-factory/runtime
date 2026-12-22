@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -189,6 +190,83 @@ func TestLaunchDir_RestartOfSameStepReusesTheSameDirectory(t *testing.T) {
 	}
 	if first != restarted {
 		t.Fatalf("restart derived %q, want reused %q", restarted, first)
+	}
+}
+
+func TestLaunchDir_UnambiguousOnCaseInsensitiveFilesystems(t *testing.T) {
+	home := t.TempDir()
+	steps := []string{"0/run_agent", "0_run_agent", "Run_Agent", "run_agent"}
+	seen := map[string]bool{}
+	for _, step := range steps {
+		path, err := LaunchDir(home, "attempt1", step)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := strings.ToLower(path)
+		if seen[key] {
+			t.Fatalf("step %q collides at %q", step, path)
+		}
+		seen[key] = true
+		if again, err := LaunchDir(home, "attempt1", step); err != nil || again != path {
+			t.Fatalf("restart of %q returned %q, %v; want %q", step, again, err, path)
+		}
+	}
+}
+
+func TestGeneration_RejectsUnsafeAttemptsWithoutWriting(t *testing.T) {
+	for _, attempt := range []string{"", ".", "..", "../escape", "a/b", `a\b`, "a\n", "a:b", "é"} {
+		t.Run(strconv.Quote(attempt), func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			for _, call := range []struct {
+				name string
+				fn   func() error
+			}{
+				{"reserve", func() error { _, _, err := ReserveGeneration(home, attempt); return err }},
+				{"bind", func() error { _, err := BindGeneration(home, attempt); return err }},
+			} {
+				if err := call.fn(); err == nil {
+					t.Errorf("%s accepted unsafe attempt %q", call.name, attempt)
+				}
+			}
+			entries, err := os.ReadDir(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("unsafe attempt %q mutated filesystem: %v", attempt, entries)
+			}
+		})
+	}
+}
+
+func TestGeneration_RejectsSymlinkedAttemptWithoutOutsideWrites(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, AttemptsSubdir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, AttemptDir(home, "safe")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReserveGeneration(home, "safe"); err == nil {
+		t.Fatal("reservation followed an attempt directory symlink")
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("reservation wrote outside home: %v", entries)
+	}
+}
+
+func TestAttemptDir_DistinguishesCaseOnMacOS(t *testing.T) {
+	home := t.TempDir()
+	a := strings.ToLower(AttemptDir(home, "Attempt"))
+	b := strings.ToLower(AttemptDir(home, "attempt"))
+	if a == b {
+		t.Fatalf("case-folded attempt paths collide: %q", a)
 	}
 }
 
