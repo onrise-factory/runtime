@@ -303,17 +303,29 @@ func boundedCmdWait(agent *exec.Cmd, timeout time.Duration) error {
 // zombie-aware scan below never runs, since it requires SIGKILL to
 // have actually reached every member.
 //
-// On every return path, the deferred reapAdoptedDescendants call runs
-// last, after the leader itself has already been reaped above (never
-// concurrently with that Wait): it cleans up any descendant that
-// escaped the signalled group entirely via setsid(2) and has since been
-// reparented to this process by the kernel (see becomeChildSubreaper).
-// That cleanup is independent of id's own ownership: it only ever acts
-// on a pid the kernel itself proves is this process's child, so it runs
-// unconditionally, and any error it reports is joined into cleanupErr
-// rather than ever silently dropped.
+// On every return path, the deferred adoption cleanup runs last and
+// only once waitErr proves the leader's own Wait genuinely, exclusively
+// completed -- nil, or a real *exec.ExitError, from waitConfirmedComplete.
+// boundedCmdWait can instead time out and return while its own
+// goroutine is still running the real agent.Wait() in the background,
+// with the leader pid potentially still alive and still this process's
+// direct (not yet reparented) child: reapAdoptedDescendants' /proc scan
+// has no way to tell that child apart from a genuinely adopted,
+// setsid'd orphan, since both are equally real children of self. Running
+// it against an unconfirmed Wait could rediscover and SIGKILL that
+// still-ambiguous leader -- via a second, concurrent waiter racing the
+// outstanding agent.Wait() on the very same pid -- defeating every
+// branch above that deliberately never signals on an unconfirmed or
+// stale identity. Once Wait is confirmed complete, the leader pid is
+// provably gone from /proc (reaped as part of that same completion), so
+// it can never again be mistaken for an adopted candidate, and nothing
+// else is still racing a Wait on it.
 func killAndConfirmAgent(agent *exec.Cmd, id Identity, timeout time.Duration) (waitErr, cleanupErr error) {
 	defer func() {
+		if !waitConfirmedComplete(waitErr) {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%w: leader wait not confirmed complete; adoption cleanup skipped to avoid signalling an ambiguous identity", ErrCleanupUncertain))
+			return
+		}
 		adoptCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		if err := reapAdoptedDescendants(adoptCtx); err != nil {
@@ -346,6 +358,22 @@ func killAndConfirmAgent(agent *exec.Cmd, id Identity, timeout time.Duration) (w
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return waitErr, pollGroupEmptyNoDeadline(ctx, id.GroupID)
+}
+
+// waitConfirmedComplete reports whether waitErr is the result of a
+// genuinely, exclusively completed Wait on the leader: nil, or a real
+// *exec.ExitError. Both mean the pid has actually been reaped and is
+// gone -- the only outcomes safe to follow with adoption cleanup. Any
+// other error, including boundedCmdWait's own "did not return within"
+// timeout, means a background goroutine may still be running the real
+// Wait on that same pid, which may still be alive: adoption must never
+// run against that ambiguity.
+func waitConfirmedComplete(waitErr error) bool {
+	if waitErr == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	return errors.As(waitErr, &exitErr)
 }
 
 func cleanupErrString(err error) string {

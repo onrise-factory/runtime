@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -32,7 +33,9 @@ func TestChildrenOf_FindsRealLiveChild(t *testing.T) {
 		t.Fatalf("waiting for helper ready signal: %v", err)
 	}
 
-	children, err := childrenOf(os.Getpid())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	children, err := childrenOf(ctx, os.Getpid())
 	if err != nil {
 		t.Fatalf("childrenOf: %v", err)
 	}
@@ -133,5 +136,109 @@ func TestReapAdoptedDescendants_ContextAlreadyDone_ReportsCleanupUncertain(t *te
 	cancel()
 	if err := reapAdoptedDescendants(ctx); !errors.Is(err, ErrCleanupUncertain) {
 		t.Fatalf("reapAdoptedDescendants = %v, want ErrCleanupUncertain", err)
+	}
+}
+
+// TestChildrenOf_ContextDoneDuringScan_ReturnsContextError proves the
+// /proc scan itself is bounded by ctx, checked on every entry, not only
+// once before or after the whole scan: with a real child present (so
+// the loop body actually runs) and ctx already done, childrenOf must
+// still report the context error rather than complete the scan and
+// return whatever it found.
+func TestChildrenOf_ContextDoneDuringScan_ReturnsContextError(t *testing.T) {
+	cmd := helperCommand("sleep-ignore-term")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+	buf := make([]byte, 6)
+	if _, err := stdout.Read(buf); err != nil {
+		t.Fatalf("waiting for helper ready signal: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := childrenOf(ctx, os.Getpid()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("childrenOf = %v, want context.Canceled", err)
+	}
+}
+
+// TestReapAdoptedDescendants_ContextExpiresDuringScan_NeverReportsSuccess
+// proves that a ctx deadline which expires during (or immediately after)
+// an otherwise-legitimate, genuinely empty childrenOf scan is never
+// silently accepted as a clean success: the scan's own result, however
+// clean, is only trustworthy if gathered within ctx's bound.
+func TestReapAdoptedDescendants_ContextExpiresDuringScan_NeverReportsSuccess(t *testing.T) {
+	orig := childrenOfFn
+	childrenOfFn = func(ctx context.Context, parent int) ([]int, error) {
+		children, err := orig(ctx, parent)
+		time.Sleep(300 * time.Millisecond)
+		return children, err
+	}
+	defer func() { childrenOfFn = orig }()
+
+	// 50ms is ample margin above any plausible setup/scheduling jitter
+	// for the ctx.Err() check at the very top of the loop (before
+	// childrenOfFn is even called) to still see time left, while
+	// childrenOfFn's own 300ms delay guarantees ctx is expired by the
+	// time it returns -- isolating the check this test targets (right
+	// after childrenOfFn, before trusting its result) from the
+	// pre-existing top-of-loop one.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := reapAdoptedDescendants(ctx); !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("reapAdoptedDescendants = %v, want ErrCleanupUncertain (ctx expired during the scan, even though the scan itself found nothing)", err)
+	}
+}
+
+// TestReapAdoptedDescendants_ProcScanMissesRealChild_FailsClosedViaKernelCheck
+// proves verifyNoChildrenRemainKernel's independent, /proc-free check is
+// what actually decides "clean", not childrenOf's /proc listing alone:
+// childrenOfFn is overridden to simulate a /proc view that misses a real,
+// live child entirely -- standing in for a remount or pid-namespace
+// mismatch, with no real mount ever touched, per the no-host-remounts
+// constraint -- and reapAdoptedDescendants must still fail closed rather
+// than trust that false "clean" report. It also proves the real child is
+// never touched in this scenario: the independent check only detects the
+// mismatch, it does not itself enumerate or signal anything.
+func TestReapAdoptedDescendants_ProcScanMissesRealChild_FailsClosedViaKernelCheck(t *testing.T) {
+	cmd := helperCommand("sleep-ignore-term")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+	buf := make([]byte, 6)
+	if _, err := stdout.Read(buf); err != nil {
+		t.Fatalf("waiting for helper ready signal: %v", err)
+	}
+
+	orig := childrenOfFn
+	childrenOfFn = func(ctx context.Context, parent int) ([]int, error) {
+		return nil, nil
+	}
+	defer func() { childrenOfFn = orig }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := reapAdoptedDescendants(ctx); !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("reapAdoptedDescendants = %v, want ErrCleanupUncertain: the independent kernel check must catch a /proc scan that missed a real child", err)
+	}
+
+	if err := syscall.Kill(cmd.Process.Pid, 0); err != nil {
+		t.Fatalf("child %d no longer alive after the false-clean scan: %v", cmd.Process.Pid, err)
 	}
 }

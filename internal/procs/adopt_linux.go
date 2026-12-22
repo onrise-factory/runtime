@@ -26,22 +26,32 @@ var errUntrustworthyProcListing = errors.New("procs: /proc listing cannot be tru
 // whose own immediate parent has since died. It loops because killing
 // one adopted descendant can itself orphan further descendants beneath
 // it -- a chain of setsid'd processes -- which only then reparent here
-// in turn; it ends only once a full scan finds none left, or ctx is
-// done, in which case the caller must treat the outcome as unresolved,
-// never as success, exactly like ErrCleanupUncertain elsewhere in this
-// package.
+// in turn; it ends only once a full scan finds none left AND an
+// independent kernel check agrees (see verifyNoChildrenRemainKernel), or
+// ctx is done, in which case the caller must treat the outcome as
+// unresolved, never as success, exactly like ErrCleanupUncertain
+// elsewhere in this package.
+//
+// ctx is rechecked after every childrenOf call, not only before it:
+// childrenOf's own /proc scan can take real time (an adversarially large
+// /proc, or just host contention), and a deadline that expired during
+// that scan must never be treated as though the result it returned --
+// clean or not -- was still gathered within bounds.
 func reapAdoptedDescendants(ctx context.Context) error {
 	self := os.Getpid()
 	for {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("%w: %v", ErrCleanupUncertain, err)
 		}
-		children, err := childrenOf(self)
+		children, err := childrenOfFn(ctx, self)
 		if err != nil {
 			return fmt.Errorf("%w: listing adopted descendants: %v", ErrCleanupUncertain, err)
 		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %v", ErrCleanupUncertain, err)
+		}
 		if len(children) == 0 {
-			return nil
+			return verifyNoChildrenRemainKernel()
 		}
 		for _, pid := range children {
 			if err := ctx.Err(); err != nil {
@@ -54,19 +64,32 @@ func reapAdoptedDescendants(ctx context.Context) error {
 	}
 }
 
+// childrenOfFn is childrenOf, called through a var so tests can simulate
+// a /proc view that misses a real child (standing in for a remount or
+// pid-namespace mismatch, with no actual mount ever touched) and prove
+// verifyNoChildrenRemainKernel's independent check catches it.
+var childrenOfFn = childrenOf
+
 // childrenOf lists the pids of every process /proc currently reports as
 // a direct child of parent (its /proc/<pid>/stat ppid, field 4). This is
 // only the cheap first filter reapAdoptedDescendants uses to find
 // candidates: it is never itself trusted as proof of custody, since the
 // listing can race a pid's own exit or reuse -- killAndReapOwnedChild
-// re-proves ownership through the kernel before signalling anything.
+// re-proves ownership through the kernel before signalling anything --
+// nor, on an empty result, as proof of absence: procListingIsComplete
+// only catches a hidepid/subset remount, not every way /proc can fail to
+// describe this process's own pid namespace (a /proc bind-mounted from
+// elsewhere, or remounted again after this check, for instance), so
+// reapAdoptedDescendants always cross-checks an empty result against the
+// kernel's own child bookkeeping before ever accepting it as final.
 //
 // Mirrors groupMembersAllZombieOrGone's own /proc scan: procListingIsComplete
 // is checked both before and after os.ReadDir for the same reason given
 // there (a hidepid/subset remount can land mid-scan), and a pid that
 // disappears between listing and reading its stat is skipped, not
-// treated as an error, via the same statErrMeansGone rule.
-func childrenOf(parent int) ([]int, error) {
+// treated as an error, via the same statErrMeansGone rule. ctx bounds the
+// scan itself, checked on every entry, not only before or after it.
+func childrenOf(ctx context.Context, parent int) ([]int, error) {
 	if !procListingIsComplete() {
 		return nil, errUntrustworthyProcListing
 	}
@@ -76,6 +99,9 @@ func childrenOf(parent int) ([]int, error) {
 	}
 	var children []int
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pid, convErr := strconv.Atoi(entry.Name())
 		if convErr != nil {
 			continue
@@ -95,6 +121,30 @@ func childrenOf(parent int) ([]int, error) {
 		return nil, errUntrustworthyProcListing
 	}
 	return children, nil
+}
+
+// verifyNoChildrenRemainKernel cross-checks a childrenOf scan that
+// reported zero candidates against the kernel's own child-reaper
+// bookkeeping, entirely independent of /proc: waitid(P_ALL, ...) with
+// WNOHANG|WNOWAIT|WALL returns ECHILD only when this process genuinely
+// has no children left at all -- live or already exited but unreaped,
+// ordinary children or clone-style thread children alike -- no matter
+// whether /proc is mounted at all, mounted with permissive options, for
+// this process's own pid namespace, or unchanged since startup. An empty
+// /proc scan is never, by itself, accepted as the final word that
+// cleanup is done: this is that required second, independent proof.
+// Anything else -- a real child the kernel still has that the scan
+// missed, or any error from the check itself -- fails closed as
+// ErrCleanupUncertain, never as a silently accepted "clean".
+func verifyNoChildrenRemainKernel() error {
+	err := unix.Waitid(unix.P_ALL, 0, nil, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT|unix.WALL, nil)
+	if errors.Is(err, unix.ECHILD) {
+		return nil
+	}
+	if err == nil {
+		return fmt.Errorf("%w: the kernel reports a child this process still owns that the /proc scan did not account for", ErrCleanupUncertain)
+	}
+	return fmt.Errorf("%w: independent kernel child-check failed: %v", ErrCleanupUncertain, err)
 }
 
 // killAndReapOwnedChild kills and reaps pid, a candidate childrenOf's
