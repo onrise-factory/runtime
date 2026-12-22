@@ -17,6 +17,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/testkit/fakeagent"
@@ -249,4 +250,53 @@ type executorAdapter struct{ core.Executor }
 
 func (a executorAdapter) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
 	return a.Executor.Run(ctx, input)
+}
+
+// TestRun_DefaultManagedBindingNeverHangsOnFreshAttempt is a bounded,
+// real pipeline reproduction of a deadlock this work caught directly
+// at the engine layer: binding Managed on a fresh attempt without ever
+// admitting it leaves the step parked (needs_reconcile) and Run itself
+// blocked forever, since nothing else in this process would call
+// AdmitManagedAttempt. Pipeline.Run wires engine.WithManagedGenerationProvider
+// by default, with no flag, so this is exercised on every real run, not
+// only in an isolated engine test. The bound below (well under the
+// test binary's own timeout) turns a reintroduced deadlock into a fast
+// failure instead of a hang that silently consumes the whole suite.
+func TestRun_DefaultManagedBindingNeverHangsOnFreshAttempt(t *testing.T) {
+	home, bare, manager := repoFixture(t)
+	agent := &editingAgent{edit: true}
+	gh := &recordingGitHub{}
+	p := newIntegrationPipeline(t, home, manager, agent, gh)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+
+	type outcome struct {
+		result RunResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := p.Run(context.Background(), load, "run-managed-bind", "HEAD")
+		done <- outcome{result, err}
+	}()
+
+	var out outcome
+	select {
+	case out = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Pipeline.Run did not return: a managed attempt bound without admission would park forever here")
+	}
+	if out.err != nil {
+		t.Fatal(out.err)
+	}
+	if out.result.Run.State != core.RunSucceeded {
+		t.Fatalf("run state = %q, want RunSucceeded", out.result.Run.State)
+	}
+	data, err := os.ReadFile(ownership.GenerationFile(home, string(out.result.Attempt.ID))) //nolint:gosec // test-only fixed path under repoFixture's own temp home
+	if err != nil {
+		t.Fatalf("attempt's generation was not bound durably: %v", err)
+	}
+	if strings.TrimSpace(string(data)) == "" || strings.TrimSpace(string(data)) == "0" {
+		t.Fatalf("generation file holds no usable value: %q", data)
+	}
+	_ = bare
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -95,9 +96,28 @@ func LaunchDir(home, attempt, stepID string) (string, error) {
 // generation over evidence that already exists (the same crash
 // matching host's own attemptGeneration guards against).
 func BindGeneration(home, attempt string) (uint64, error) {
+	generation, _, err := ReserveGeneration(home, attempt)
+	return generation, err
+}
+
+// ReserveGeneration is BindGeneration's own protocol (mint once via
+// O_EXCL, fsync file then directory, read back on a later call for the
+// same attempt), plus the one signal callers that must tell a brand-new
+// attempt apart from a restart or a replay cannot get any other way:
+// fresh is true only for the single call, across every process that
+// ever asks, that itself created attempt's GenerationFile. Every later
+// call -- another process, a crash-then-retry, or simply calling twice
+// in the same process -- finds the file already there and reports
+// fresh=false, even though it returns the identical value. A readable,
+// well-formed generation file is not, by itself, proof that this call
+// is the one that just reserved it: only fresh answers that, and a
+// caller that needs positive proof of a never-before-admitted attempt
+// (Factory #100 Gate 2) must check it instead of inferring newness from
+// the file's mere existence or writability.
+func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err error) {
 	dir := AttemptDir(home, attempt)
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
-		return 0, fmt.Errorf("ownership: prepare attempt directory: %w", err)
+		return 0, false, fmt.Errorf("ownership: prepare attempt directory: %w", err)
 	}
 	path := GenerationFile(home, attempt)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // runtime-owned ownership directory, never agent input
@@ -106,39 +126,39 @@ func BindGeneration(home, attempt string) (uint64, error) {
 		if genErr != nil {
 			_ = f.Close()
 			_ = os.Remove(path)
-			return 0, fmt.Errorf("ownership: mint generation: %w", genErr)
+			return 0, false, fmt.Errorf("ownership: mint generation: %w", genErr)
 		}
 		if _, writeErr := f.WriteString(strconv.FormatUint(generation, 10)); writeErr != nil {
 			_ = f.Close()
 			_ = os.Remove(path)
-			return 0, fmt.Errorf("ownership: persist generation: %w", writeErr)
+			return 0, false, fmt.Errorf("ownership: persist generation: %w", writeErr)
 		}
 		if syncErr := f.Sync(); syncErr != nil {
 			_ = f.Close()
 			_ = os.Remove(path)
-			return 0, fmt.Errorf("ownership: sync generation: %w", syncErr)
+			return 0, false, fmt.Errorf("ownership: sync generation: %w", syncErr)
 		}
 		if closeErr := f.Close(); closeErr != nil {
 			_ = os.Remove(path)
-			return 0, fmt.Errorf("ownership: persist generation: %w", closeErr)
+			return 0, false, fmt.Errorf("ownership: persist generation: %w", closeErr)
 		}
 		if syncErr := syncDir(dir); syncErr != nil {
-			return 0, fmt.Errorf("ownership: sync attempt directory: %w", syncErr)
+			return 0, false, fmt.Errorf("ownership: sync attempt directory: %w", syncErr)
 		}
-		return generation, nil
+		return generation, true, nil
 	}
 	if !os.IsExist(err) {
-		return 0, fmt.Errorf("ownership: open generation file: %w", err)
+		return 0, false, fmt.Errorf("ownership: open generation file: %w", err)
 	}
 	data, readErr := os.ReadFile(path) //nolint:gosec // runtime-owned ownership directory, never agent input
 	if readErr != nil {
-		return 0, fmt.Errorf("ownership: read generation: %w", readErr)
+		return 0, false, fmt.Errorf("ownership: read generation: %w", readErr)
 	}
 	generation, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
 	if parseErr != nil || generation == 0 {
-		return 0, fmt.Errorf("ownership: corrupt generation file %s", path)
+		return 0, false, fmt.Errorf("ownership: corrupt generation file %s", path)
 	}
-	return generation, nil
+	return generation, false, nil
 }
 
 // syncDir fsyncs dir itself, so a directory entry created in it (the
@@ -163,7 +183,12 @@ func newGeneration() (uint64, error) {
 		if _, err := rand.Read(buf[:]); err != nil {
 			return 0, fmt.Errorf("ownership: read random generation: %w", err)
 		}
-		if generation := binary.BigEndian.Uint64(buf[:]); generation != 0 {
+		// Mask off the sign bit: engine_attempts.generation is a SQLite
+		// INTEGER column, bound through the driver as a signed int64, so
+		// a full 64-bit value with its high bit set fails that bind
+		// outright rather than merely losing precision -- confirmed
+		// directly by a real pipeline-level test, not by inspection.
+		if generation := binary.BigEndian.Uint64(buf[:]) & math.MaxInt64; generation != 0 {
 			return generation, nil
 		}
 	}

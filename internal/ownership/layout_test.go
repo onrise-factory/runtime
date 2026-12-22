@@ -3,6 +3,7 @@
 package ownership
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -56,5 +57,76 @@ func TestBindGeneration_DifferentAttemptsGetDifferentGenerations(t *testing.T) {
 	}
 	if a == b {
 		t.Fatalf("two different attempts minted the same generation %d", a)
+	}
+}
+
+// TestReserveGeneration_ReportsFreshOnlyForTheMintingCall proves the
+// positive-proof signal Factory #100's admission wiring depends on: a
+// brand-new attempt's own first call is the only one that can ever
+// report fresh=true. A second call -- standing in for a restart or a
+// replay that finds this attempt's generation already on disk from an
+// earlier process -- must report fresh=false even though it still
+// returns the same value: missing evidence of staleness (a readable,
+// well-formed file) is not positive proof of newness, and must never
+// be treated as if it were.
+func TestReserveGeneration_ReportsFreshOnlyForTheMintingCall(t *testing.T) {
+	home := t.TempDir()
+	generation, fresh, err := ReserveGeneration(home, "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fresh {
+		t.Fatal("first-ever reservation reported fresh=false")
+	}
+	if generation == 0 {
+		t.Fatal("bound generation is zero")
+	}
+	again, fresh, err := ReserveGeneration(home, "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh {
+		t.Fatal("a reservation that found an existing generation file reported fresh=true")
+	}
+	if again != generation {
+		t.Fatalf("second reservation returned %d, want reused %d", again, generation)
+	}
+}
+
+// TestBindGeneration_IsReserveGenerationWithoutFreshness proves
+// BindGeneration (host's and callers that only need the value) is the
+// same durable protocol as ReserveGeneration, not a second,
+// independently maintained copy of it.
+func TestBindGeneration_IsReserveGenerationWithoutFreshness(t *testing.T) {
+	home := t.TempDir()
+	viaBind, err := BindGeneration(home, "attempt-shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viaReserve, _, err := ReserveGeneration(home, "attempt-shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if viaBind != viaReserve {
+		t.Fatalf("BindGeneration = %d, ReserveGeneration = %d, want equal", viaBind, viaReserve)
+	}
+}
+
+// TestReserveGeneration_FitsSQLiteSignedInteger proves a real bug this
+// work's own pipeline-level test caught directly: engine_attempts.generation
+// is a SQLite INTEGER column, which the driver binds as a signed int64,
+// and a full 64-bit random value with its high bit set fails that bind
+// outright ("values with high bit set are not supported"). Every minted
+// generation must fit in [1, math.MaxInt64], not the full uint64 range.
+func TestReserveGeneration_FitsSQLiteSignedInteger(t *testing.T) {
+	home := t.TempDir()
+	for i := range 64 {
+		generation, _, err := ReserveGeneration(home, "attempt-range-"+strconv.Itoa(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if generation == 0 || generation > math.MaxInt64 {
+			t.Fatalf("generation %d is outside SQLite's signed int64 range", generation)
+		}
 	}
 }

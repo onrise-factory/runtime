@@ -97,11 +97,16 @@ type Engine struct {
 
 	// managedGeneration, if set, supplies a durable, externally minted,
 	// non-zero generation for one attempt (never invented here:
-	// internal/ownership.BindGeneration, the same value host's own real
-	// launch later reads back). Start binds Managed and this generation
-	// atomically with its own bookkeeping row when set, instead of its
-	// legacy write, before dispatching to DBOS: see WithManagedGenerationProvider.
-	managedGeneration func(ctx context.Context, runID string, attempt core.Attempt) (uint64, error)
+	// internal/ownership.ReserveGeneration, the same value host's own
+	// real launch later reads back), plus fresh: positive proof that
+	// THIS call is the one that reserved it, never inferred from the
+	// file merely existing or being readable. Start binds Managed and
+	// this generation atomically with its own bookkeeping row when set,
+	// instead of its legacy write, before dispatching to DBOS -- and,
+	// only when fresh is true, admits it immediately, before anything
+	// can park waiting on an admission nothing in this process would
+	// otherwise ever grant. See WithManagedGenerationProvider.
+	managedGeneration func(ctx context.Context, runID string, attempt core.Attempt) (generation uint64, fresh bool, err error)
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
@@ -137,13 +142,27 @@ func WithPrelaunchCheck(check func() error) Option {
 // (bindManagedAttempt), instead of its legacy write, before this
 // package ever dispatches to DBOS -- a zero generation (missing proof)
 // or any other provider error fails Start closed, strictly before
-// ensureLaunched ever runs. provider must return the attempt's own
-// durable, externally minted generation (internal/ownership.BindGeneration);
-// it is never minted here, so this package and host's own later real
-// launch agree on one value without either reinventing the other's
-// minting logic. A nil provider (the default) leaves Start's existing,
-// unmanaged path unchanged.
-func WithManagedGenerationProvider(provider func(ctx context.Context, runID string, attempt core.Attempt) (uint64, error)) Option {
+// ensureLaunched ever runs.
+//
+// provider must return the attempt's own durable, externally minted
+// generation (internal/ownership.ReserveGeneration); it is never minted
+// here, so this package and host's own later real launch agree on one
+// value without either reinventing the other's minting logic. fresh
+// must be positive proof -- from that same reservation call, never
+// inferred from a file's mere existence or readability -- that this
+// attempt was never authorized before. Start trusts fresh, and only
+// fresh, to admit the bind immediately, before ensureRunning,
+// ensureLaunched or RunWorkflow ever run: every attempt Start starts
+// carries a brand-new AttemptID (core.NewAttemptID, called once per
+// attempt before Start), so fresh is normally always true here, and a
+// false result (this exact, newly-minted AttemptID collided with
+// existing on-disk evidence) is left unadmitted rather than ever
+// risking an unproven resume -- the existing per-step admission guard
+// then parks it (needs_reconcile, no signal) exactly as it already does
+// for any other unadmitted managed attempt, with no new engine code
+// needed for that path. A nil provider (the default) leaves Start's
+// existing, unmanaged path unchanged.
+func WithManagedGenerationProvider(provider func(ctx context.Context, runID string, attempt core.Attempt) (generation uint64, fresh bool, err error)) Option {
 	return func(e *Engine) { e.managedGeneration = provider }
 }
 
@@ -321,12 +340,26 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 	}
 	touched := false
 	if e.managedGeneration != nil {
-		generation, genErr := e.managedGeneration(ctx, runID, attempt)
+		generation, fresh, genErr := e.managedGeneration(ctx, runID, attempt)
 		if genErr != nil {
 			return genErr
 		}
 		if err := e.bindManagedAttempt(ctx, row, generation); err != nil {
 			return err
+		}
+		// Admit now, still strictly before ensureRunning/ensureLaunched/
+		// RunWorkflow below ever run, and only when fresh is the
+		// provider's own positive proof that this bind just reserved a
+		// never-before-authorized attempt: the one case Start itself
+		// can respond to without waiting on any outside verifier. A
+		// non-fresh bind is left unadmitted on purpose -- the step
+		// closure's own existing guard parks it safely if it is ever
+		// actually dispatched, rather than this call admitting evidence
+		// it never independently verified.
+		if fresh {
+			if err := e.AdmitManagedAttempt(ctx, attemptID); err != nil {
+				return err
+			}
 		}
 		touched = true
 	} else {

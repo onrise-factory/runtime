@@ -125,6 +125,12 @@ func ManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (ma
 	return row.Managed, row.Generation, nil
 }
 
+// AttemptAdmittedForTest re-reads attemptID's admitted marker directly
+// from engine_attempts, the same fresh read isAttemptAdmittedNow does.
+func AttemptAdmittedForTest(e *Engine, attemptID string) (bool, error) {
+	return e.isAttemptAdmittedNow(attemptID)
+}
+
 // AttemptWorkflowStatusForTest returns attemptID's current DBOS
 // workflow status directly, rather than inferring it from side effects.
 func AttemptWorkflowStatusForTest(e *Engine, attemptID string) (tdbos.WorkflowStatusType, error) {

@@ -10,6 +10,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/github"
+	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -90,7 +91,20 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	}
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: base, StartedAt: time.Now().UTC()}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec)
+	// Factory #100 Gate 2, activated by default (no flag): every attempt
+	// this call ever starts carries a brand-new AttemptID (just minted
+	// above), so ownership.ReserveGeneration's own fresh=true result is
+	// this call's positive proof -- not inferred from the file's mere
+	// existence -- that nothing could have authorized it before. Start
+	// binds that generation and admits on it immediately; see
+	// WithManagedGenerationProvider for why admitting here is safe only
+	// because of that proof, and what a non-fresh result (never expected
+	// on this, Run's own call path, but defended anyway) leaves parked.
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithManagedGenerationProvider(
+		func(_ context.Context, _ string, attempt core.Attempt) (uint64, bool, error) {
+			return ownership.ReserveGeneration(p.options.Home, string(attempt.ID))
+		},
+	))
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}
