@@ -164,10 +164,13 @@ func TestRunCheck_WorkingDirectory(t *testing.T) {
 func TestRunCheck_RejectWorkingDirectory(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "regular"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"../outside", outside, "link", "missing"} {
+	for _, path := range []string{"../outside", outside, "link", "missing", "regular"} {
 		t.Run(path, func(t *testing.T) {
 			marker := filepath.Join(root, "started")
 			got, err := New().RunCheck(context.Background(), csfs.Check{Command: []string{"touch started"}, CommandIsString: true, WorkingDirectory: path}, root)
@@ -194,12 +197,22 @@ func TestRunCommand_CancellationStopsChild(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "child")
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	type outcome struct {
 		attempt Attempt
 		err     error
 	}
 	done := make(chan outcome, 1)
+	finished := false
+	t.Cleanup(func() {
+		cancel()
+		if !finished {
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Error("command did not stop during cleanup")
+			}
+		}
+	})
 	go func() {
 		attempt, err := New(WithStopGrace(100*time.Millisecond)).RunCommand(ctx, Command{Argv: []string{"sleep 30 & echo $! > child; wait"}, IsString: true}, dir, 0)
 		done <- outcome{attempt, err}
@@ -209,11 +222,12 @@ func TestRunCommand_CancellationStopsChild(t *testing.T) {
 	for time.Now().Before(deadline) {
 		var err error
 		data, err = os.ReadFile(marker) //nolint:gosec // marker is inside the test-owned temporary directory
-		if err == nil {
+		if err == nil && strings.HasSuffix(string(data), "\n") {
 			break
 		}
 		select {
 		case result := <-done:
+			finished = true
 			t.Fatalf("command ended before child started: %+v", result)
 		case <-time.After(10 * time.Millisecond):
 		}
@@ -229,6 +243,7 @@ func TestRunCommand_CancellationStopsChild(t *testing.T) {
 	cancel()
 	select {
 	case result := <-done:
+		finished = true
 		if !errors.Is(result.err, context.Canceled) || !result.attempt.Cancelled || result.attempt.TimedOut || result.attempt.ExitCode != -1 {
 			t.Fatalf("outcome = %+v", result)
 		}

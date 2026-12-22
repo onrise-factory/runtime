@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	yaml "go.yaml.in/yaml/v3"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	yaml "go.yaml.in/yaml/v3"
 )
 
 func TestLoad_LinearPipeline_MapsStagesInPathOrder(t *testing.T) {

@@ -62,8 +62,10 @@ type Approval struct {
 
 // Check is one check gate, in declaration order.
 type Check struct {
-	Name                  string
-	Command               []string
+	Name    string
+	Command []string
+
+	// CommandIsString is true when command was a YAML scalar, not an argv sequence.
 	CommandIsString       bool
 	WorkingDirectory      string
 	TimeoutSeconds        int

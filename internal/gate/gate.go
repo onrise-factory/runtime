@@ -1,3 +1,4 @@
+// Package gate runs CSFS check commands and retries their failed attempts.
 package gate
 
 import (
@@ -173,6 +174,7 @@ func (r *Runner) RunCommand(ctx context.Context, command Command, dir string, ti
 	}
 	return attempt, errors.Join(observeErr, stopErr)
 }
+
 func commandEnv(dir string) []string {
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, v := range os.Environ() {
