@@ -68,11 +68,49 @@ func (p *Pipeline) Reopen(ctx context.Context, load LoadResult, runID string, at
 		opts = []engine.Option{engine.WithManagedGeneration(generation)}
 	}
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt, managed: managed, generation: generation}
-	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, opts...)
+	// exec itself trusts its own captured runID/attempt/factory for
+	// every path that does not read input's own RunID/AttemptID
+	// directly (worktree step-progress bookkeeping, the GitHub PR and
+	// comment targets, and the fenced-host admission check all do):
+	// it is built for this one attempt, not attempt-agnostic.
+	// Engine.Recover does not know that -- it inspects every row this
+	// home's engine_attempts table holds and dispatches whichever ones
+	// it decides are safe to replay through this exact Engine's own
+	// core.Executor, the same one for every attempt it ever touches.
+	// scoped refuses, before any delegation or side effect, a step for
+	// any attempt but the one Reopen was given: a second pending row
+	// this process did not call Reopen for is never silently run with
+	// this attempt's wrong worktree, run ID or factory.
+	scoped := &attemptScopedExecutor{runID: runID, attemptID: string(attempt.ID), inner: exec}
+	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, scoped, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("pipeline: open engine: %w", err)
 	}
 	return eng, nil
+}
+
+// attemptScopedExecutor wraps the real per-attempt compositeExecutor
+// Reopen built and refuses, before ever delegating to it, a step whose
+// RunID or AttemptID names a different attempt. It still reports
+// inner's own ManagedLaunchSteps so Engine's admission check keeps
+// seeing the real factory's launch-step manifest, not a default.
+type attemptScopedExecutor struct {
+	runID, attemptID string
+	inner            core.Executor
+}
+
+func (e *attemptScopedExecutor) Run(ctx context.Context, input core.StepInput) (core.StepResult, error) {
+	if input.RunID != e.runID || input.AttemptID != e.attemptID {
+		return core.StepResult{}, fmt.Errorf("pipeline: Reopen's executor is scoped to run %q attempt %q; refusing a step for run %q attempt %q", e.runID, e.attemptID, input.RunID, input.AttemptID)
+	}
+	return e.inner.Run(ctx, input)
+}
+
+func (e *attemptScopedExecutor) ManagedLaunchSteps() []string {
+	if provider, ok := e.inner.(interface{ ManagedLaunchSteps() []string }); ok {
+		return provider.ManagedLaunchSteps()
+	}
+	return nil
 }
 
 func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) error {
