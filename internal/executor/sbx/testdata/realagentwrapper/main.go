@@ -219,24 +219,52 @@ func main() {
 		}
 		forward(args)
 	case "exec":
-		if len(args) < 2 {
+		// Resolve the name by skipping any flag+value before it (such as
+		// "-e CODEX_HOME=x"): args[1] alone breaks once a flag precedes it.
+		rest := args[1:]
+		i := 0
+		for i < len(rest) && strings.HasPrefix(rest[i], "-") {
+			i += 2
+		}
+		if i >= len(rest) {
 			reject("exec without a sandbox name")
 		}
-		name := args[1]
+		name := rest[i]
 		if !loadNames(state)[name] {
 			reject("exec on a sandbox this test did not create")
 		}
-		for _, a := range args[2:] {
+		for j, a := range rest[i+1:] {
 			if a == "claude" || a == "codex" {
 				probe := os.Getenv("REALSBX_PROBE_SCRIPT")
 				if probe == "" {
 					reject("agent launch with no probe script configured")
 				}
-				forward([]string{"exec", name, "sh", "-c", probe})
+				// Keep everything up to the matched agent token, so flags
+				// before the name and the "env -u" prefix between the
+				// name and the agent survive into the substituted call.
+				forwardArgs := append([]string{"exec"}, rest[:i+1+j]...)
+				forwardArgs = append(forwardArgs, "sh", "-c", probe)
+				forward(forwardArgs)
 				return
 			}
 		}
 		forward(args)
+	case "secret":
+		// Forward only a read-only listing, scoped or global; every
+		// other secret subcommand is refused.
+		if len(args) == 5 && args[1] == "ls" && args[2] == "--sandbox" && args[4] == "--json" {
+			name := args[3]
+			if !loadNames(state)[name] {
+				reject("secret ls --sandbox for a sandbox this test did not create")
+			}
+			forward(args)
+			return
+		}
+		if len(args) == 4 && args[1] == "ls" && args[2] == "--global" && args[3] == "--json" {
+			forward(args)
+			return
+		}
+		reject(`secret: want exactly "secret ls --sandbox <name> --json" or "secret ls --global --json"`)
 	case "settings":
 		reject("settings command")
 	default:

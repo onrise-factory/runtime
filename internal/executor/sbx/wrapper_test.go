@@ -191,6 +191,72 @@ func TestRealAgentWrapperRefusesToClaimAnExistingName(t *testing.T) {
 	}
 }
 
+// TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe proves
+// exec substitution keeps every flag and the "env -u" prefix up to the
+// agent binary, instead of collapsing to "exec <name> sh -c <probe>".
+func TestRealAgentWrapperKeepsFlagsAndEnvPrefixWhenSubstitutingProbe(t *testing.T) {
+	wrapperBin, fakeTarget, stateFile, logFile := buildWrapperFixture(t)
+
+	name := "onrise-test-probe"
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "run", "claude", t.TempDir(), "--detach", "--name", name, "--skills", "off"); err != nil {
+		t.Fatalf("run: %v: %s", err, out)
+	}
+
+	probeEnv := []string{"REALSBX_PROBE_SCRIPT=probe-body"}
+	out, err := runWrapperFixtureWithEnv(t, wrapperBin, fakeTarget, stateFile, logFile, probeEnv,
+		"exec", "-e", "CODEX_HOME=/guest/codex", name, "env", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "codex", "exec", "--json", "-C", "/work")
+	if err != nil {
+		t.Fatalf("exec: %v: %s", err, out)
+	}
+	want := "exec -e CODEX_HOME=/guest/codex " + name + " env -u GH_TOKEN -u GITHUB_TOKEN sh -c probe-body"
+	if !logContains(t, logFile, want) {
+		t.Fatalf("fake target log = %q, want to contain %q", mustReadLog(t, logFile), want)
+	}
+	if logContains(t, logFile, "exec "+name+" sh -c probe-body") {
+		t.Fatal("wrapper collapsed the whole call, dropping flags and the env prefix")
+	}
+}
+
+// TestRealAgentWrapperForwardsSecretListingOnly proves the wrapper
+// forwards only the two read-only secret listing shapes, and refuses
+// every other secret subcommand without forwarding it.
+func TestRealAgentWrapperForwardsSecretListingOnly(t *testing.T) {
+	wrapperBin, fakeTarget, stateFile, logFile := buildWrapperFixture(t)
+
+	name := "onrise-test-secret"
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "run", "claude", t.TempDir(), "--detach", "--name", name, "--skills", "off"); err != nil {
+		t.Fatalf("run: %v: %s", err, out)
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "ls", "--sandbox", name, "--json"); err != nil {
+		t.Fatalf("secret ls --sandbox: %v: %s", err, out)
+	}
+	if !logContains(t, logFile, "secret ls --sandbox "+name+" --json") {
+		t.Fatalf("sandbox-scoped secret ls was not forwarded: log = %q", mustReadLog(t, logFile))
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "ls", "--global", "--json"); err != nil {
+		t.Fatalf("secret ls --global: %v: %s", err, out)
+	}
+	if !logContains(t, logFile, "secret ls --global --json") {
+		t.Fatalf("global secret ls was not forwarded: log = %q", mustReadLog(t, logFile))
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "set-custom", "github", "--sandbox", name); err == nil {
+		t.Fatalf("secret set-custom should have been rejected: %s", out)
+	}
+	if logContains(t, logFile, "set-custom") {
+		t.Fatal("a refused secret subcommand must not be forwarded")
+	}
+
+	if out, err := runWrapperFixture(t, wrapperBin, fakeTarget, stateFile, logFile, "secret", "ls", "--sandbox", "someone-elses", "--json"); err == nil {
+		t.Fatalf("secret ls for a sandbox this test did not create should have been rejected: %s", out)
+	}
+	if logContains(t, logFile, "someone-elses") {
+		t.Fatal("a refused secret ls must not be forwarded")
+	}
+}
+
 func runCallCount(t *testing.T, logFile string) int {
 	t.Helper()
 	return strings.Count(mustReadLog(t, logFile), "run claude")

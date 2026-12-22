@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -406,5 +407,247 @@ func TestRealSbx_NoAgentForwarded(t *testing.T) {
 			}
 			t.Logf("%s probe result: %+v", agent, result)
 		})
+	}
+}
+
+// githubTokenProbeScript reports in one JSON line whether GH_TOKEN and
+// GITHUB_TOKEN are present in itself, in a sh -c, and in a bash -lc.
+//nolint:gosec // a probe script that checks whether two env vars are set, not a credential
+const githubTokenProbeScript = `set -u
+present() {
+  eval "val=\${$1+x}"
+  if [ -n "$val" ]; then printf true; else printf false; fi
+}
+sh_present() {
+  sh -c "[ -n \"\${$1+x}\" ] && printf true || printf false"
+}
+bash_present() {
+  if command -v bash >/dev/null 2>&1; then
+    bash -lc "[ -n \"\${$1+x}\" ] && printf true || printf false"
+  else
+    printf false
+  fi
+}
+self_gh=$(present GH_TOKEN)
+self_ghtoken=$(present GITHUB_TOKEN)
+sh_gh=$(sh_present GH_TOKEN)
+sh_ghtoken=$(sh_present GITHUB_TOKEN)
+bash_gh=$(bash_present GH_TOKEN)
+bash_ghtoken=$(bash_present GITHUB_TOKEN)
+codex_home="${CODEX_HOME:-}"
+printf '{"self_gh_token":%s,"self_github_token":%s,"sh_gh_token":%s,"sh_github_token":%s,"bash_gh_token":%s,"bash_github_token":%s,"codex_home":"%s"}\n' \
+  "$self_gh" "$self_ghtoken" "$sh_gh" "$sh_ghtoken" "$bash_gh" "$bash_ghtoken" "$codex_home"
+`
+
+type githubTokenProbeResult struct {
+	SelfGHToken     bool   `json:"self_gh_token"`
+	SelfGitHubToken bool   `json:"self_github_token"`
+	ShGHToken       bool   `json:"sh_gh_token"`
+	ShGitHubToken   bool   `json:"sh_github_token"`
+	BashGHToken     bool   `json:"bash_gh_token"`
+	BashGitHubToken bool   `json:"bash_github_token"`
+	CodexHome       string `json:"codex_home"`
+}
+
+func parseGithubTokenProbeResult(t *testing.T, transcript []byte) githubTokenProbeResult {
+	t.Helper()
+	line := bytes.TrimSpace(transcript)
+	if idx := bytes.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	var result githubTokenProbeResult
+	if err := json.Unmarshal(line, &result); err != nil {
+		t.Fatalf("parse github token probe result %q: %v", line, err)
+	}
+	return result
+}
+
+// TestRealSbx_NoGitHubToken proves, against the real sbx, that a level 2
+// agent never sees either token, and that Run refuses to start one at
+// all once sbx has a stored GitHub secret that applies.
+func TestRealSbx_NoGitHubToken(t *testing.T) {
+	realPath := requireRealSbx(t)
+	wrapperDir := buildRealAgentWrapper(t)
+
+	stateFile := filepath.Join(t.TempDir(), "recorded-sandboxes.json")
+	if err := os.WriteFile(stateFile, []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("REALSBX_PATH", realPath)
+	t.Setenv("REALSBX_STATE", stateFile)
+	t.Setenv("REALSBX_PROBE_SCRIPT", githubTokenProbeScript)
+	// The wrapper forwards to REALSBX_PATH; the rest of PATH stays available.
+	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	suffix := randomHex(t, 4)
+	work := t.TempDir()
+
+	// Positive control: a sandbox made directly, not through Executor,
+	// keeps whatever sbx puts there by default.
+	ctrlName := "onrise-test-ghctrl-" + suffix
+	runSbx := func(args ...string) ([]byte, error) {
+		cmd := exec.Command("sbx", args...) //nolint:gosec // PATH-resolved to the test wrapper, fixed argv
+		return cmd.CombinedOutput()
+	}
+	if out, err := runSbx("run", "claude", work, "--detach", "--name", ctrlName, "--skills", "off"); err != nil {
+		t.Fatalf("create control sandbox: %v: %s", err, out)
+	}
+	ctrlRemoved := false
+	removeCtrl := func() {
+		if ctrlRemoved {
+			return
+		}
+		ctrlRemoved = true
+		if out, err := runSbx("rm", "--force", ctrlName); err != nil {
+			t.Errorf("remove control sandbox: %v: %s", err, out)
+		}
+	}
+	t.Cleanup(removeCtrl)
+	ctrlOut, err := runSbx("exec", ctrlName, "sh", "-c", githubTokenProbeScript)
+	if err != nil {
+		t.Fatalf("positive control probe: %v: %s", err, ctrlOut)
+	}
+	ctrl := parseGithubTokenProbeResult(t, ctrlOut)
+	removeCtrl()
+	if !ctrl.SelfGHToken || !ctrl.ShGHToken || !ctrl.BashGHToken {
+		t.Skip("positive control: GH_TOKEN was not set by sbx itself in every context on this machine; the token-absence claim cannot be shown here")
+	}
+	t.Logf("positive control probe result: %+v", ctrl)
+
+	// This test later stores its own secret and expects it alone to make
+	// Run stop; check up front that the machine has no global secret of
+	// its own that would already apply, so the whole test skips cleanly
+	// instead of failing inside Run.
+	globalCmd := exec.Command("sbx", "secret", "ls", "--global", "--json") //nolint:gosec // PATH-resolved to the test wrapper, fixed argv
+	globalOut, err := globalCmd.Output()
+	if err != nil {
+		t.Fatalf("list global secrets: %v", err)
+	}
+	secrets, custom, unclear := parseListing(globalOut)
+	if unclear {
+		t.Skip("machine's global secret listing is not clear")
+	}
+	for _, s := range secrets {
+		if *s.Type == "service" && *s.Name == "github" {
+			t.Skip("machine already has a global GitHub secret that applies")
+		}
+	}
+	for _, targets := range custom {
+		for _, target := range targets {
+			if githubSecretApplies(target) {
+				t.Skip("machine already has a global custom secret that applies")
+			}
+		}
+	}
+
+	expectedCodexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", expectedCodexHome)
+
+	for _, agent := range []string{"claude", "codex"} {
+		t.Run(agent, func(t *testing.T) {
+			e := newExecutor(t, "test-ghtoken-"+suffix+"-"+agent, agent)
+			var transcript bytes.Buffer
+			input := core.StepInput{
+				RunID:      "test-ghtoken-" + suffix + "-" + agent,
+				StepID:     "run_agent",
+				AttemptID:  agent,
+				WorkDir:    t.TempDir(),
+				Transcript: &transcript,
+			}
+			if agent == "codex" {
+				input.Args = []string{"codex"}
+			}
+			stepResult, err := e.Run(context.Background(), input)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if stepResult.Status != core.StepSucceeded {
+				t.Fatalf("Run status = %s, want %s", stepResult.Status, core.StepSucceeded)
+			}
+			result := parseGithubTokenProbeResult(t, transcript.Bytes())
+			if result.SelfGHToken || result.SelfGitHubToken {
+				t.Fatalf("token present in the agent's own environment: %+v", result)
+			}
+			if result.ShGHToken || result.ShGitHubToken {
+				t.Fatalf("token present in a sh -c started from the agent: %+v", result)
+			}
+			if result.BashGHToken || result.BashGitHubToken {
+				t.Fatalf("token present in a bash -lc started from the agent: %+v", result)
+			}
+			if agent == "codex" && result.CodexHome != expectedCodexHome {
+				t.Fatalf("CODEX_HOME = %q, want %q", result.CodexHome, expectedCodexHome)
+			}
+			t.Logf("%s probe result: %+v", agent, result)
+		})
+	}
+
+	// A stored secret that applies to the next sandbox name must stop
+	// Run before the agent starts, and still remove the sandbox.
+	secretRunID := "test-ghsecret-" + suffix
+	const secretAttemptID = "attempt"
+	e := newExecutor(t, secretRunID, secretAttemptID)
+	secretName, err := sandboxName(core.StepInput{RunID: secretRunID, AttemptID: secretAttemptID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A secret can be scoped to a sandbox name before that sandbox
+	// exists. Check first, so this test never stores over, or removes,
+	// something it did not create.
+	preOut, err := exec.Command(realPath, "secret", "ls", "--sandbox", secretName, "--json").Output() //nolint:gosec // resolved real sbx binary, fixed argv
+	if err != nil {
+		t.Fatalf("list secrets already scoped to the next sandbox: %v", err)
+	}
+	preSecrets, preCustom, preUnclear := parseListing(preOut)
+	if preUnclear {
+		t.Skip("secrets scoped to the next sandbox are not clear; skipping the applying-secret part")
+	}
+	if len(preSecrets) > 0 || len(preCustom) > 0 {
+		t.Skip("the next sandbox name already has a secret scoped to it; skipping the applying-secret part")
+	}
+
+	// An obviously fake value, scoped to this one sandbox and removed
+	// before the test ends.
+	const fakeSecretValue = "onrise-test-fake-github-pat-do-not-use-1234567890"
+	secretRemoved := false
+	removeSecret := func() {
+		if secretRemoved {
+			return
+		}
+		secretRemoved = true
+		cmd := exec.Command(realPath, "secret", "rm", "github", "--sandbox", secretName, "-f") //nolint:gosec // resolved real sbx binary, fixed argv
+		out, err := cmd.CombinedOutput()
+		// Run already removed the sandbox, which takes its secrets with
+		// it, so this is expected to find nothing to remove.
+		if err != nil && !strings.Contains(string(out), `no secret found for service "github"`) {
+			t.Errorf("remove fake secret: %v: %s", err, out)
+		}
+	}
+	t.Cleanup(removeSecret)
+	setCmd := exec.Command(realPath, "secret", "set", "github", "--sandbox", secretName, "-f") //nolint:gosec // resolved real sbx binary, fixed argv
+	setCmd.Stdin = strings.NewReader(fakeSecretValue)
+	if out, err := setCmd.CombinedOutput(); err != nil {
+		t.Fatalf("store fake secret: %v: %s", err, out)
+	}
+
+	_, err = e.Run(context.Background(), core.StepInput{RunID: secretRunID, StepID: "run_agent", AttemptID: secretAttemptID, WorkDir: t.TempDir()})
+	removeSecret()
+	var secretErr *GitHubSecretError
+	if !errors.As(err, &secretErr) {
+		t.Fatalf("error = %v, want *GitHubSecretError", err)
+	}
+	if secretErr.Unclear {
+		t.Fatalf("Unclear = true, want false")
+	}
+	if strings.Contains(err.Error(), fakeSecretValue) {
+		t.Fatal("fake secret value leaked into the returned error")
+	}
+	namesOut, err := runSbx("ls", "-q")
+	if err != nil {
+		t.Fatalf("ls -q: %v: %s", err, namesOut)
+	}
+	if strings.Contains(string(namesOut), secretName) {
+		t.Fatalf("sandbox %q still exists after an applying secret stopped the run", secretName)
 	}
 }
