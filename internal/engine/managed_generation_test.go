@@ -102,17 +102,13 @@ func TestStart_NonFreshBindParksRatherThanBlindlyAdmitting(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	admitted, err := engine.AttemptAdmittedForTest(eng, string(attempt.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if admitted {
+	if engine.AttemptAdmittedForTest(eng, string(attempt.ID)) {
 		t.Fatal("a non-fresh bind was admitted without independent verification")
 	}
 	if exec.calls.Load() != 0 {
 		t.Fatal("executor ran before any admission")
 	}
-	if err := eng.AdmitManagedAttempt(ctx, string(attempt.ID)); err != nil {
+	if err := eng.AdmitManagedAttempt(ctx, string(attempt.ID), 99); err != nil {
 		t.Fatal(err)
 	}
 }

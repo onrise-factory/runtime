@@ -14,8 +14,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
-// openRootedStore opens a fresh on-disk Store for tests that reopen
-// several Engines against the same root.
+// openRootedStore opens a fresh on-disk Store tests can reopen Engines against.
 func openRootedStore(t *testing.T) (string, core.Store) {
 	t.Helper()
 	root := t.TempDir()
@@ -25,6 +24,19 @@ func openRootedStore(t *testing.T) (string, core.Store) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return root, store
+}
+
+// reopenAndRecover opens a fresh Engine over root and calls Recover, simulating a restart.
+func reopenAndRecover(t *testing.T, root string, store core.Store, exec core.Executor) *engine.Engine {
+	t.Helper()
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	return eng
 }
 
 // pollUntil polls got, with a 2s bound, until it reports want.
@@ -42,7 +54,6 @@ func pollUntil(t *testing.T, want core.RunState, got func() core.RunState) {
 	}
 }
 
-// TestStart_AttemptAlreadyManaged_FailsClosedBeforeRunWorkflow proves Start never reaches RunWorkflow for an already-managed attempt ID.
 func TestStart_AttemptAlreadyManaged_FailsClosedBeforeRunWorkflow(t *testing.T) {
 	exec := &countedExecutor{}
 	eng, store := newTestEngine(t, exec)
@@ -62,37 +73,39 @@ func TestStart_AttemptAlreadyManaged_FailsClosedBeforeRunWorkflow(t *testing.T) 
 	}
 }
 
-// startParkedForAdmission starts run+attempt, marks it managed before
-// the step is ever checkpointed so runAttempt parks via awaitAdmission,
-// and returns with Start's goroutine still blocked.
-func startParkedForAdmission(t *testing.T, runName string) (eng *engine.Engine, store core.Store, run core.Run, attempt core.Attempt, exec *countedExecutor, startErr <-chan error) {
+// startParkedForAdmission starts run+attempt with gate, marks it managed (generation 33) before checkpointing so it parks; root lets a restart reopen it.
+func startParkedForAdmission(t *testing.T, runName, gate string) (root string, eng *engine.Engine, store core.Store, run core.Run, attempt core.Attempt, exec *countedExecutor, startErr <-chan error) {
 	t.Helper()
-	exec = &countedExecutor{}
-	eng, store = newTestEngine(t, exec)
+	root, store = openRootedStore(t)
 	run = createRun(t, store, runName)
 	attempt = core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 
+	exec = &countedExecutor{}
+	var err error
+	eng, err = engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
 	engine.SetIntentRecordedHookForTest(eng, func(_, attemptID string) error {
 		return engine.MarkManagedForTest(context.Background(), eng, attemptID, 33)
 	})
 
 	ch := make(chan error, 1)
-	go func() { ch <- eng.Start(context.Background(), run.ID, attempt, "") }()
+	go func() { ch <- eng.Start(context.Background(), run.ID, attempt, gate) }()
 	startErr = ch
 
 	pollUntil(t, core.RunNeedsReconcile, func() core.RunState { return getRun(t, store, run.ID).State })
 	if n := exec.calls.Load(); n != 0 {
 		t.Fatalf("executor calls while parked = %d, want 0 (uncheckpointed step must never run unproven)", n)
 	}
-	return eng, store, run, attempt, exec, startErr
+	return root, eng, store, run, attempt, exec, startErr
 }
 
-// TestRunAttempt_ManagedUnadmitted_ParksThenResumesOnceAdmitted proves a
-// parked attempt resumes and finishes once real admission arrives.
 func TestRunAttempt_ManagedUnadmitted_ParksThenResumesOnceAdmitted(t *testing.T) {
-	eng, store, run, attempt, exec, startErr := startParkedForAdmission(t, "managed-unadmitted-resumes")
+	_, eng, store, run, attempt, exec, startErr := startParkedForAdmission(t, "managed-unadmitted-resumes", "")
+	t.Cleanup(func() { _ = eng.Close() })
 
-	if err := eng.AdmitManagedAttempt(context.Background(), string(attempt.ID)); err != nil {
+	if err := eng.AdmitManagedAttempt(context.Background(), string(attempt.ID), 33); err != nil {
 		t.Fatalf("AdmitManagedAttempt: %v", err)
 	}
 	select {
@@ -111,10 +124,9 @@ func TestRunAttempt_ManagedUnadmitted_ParksThenResumesOnceAdmitted(t *testing.T)
 	}
 }
 
-// TestCancel_ManagedAttemptParkedForAdmission_ReachesCancelledWithin1s
-// proves Cancel interrupts awaitAdmission's poll promptly.
 func TestCancel_ManagedAttemptParkedForAdmission_ReachesCancelledWithin1s(t *testing.T) {
-	eng, store, run, attempt, _, startErr := startParkedForAdmission(t, "managed-unadmitted-cancelled")
+	_, eng, store, run, attempt, _, startErr := startParkedForAdmission(t, "managed-unadmitted-cancelled", "")
+	t.Cleanup(func() { _ = eng.Close() })
 
 	waiting := getRun(t, store, run.ID)
 	start := time.Now()
@@ -135,8 +147,75 @@ func TestCancel_ManagedAttemptParkedForAdmission_ReachesCancelledWithin1s(t *tes
 	}
 }
 
-// TestRecover_ManagedAttemptMissingWorkflow_MovesToNeedsReconcile proves
-// Recover parks a workflow-less managed attempt, then dispatches it once admitted.
+// TestRunAttempt_ManagedUnadmittedGated_ReachesWaitingApprovalAndSurvivesRestart proves the gated case reaches RunWaitingApproval legally, and a restart demands fresh proof again.
+func TestRunAttempt_ManagedUnadmittedGated_ReachesWaitingApprovalAndSurvivesRestart(t *testing.T) {
+	root, first, store, run, attempt, exec1, startErr := startParkedForAdmission(t, "managed-gated-unadmitted-restart", "g1")
+
+	if err := first.AdmitManagedAttempt(context.Background(), string(attempt.ID), 33); err != nil {
+		t.Fatalf("AdmitManagedAttempt: %v", err)
+	}
+	select {
+	case err := <-startErr:
+		if err != nil {
+			t.Fatalf("Start after admission: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start never resumed after admission")
+	}
+	if n := exec1.calls.Load(); n != 1 {
+		t.Fatalf("executor calls after admission = %d, want 1", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("run state after admission = %q, want %q (not a DBOS terminal ERROR)", got, core.RunWaitingApproval)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close (first): %v", err)
+	}
+
+	exec2 := &countedExecutor{}
+	second := reopenAndRecover(t, root, store, exec2)
+	t.Cleanup(func() { _ = second.Close() })
+	time.Sleep(200 * time.Millisecond)
+	if status, serr := engine.AttemptWorkflowStatusForTest(second, string(attempt.ID)); serr != nil {
+		t.Fatalf("AttemptWorkflowStatusForTest: %v", serr)
+	} else if status != tdbos.WorkflowStatusPending {
+		t.Fatalf("DBOS workflow status after restart = %q, want %q", status, tdbos.WorkflowStatusPending)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
+		t.Fatalf("run state after restart = %q, want unchanged %q", got, core.RunWaitingApproval)
+	}
+
+	// Fresh proof is mandatory again, even though the step already ran.
+	if err := second.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true); !errors.Is(err, engine.ErrManagedAttemptUnproven) {
+		t.Fatalf("Send before readmission: err = %v, want ErrManagedAttemptUnproven", err)
+	}
+	if _, _, decided, derr := engine.DecidedDecisionForTest(context.Background(), second, string(attempt.ID)); derr != nil {
+		t.Fatalf("DecidedDecisionForTest: %v", derr)
+	} else if decided {
+		t.Fatal("decision was reserved despite Send's managed guard refusing it")
+	}
+
+	if err := second.AdmitManagedAttempt(context.Background(), string(attempt.ID), 99); !errors.Is(err, engine.ErrManagedAttemptGenerationMismatch) {
+		t.Fatalf("AdmitManagedAttempt with wrong generation: err = %v, want ErrManagedAttemptGenerationMismatch", err)
+	}
+	if err := second.AdmitManagedAttempt(context.Background(), string(attempt.ID), 33); err != nil {
+		t.Fatalf("AdmitManagedAttempt (readmission): %v", err)
+	}
+	if err := second.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true); err != nil {
+		t.Fatalf("Send after readmission: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+	if n := exec2.calls.Load(); n != 0 {
+		t.Fatalf("executor calls on second instance = %d, want 0 (no stale re-execution)", n)
+	}
+	if n, cerr := engine.CountApprovalNotificationsForTest(context.Background(), second, string(attempt.ID)); cerr != nil {
+		t.Fatalf("CountApprovalNotificationsForTest: %v", cerr)
+	} else if n != 1 {
+		t.Fatalf("approval notifications = %d, want 1 (exactly once)", n)
+	}
+}
+
+// TestRecover_ManagedAttemptMissingWorkflow_MovesToNeedsReconcile proves Recover parks a workflow-less managed attempt, then dispatches it once admitted.
 func TestRecover_ManagedAttemptMissingWorkflow_MovesToNeedsReconcile(t *testing.T) {
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "recover-managed-missing")
@@ -165,14 +244,8 @@ func TestRecover_ManagedAttemptMissingWorkflow_MovesToNeedsReconcile(t *testing.
 
 	// A restart must be idempotent.
 	exec2 := &countedExecutor{}
-	second, err := engine.Open(context.Background(), root, store, exec2)
-	if err != nil {
-		t.Fatalf("engine.Open (second): %v", err)
-	}
+	second := reopenAndRecover(t, root, store, exec2)
 	t.Cleanup(func() { _ = second.Close() })
-	if err := second.Recover(context.Background()); err != nil {
-		t.Fatalf("Recover (second): %v", err)
-	}
 	if n := exec2.calls.Load(); n != 0 {
 		t.Fatalf("executor calls after second Recover = %d, want 0", n)
 	}
@@ -181,7 +254,7 @@ func TestRecover_ManagedAttemptMissingWorkflow_MovesToNeedsReconcile(t *testing.
 	}
 
 	// Real admission changes the outcome.
-	if err := second.AdmitManagedAttempt(context.Background(), string(attempt.ID)); err != nil {
+	if err := second.AdmitManagedAttempt(context.Background(), string(attempt.ID), 9); err != nil {
 		t.Fatalf("AdmitManagedAttempt: %v", err)
 	}
 	if err := second.Recover(context.Background()); err != nil {
@@ -193,7 +266,6 @@ func TestRecover_ManagedAttemptMissingWorkflow_MovesToNeedsReconcile(t *testing.
 	}
 }
 
-// TestRecover_ManagedAttemptMissingWorkflowAlreadyTerminal_LeftUntouched proves a run already terminal before Recover observes it is untouched.
 func TestRecover_ManagedAttemptMissingWorkflowAlreadyTerminal_LeftUntouched(t *testing.T) {
 	eng, store := newTestEngine(t, &countedExecutor{})
 	run := createRun(t, store, "recover-managed-missing-terminal")
@@ -246,10 +318,7 @@ func startManagedMidFlight(t *testing.T, root string, store core.Store, runName 
 	return run, attempt
 }
 
-// assertReplayStaysParked opens a fresh Engine over root, Recovers, and
-// asserts the managed attempt's step never reruns and the run stays
-// waiting_approval -- the shared check both a first and a second restart
-// below need.
+// assertReplayStaysParked recovers over root and asserts the step never reruns and the run stays waiting_approval.
 func assertReplayStaysParked(t *testing.T, root string, store core.Store, runID, label string) *engine.Engine {
 	t.Helper()
 	exec := &countedExecutor{}
@@ -270,10 +339,7 @@ func assertReplayStaysParked(t *testing.T, root string, store core.Store, runID,
 	return eng
 }
 
-// TestRecover_ManagedAttemptMidFlightReplay_StaysPendingWithoutRunningStep
-// proves a managed attempt's PENDING workflow resumes its recorded Recv
-// like an unmanaged wait, never rerunning its step, idempotently across
-// a second restart too.
+// TestRecover_ManagedAttemptMidFlightReplay_StaysPendingWithoutRunningStep proves a PENDING workflow resumes its Recv like an unmanaged wait, idempotently across a restart.
 func TestRecover_ManagedAttemptMidFlightReplay_StaysPendingWithoutRunningStep(t *testing.T) {
 	root, store := openRootedStore(t)
 	run, attempt := startManagedMidFlight(t, root, store, "recover-managed-midflight")
@@ -294,20 +360,12 @@ func TestRecover_ManagedAttemptMidFlightReplay_StaysPendingWithoutRunningStep(t 
 	t.Cleanup(func() { _ = third.Close() })
 }
 
-// TestWaitForEvent_ManagedAttemptMidFlight_TimesOutRatherThanReportingDone
-// proves WaitForEvent times out rather than reporting done.
 func TestWaitForEvent_ManagedAttemptMidFlight_TimesOutRatherThanReportingDone(t *testing.T) {
 	root, store := openRootedStore(t)
 	run, attempt := startManagedMidFlight(t, root, store, "wait-managed-midflight")
 
-	second, err := engine.Open(context.Background(), root, store, &countedExecutor{})
-	if err != nil {
-		t.Fatalf("engine.Open (second): %v", err)
-	}
+	second := reopenAndRecover(t, root, store, &countedExecutor{})
 	t.Cleanup(func() { _ = second.Close() })
-	if err := second.Recover(context.Background()); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
 	time.Sleep(300 * time.Millisecond) // let the async replay fully settle
 
 	if err := second.WaitForEvent(context.Background(), run.ID, string(attempt.ID)); err == nil {
@@ -341,8 +399,7 @@ func startManagedWithGate(t *testing.T, runName string, generation uint64) (eng 
 	return eng, store, run, attempt, exec
 }
 
-// TestSend_ManagedAttemptMidFlight_RefusesThenSucceedsOnceAdmitted proves
-// Send refuses before reserving, then the same retried Send succeeds once admitted, with no duplicate notification.
+// TestSend_ManagedAttemptMidFlight_RefusesThenSucceedsOnceAdmitted proves Send refuses before reserving, then succeeds once admitted, no duplicate notification.
 func TestSend_ManagedAttemptMidFlight_RefusesThenSucceedsOnceAdmitted(t *testing.T) {
 	eng, store, run, attempt, exec := startManagedWithGate(t, "send-managed-midflight", 21)
 
@@ -356,7 +413,7 @@ func TestSend_ManagedAttemptMidFlight_RefusesThenSucceedsOnceAdmitted(t *testing
 		t.Fatal("decision was reserved despite Send's managed guard refusing it")
 	}
 
-	if err := eng.AdmitManagedAttempt(context.Background(), string(attempt.ID)); err != nil {
+	if err := eng.AdmitManagedAttempt(context.Background(), string(attempt.ID), 21); err != nil {
 		t.Fatalf("AdmitManagedAttempt: %v", err)
 	}
 	if err := eng.Send(context.Background(), run.ID, "g1", string(attempt.ID), "alice", true); err != nil {
@@ -373,7 +430,6 @@ func TestSend_ManagedAttemptMidFlight_RefusesThenSucceedsOnceAdmitted(t *testing
 	}
 }
 
-// TestSend_ConcurrentOnManagedAttempt_BothRefuseNothingReserved proves two concurrent Sends both refuse, neither reaching reserveDecision.
 func TestSend_ConcurrentOnManagedAttempt_BothRefuseNothingReserved(t *testing.T) {
 	eng, _, run, attempt, exec := startManagedWithGate(t, "send-managed-concurrent", 44)
 
@@ -403,19 +459,12 @@ func TestSend_ConcurrentOnManagedAttempt_BothRefuseNothingReserved(t *testing.T)
 	}
 }
 
-// TestCancel_ManagedAttemptMidFlight_ReachesCancelledWithin1s proves an ordinary approval wait never blocks cancellation.
 func TestCancel_ManagedAttemptMidFlight_ReachesCancelledWithin1s(t *testing.T) {
 	root, store := openRootedStore(t)
 	run, attempt := startManagedMidFlight(t, root, store, "cancel-managed-midflight")
 
-	second, err := engine.Open(context.Background(), root, store, &countedExecutor{})
-	if err != nil {
-		t.Fatalf("engine.Open (second): %v", err)
-	}
+	second := reopenAndRecover(t, root, store, &countedExecutor{})
 	t.Cleanup(func() { _ = second.Close() })
-	if err := second.Recover(context.Background()); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
 	time.Sleep(200 * time.Millisecond) // let the replay actually reach the Recv
 
 	waiting := getRun(t, store, run.ID)

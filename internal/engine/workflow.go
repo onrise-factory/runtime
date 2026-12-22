@@ -58,19 +58,15 @@ func ensureEngineTables(db *sql.DB) error {
 		decision_approved INTEGER NOT NULL DEFAULT 0,
 		delivered         INTEGER NOT NULL DEFAULT 0,
 		managed           INTEGER NOT NULL DEFAULT 0,
-		generation        INTEGER NOT NULL DEFAULT 0,
-		admitted          INTEGER NOT NULL DEFAULT 0
+		generation        INTEGER NOT NULL DEFAULT 0
 	)`)
 	if err != nil {
 		return fmt.Errorf("engine: create engine_attempts table: %w", err)
 	}
-	// Additive columns for an onrise.db an older binary created, before
-	// Gate 2 existed. "duplicate column name" means a fresh or already
-	// migrated table, left untouched; DEFAULT backfills every row.
+	// Additive columns for an older-binary onrise.db; already-migrated is a no-op.
 	for _, alter := range []string{
 		`ALTER TABLE engine_attempts ADD COLUMN managed INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE engine_attempts ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE engine_attempts ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := db.Exec(alter); err != nil && !isDuplicateColumnErr(err) {
 			return fmt.Errorf("engine: migrate engine_attempts table: %w", err)
@@ -87,12 +83,8 @@ func isUniqueConstraintErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
-// saveAttemptRow writes row's legacy (unmanaged) bookkeeping: an insert
-// for a fresh attempt ID, or -- guarded by the WHERE clause -- an update
-// for one that already exists but is still unmanaged. If attempt_id
-// already names a managed row, the UPDATE changes nothing, reported as
-// touched=false, never erroring: Start checks touched itself to treat
-// the no-op as a conflict; the intent-only write can ignore it.
+// saveAttemptRow inserts or updates row's legacy bookkeeping, guarded by
+// WHERE to a no-op (touched=false) against an already-managed row.
 func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) (touched bool, err error) {
 	result, err := e.db.ExecContext(ctx,
 		`INSERT INTO engine_attempts (attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered)
@@ -119,10 +111,8 @@ func (e *Engine) saveAttemptRow(ctx context.Context, row attemptRow) (touched bo
 	return n != 0, nil
 }
 
-// bindManagedAttempt atomically inserts row with an explicit managed
-// marker and generation binding; zero generation is refused as missing
-// proof. A row already present for row.AttemptID, managed or legacy, is
-// left untouched and reported as ErrManagedAttemptConflict.
+// bindManagedAttempt atomically inserts row managed at generation (zero
+// refused); any existing row is left untouched, ErrManagedAttemptConflict.
 func (e *Engine) bindManagedAttempt(ctx context.Context, row attemptRow, generation uint64) error {
 	if generation == 0 {
 		return fmt.Errorf("%w: attempt %s", ErrManagedProofRequired, row.AttemptID)
@@ -149,8 +139,7 @@ func (e *Engine) bindManagedAttempt(ctx context.Context, row attemptRow, generat
 	return nil
 }
 
-// isAttemptManagedNow re-reads attemptID's managed marker fresh, never
-// trusting a row loaded earlier in a long-lived runAttempt execution.
+// isAttemptManagedNow re-reads attemptID's managed marker fresh.
 func (e *Engine) isAttemptManagedNow(attemptID string) (bool, error) {
 	var managed bool
 	err := e.db.QueryRowContext(context.Background(),
@@ -162,33 +151,23 @@ func (e *Engine) isAttemptManagedNow(attemptID string) (bool, error) {
 	return managed, nil
 }
 
-// isAttemptAdmittedNow re-reads attemptID's admitted marker fresh, set
-// only by AdmitManagedAttempt (engine.go).
-func (e *Engine) isAttemptAdmittedNow(attemptID string) (bool, error) {
-	var admitted bool
-	err := e.db.QueryRowContext(context.Background(),
-		`SELECT admitted FROM engine_attempts WHERE attempt_id = ?`, attemptID,
-	).Scan(&admitted)
-	if err != nil {
-		return false, fmt.Errorf("engine: check admitted marker for attempt %s: %w", attemptID, err)
-	}
-	return admitted, nil
+// isAttemptAdmittedNow reports whether attemptID is admitted in this
+// process's own lifetime -- never stale, since admitted isn't persisted.
+func (e *Engine) isAttemptAdmittedNow(attemptID string) bool {
+	_, ok := e.admitted.Load(attemptID)
+	return ok
 }
 
-// admissionPollInterval is plain application polling, not a DBOS
-// primitive, so it never affects step-index sequencing.
+// admissionPollInterval is plain polling, not a DBOS primitive.
 const admissionPollInterval = 20 * time.Millisecond
 
-// awaitAdmission marks runID needs_reconcile, then blocks until
-// attemptID's admitted marker becomes true or ctx is cancelled.
+// awaitAdmission marks runID needs_reconcile, then blocks until admitted or ctx is cancelled.
 func (e *Engine) awaitAdmission(ctx context.Context, runID, attemptID string) error {
 	if err := e.markNeedsReconcile(context.Background(), runID); err != nil {
 		return err
 	}
 	for {
-		if admitted, err := e.isAttemptAdmittedNow(attemptID); err != nil {
-			return err
-		} else if admitted {
+		if e.isAttemptAdmittedNow(attemptID) {
 			return nil
 		}
 		select {
@@ -199,23 +178,17 @@ func (e *Engine) awaitAdmission(ctx context.Context, runID, attemptID string) er
 	}
 }
 
-// parkForAdmission wraps awaitAdmission with Cancel's own
-// beginStepExec interruption, for call sites outside RunAsStep.
+// parkForAdmission wraps awaitAdmission with Cancel's beginStepExec, for call sites outside RunAsStep.
 func (e *Engine) parkForAdmission(runID, attemptID string) error {
 	ctx, endStepExec := e.beginStepExec(attemptID)
 	defer endStepExec()
 	return e.awaitAdmission(ctx, runID, attemptID)
 }
 
-// awaitAdmissionIfUnproven guards runAttempt's three decision points: a
-// no-op unless managed and unadmitted, parkForAdmission otherwise.
+// awaitAdmissionIfUnproven guards runAttempt's decision points: a no-op unless managed and unadmitted.
 func (e *Engine) awaitAdmissionIfUnproven(attemptID, runID string) error {
 	managed, err := e.isAttemptManagedNow(attemptID)
-	if err != nil || !managed {
-		return err
-	}
-	admitted, err := e.isAttemptAdmittedNow(attemptID)
-	if err != nil || admitted {
+	if err != nil || !managed || e.isAttemptAdmittedNow(attemptID) {
 		return err
 	}
 	return e.parkForAdmission(runID, attemptID)
@@ -224,8 +197,8 @@ func (e *Engine) awaitAdmissionIfUnproven(attemptID, runID string) error {
 func (e *Engine) loadAttemptRow(ctx context.Context, attemptID string) (attemptRow, error) {
 	row := attemptRow{AttemptID: attemptID}
 	err := e.db.QueryRowContext(ctx,
-		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation, admitted FROM engine_attempts WHERE attempt_id = ?`, attemptID,
-	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation, &row.Admitted)
+		`SELECT run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation FROM engine_attempts WHERE attempt_id = ?`, attemptID,
+	).Scan(&row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation)
 	if err != nil {
 		if isNoRows(err) {
 			return attemptRow{}, err
@@ -276,7 +249,7 @@ func (e *Engine) reserveDecision(ctx context.Context, attemptID, approver string
 }
 
 func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
-	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation, admitted FROM engine_attempts`)
+	rows, err := e.db.QueryContext(ctx, `SELECT attempt_id, run_id, gate, base_commit, work_dir, decided, decision_approver, decision_approved, delivered, managed, generation FROM engine_attempts`)
 	if err != nil {
 		return nil, fmt.Errorf("engine: list attempts: %w", err)
 	}
@@ -285,7 +258,7 @@ func (e *Engine) listAttempts(ctx context.Context) ([]attemptRow, error) {
 	var out []attemptRow
 	for rows.Next() {
 		var row attemptRow
-		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation, &row.Admitted); err != nil {
+		if err := rows.Scan(&row.AttemptID, &row.RunID, &row.Gate, &row.BaseCommit, &row.WorkDir, &row.Decided, &row.DecisionApprover, &row.DecisionApproved, &row.Delivered, &row.Managed, &row.Generation); err != nil {
 			return nil, fmt.Errorf("engine: scan attempt row: %w", err)
 		}
 		out = append(out, row)
@@ -320,10 +293,7 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		return attemptResult{}, fmt.Errorf("engine: workflow for attempt %s: %w", input.AttemptID, err)
 	}
 
-	// RunAsStep and the Recv below always run unconditionally, never
-	// preceded by a new DBOS primitive: step index is call order, and a
-	// new primitive ahead of either would collide with replay. Managed
-	// is instead checked fresh at every point that runs live work.
+	// Step index is call order; managed is checked fresh inside instead.
 	result, err := tdbos.RunAsStep(ctx, func(context.Context) (core.StepResult, error) {
 		// RunAsStep's own ctx is tied to the DBOS workflow's context, not
 		// to a per-step cancellation this package controls directly
@@ -333,18 +303,11 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		// can find it.
 		stepCtx, endStepExec := e.beginStepExec(input.AttemptID)
 		defer endStepExec()
-		// Only runs when the step has no checkpoint yet. Parking here
-		// (not denying) means an admitted attempt falls through to the
-		// same e.runStep below, so the checkpoint is always real.
 		if managed, merr := e.isAttemptManagedNow(input.AttemptID); merr != nil {
 			return core.StepResult{}, merr
-		} else if managed {
-			if admitted, aerr := e.isAttemptAdmittedNow(input.AttemptID); aerr != nil {
-				return core.StepResult{}, aerr
-			} else if !admitted {
-				if err := e.awaitAdmission(stepCtx, row.RunID, input.AttemptID); err != nil {
-					return core.StepResult{}, err
-				}
+		} else if managed && !e.isAttemptAdmittedNow(input.AttemptID) {
+			if err := e.awaitAdmission(stepCtx, row.RunID, input.AttemptID); err != nil {
+				return core.StepResult{}, err
 			}
 		}
 		return e.runStep(stepCtx, row)
@@ -373,14 +336,8 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		return attemptResult{Done: true}, nil
 	}
 
-	// ensureState, not updateRunState: on a DBOS replay (a real process
-	// restart, or Launch()'s own recovery pass), this plain-code line
-	// re-executes every time before Recv is reached, even though the
-	// step above is not rerun — without the idempotent check, a second
-	// identical transition to a state the run is already durably in
-	// would fail core's "no transition from a state to itself" rule and
-	// the workflow would end up ERROR instead of still waiting.
-	if err := e.ensureState(context.Background(), row.RunID, core.RunWaitingApproval); err != nil {
+	// Not a bare ensureState: the run may still be in RunNeedsReconcile here.
+	if err := e.ensureWaitingApproval(context.Background(), row.RunID); err != nil {
 		return attemptResult{}, err
 	}
 	e.signalWaiter(input.AttemptID, waitSignal{waitingApproval: true})
@@ -390,8 +347,6 @@ func (e *Engine) runAttempt(ctx tdbos.Context, input attemptInput) (attemptResul
 		return attemptResult{}, err
 	}
 
-	// A decision for a managed, unadmitted attempt must park here, not
-	// act on it: used below only once (and if) admission arrives.
 	if err := e.awaitAdmissionIfUnproven(input.AttemptID, row.RunID); err != nil {
 		return attemptResult{}, err
 	}
@@ -452,27 +407,32 @@ func (e *Engine) runStep(ctx context.Context, row attemptRow) (core.StepResult, 
 	return result, nil
 }
 
-// finishRun moves row's run to its terminal state, idempotently,
-// routing through RunRunning first when needed -- core's transition
-// table forbids a direct RunNeedsReconcile -> terminal move, the state
-// a parked managed attempt sits in. The bookkeeping row itself is kept,
-// not deleted: Send's duplicate check (S06) and Cancel's terminal-run
-// no-op (S07) need it readable after terminal, and a terminal row is
-// harmless for Recover -- it finds the workflow already exists.
-func (e *Engine) finishRun(ctx context.Context, row attemptRow, to core.RunState) error {
-	run, err := e.getRun(ctx, row.RunID)
+// ensureViaRunning moves runID to to, routing through RunRunning first
+// when needed (core's table allows no other move out of RunNeedsReconcile).
+func (e *Engine) ensureViaRunning(ctx context.Context, runID string, to core.RunState) error {
+	run, err := e.getRun(ctx, runID)
 	if err != nil {
 		return err
 	}
 	if run.State.IsTerminal() {
 		return nil
 	}
-	if run.State != core.RunRunning {
-		if err := e.ensureState(ctx, row.RunID, core.RunRunning); err != nil {
+	if run.State != core.RunRunning && run.State != to {
+		if err := e.ensureState(ctx, runID, core.RunRunning); err != nil {
 			return err
 		}
 	}
-	return e.ensureState(ctx, row.RunID, to)
+	return e.ensureState(ctx, runID, to)
+}
+
+// finishRun moves row's run to its terminal state; the row is kept, not deleted.
+func (e *Engine) finishRun(ctx context.Context, row attemptRow, to core.RunState) error {
+	return e.ensureViaRunning(ctx, row.RunID, to)
+}
+
+// ensureWaitingApproval lets a managed attempt resuming from RunNeedsReconcile reach it legally, not DBOS ERROR.
+func (e *Engine) ensureWaitingApproval(ctx context.Context, runID string) error {
+	return e.ensureViaRunning(ctx, runID, core.RunWaitingApproval)
 }
 
 // recordApprovalAndFinish records the delivered decision as a counted
