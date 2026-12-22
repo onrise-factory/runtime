@@ -58,11 +58,13 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// evidence (internal/ownership.AttemptDir, host.Executor's default
 	// fenced launch) is governed by that evidence alone, never the
 	// legacy numeric-group sweep below -- "no numeric restart sweep for
-	// governed attempts" (design notes at c104b9b). ownershipForced is
-	// set only for currentAttempt, the one attempt whose step state
-	// actually drives the decision below; an unproven attempt the
-	// current step record does not name has nothing left to replay or
-	// reconcile on its own.
+	// governed attempts" (design notes at c104b9b). procs.RecoverManagedAttempt
+	// independently re-verifies that evidence rather than trusting a
+	// persisted Phase alone, stopping a genuine survivor before
+	// ReplaySafe is ever returned. ownershipForced is set only for
+	// currentAttempt, the one attempt whose step state actually drives
+	// the decision below; an unproven attempt the current step record
+	// does not name has nothing left to replay or reconcile on its own.
 	ownershipForced := false
 	for _, attempt := range attempts {
 		dir := ownership.AttemptDir(p.options.Home, attempt)
@@ -72,8 +74,8 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 			}
 			return statErr
 		}
-		decision, _ := ownership.Recover(ctx, dir)
-		if decision != ownership.FencedDecision && attempt == currentAttempt {
+		decision, _ := procs.RecoverManagedAttempt(ctx, dir)
+		if decision != procs.ReplaySafe && attempt == currentAttempt {
 			ownershipForced = true
 		}
 	}

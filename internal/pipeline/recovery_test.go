@@ -318,8 +318,11 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 // reached a live agent but never reached verified, durably recorded
 // cleanup (internal/procs's own Complete write, Factory #100). This is
 // the on-disk shape a crash mid-run leaves behind: proof of the attempt
-// is missing, not merely a dirty worktree.
-func beginRunningOwnership(t *testing.T, home, attempt string, agent procs.Identity) {
+// is missing, not merely a dirty worktree. helper and agent carry each
+// process's own PID and start time, so a caller can independently
+// re-verify either one later exactly as procs.RecoverManagedAttempt
+// does, rather than trusting the stored Phase.
+func beginRunningOwnership(t *testing.T, home, attempt string, helper, agent procs.Identity) {
 	t.Helper()
 	dir := ownership.AttemptDir(home, attempt)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -330,7 +333,7 @@ func beginRunningOwnership(t *testing.T, home, attempt string, agent procs.Ident
 		t.Fatal(err)
 	}
 	defer func() { _ = lock.Close() }()
-	rec := ownership.Record{Attempt: attempt, Generation: 1, Nonce: "n", HelperPID: os.Getpid(), HelperStart: 1}
+	rec := ownership.Record{Attempt: attempt, Generation: 1, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
 	if err := lock.Begin(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -341,23 +344,41 @@ func beginRunningOwnership(t *testing.T, home, attempt string, agent procs.Ident
 	}
 }
 
-// TestRecover_ManagedAttemptUnprovenOwnershipForcesReconcileWithoutSignal
-// is Factory #100's own "unproven needs_reconcile, no signal" half of
-// leader-exit proof: attempt1's ownership record is stuck at Running (no
-// durable Complete), so this crash left no proof of cleanup. The run
-// must move to needs_reconcile without ever being replayed, and the
-// still-live process recorded for attempt1 must survive Recover
-// untouched -- the legacy numeric-group sweep, which would otherwise
-// kill it, must never run for a managed attempt.
-func TestRecover_ManagedAttemptUnprovenOwnershipForcesReconcileWithoutSignal(t *testing.T) {
+// deadProcess starts and fully reaps a process, returning the Identity it
+// held while alive: a PID+start-time pair that independent re-verification
+// (procs.DefaultLookup) must now report gone, simulating a helper or agent
+// that crashed before this restart.
+func deadProcess(t *testing.T) procs.Identity {
+	t.Helper()
+	cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	handle, err := procs.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := handle.Identity()
+	if _, err := handle.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestRecover_ManagedAttemptLiveHelperPreservesLeaderAndReconciles is
+// Factory #100's own "unproven needs_reconcile, no signal" half of
+// leader-exit proof: attempt1's dedicated launch parent is still alive, so
+// it may still be mid-cleanup on its own -- this restart must never
+// duplicate or race that helper's own eventual signal. The run must move
+// to needs_reconcile without ever being replayed, and both the helper and
+// the still-live process recorded for attempt1 must survive Recover
+// completely untouched.
+func TestRecover_ManagedAttemptLiveHelperPreservesLeaderAndReconciles(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
 	p.options.Worktrees = spy
 	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
-	live := liveProcess(t)
-	beginRunningOwnership(t, home, "attempt1", live)
+	helper, agent := liveProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, "attempt1", helper, agent)
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
@@ -365,8 +386,11 @@ func TestRecover_ManagedAttemptUnprovenOwnershipForcesReconcileWithoutSignal(t *
 	if spy.resets != 0 {
 		t.Fatalf("resets = %d, want 0 (no replay without proof)", spy.resets)
 	}
-	if !procs.IsAlive(live.PID) {
-		t.Fatal("recorded process was signalled without ownership proof")
+	if !procs.IsAlive(helper.PID) {
+		t.Fatal("live helper was signalled")
+	}
+	if !procs.IsAlive(agent.PID) {
+		t.Fatal("recorded process was signalled while its helper is still alive")
 	}
 	record, err := readStep(home, "run1", "attempt1")
 	if err != nil {
@@ -377,6 +401,37 @@ func TestRecover_ManagedAttemptUnprovenOwnershipForcesReconcileWithoutSignal(t *
 	}
 	if getRecoveryRun(t, p).State != core.RunNeedsReconcile {
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay is Factory
+// #100's "verified cleanup before replay" half of leader-exit proof:
+// attempt1's dedicated launch parent has already died, but its agent
+// descendant survived it and is still running. Recover must independently
+// confirm that survivor by PID and start time -- never by trusting the
+// Running phase alone -- stop it, and only then allow the attempt to
+// replay like an ordinary interrupted step.
+func TestRecover_ManagedAttemptVerifiedSurvivorStoppedBeforeReplay(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	helper, survivor := deadProcess(t), liveProcess(t)
+	beginRunningOwnership(t, home, "attempt1", helper, survivor)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (verified-clean attempt still replays)", spy.resets)
+	}
+	if procs.IsAlive(survivor.PID) {
+		t.Fatal("verified survivor was not stopped before replay")
+	}
+	if getRecoveryRun(t, p).State != core.RunRunning {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
 	}
 }
 
