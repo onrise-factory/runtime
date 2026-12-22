@@ -5,8 +5,17 @@ package procs
 import (
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+)
+
+// reapPollInterval and reapDeadline bound reapDescendant's WNOHANG
+// poll, so a child that never becomes reapable fails loudly instead
+// of hanging the suite.
+const (
+	reapPollInterval = 10 * time.Millisecond
+	reapDeadline     = 5 * time.Second
 )
 
 // becomeSubreaperForTest marks this test binary's one process a Linux
@@ -23,15 +32,26 @@ func becomeSubreaperForTest(t *testing.T) {
 	t.Cleanup(func() { _ = unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) })
 }
 
-// reapDescendant blocks until pid -- reparented to this now-subreaper
-// test process once its own parent died -- is actually reaped: a real,
-// blocking wait4 tied to this exact PID, not a bounded poll that could
-// still be mid-flight when it gives up, or could coincidentally
-// succeed only because of how fast this particular run happened to go.
+// reapDescendant waits, bounded, until pid -- reparented to this
+// now-subreaper test process once its own parent died -- is actually
+// reaped: a real wait4, polled with WNOHANG rather than issued once
+// blocking, so a pid that never becomes reapable cannot hang this
+// call or the test binary's exit.
 func reapDescendant(t *testing.T, pid int) {
 	t.Helper()
-	var ws syscall.WaitStatus
-	if _, err := syscall.Wait4(pid, &ws, 0, nil); err != nil {
-		t.Fatalf("reaping descendant %d: %v", pid, err)
+	deadline := time.Now().Add(reapDeadline)
+	for {
+		var ws syscall.WaitStatus
+		got, err := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
+		if err != nil {
+			t.Fatalf("reaping descendant %d: %v", pid, err)
+		}
+		if got == pid {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("descendant %d was not reaped within %s (still alive: %v)", pid, reapDeadline, IsAlive(pid))
+		}
+		time.Sleep(reapPollInterval)
 	}
 }
