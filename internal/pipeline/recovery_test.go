@@ -8,6 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -461,6 +464,78 @@ func TestRecover_ManagedAttemptNeverLaunchedReplaysNormally(t *testing.T) {
 	}
 	if spy.resets != 1 {
 		t.Fatalf("resets = %d, want 1 (fenced-never-launched attempt still replays)", spy.resets)
+	}
+	if getRecoveryRun(t, p).State != core.RunRunning {
+		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)
+	}
+}
+
+// leaderExitsLeavingDescendant starts a group leader that backgrounds one
+// child and exits immediately, leaving that child alive as an orphaned
+// member of the leader's own pgid -- the group a crashed agent leaves
+// behind when it dies before its own descendant does. It returns the
+// leader's own Identity, already fully reaped, and the descendant's PID.
+func leaderExitsLeavingDescendant(t *testing.T) (leader procs.Identity, descendantPID int) {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "descendant.pid")
+	cmd := exec.Command("sh", "-c", "sleep 30 & echo $! > "+pidFile+"; exit 0") //nolint:gosec // test-only: fixed script, no attacker-controlled input
+	handle, err := procs.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader = handle.Identity()
+	t.Cleanup(func() { _ = syscall.Kill(-leader.PID, syscall.SIGKILL) })
+	if _, err := handle.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	for range 100 {
+		data, err = os.ReadFile(pidFile) //nolint:gosec // test-only fixed path under t.TempDir()
+		if err == nil && len(strings.TrimSpace(string(data))) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leader, pid
+}
+
+// TestRecover_ManagedAttemptDeadLeaderLiveDescendantStoppedBeforeReplay
+// is the other shape of "stop verified survivors before replay": the
+// crash kills the agent leader itself, not just its helper, but a
+// descendant the agent spawned survives it. Checking only whether the
+// recorded leader PID is still alive would wrongly call this safe to
+// replay with the descendant still running.
+func TestRecover_ManagedAttemptDeadLeaderLiveDescendantStoppedBeforeReplay(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	leader, descendantPID := leaderExitsLeavingDescendant(t)
+	if procs.IsAlive(leader.PID) {
+		t.Fatal("test setup: leader did not exit")
+	}
+	if !procs.IsAlive(descendantPID) {
+		t.Fatal("test setup: descendant did not survive its leader")
+	}
+	beginRunningOwnership(t, home, "attempt1", deadProcess(t), leader)
+
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (verified-clean attempt still replays)", spy.resets)
+	}
+	if procs.IsAlive(descendantPID) {
+		t.Fatal("descendant orphaned by its dead leader survived recovery")
 	}
 	if getRecoveryRun(t, p).State != core.RunRunning {
 		t.Fatalf("run state = %s, want %s", getRecoveryRun(t, p).State, core.RunRunning)

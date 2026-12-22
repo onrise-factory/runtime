@@ -73,18 +73,46 @@ func RecoverManagedAttempt(ctx context.Context, dir string) (RecoveryDecision, e
 	}
 
 	id := Identity{PID: record.AgentPID, StartTime: record.AgentStart, GroupID: record.AgentPID}
-	stale, err := FindStale([]Identity{id}, DefaultLookup)
-	if err != nil {
+	if err := stopSurvivingGroup(ctx, id); err != nil {
 		return ReconcileRequired, err
-	}
-	if len(stale) > 0 {
-		if err := StopIdentity(ctx, id, StopOptions{}); err != nil && !errors.Is(err, ErrStaleIdentity) {
-			return ReconcileRequired, err
-		}
 	}
 
 	if record.Phase == ownership.RunningPhase {
 		_ = lock.Complete(record)
 	}
 	return ReplaySafe, nil
+}
+
+// stopSurvivingGroup stops whatever of id's group still remains,
+// independently re-verified rather than assumed from a persisted record.
+// id.PID being dead does not by itself mean id's group is empty: this
+// package's agent is always its own group leader (GroupID == PID), but a
+// descendant that leader spawned before dying is orphaned, not removed
+// -- it keeps the leader's pgid for as long as it runs. StopIdentity is
+// tried first, exactly as every other caller in this package already
+// uses it, for the case its own re-check actually protects: id.PID still
+// alive, possibly under a changed group or a since-reused PID.
+// groupIsEmpty is then the single authoritative check for what StopIdentity
+// cannot cover -- id.PID already gone -- using stopGroup, the same
+// signal-then-confirm-empty primitive StopIdentity itself ultimately
+// calls, never new signal logic. This still cannot rule out the one
+// residual case no pgid-keyed check in this package can: the OS reusing
+// id.PID for an unrelated new group leader within the same restart
+// window, a pre-existing limit of signalling by pgid at all (see this
+// file's own package doc on a setsid descendant leaving the group), not
+// one this function introduces.
+func stopSurvivingGroup(ctx context.Context, id Identity) error {
+	stale, err := FindStale([]Identity{id}, DefaultLookup)
+	if err != nil {
+		return err
+	}
+	if len(stale) > 0 {
+		if err := StopIdentity(ctx, id, StopOptions{}); err != nil && !errors.Is(err, ErrStaleIdentity) {
+			return err
+		}
+	}
+	if groupIsEmpty(id.GroupID) {
+		return nil
+	}
+	return stopGroup(ctx, id.GroupID, StopOptions{})
 }

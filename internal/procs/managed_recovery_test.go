@@ -5,9 +5,14 @@ package procs
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
@@ -127,5 +132,74 @@ func TestRecoverManagedAttempt_DeadHelperLiveAgentStopsSurvivorFirst(t *testing.
 	}
 	if IsAlive(survivor.PID) {
 		t.Fatal("verified survivor was not stopped")
+	}
+}
+
+// leaderExitsLeavingDescendant starts a group leader that backgrounds one
+// child and exits immediately, leaving that child alive as an orphaned
+// member of the leader's own pgid -- the group a crashed agent leaves
+// behind when it dies before its own descendant does. It returns the
+// leader's Identity, already fully reaped (DefaultLookup must report it
+// gone), and the descendant's PID.
+func leaderExitsLeavingDescendant(t *testing.T) (leader Identity, descendantPID int) {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "descendant.pid")
+	cmd := exec.Command("sh", "-c", "sleep 30 & echo $! > "+pidFile+"; exit 0") //nolint:gosec // test-only: fixed script, no attacker-controlled input
+	handle, err := Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader = handle.Identity()
+	t.Cleanup(func() { _ = syscall.Kill(-leader.PID, syscall.SIGKILL) })
+	if _, err := handle.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	for range 100 {
+		data, err = os.ReadFile(pidFile) //nolint:gosec // test-only fixed path under t.TempDir()
+		if err == nil && len(strings.TrimSpace(string(data))) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leader, pid
+}
+
+// TestRecoverManagedAttempt_DeadLeaderLiveDescendantStopsGroupFirst is
+// Factory #100's "stop verified survivors before replay" guarantee for
+// the shape an agent's own crash, not just its helper's, leaves behind:
+// the recorded leader PID is independently confirmed gone, but a
+// descendant it spawned is still alive in its own group. Checking only
+// whether the leader's own PID is still alive (FindStale) would wrongly
+// call this ReplaySafe with the descendant still running; groupIsEmpty
+// is the check that catches it.
+func TestRecoverManagedAttempt_DeadLeaderLiveDescendantStopsGroupFirst(t *testing.T) {
+	leader, descendantPID := leaderExitsLeavingDescendant(t)
+	if IsAlive(leader.PID) {
+		t.Fatal("test setup: leader did not exit")
+	}
+	if !IsAlive(descendantPID) {
+		t.Fatal("test setup: descendant did not survive its leader")
+	}
+
+	dir := t.TempDir()
+	beginManagedRecord(t, dir, deadManagedRecoveryProcess(t), leader)
+
+	decision, err := RecoverManagedAttempt(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision != ReplaySafe {
+		t.Fatalf("decision = %v, want ReplaySafe", decision)
+	}
+	if IsAlive(descendantPID) {
+		t.Fatal("descendant orphaned by its dead leader survived recovery")
 	}
 }
