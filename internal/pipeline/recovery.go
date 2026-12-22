@@ -634,6 +634,23 @@ func (p *Pipeline) reconcileManagedEngine(ctx context.Context, load LoadResult, 
 				}
 				return rerr
 			}
+			if attemptRunID != runID {
+				// attemptID belongs to a different run than the one this
+				// call actually has a trustworthy factory for (load.Factory,
+				// captured above) -- even once its own evidence verifies
+				// genuinely safe, admitting it here would hand its real
+				// execution to THIS call's own compositeExecutor, built
+				// from runID's factory, not its own (pass 2 continuation:
+				// "ensure one run cannot execute using another run's
+				// factory"). No per-run factory mapping exists for this
+				// call to select the right one instead, so the only safe
+				// action is to defer: leave it exactly as it is, parked
+				// without a signal -- that other run's own eventual
+				// Pipeline.Recover call opens its own Engine from its own
+				// factory and admits it correctly through this very same
+				// check, once attemptRunID == its own runID.
+				return nil
+			}
 			// attemptID's own reached run_agent launches, never nil: a nil
 			// reached set makes verifyCurrentAttemptOwnership's own
 			// required set vacuously empty, which would admit an attempt

@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -291,4 +292,165 @@ func TestAwaitStepExecutionDone_WaitsThroughPreExecutionDelay(t *testing.T) {
 		t.Fatalf("executor calls after reopen = %d, want 0 (step must already have been durably checkpointed)", n)
 	}
 	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+}
+
+// blockingCancelExecutor models a step whose real executor respects
+// ctx cancellation -- same shape as fixround4_test.go's own
+// blockingExecutor, but with a buffered started channel so a later
+// reopen can check it non-blockingly for "never ran again".
+type blockingCancelExecutor struct {
+	started chan struct{}
+}
+
+func (b *blockingCancelExecutor) Run(ctx context.Context, _ core.StepInput) (core.StepResult, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return core.StepResult{Status: core.StepCancelled}, ctx.Err()
+}
+
+// TestCancel_DuringDelayedExecution_NeverRacesAheadOfDurableCheckpoint
+// proves Factory #100 pass 2's continuation of blocker 3: a Cancel
+// that arrives while a dispatched step is still in the same
+// "delayed start" gap TestAwaitStepExecutionDone_WaitsThroughPreExecutionDelay
+// exercises -- before markStepExecuting, before the executor itself
+// ever ran -- must not let AwaitStepExecutionDone (and so pipeline.go's
+// own deferred Close, which runs only after it returns) race ahead of
+// the cancelled step's durable checkpoint, and Cancel itself must not
+// report done before that checkpoint either. Reopening afterward must
+// never re-run the step: if the terminal (cancelled) checkpoint were
+// not yet durable when Close ran, the next Recover would replay it.
+func TestCancel_DuringDelayedExecution_NeverRacesAheadOfDurableCheckpoint(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "cancel-delayed-start")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+
+	// Dispatch via RecordIntentOnlyAttemptForTest + Recover, the same
+	// fire-and-forget path reconcileManagedEngine's own Launch-driven
+	// replay actually uses in production -- never Start, which
+	// additionally blocks its own caller on a single-slot waiter
+	// channel for this same attemptID (registerWaiter/signalWaiter):
+	// a concurrent WaitForEvent for that attemptID would steal and then
+	// delete that slot on its own timeout, orphaning Start's channel
+	// forever. That collision is specific to calling Start and
+	// WaitForEvent together for one attempt -- not a shape
+	// reconcileManagedEngine's own Recover-then-WaitForEvent sequence
+	// ever produces -- so it is out of this test's scope.
+	first, err := engine.Open(context.Background(), root, store, &blockingCancelExecutor{started: make(chan struct{}, 1)})
+	if err != nil {
+		t.Fatalf("engine.Open (first): %v", err)
+	}
+	if err := engine.RecordIntentOnlyAttemptForTest(first, run.ID, attempt); err != nil {
+		t.Fatalf("RecordIntentOnlyAttemptForTest: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close (first): %v", err)
+	}
+
+	exec := &blockingCancelExecutor{started: make(chan struct{}, 1)}
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	engine.SetPreStepHookForTest(eng, func(id string) {
+		if id != string(attempt.ID) {
+			return
+		}
+		close(entered)
+		<-release
+	})
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatched workflow never reached the pre-step hook")
+	}
+
+	// Mirror reconcileManagedEngine's own sequence while the step is
+	// still delayed: nothing has checkpointed yet, so WaitForEvent must
+	// time out (its own documented bound, not a failure), and the
+	// deferred-Close guard it hands off to must then block rather than
+	// reporting done.
+	if err := eng.WaitForEvent(context.Background(), run.ID, string(attempt.ID)); !errors.Is(err, engine.ErrWaitForEventTimeout) {
+		t.Fatalf("WaitForEvent = %v, want ErrWaitForEventTimeout", err)
+	}
+
+	awaitDone := make(chan error, 1)
+	go func() { awaitDone <- eng.AwaitStepExecutionDone(context.Background(), string(attempt.ID)) }()
+
+	select {
+	case err := <-awaitDone:
+		t.Fatalf("AwaitStepExecutionDone returned early (err=%v) before the delayed, cancelled step finished", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Cancellation arrives while the step is still delayed, before it
+	// ever reached markStepExecuting or the executor itself.
+	running := getRun(t, store, run.ID)
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- eng.Cancel(context.Background(), run.ID, attempt, running.Version) }()
+
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("Cancel returned early (err=%v) while the delayed step was still blocked", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Cancel never returned after the delayed step unblocked")
+	}
+	select {
+	case err := <-awaitDone:
+		if err != nil {
+			t.Fatalf("AwaitStepExecutionDone: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AwaitStepExecutionDone never returned after the cancelled step's own checkpoint")
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunCancelled {
+		t.Fatalf("run state = %q, want %q", got, core.RunCancelled)
+	}
+
+	// pipeline.go's own reconcileManagedEngine runs its deferred Close
+	// only after AwaitStepExecutionDone returns -- exactly the sequence
+	// just reproduced. Close now and reopen: if the cancelled step's own
+	// terminal checkpoint were not yet durable, this would replay it.
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	exec2 := &blockingCancelExecutor{started: make(chan struct{}, 1)}
+	reopened, err := engine.Open(context.Background(), root, store, exec2)
+	if err != nil {
+		t.Fatalf("engine.Open (reopen): %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover (reopen): %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-exec2.started:
+		t.Fatal("executor ran again after reopen: the cancelled step's checkpoint was not durable before Close")
+	default:
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunCancelled {
+		t.Fatalf("run state after reopen = %q, want unchanged %q", got, core.RunCancelled)
+	}
 }

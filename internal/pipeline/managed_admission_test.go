@@ -399,6 +399,117 @@ func TestReconcileManagedEngine_WrongRunClosureNeverMasksAnotherRunsMissingEvide
 	}
 }
 
+// TestReconcileManagedEngine_NeverExecutesAnotherRunsAttemptEvenWithValidEvidence
+// completes Factory #100 pass 2's blocker 2 (continuation): the previous
+// test proves the wrong-run-path bug could never mask another run's
+// missing evidence; this one proves the deliberately separate half --
+// cross-run admission is refused even when that other run's own
+// evidence, read from its own correct path, verifies genuinely safe.
+// Admitting it anyway would still hand its real execution to this
+// call's own compositeExecutor, built from run1's factory, not run2's:
+// "ensure one run cannot execute using another run's factory." run1 and
+// run2 are given genuinely different factories (distinct names and
+// stage lists) so that if attempt2 were ever wrongly admitted here, it
+// would run under the wrong one. Recovering run2 on its own, later,
+// through its own call must still succeed normally -- deferring a
+// cross-run attempt must never strand it.
+func TestReconcileManagedEngine_NeverExecutesAnotherRunsAttemptEvenWithValidEvidence(t *testing.T) {
+	ctx := context.Background()
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	agent, ok := p.options.Agent.(*editingAgent)
+	if !ok {
+		t.Fatalf("options.Agent = %T, want *editingAgent", p.options.Agent)
+	}
+	agent.edit = true
+
+	// run2 needs its own worktree too -- StepPrepareWorktree fails
+	// closed on a missing one, same as run1's own (repoFixture's own
+	// implicit "run1" worktree).
+	if _, err := manager.Create(ctx, "run2", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.options.Store.WithTx(ctx, func(tx core.StoreTx) error {
+		if err := tx.CreateRun(ctx, core.Run{ID: "run2", Factory: "other", State: core.RunQueued, CreatedAt: time.Now(), Version: 1}); err != nil {
+			return err
+		}
+		if err := tx.RecordAttemptIntent(ctx, "run2", core.Attempt{ID: core.AttemptID("attempt2"), StartedAt: time.Now()}); err != nil {
+			return err
+		}
+		return tx.UpdateRunState(ctx, "run2", 1, core.RunRunning)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both attempts have genuinely valid evidence -- no step record at
+	// all (a trivially empty required set) plus dead-process ownership,
+	// same shape as TestRecover_AutomaticallyAdmitsParkedAttemptOnRealRestart
+	// -- so a correct, per-run admission check would admit either one
+	// independently. ownership's own paths are keyed by attemptID alone,
+	// never by runID, so attempt2's evidence here is exactly as valid as
+	// attempt1's.
+	first1 := parkManagedAttemptForTest(t, home, p.options.Store, "run1", "attempt1", 1)
+	beginRunningOwnership(t, home, "attempt1", deadProcess(t), deadProcess(t))
+	if err := first1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first2 := parkManagedAttemptForTest(t, home, p.options.Store, "run2", "attempt2", 2)
+	beginRunningOwnership(t, home, "attempt2", deadProcess(t), deadProcess(t))
+	if err := first2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	load1 := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "one"}}}}}
+	if err := p.reconcileManagedEngine(ctx, load1, "run1"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for getRunState(t, p.options.Store, "run1") == core.RunNeedsReconcile {
+		if time.Now().After(deadline) {
+			t.Fatal("attempt1 never resumed via its own, correctly-admitted recovery")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := getRunState(t, p.options.Store, "run1"); got != core.RunSucceeded {
+		t.Fatalf("run1 state = %q, want %q", got, core.RunSucceeded)
+	}
+	callsAfterRun1 := agent.calls
+
+	// run2's attempt2 -- its own evidence fully valid -- must still stay
+	// parked: it belongs to a different run than the one this call has
+	// a trustworthy factory for, and nothing ever admitted it.
+	deadline = time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got := getRunState(t, p.options.Store, "run2"); got != core.RunNeedsReconcile {
+			t.Fatalf("run2 state = %q, want %q (valid evidence alone must not admit a different run's attempt)", got, core.RunNeedsReconcile)
+		}
+		if agent.calls != callsAfterRun1 {
+			t.Fatalf("agent invoked for attempt2 (calls = %d, want %d): executed under run1's own factory", agent.calls, callsAfterRun1)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Recovering run2 on its own, later, through its own call -- with
+	// its own, genuinely different factory -- must still succeed
+	// normally: deferring a cross-run attempt must never strand it.
+	load2 := LoadResult{Factory: csfs.Factory{Name: "other", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "two"}}}}}
+	if err := p.reconcileManagedEngine(ctx, load2, "run2"); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for getRunState(t, p.options.Store, "run2") == core.RunNeedsReconcile {
+		if time.Now().After(deadline) {
+			t.Fatal("attempt2 never resumed via its own, independent recovery")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := getRunState(t, p.options.Store, "run2"); got != core.RunSucceeded {
+		t.Fatalf("run2 state = %q, want %q", got, core.RunSucceeded)
+	}
+	if agent.calls != callsAfterRun1+1 {
+		t.Fatalf("agent calls after run2's own recovery = %d, want %d (run2's own factory, exactly once)", agent.calls, callsAfterRun1+1)
+	}
+}
+
 // TestRecover_RunRunningGovernedAttemptWithLiveLeaderNeverDoubleExecutes
 // proves the companion safety half: a genuinely still-active leader (no
 // crash at all) must never be given a second, competing execution by
