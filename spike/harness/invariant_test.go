@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
 
@@ -617,5 +618,171 @@ func TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked(t *testing.T) {
 	}
 	if !containsAll(err.Error(), "4242", "unknown", "operation not permitted") {
 		t.Errorf("wrapKillErr message %q want pid, the classified role %q and the underlying error text", err.Error(), "unknown")
+	}
+}
+
+// killDeadLeaderFixture wires procs.DefaultLookup so KillProcessGroupUntilDead
+// sees pgid's leader as a verified, live identity on the very first two
+// lookups (the function's initial check plus the loop's first pass, which
+// sends exactly one signal) and as gone (procs.ErrProcessNotFound) on every
+// lookup after that -- the point at which a real leader has just been
+// killed. It also stubs signalPID so no real signal is ever sent, and
+// counts how many times it is called.
+func killDeadLeaderFixture(t *testing.T, pgid int) (signalCalls *int) {
+	t.Helper()
+	const startTime = 111
+
+	var lookups int
+	prevLookup := procs.DefaultLookup
+	procs.DefaultLookup = func(pid int) (procs.Identity, error) {
+		if pid != pgid {
+			t.Fatalf("procs.DefaultLookup called with pid %d, want %d", pid, pgid)
+		}
+		lookups++
+		if lookups <= 2 {
+			return procs.Identity{PID: pgid, StartTime: startTime, GroupID: pgid}, nil
+		}
+		return procs.Identity{}, procs.ErrProcessNotFound
+	}
+	t.Cleanup(func() { procs.DefaultLookup = prevLookup })
+
+	calls := 0
+	prevSignal := signalPID
+	signalPID = func(pid int, sig syscall.Signal) error {
+		calls++
+		return nil
+	}
+	t.Cleanup(func() { signalPID = prevSignal })
+
+	return &calls
+}
+
+// TestKillProcessGroupUntilDead_NoSignalAfterVerifiedLeaderExits is the
+// regression for the K7 cancellation CI failure (job 158008385593,
+// TestCancel_AnnouncesK7First_ThenStopsAgent, "group ... has live or
+// unknown members but its verified leader has exited"): once the leader's
+// identity has been verified and one signal already sent, losing the
+// leader must not itself be treated as an error when the group is in fact
+// already empty, and must never cause a second signal to be sent.
+func TestKillProcessGroupUntilDead_NoSignalAfterVerifiedLeaderExits(t *testing.T) {
+	const pgid = 424201
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		return false, nil
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	if err := KillProcessGroupUntilDead(pgid, 200*time.Millisecond); err != nil {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want nil", err)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no re-signal after the verified leader exited)", *signalCalls)
+	}
+	if probes == 0 {
+		t.Fatal("processGroupLiveness was never consulted after the leader exited")
+	}
+}
+
+// TestKillProcessGroupUntilDead_TransientLiveThenEmptyAfterLeaderExit is the
+// deterministic reproduction of the CI race itself: a scan taken right
+// after the leader exits can transiently still see the group as live (the
+// signalled processes have not finished dying yet). The fix must keep
+// observing -- without ever signalling again -- until a later scan, still
+// within the original deadline, confirms the group is empty.
+func TestKillProcessGroupUntilDead_TransientLiveThenEmptyAfterLeaderExit(t *testing.T) {
+	const pgid = 424202
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		if probes < 3 {
+			return true, nil // transient: still looks live
+		}
+		return false, nil // now confirmed empty
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	if err := KillProcessGroupUntilDead(pgid, 500*time.Millisecond); err != nil {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want nil (should keep observing past a transient live scan)", err)
+	}
+	if probes < 3 {
+		t.Fatalf("processGroupLiveness consulted %d times, want at least 3 (must retry past the transient live scan)", probes)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (observation must never send a new signal)", *signalCalls)
+	}
+}
+
+// TestKillProcessGroupUntilDead_LiveThroughDeadlineAfterLeaderExit_Fails
+// confirms the bounded-observation window is bounded: a group that never
+// actually becomes empty within the original deadline must still be
+// reported as a failure, not treated as success merely because the leader
+// is gone.
+func TestKillProcessGroupUntilDead_LiveThroughDeadlineAfterLeaderExit_Fails(t *testing.T) {
+	const pgid = 424203
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	processGroupLiveness = func(pid int) (bool, error) {
+		return true, nil // never goes empty
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	start := time.Now()
+	err := KillProcessGroupUntilDead(pgid, 40*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error (group stayed live through the deadline)")
+	}
+	if elapsed < 30*time.Millisecond {
+		t.Fatalf("KillProcessGroupUntilDead() returned after %s, want it to have actually waited out close to the deadline instead of failing instantly", elapsed)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no new signal while merely observing)", *signalCalls)
+	}
+}
+
+// TestKillProcessGroupUntilDead_UnknownAfterLeaderExit_FailsClosedImmediately
+// confirms that once the leader is gone, an observation that itself cannot
+// determine liveness (processGroupLiveness returning an error) fails
+// closed right away, rather than retrying it until the deadline.
+func TestKillProcessGroupUntilDead_UnknownAfterLeaderExit_FailsClosedImmediately(t *testing.T) {
+	const pgid = 424204
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	probeErr := errors.New("process table unreadable")
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		return false, probeErr
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	start := time.Now()
+	// A deadline long enough that "fails after the deadline" and "fails
+	// closed immediately" would be easy to tell apart.
+	err := KillProcessGroupUntilDead(pgid, 3*time.Second)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error (liveness is unknown)")
+	}
+	if !errors.Is(err, probeErr) {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want it to wrap the underlying probe error", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("KillProcessGroupUntilDead() took %s to fail, want it to fail closed immediately instead of retrying to the 3s deadline", elapsed)
+	}
+	if probes != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1 (an unknown reading must not be retried)", probes)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no new signal on an unknown reading)", *signalCalls)
 	}
 }

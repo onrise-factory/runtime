@@ -449,11 +449,7 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 	for {
 		leader, lookupErr := procs.DefaultLookup(pgid)
 		if errors.Is(lookupErr, procs.ErrProcessNotFound) {
-			alive, probeErr := processGroupLiveness(pgid)
-			if probeErr == nil && !alive {
-				return nil
-			}
-			return fmt.Errorf("group %d has live or unknown members but its verified leader has exited", pgid)
+			return observeGroupAbsence(pgid, deadline)
 		}
 		if lookupErr != nil {
 			return lookupErr
@@ -466,6 +462,30 @@ func KillProcessGroupUntilDead(pgid int, timeout time.Duration) error {
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("process group %d did not fully exit within %s", pgid, timeout)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// observeGroupAbsence is reached only once the leader has had its identity
+// verified for at least one signal and a later procs.DefaultLookup then
+// reports it gone. From here it never signals again, and never looks the
+// leader up again either: having lost the one identity that authorized a
+// group-wide kill, it has no way to tell a reused pgid's new owner from
+// the original leader, so it only polls for confirmed absence -- not a new
+// deadline, the cleanup's original one -- and fails closed the instant a
+// reading cannot be trusted.
+func observeGroupAbsence(pgid int, deadline time.Time) error {
+	for {
+		alive, probeErr := processGroupLiveness(pgid)
+		if probeErr != nil {
+			return fmt.Errorf("group %d has unknown members after its verified leader exited: %w", pgid, probeErr)
+		}
+		if !alive {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("group %d still had live members after its verified leader exited, and the cleanup deadline passed", pgid)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
