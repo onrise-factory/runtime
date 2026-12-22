@@ -1034,7 +1034,15 @@ func realHelperCustodyLaunch(t *testing.T, home string) (h *procs.LaunchHandle, 
 		t.Fatal(err)
 	}
 	pidFile := filepath.Join(t.TempDir(), "descendant.pid")
-	agent := exec.Command("sh", "-c", "sleep 30 & echo $! > "+pidFile+"; sleep 30") //nolint:gosec // test-only: fixed script, no attacker-controlled input
+	// exec, not a second plain "sleep 30": on dash (Ubuntu's /bin/sh,
+	// unlike bash's own tail-call optimization) a trailing simple
+	// command after an earlier backgrounded job still forks its own
+	// child instead of replacing the shell, leaving a third, untracked
+	// process in this group that this fixture's single pidFile can
+	// never name or reap -- a real, CI-only zombie, not a PID-reuse
+	// guess. exec keeps the leader itself alive as the trailing sleep,
+	// on every shell, with exactly one child to track.
+	agent := exec.Command("sh", "-c", "sleep 30 & echo $! > "+pidFile+"; exec sleep 30") //nolint:gosec // test-only: fixed script, no attacker-controlled input
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -1114,6 +1122,11 @@ func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing
 		t.Fatal(err)
 	}
 	waitForOwnershipPhase(t, dir, ownership.Complete)
+	// Prove, deterministically and before Recover ever runs, that this
+	// fixture's own owned children are reaped and the group is already
+	// empty: a failure here names this test's own process tree, not
+	// Recover, instead of surfacing only as a confusing resets count.
+	assertGroupConfirmedEmpty(t, h.PID())
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
@@ -1152,6 +1165,26 @@ func logHelperCustodyRecoverDiagnostics(t *testing.T, home, attempt, launchDir s
 		t.Logf("diagnostic: ownership acquire error: %v", err)
 	}
 	t.Logf("diagnostic: kill(-%d, 0) = %v (ESRCH means the group this process can still see is empty)", leaderPID, syscall.Kill(-leaderPID, 0))
+}
+
+// assertGroupConfirmedEmpty polls, bounded, the same raw kill(-pgid, 0)
+// existence check Recover's own reconcileSurvivingGroup uses -- ESRCH
+// is the only way a group counts as empty -- never a /proc scan. It
+// is a precondition on this test's own fixture, checked once before
+// Recover runs, not a retry of the real assertion that follows it.
+func assertGroupConfirmedEmpty(t *testing.T, pgid int) {
+	t.Helper()
+	deadline := time.Now().Add(reapDeadline)
+	for {
+		err := syscall.Kill(-pgid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("test setup: group %d not confirmed empty before Recover (kill(-pgid,0) = %v)", pgid, err)
+		}
+		time.Sleep(reapPollInterval)
+	}
 }
 
 // cleanupHoldHelperOnce builds, once per test binary run, procs' own
