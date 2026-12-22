@@ -105,12 +105,10 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 	releaseCheck := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseCheck)
 	arrived := make(chan struct{}, 3)
-	var arrivals atomic.Int32
 	engine.SetLaunchAttemptHookForTest(blocked, func() {
-		order := arrivals.Add(1)
-		arrived <- struct{}{}
-		if order > 1 {
-			<-release
+		select {
+		case arrived <- struct{}{}:
+		default:
 		}
 	})
 	newRun := createRun(t, store, "new-prelaunch")
@@ -138,8 +136,18 @@ func TestPrelaunchRejectionBlocksMixedCallsAndPendingReplay(t *testing.T) {
 			t.Fatal("Start or WaitForEvent did not reach the launch boundary")
 		}
 	}
+	// All three callers reached the launch boundary. With Recover's check
+	// still held, neither concurrent caller may return or start a replay.
+	select {
+	case err := <-results:
+		t.Fatalf("engine call returned before the prelaunch decision: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
 	if got := getRun(t, store, pending.ID).State; got != core.RunWaitingApproval {
 		t.Fatalf("pending state before check release = %q", got)
+	}
+	if status, queue := workflowStatus(); status != "PENDING" || queue.Valid {
+		t.Fatalf("pending workflow requeued before check release: status %q, queue %q", status, queue.String)
 	}
 	releaseCheck()
 	for range 3 {
