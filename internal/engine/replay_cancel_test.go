@@ -15,13 +15,17 @@ import (
 )
 
 // This file is test-only characterization of dbos-transact-golang@v1.11.0's
-// own replay contract, done ahead of onrise-factory/factory#100's "block
-// unsafe replay" gate (gate 2 there is still pending; nothing here wires
-// a check into Engine). It talks to the pinned DBOS API directly, with its
-// own synthetic workflows and an isolated sqlite file, never through
-// Engine or core.Store: the question is what the library itself guarantees
-// across a process restart, not this package's own adapter behavior
-// (already covered by prelaunch_test.go and engine_test.go).
+// own replay contract, for onrise-factory/factory#100's gate 2. The
+// owner approved gate 2's selective-recovery design for opt-in,
+// test-only development only -- no production activation and no real
+// workflow cancellation (factory#100's own
+// gate-design-selective-6f4fdca and its approval comment) -- and this
+// file stays within exactly that: it talks to the pinned DBOS API
+// directly, with its own synthetic workflows and an isolated sqlite
+// file, never through Engine or core.Store, and wires nothing into
+// Engine. The question is what the library itself guarantees across a
+// process restart, not this package's own adapter behavior (already
+// covered by prelaunch_test.go and engine_test.go).
 
 const (
 	replayTopic        = "replay-signal"
@@ -145,7 +149,10 @@ func openReplayClient(t *testing.T, dbPath string) tdbos.Client {
 	return client
 }
 
-func replayStatus(t *testing.T, client tdbos.Client, id string) tdbos.WorkflowStatusType {
+// retrieveReplayStatus reads id's full durable status row (status,
+// queue name, and the rest) through client -- a plain DB read, never
+// blocking on anything still in flight.
+func retrieveReplayStatus(t *testing.T, client tdbos.Client, id string) tdbos.WorkflowStatus {
 	t.Helper()
 	handle, err := tdbos.RetrieveWorkflow[replayResult](client, id)
 	if err != nil {
@@ -155,7 +162,12 @@ func replayStatus(t *testing.T, client tdbos.Client, id string) tdbos.WorkflowSt
 	if err != nil {
 		t.Fatalf("GetStatus(%s): %v", id, err)
 	}
-	return st.Status
+	return st
+}
+
+func replayStatus(t *testing.T, client tdbos.Client, id string) tdbos.WorkflowStatusType {
+	t.Helper()
+	return retrieveReplayStatus(t, client, id).Status
 }
 
 func awaitReachedAtLeast(t *testing.T, probe *replayProbe, id string, want int32) {
@@ -188,11 +200,14 @@ func awaitWorkflowStatus(t *testing.T, client tdbos.Client, id string, want tdbo
 }
 
 // startAndParkTwoWorkflows launches a first simulated process, starts both
-// given workflow IDs, waits for each to durably reach its Recv wait, then
-// shuts that process down without ever resolving either -- dbos.go's own
-// Shutdown doc: "In-flight workflows observe the cancellation and unwind,
-// but are not durably cancelled: their status rows are left PENDING so
-// they are recovered on the next launch rather than marked CANCELLED."
+// given workflow IDs, waits for each one's body to have started running
+// at least once (markReached, called before the body's own Recv call --
+// this proves the function ran, not that its Recv has already durably
+// parked), then shuts that process down without ever resolving either.
+// dbos.go's own Shutdown doc covers the rest regardless of how far each
+// one got: "In-flight workflows observe the cancellation and unwind, but
+// are not durably cancelled: their status rows are left PENDING so they
+// are recovered on the next launch rather than marked CANCELLED."
 func startAndParkTwoWorkflows(t *testing.T, dbPath string, probe *replayProbe, idA, idB string) {
 	t.Helper()
 	first := openReplayContext(t, dbPath, probe)
@@ -258,32 +273,81 @@ func TestCancelBeforeLaunch_PreventsReplay_UnrelatedWorkflowStillCompletes(t *te
 		t.Fatalf("Launch (process B): %v", err)
 	}
 
-	// The unrelated workflow replays (its body runs again from the top)
-	// and completes once signalled.
+	// Reliable, bounded, observable recovery boundary -- no polling, no
+	// sleep: Launch's own recovery pass (dbos.go's Launch) runs
+	// recoverPendingWorkflows synchronously and returns before Launch
+	// ever starts the queue runner goroutine that would later dispatch
+	// anything ("go func() { c.queueRunner.run(c) }()" comes after it in
+	// dbos.go). That pass is itself one synchronous
+	// UPDATE workflow_status SET status = ENQUEUED ... WHERE status =
+	// PENDING (system_database.go's ReenqueueForRecovery). By the instant
+	// Launch returns, this single write has already either moved a
+	// workflow off PENDING or left it untouched -- there is no later
+	// goroutine still deciding. Checking it here, not after some other
+	// workflow happens to finish, is what makes the suppression check
+	// below a fact about this boundary rather than a guess about timing.
+	if st := retrieveReplayStatus(t, client, cancelTargetID); st.Status != tdbos.WorkflowStatusCancelled {
+		t.Fatalf("cancel target status immediately after Launch = %+v, want unchanged CANCELLED", st)
+	}
+	if st := retrieveReplayStatus(t, client, unrelatedID); st.Status != tdbos.WorkflowStatusEnqueued || st.QueueName == "" {
+		t.Fatalf("unrelated status immediately after Launch = %+v, want ENQUEUED with a queue name", st)
+	}
+
+	// The unrelated workflow's body actually running again, and
+	// completing, is necessarily asynchronous (the queue runner launched
+	// above still has to dispatch it) -- unlike the synchronous check
+	// above, this legitimately needs to wait for an event, not a fixed
+	// sleep.
 	awaitReachedAtLeast(t, probe, unrelatedID, 2)
 	if err := tdbos.Send(client, unrelatedID, "go", replayTopic); err != nil {
 		t.Fatalf("Send(unrelated): %v", err)
 	}
 	awaitWorkflowStatus(t, client, unrelatedID, tdbos.WorkflowStatusSuccess)
 
-	// By the time the unrelated workflow has fully completed, Launch's
-	// recovery pass and its queue runner have had every opportunity to
-	// also replay the cancelled one. It never did: still CANCELLED, body
-	// never ran a second time.
-	if got := probe.reachedCount(cancelTargetID); got != 1 {
-		t.Fatalf("cancel target reached %d times after restart, want unchanged 1 (no replay)", got)
+	// A second, independent boundary, now that the unrelated workflow is
+	// done: shut process B down and require it to actually finish.
+	// Shutdown's own contract (dbos.go) is to wait for the queue runner
+	// to stop polling and for every in-flight workflow to unwind before
+	// it returns with no error. That is the bounded join the
+	// suppression check below needs -- not "the unrelated workflow
+	// finished, so there was probably enough time for everything else
+	// too" -- because once Shutdown returns cleanly, no live goroutine
+	// in process B can still, belatedly, dispatch the cancelled
+	// workflow. A delayed replay racing the unrelated one would still
+	// be caught here: Shutdown would have to wait for it first (and
+	// reachedCount would already read 2), it would not slip past
+	// unnoticed.
+	if err := tdbos.Shutdown(second, 2*time.Second); err != nil {
+		t.Fatalf("Shutdown (process B): %v", err)
 	}
-	if got := replayStatus(t, client, cancelTargetID); got != tdbos.WorkflowStatusCancelled {
-		t.Fatalf("cancel target status after restart = %q, want unchanged CANCELLED", got)
+	if got := probe.reachedCount(cancelTargetID); got != 1 {
+		t.Fatalf("cancel target reached %d times after process B's queue runner fully stopped, want unchanged 1 (no replay)", got)
+	}
+	if st := retrieveReplayStatus(t, client, cancelTargetID); st.Status != tdbos.WorkflowStatusCancelled {
+		t.Fatalf("cancel target status after process B shut down = %+v, want unchanged CANCELLED", st)
 	}
 
-	// Explicit resume: ResumeWorkflow is the documented way back from
-	// CANCELLED (workflow.go's own doc on ResumeWorkflow), re-enqueueing
-	// the workflow for the already-launched process B to actually run.
-	// CancelWorkflow's own block on automatic replay is reversible, not a
-	// dead end -- relevant to gate 2's "make reconciliation explicit".
+	// Explicit resume, in a fresh process C -- not process B, which is
+	// now fully shut down above and could not dispatch anything even if
+	// it wanted to. ResumeWorkflow (workflow.go's own doc) needs no
+	// Launch: it is a Client call, a plain DB write, exactly like
+	// CancelWorkflow earlier. Calling it here moves cancel target off
+	// CANCELLED before process C's Launch ever runs, so C's own recovery
+	// pass -- scoped to status = PENDING, same as process B's above --
+	// provably does not touch it either: whatever runs it next can only
+	// be the explicit resume's own re-enqueue, dispatched by process C's
+	// queue runner, never a delayed leftover from B or an automatic
+	// replay by C.
 	if _, err := tdbos.ResumeWorkflow[replayResult](client, cancelTargetID); err != nil {
 		t.Fatalf("ResumeWorkflow: %v", err)
+	}
+	if st := retrieveReplayStatus(t, client, cancelTargetID); st.Status == tdbos.WorkflowStatusCancelled {
+		t.Fatalf("cancel target status after ResumeWorkflow = %+v, want no longer CANCELLED", st)
+	}
+
+	third := openReplayContext(t, dbPath, probe)
+	if err := tdbos.Launch(third); err != nil {
+		t.Fatalf("Launch (process C): %v", err)
 	}
 	awaitReachedAtLeast(t, probe, cancelTargetID, 2)
 	if err := tdbos.Send(client, cancelTargetID, "go", replayTopic); err != nil {
@@ -314,6 +378,16 @@ func TestNoCancelBeforeLaunch_BothWorkflowsReplayNormally(t *testing.T) {
 	second := openReplayContext(t, dbPath, probe)
 	if err := tdbos.Launch(second); err != nil {
 		t.Fatalf("Launch (process B): %v", err)
+	}
+
+	// Same synchronous boundary as the other test, immediately after
+	// Launch: both workflows were PENDING, so recoverPendingWorkflows'
+	// one synchronous UPDATE (system_database.go's ReenqueueForRecovery)
+	// moves both of them, not just one.
+	for _, id := range []string{wouldBeCancelTargetID, unrelatedID} {
+		if st := retrieveReplayStatus(t, client, id); st.Status != tdbos.WorkflowStatusEnqueued || st.QueueName == "" {
+			t.Fatalf("%s status immediately after Launch = %+v, want ENQUEUED with a queue name", id, st)
+		}
 	}
 
 	for _, id := range []string{wouldBeCancelTargetID, unrelatedID} {
