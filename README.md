@@ -8,3 +8,21 @@ A level 2 run never forwards the host's SSH agent into the sandbox, even if
 one is available on the machine running the executor. A step that needs an
 SSH agent inside the sandbox, such as a private Git dependency fetched over
 SSH, does not work there.
+
+## Level 2 sandboxes have no GitHub token either
+
+A level 2 run also starts Claude Code and Codex with neither `GH_TOKEN` nor
+`GITHUB_TOKEN` in their environment. Before the agent starts, the executor
+also checks whether `sbx` has a stored GitHub secret that applies to the
+sandbox it just created: the Docker Sandboxes proxy uses such a secret to
+authenticate GitHub requests on the agent's behalf regardless of either
+variable, including requests with no auth header at all. If one applies, or
+the check cannot get a clear answer, the run stops with an error before the
+agent starts, and the sandbox is removed.
+
+To use level 2 with such a secret stored, either remove it (`sbx secret rm
+github`) or store it only for the sandboxes that need it, with `--sandbox`.
+
+Two limits: a registry secret (used to sign in to a package registry, not to
+GitHub) never stops a run, and a secret stored after the run has already
+started is not noticed.
