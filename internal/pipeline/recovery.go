@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 	_ "modernc.org/sqlite"
@@ -217,6 +218,35 @@ func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID st
 		}
 	}
 	return false, nil
+}
+
+// ReconcileManagedAdmission is Factory #100 Gate 2's recovery-path
+// proof: the one production bridge from this package's own,
+// independent ownership verification (verifyCurrentAttemptOwnership,
+// already proven by Recover's existing legacy-sweep tests) to eng's
+// admission seam. It never trusts a durable "admitted" flag across a
+// restart -- there is none; AdmitManagedAttempt's own proof is scoped
+// to eng's in-memory lifetime -- and it never admits on missing
+// evidence alone: only a genuine ReplaySafe verdict, independently
+// re-derived here exactly as the legacy sweep re-derives it, is ever
+// enough. A denied or unresolved verdict returns nil having admitted
+// nothing: the engine's own existing per-step guard then keeps the
+// attempt parked at needs_reconcile with no signal, precisely as if
+// this call had never run, never duplicating or racing the ownership
+// layer's own eventual cleanup.
+func (p *Pipeline) ReconcileManagedAdmission(ctx context.Context, eng *engine.Engine, attemptID, stepID string) error {
+	forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attemptID, stepID)
+	if err != nil {
+		return err
+	}
+	if forced {
+		return nil
+	}
+	generation, _, err := ownership.ReserveGeneration(p.options.Home, attemptID)
+	if err != nil {
+		return err
+	}
+	return eng.AdmitManagedAttempt(ctx, attemptID, generation)
 }
 
 func (p *Pipeline) attempts(ctx context.Context, runID string) ([]string, error) {
