@@ -9,12 +9,12 @@ permissions:
   contents: read
 
 jobs:
-  validate-macos-k2:
+  validate-macos-targeted:
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'validation/100-macos-k2-guard' &&
-      github.event.pull_request.base.ref == 'fix/100-harness-process-identity'
+      github.event.pull_request.base.ref == 'main'
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 30
     env:
@@ -38,9 +38,9 @@ jobs:
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git merge-base --is-ancestor 53fcfafedf667da25d5626b531f97b80c8561618 HEAD
-          git diff --exit-code 53fcfafedf667da25d5626b531f97b80c8561618 HEAD -- . ':!.github/workflows/ci.yml'
-          printf 'runner.name=%s os=%s arch=%s sha=%s guard=%s\n' "$RUNNER_NAME" "$(uname -s)" "$(uname -m)" "$GITHUB_SHA" 53fcfafedf667da25d5626b531f97b80c8561618
+          git merge-base --is-ancestor 57619745a61ab4d8c39df3579e7a0dbdd1e1fc88 HEAD
+          git diff --exit-code 57619745a61ab4d8c39df3579e7a0dbdd1e1fc88 HEAD -- . ':!.github/workflows/ci.yml'
+          printf 'runner.name=%s os=%s arch=%s sha=%s source=%s\n' "$RUNNER_NAME" "$(uname -s)" "$(uname -m)" "$GITHUB_SHA" 57619745a61ab4d8c39df3579e7a0dbdd1e1fc88
       - name: Validate K2 and I5 ten times
         run: |
           set -euo pipefail
@@ -60,14 +60,32 @@ jobs:
             ' "$log" || { cat "$log"; exit 1; }
             printf 'K2 run %d/10 passed with I5=true\n' "$i"
           done
+      - name: Validate fenced direct exit ten times
+        run: |
+          set -euo pipefail
+          evidence_dir=$(mktemp -d "$RUNNER_TEMP/onrise-fenced-exit.XXXXXX")
+          test_name=TestFencedRunDirectExitCleansSurvivingDescendant
+          for i in {1..10}; do
+            log="$evidence_dir/run-$i.json"
+            if ! go test -json -p 1 -count=1 -run '^TestFencedRunDirectExitCleansSurvivingDescendant$' ./internal/executor/host > "$log"; then
+              cat "$log"
+              exit 1
+            fi
+            jq -se --arg test "$test_name" '
+              ([.[] | select(.Test == $test and .Action == "run")] | length) == 1 and
+              ([.[] | select(.Test == $test and .Action == "pass")] | length) == 1 and
+              ([.[] | select(.Action == "fail")] | length) == 0
+            ' "$log" || { cat "$log"; exit 1; }
+            printf 'Fenced direct exit run %d/10 passed\n' "$i"
+          done
 
   validate-macos-full:
-    needs: validate-macos-k2
+    needs: validate-macos-targeted
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'validation/100-macos-k2-guard' &&
-      github.event.pull_request.base.ref == 'fix/100-harness-process-identity'
+      github.event.pull_request.base.ref == 'main'
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 120
     env:
@@ -91,9 +109,9 @@ jobs:
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git merge-base --is-ancestor 53fcfafedf667da25d5626b531f97b80c8561618 HEAD
-          git diff --exit-code 53fcfafedf667da25d5626b531f97b80c8561618 HEAD -- . ':!.github/workflows/ci.yml'
-          printf 'runner.name=%s os=%s arch=%s sha=%s guard=%s\n' "$RUNNER_NAME" "$(uname -s)" "$(uname -m)" "$GITHUB_SHA" 53fcfafedf667da25d5626b531f97b80c8561618
+          git merge-base --is-ancestor 57619745a61ab4d8c39df3579e7a0dbdd1e1fc88 HEAD
+          git diff --exit-code 57619745a61ab4d8c39df3579e7a0dbdd1e1fc88 HEAD -- . ':!.github/workflows/ci.yml'
+          printf 'runner.name=%s os=%s arch=%s sha=%s source=%s\n' "$RUNNER_NAME" "$(uname -s)" "$(uname -m)" "$GITHUB_SHA" 57619745a61ab4d8c39df3579e7a0dbdd1e1fc88
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

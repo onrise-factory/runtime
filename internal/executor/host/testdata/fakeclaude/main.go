@@ -278,7 +278,7 @@ func spawnDetachedChild() {
 	if err != nil {
 		self = os.Args[0]
 	}
-	env := append(os.Environ(), "FAKECLAUDE_SPAWN_DETACHED_CHILD=0", "FAKECLAUDE_SLEEP=30s")
+	env := append(os.Environ(), "FAKECLAUDE_SPAWN_DETACHED_CHILD=0", "FAKECLAUDE_STDIN_OUT=", "FAKECLAUDE_SLEEP=30s")
 	cmd := exec.Command(self) //nolint:gosec // self-reexec as a background grandchild; fixed, harness-controlled env, no attacker-controlled input
 	cmd.Env = env
 	cmd.Stdout = os.Stdout
