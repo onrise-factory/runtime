@@ -9,8 +9,9 @@ import "testing"
 // marker at all. attemptGeneration itself now only delegates to
 // ownership.ReserveGeneration (the one mint-and-fsync protocol engine's
 // own generation binding also uses, not a second, independently
-// maintained copy of it); that protocol's own durability is exercised
-// by internal/ownership's tests.
+// maintained copy of it); that protocol's own durability, including
+// fault-injected directory-sync retry coverage, is exercised by
+// internal/ownership's own tests, not duplicated here.
 func TestAttemptGeneration_NeverRemintsOverExistingEvidence(t *testing.T) {
 	root := t.TempDir()
 	first, err := attemptGeneration(root, "attempt-1")

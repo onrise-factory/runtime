@@ -3,6 +3,7 @@
 package ownership
 
 import (
+	"errors"
 	"math"
 	"os"
 	"strconv"
@@ -128,5 +129,116 @@ func TestReserveGeneration_FitsSQLiteSignedInteger(t *testing.T) {
 		if generation == 0 || generation > math.MaxInt64 {
 			t.Fatalf("generation %d is outside SQLite's signed int64 range", generation)
 		}
+	}
+}
+
+// TestReserveGeneration_FailedDirectorySyncThenRetrySucceeds injects a
+// one-shot fsync failure for the attempt directory itself (deterministic,
+// since a real fsync failure is not reproducible by picking a path): the
+// marker is already written by then, so a retry must read it back
+// unchanged, and must retry the directory sync rather than silently
+// bypass the earlier failure.
+func TestReserveGeneration_FailedDirectorySyncThenRetrySucceeds(t *testing.T) {
+	home := t.TempDir()
+	dir := AttemptDir(home, "attempt-retry")
+	original := syncDirFunc
+	t.Cleanup(func() { syncDirFunc = original })
+
+	failNext := true
+	var synced []string
+	syncDirFunc = func(d string) error {
+		synced = append(synced, d)
+		if d == dir && failNext {
+			failNext = false
+			return errors.New("injected fsync failure")
+		}
+		return original(d)
+	}
+
+	if _, _, err := ReserveGeneration(home, "attempt-retry"); err == nil {
+		t.Fatal("want an error when the generation directory's sync fails")
+	}
+	data, err := os.ReadFile(GenerationFile(home, "attempt-retry")) //nolint:gosec // test-only fixed path under t.TempDir()
+	if err != nil {
+		t.Fatalf("marker was not durably written before the sync failed: %v", err)
+	}
+	first := strings.TrimSpace(string(data))
+
+	synced = nil
+	generation, _, err := ReserveGeneration(home, "attempt-retry")
+	if err != nil {
+		t.Fatalf("retry after a fixed sync failed: %v", err)
+	}
+	if strconv.FormatUint(generation, 10) != first {
+		t.Fatalf("retry reminted %d over existing evidence %s", generation, first)
+	}
+	resynced := false
+	for _, d := range synced {
+		if d == dir {
+			resynced = true
+		}
+	}
+	if !resynced {
+		t.Fatal("retry's read path must retry the directory sync, not bypass the earlier failure")
+	}
+}
+
+// TestReserveGeneration_ParentDirectorySyncFailureAbortsBeforeWriting
+// injects a one-shot fsync failure for home, the parent of the newly
+// created AttemptsSubdir: preparing the directory must fail closed
+// before the generation file is ever created.
+func TestReserveGeneration_ParentDirectorySyncFailureAbortsBeforeWriting(t *testing.T) {
+	home := t.TempDir()
+	original := syncDirFunc
+	t.Cleanup(func() { syncDirFunc = original })
+	syncDirFunc = func(d string) error {
+		if d == home {
+			return errors.New("injected parent sync failure")
+		}
+		return original(d)
+	}
+
+	if _, _, err := ReserveGeneration(home, "attempt-parent"); err == nil {
+		t.Fatal("want an error when a newly created directory's parent sync fails")
+	}
+	if _, err := os.Stat(GenerationFile(home, "attempt-parent")); !os.IsNotExist(err) {
+		t.Fatal("generation marker must not be written when directory preparation failed")
+	}
+}
+
+// TestReserveGeneration_RetryAfterParentSyncFailureStillSyncsExistingDir
+// proves a retry does not skip the parent sync just because an earlier
+// call's MkdirAll already created the directory on disk: the injected
+// failure targets home on every call, including a second one made after
+// the attempt directory already exists, and both must still fail.
+func TestReserveGeneration_RetryAfterParentSyncFailureStillSyncsExistingDir(t *testing.T) {
+	home := t.TempDir()
+	original := syncDirFunc
+	t.Cleanup(func() { syncDirFunc = original })
+	calls := 0
+	syncDirFunc = func(d string) error {
+		if d == home {
+			calls++
+			return errors.New("injected parent sync failure")
+		}
+		return original(d)
+	}
+
+	if _, _, err := ReserveGeneration(home, "attempt-existing"); err == nil {
+		t.Fatal("want an error on the first call")
+	}
+	if _, err := os.Stat(AttemptDir(home, "attempt-existing")); err != nil {
+		t.Fatalf("directory must already exist on disk after MkdirAll: %v", err)
+	}
+	if _, _, err := ReserveGeneration(home, "attempt-existing"); err == nil {
+		t.Fatal("retry must still fail: the parent sync must not be skipped just because the directory already exists")
+	}
+	if calls < 2 {
+		t.Fatalf("syncDirFunc(home) was called %d times, want at least 2", calls)
+	}
+
+	syncDirFunc = original
+	if _, _, err := ReserveGeneration(home, "attempt-existing"); err != nil {
+		t.Fatalf("retry after a fixed sync failed: %v", err)
 	}
 }

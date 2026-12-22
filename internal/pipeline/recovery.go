@@ -56,22 +56,12 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	}
 
 	// Factory #100 Gate 2: an attempt that minted its own ownership
-	// evidence (internal/ownership.AttemptDir, host.Executor's default
-	// fenced launch) is governed by that evidence alone, never the
-	// legacy numeric-group sweep below -- "no numeric restart sweep for
-	// governed attempts" (design notes at c104b9b). procs.RecoverManagedAttempt
-	// independently re-verifies that evidence rather than trusting a
-	// persisted Phase alone, stopping a genuine survivor before
-	// ReplaySafe is ever returned. Only currentAttempt's own interrupted
-	// step can set ownershipForced: an attempt with more than one stage
-	// launches more than once (ownership.LaunchDir, keyed by StepID).
-	// current.StepID names the one launch that matters when it is set;
-	// an older interrupted step written before StepID existed has none,
-	// and verifyCurrentAttemptOwnership below accounts for every launch
-	// this attempt has ever recorded instead, so that case fails closed
-	// the same way rather than silently skipping verification. An
-	// attempt with no ownership evidence on disk at all keeps using only
-	// the legacy sweep below, unchanged.
+	// evidence is governed by that evidence alone, never the legacy
+	// numeric-group sweep below ("no numeric restart sweep for governed
+	// attempts", design notes at c104b9b). verifyCurrentAttemptOwnership
+	// checks every shape that evidence can take, regardless of StepID; an
+	// attempt with none of those shapes keeps using only the legacy sweep
+	// below, unchanged.
 	ownershipForced := false
 	if currentAttempt != "" {
 		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, currentAttempt, current.StepID)
@@ -171,53 +161,83 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	})
 }
 
-// verifyCurrentAttemptOwnership independently re-verifies every ownership
-// launch attempt has ever recorded, before the Recover caller above ever
-// decides whether its currently-interrupted step is safe to replay. With
-// stepID set, it checks the one launch that step names, exactly as
-// before. An older interrupted step written before StepID existed has no
-// stepID to name a single launch with; rather than treat that as nothing
-// to verify -- which would also make the legacy numeric sweep below skip
-// the same attempt, since it already finds an ownership.AttemptDir on
-// disk, leaving neither path ever confirming cleanup -- every launch
-// under attempt's own ownership.LaunchesSubdir is independently
-// re-verified instead, failing closed (forced = true) the moment any one
-// of them is not itself independently provable ReplaySafe. An attempt
-// with no ownership evidence on disk at all -- AttemptDir does not exist
-// -- is untouched here, preserving the legacy sweep's own path for it.
+// verifyCurrentAttemptOwnership independently re-verifies every shape
+// attempt's own ownership evidence can take, regardless of stepID: the
+// pre-c794d75 layout's single record directly at AttemptDir (an attempt
+// launched by that binary, recovered by this one), and every launch
+// under LaunchesSubdir, not only the one stepID names -- an older step
+// written before StepID existed has none, and even a current stepID can
+// be missing or altered relative to what evidence actually recorded. Any
+// launch not itself provable ReplaySafe forces reconciliation; so does
+// stepID naming a launch that evidence does not contain while other
+// evidence for the attempt does. No evidence in either shape leaves the
+// legacy numeric sweep below to handle it, unchanged.
 func verifyCurrentAttemptOwnership(ctx context.Context, home, attempt, stepID string) (forced bool, err error) {
-	if stepID != "" {
-		dir, dirErr := ownership.LaunchDir(home, attempt, stepID)
-		if dirErr != nil {
-			return false, dirErr
+	attemptDir := ownership.AttemptDir(home, attempt)
+
+	hasOldRecord, err := hasOwnershipRecord(ctx, attemptDir)
+	if err != nil {
+		return false, err
+	}
+	if hasOldRecord {
+		decision, _ := procs.RecoverManagedAttempt(ctx, attemptDir)
+		if decision != procs.ReplaySafe {
+			return true, nil
 		}
-		if _, statErr := os.Stat(dir); statErr == nil {
-			decision, _ := procs.RecoverManagedAttempt(ctx, dir)
-			return decision != procs.ReplaySafe, nil
-		} else if !os.IsNotExist(statErr) {
-			return false, statErr
-		}
-		return false, nil
 	}
 
-	launchesDir := filepath.Join(ownership.AttemptDir(home, attempt), ownership.LaunchesSubdir)
+	launchesDir := filepath.Join(attemptDir, ownership.LaunchesSubdir)
 	entries, readErr := os.ReadDir(launchesDir)
 	if readErr != nil {
 		if os.IsNotExist(readErr) {
-			return false, nil
+			return false, nil // no evidence in either shape: legacy sweep handles it
 		}
 		return false, readErr
 	}
+
+	var expectedID string
+	if stepID != "" {
+		expectedID, err = ownership.LaunchID(attempt, stepID)
+		if err != nil {
+			return false, err
+		}
+	}
+	foundExpected := expectedID == ""
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
+		}
+		if entry.Name() == expectedID {
+			foundExpected = true
 		}
 		decision, _ := procs.RecoverManagedAttempt(ctx, filepath.Join(launchesDir, entry.Name()))
 		if decision != procs.ReplaySafe {
 			return true, nil
 		}
 	}
-	return false, nil
+	return !foundExpected, nil
+}
+
+// hasOwnershipRecord reports whether dir already holds an ownership
+// record (the pre-c794d75 layout's shape), as opposed to an AttemptDir
+// that exists only for its GenerationFile or does not exist at all. Any
+// other error propagates, never silently read as "no record".
+func hasOwnershipRecord(ctx context.Context, dir string) (bool, error) {
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer func() { _ = lock.Close() }()
+	if _, readErr := lock.Read(); readErr != nil {
+		if os.IsNotExist(readErr) {
+			return false, nil
+		}
+		return false, readErr
+	}
+	return true, nil
 }
 
 // ReconcileManagedAdmission is Factory #100 Gate 2's recovery-path

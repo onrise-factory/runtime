@@ -172,15 +172,19 @@ func leaderExitsLeavingDescendant(t *testing.T) (leader Identity, descendantPID 
 	return leader, pid
 }
 
-// TestRecoverManagedAttempt_DeadLeaderLiveDescendantStopsGroupFirst is
-// Factory #100's "stop verified survivors before replay" guarantee for
-// the shape an agent's own crash, not just its helper's, leaves behind:
-// the recorded leader PID is independently confirmed gone, but a
-// descendant it spawned is still alive in its own group. Checking only
-// whether the leader's own PID is still alive (FindStale) would wrongly
-// call this ReplaySafe with the descendant still running; groupIsEmpty
-// is the check that catches it.
-func TestRecoverManagedAttempt_DeadLeaderLiveDescendantStopsGroupFirst(t *testing.T) {
+// TestRecoverManagedAttempt_DeadLeaderLiveDescendantIsReconcileRequiredWithoutSignal
+// is the real, unfaked case stopSurvivingGroup's comment explains: the
+// recorded leader PID is independently confirmed gone, but a descendant
+// it spawned is still alive in its own group. The OS could have handed
+// that same PID to an unrelated process that itself also already exited,
+// leaving a stranger's own children -- never this attempt's -- as the
+// only thing left at that exact number; no PID or PGID recheck, however
+// close to a signal, can tell that apart from the harmless case where
+// nothing was reused. So recovery must refuse to guess: report
+// ReconcileRequired and send zero signals, leaving this real, live
+// descendant genuinely untouched -- proof no signal reached anything,
+// not a fake unrelated process standing in for one.
+func TestRecoverManagedAttempt_DeadLeaderLiveDescendantIsReconcileRequiredWithoutSignal(t *testing.T) {
 	leader, descendantPID := leaderExitsLeavingDescendant(t)
 	if IsAlive(leader.PID) {
 		t.Fatal("test setup: leader did not exit")
@@ -191,61 +195,15 @@ func TestRecoverManagedAttempt_DeadLeaderLiveDescendantStopsGroupFirst(t *testin
 
 	dir := t.TempDir()
 	beginManagedRecord(t, dir, deadManagedRecoveryProcess(t), leader)
-
-	decision, err := RecoverManagedAttempt(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision != ReplaySafe {
-		t.Fatalf("decision = %v, want ReplaySafe", decision)
-	}
-	if IsAlive(descendantPID) {
-		t.Fatal("descendant orphaned by its dead leader survived recovery")
-	}
-}
-
-// TestRecoverManagedAttempt_ReusedLeaderPIDIsReconcileRequiredWithoutSignal
-// is Factory #100's PID/PGID-reuse guard: a dead leader's group left with a
-// surviving descendant is normally stopped (see
-// TestRecoverManagedAttempt_DeadLeaderLiveDescendantStopsGroupFirst), but
-// if the leader's own PID has since been reused by an unrelated live
-// process -- simulated here via DefaultLookup, since provoking a real PID
-// wraparound deterministically is impractical -- that numeric pgid match
-// is no longer proof of ownership. Recovery must refuse to signal it and
-// report ReconcileRequired, leaving the real, still-alive descendant
-// untouched rather than risk hitting a stranger's group.
-func TestRecoverManagedAttempt_ReusedLeaderPIDIsReconcileRequiredWithoutSignal(t *testing.T) {
-	leader, descendantPID := leaderExitsLeavingDescendant(t)
-	if IsAlive(leader.PID) {
-		t.Fatal("test setup: leader did not exit")
-	}
-	if !IsAlive(descendantPID) {
-		t.Fatal("test setup: descendant did not survive its leader")
-	}
-
-	dir := t.TempDir()
-	beginManagedRecord(t, dir, deadManagedRecoveryProcess(t), leader)
-
-	original := DefaultLookup
-	DefaultLookup = func(pid int) (Identity, error) {
-		if pid == leader.PID {
-			// Simulate the OS handing leader.PID to an unrelated live
-			// process between the earlier liveness check and the
-			// signal below: same PID, a different start time.
-			return Identity{PID: pid, StartTime: leader.StartTime + 1, GroupID: pid}, nil
-		}
-		return original(pid)
-	}
-	t.Cleanup(func() { DefaultLookup = original })
 
 	decision, err := RecoverManagedAttempt(context.Background(), dir)
 	if decision != ReconcileRequired {
 		t.Fatalf("decision = %v, want ReconcileRequired", decision)
 	}
-	if err == nil {
-		t.Fatal("want an error when the recorded leader's pid appears reused")
+	if !errors.Is(err, ownership.ErrReconciliationRequired) {
+		t.Fatalf("err = %v, want ownership.ErrReconciliationRequired", err)
 	}
 	if !IsAlive(descendantPID) {
-		t.Fatal("descendant was signalled despite uncertain ownership of its group")
+		t.Fatal("descendant was signalled with no stable authority over its group")
 	}
 }

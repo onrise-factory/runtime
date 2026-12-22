@@ -116,7 +116,7 @@ func BindGeneration(home, attempt string) (uint64, error) {
 // the file's mere existence or writability.
 func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err error) {
 	dir := AttemptDir(home, attempt)
-	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+	if err := ensureGenerationDir(home, dir); err != nil {
 		return 0, false, fmt.Errorf("ownership: prepare attempt directory: %w", err)
 	}
 	path := GenerationFile(home, attempt)
@@ -142,7 +142,7 @@ func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err
 			_ = os.Remove(path)
 			return 0, false, fmt.Errorf("ownership: persist generation: %w", closeErr)
 		}
-		if syncErr := syncDir(dir); syncErr != nil {
+		if syncErr := syncDirFunc(dir); syncErr != nil {
 			return 0, false, fmt.Errorf("ownership: sync attempt directory: %w", syncErr)
 		}
 		return generation, true, nil
@@ -158,8 +158,45 @@ func ReserveGeneration(home, attempt string) (generation uint64, fresh bool, err
 	if parseErr != nil || generation == 0 {
 		return 0, false, fmt.Errorf("ownership: corrupt generation file %s", path)
 	}
+	// A prior mint can have written this marker but still failed its own
+	// directory sync above: retry that sync here rather than let this
+	// read silently report success for unconfirmed durability.
+	if syncErr := syncDirFunc(dir); syncErr != nil {
+		return 0, false, fmt.Errorf("ownership: sync attempt directory: %w", syncErr)
+	}
 	return generation, false, nil
 }
+
+// ensureGenerationDir is os.MkdirAll(dir, 0o700), plus fsyncing every
+// directory level between home (assumed already durable) and dir,
+// inclusive of dir's own parent. It resyncs every level on every call,
+// never skipping one just because the directory already exists:
+// MkdirAll itself can have already created a level on an earlier call
+// whose return from this exact loop then failed, and a retry that only
+// synced newly-created directories would silently skip retrying that
+// confirmation forever.
+func ensureGenerationDir(home, dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // runtime-owned ownership directory, never agent input
+		return err
+	}
+	for cur := dir; cur != home; {
+		parent := filepath.Dir(cur)
+		if err := syncDirFunc(parent); err != nil {
+			return err
+		}
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+// syncDirFunc is syncDir, indirected so a test can deterministically
+// inject a sync failure for a chosen directory -- a real fsync failure
+// (ENOSPC, a remounted-read-only volume, a failing block device) is not
+// something a unit test can reliably provoke by picking a path.
+var syncDirFunc = syncDir
 
 // syncDir fsyncs dir itself, so a directory entry created in it (the
 // generation marker's O_CREAT|O_EXCL above) is as durable against a
