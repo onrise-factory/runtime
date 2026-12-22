@@ -35,14 +35,6 @@ const appName = "onrise-runtime"
 // never be mistaken for a different attempt's.
 const approvalTopic = "approval"
 
-// managedProofTopic is the Recv topic parkUnproven durably blocks a
-// managed attempt's workflow on (approvalRecvTimeout, same bound as
-// the approval wait), parking it as DBOS's own WorkflowStatusSuspended
-// rather than ever erroring it to a terminal WorkflowStatusError. No
-// production code sends on this topic yet: Send only ever sends on
-// approvalTopic, never this one.
-const managedProofTopic = "managed-proof"
-
 // approvalRecvTimeout stands in for "no timeout" (dbos.Recv computes its
 // deadline as time.Now().Add(timeout), so a literal 0 would expire
 // immediately): see spike/dbos/engine.go's identical constant and
@@ -406,6 +398,25 @@ func (e *Engine) Send(ctx context.Context, runID, gate, attemptID, approver stri
 	}
 	if row.RunID != runID || row.Gate != gate {
 		return ErrNoMatchingWait
+	}
+
+	if row.Managed {
+		// Factory #100 Gate 2 (issue 3): guard before ever reserving a
+		// decision, not after reserving and delivering one -- this
+		// package has no ownership-proof check to admit a managed
+		// attempt's workflow past actually receiving it (runAttempt's
+		// own re-read guards against that regardless), so Send must
+		// never itself claim success for a delivery it already knows
+		// cannot be safely acted on. Returning here, before
+		// reserveDecision ever runs, leaves Decided and Delivered both
+		// false, so this exact decision is preserved for a correct,
+		// later Send once this attempt is no longer managed-and-unproven
+		// -- a reservation made now could never be undone to make room
+		// for that. row is reread fresh by this call every time (never
+		// cached), so two concurrent Sends for the same managed attempt
+		// each independently see this and both refuse, with nothing
+		// reserved or delivered by either.
+		return fmt.Errorf("%w: attempt %s", ErrManagedAttemptUnproven, attemptID)
 	}
 
 	if row.Decided {
