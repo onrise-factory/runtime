@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -297,4 +298,34 @@ func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequ
 		return DrainProofReply{}, fmt.Errorf("procs: drain proof: affirmative reply does not name the requested attempt")
 	}
 	return reply, nil
+}
+
+// VerifyLaunchReplaySafe is ownership.Recover, extended with drain
+// proof for a record that crossed authorization: only seeks
+// RequestDrainProof when Recover reports ErrReconciliationRequired for
+// a record with a known agent PID. Both internal/engine.Engine.Recover
+// and internal/pipeline.Pipeline.Recover use this one function.
+func VerifyLaunchReplaySafe(ctx context.Context, dir string) (ownership.Decision, error) {
+	decision, err := ownership.Recover(ctx, dir)
+	if err == nil {
+		return decision, nil
+	}
+	if !errors.Is(err, ownership.ErrReconciliationRequired) {
+		return ownership.Reconcile, err
+	}
+	record, rerr := ownership.RecoverAuthorized(ctx, dir)
+	if rerr != nil || record.AgentPID <= 0 {
+		return ownership.Reconcile, err
+	}
+	reply, derr := RequestDrainProof(ctx, dir, DrainProofRequest{
+		HelperPID:   record.HelperPID,
+		HelperStart: record.HelperStart,
+		Generation:  record.Generation,
+		Nonce:       record.Nonce,
+		AgentPID:    record.AgentPID,
+	})
+	if derr != nil || reply.Status != DrainProofDrained {
+		return ownership.Reconcile, err
+	}
+	return ownership.FenceDrained(ctx, dir, record)
 }
