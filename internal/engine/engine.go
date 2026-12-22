@@ -524,30 +524,70 @@ func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool 
 			return false
 		}
 	}
+	// Every one of row's expected steps may have its own launch
+	// directory by now (a later stage after an earlier one genuinely
+	// completed), never just steps[0]: a multi-stage attempt that
+	// reached stage 1 or later must still be provable. What this does
+	// NOT relax: every directory entry here must name exactly one
+	// expected step (want's 1:1 index map refuses a stray or duplicate
+	// name), the named steps must form the unbroken prefix
+	// steps[0:len(entries)] with no gap (a later stage's own directory
+	// present while an earlier one's is not is refused, never treated
+	// as "that earlier one must have been fine"), and every single one
+	// of them -- not only the first -- must independently pass
+	// e.ownershipRecover and the same Fenced-record re-check Recover
+	// itself already performed. One uncertain or wrong entry among
+	// several fails the whole attempt closed, exactly as one did
+	// before this loop existed.
 	dir := filepath.Join(ownership.AttemptDir(e.home, row.AttemptID), ownership.LaunchesSubdir)
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 {
+	if err != nil || len(entries) == 0 || len(entries) > len(steps) {
 		return false
 	}
-	want, err := ownership.LaunchID(row.AttemptID, steps[0])
-	if err != nil || entries[0].Name() != want || !entries[0].IsDir() {
-		return false
+	want := make(map[string]int, len(steps))
+	for i, step := range steps {
+		id, err := ownership.LaunchID(row.AttemptID, step)
+		if err != nil {
+			return false
+		}
+		want[id] = i
 	}
-	launchDir, err := ownership.LaunchDir(e.home, row.AttemptID, steps[0])
-	if err != nil {
-		return false
+	seen := make([]bool, len(steps))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			return false
+		}
+		idx, ok := want[entry.Name()]
+		if !ok || seen[idx] {
+			return false
+		}
+		seen[idx] = true
 	}
-	decision, err := e.ownershipRecover(ctx, launchDir)
-	if err != nil || decision != ownership.FencedDecision {
-		return false
+	for i := range entries {
+		if !seen[i] {
+			return false
+		}
 	}
-	lock, err := ownership.Acquire(ctx, launchDir)
-	if err != nil {
-		return false
+	for i := range entries {
+		launchDir, err := ownership.LaunchDir(e.home, row.AttemptID, steps[i])
+		if err != nil {
+			return false
+		}
+		decision, err := e.ownershipRecover(ctx, launchDir)
+		if err != nil || decision != ownership.FencedDecision {
+			return false
+		}
+		lock, err := ownership.Acquire(ctx, launchDir)
+		if err != nil {
+			return false
+		}
+		record, err := lock.Read()
+		_ = lock.Close()
+		if err != nil || record.Phase != ownership.Fenced || record.Generation != row.Generation || record.Attempt != filepath.Base(launchDir) || strings.TrimSpace(record.Nonce) == "" {
+			return false
+		}
 	}
-	defer func() { _ = lock.Close() }()
-	record, err := lock.Read()
-	return err == nil && record.Phase == ownership.Fenced && record.Generation == row.Generation && record.Attempt == filepath.Base(launchDir) && strings.TrimSpace(record.Nonce) != ""
+	return true
 }
 
 // DBOS Launch only auto-recovers this engine's unique executor ID. Claim each
