@@ -326,7 +326,8 @@ var knownChildStderrLines = []struct {
 // sqlitesm, dbos, internal/engine's "engine-adapter" test shim) ever
 // calls a cleanup routine from Approve, only from Resume or Cancel, so
 // an "approve" action can never genuinely carry this diagnostic (see
-// actionFailureCleanupEPermPattern's op enum).
+// actionFailureCleanupEPermPattern's op enum). "approve" is exactly the
+// action actionFailureNoMatchingWaitPattern covers instead.
 var actionKillPoint = map[string]string{"cancel": "K7"}
 
 // actionFailureCleanupEPermPattern is the two shapes among "<prefix>:
@@ -382,10 +383,94 @@ var actionFailureCleanupEPermPattern = regexp.MustCompile(
 
 // actionFailureCleanupEPermSubexpNames caches the pattern's named
 // subexpressions once, rather than re-deriving them on every
-// classifyActionFailure call.
+// classifyCleanupEPerm call.
 var actionFailureCleanupEPermSubexpNames = actionFailureCleanupEPermPattern.SubexpNames()
 
+// actionFailureInvalidHomePattern matches the fixed, producer-level
+// "invalid-home" diagnostic spike/cmd/recovery/main.go's runChild writes
+// (via its own childFailureCause) when the real stub engine's
+// validEnvHome check (spike/harness/stub/common.go) rejects env.Home
+// before that attempt ever touches a state file. env.Home's own value
+// is never part of this text: validEnvHome's error is the fixed
+// sentinel ErrInvalidHome, whose wording never embeds env.Home, and
+// runChild writes the literal word "invalid-home" here rather than that
+// error's own %v text -- so this pattern has nothing dynamic to leak
+// even if ErrInvalidHome's wording changes later. engine is restricted
+// to stub's four registered names, the only engines backed by
+// validEnvHome; op covers every action stub's own Start/Resume/Approve/
+// Cancel can be invoked as, since validEnvHome guards a state file each
+// of them touches (see spike/harness/stub/engine.go).
+var actionFailureInvalidHomePattern = regexp.MustCompile(
+	`^(?P<prefix>recovery|engine-harness): action "(?P<op>start|resume|approve|cancel)" on engine "(?P<engine>stub|stub-missing-marker|stub-double-approval|stub-leaked-child)" failed: invalid-home$`,
+)
+
+// actionFailureNoMatchingWaitPattern matches the fixed, producer-level
+// "no-matching-wait" diagnostic internal/engine's harness shim
+// (harness_shim_test.go's runHarnessChild, via its own
+// harnessChildFailureCause) writes when the real engine-adapter's
+// Approve delivers a decision through this module's own Engine.Send and
+// Send returns its documented, exported sentinel
+// (engine.ErrNoMatchingWait) -- a late or mismatched decision for a run
+// no longer waiting at that gate/attempt. Send is only ever called from
+// Approve (see harness_engine_shim_test.go's shimEngine.Approve), so op
+// is restricted to "approve" -- the one action actionKillPoint's own doc
+// says can never carry a cleanup-EPERM diagnostic, and exactly the one
+// that can carry this one instead; engine-adapter is the only
+// registered name backed by this module's Engine.
+var actionFailureNoMatchingWaitPattern = regexp.MustCompile(
+	`^(?P<prefix>recovery|engine-harness): action "(?P<op>approve)" on engine "(?P<engine>engine-adapter)" failed: no-matching-wait$`,
+)
+
+// classifyFixedCauseMatch decomposes line against pattern -- one of the
+// fixed, literal-suffix shapes above, each written only by this
+// codebase's own producer-side diagnostic code, never by formatting an
+// arbitrary error's %v text -- into a label carrying cause plus the
+// matched op and engine fields. Both captured fields come from
+// pattern's own restricted enum (never a free-form character class), so
+// embedding them is exactly as safe as classifyCleanupEPerm's existing
+// op/engine fields.
+func classifyFixedCauseMatch(line string, pattern *regexp.Regexp, cause string) (label string, ok bool) {
+	m := pattern.FindStringSubmatch(line)
+	if m == nil {
+		return "", false
+	}
+	names := pattern.SubexpNames()
+	group := func(name string) string {
+		for i, n := range names {
+			if n == name && m[i] != "" {
+				return m[i]
+			}
+		}
+		return ""
+	}
+	prefix, op, engine := group("prefix"), group("op"), group("engine")
+	return fmt.Sprintf("%s: action failed (op=%s engine=%s cause=%s)", prefix, op, engine, cause), true
+}
+
 // classifyActionFailure decomposes line into a diagnostic that preserves
+// structured, pre-validated fields instead of collapsing it to the same
+// undifferentiated label as every other action failure: classifyCleanupEPerm's
+// cleanup-EPERM decomposition, or one of the two fixed producer-level
+// causes (invalid-home, no-matching-wait) classifyFixedCauseMatch
+// recognizes. Anything that matches none of these reports ok=false so
+// the caller falls back to the generic label, never a partial or
+// best-guess decomposition -- in particular, the arbitrary text a real
+// Engine implementation's error can otherwise carry (a path, a secret,
+// a control character) never reaches this far.
+func classifyActionFailure(line string) (label string, ok bool) {
+	if label, ok := classifyCleanupEPerm(line); ok {
+		return label, true
+	}
+	if label, ok := classifyFixedCauseMatch(line, actionFailureInvalidHomePattern, "invalid-home"); ok {
+		return label, true
+	}
+	if label, ok := classifyFixedCauseMatch(line, actionFailureNoMatchingWaitPattern, "no-matching-wait"); ok {
+		return label, true
+	}
+	return "", false
+}
+
+// classifyCleanupEPerm decomposes line into a diagnostic that preserves
 // the operation, its kill-point cause category (K7 for cancel; resume
 // has none of its own, see actionKillPoint), the engine name, the role
 // and the numeric process-group id of a cleanupLeftoverProcesses EPERM
@@ -401,7 +486,7 @@ var actionFailureCleanupEPermSubexpNames = actionFailureCleanupEPermPattern.Sube
 // partial or best-guess decomposition -- in particular, the arbitrary
 // text a real Engine implementation's error can otherwise carry (a path,
 // a secret, a control character) never reaches this far.
-func classifyActionFailure(line string) (label string, ok bool) {
+func classifyCleanupEPerm(line string) (label string, ok bool) {
 	m := actionFailureCleanupEPermPattern.FindStringSubmatch(line)
 	if m == nil {
 		return "", false

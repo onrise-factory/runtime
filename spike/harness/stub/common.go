@@ -33,6 +33,19 @@ func marker(run harness.RunSpec) string {
 	return run.RunID + "/" + run.Step + "/" + run.AttemptID
 }
 
+// ErrInvalidHome is validEnvHome's sentinel for an empty or non-absolute
+// env.Home. Its text is a fixed compile-time constant that never embeds
+// env.Home's own value (whatever that value actually is, including a
+// secret, a control character, or arbitrary attacker-chosen bytes): a
+// caller forwarding this failure into a diagnostic a less-trusted
+// context can read (spike/cmd/recovery/main.go's runChild, over its
+// child's captured stderr) can match it with errors.Is and emit a safe,
+// equally fixed label, without ever formatting this error's %v text --
+// which stays available for a local, in-process caller (a test
+// assertion, a log only this process ever reads) that wants to know
+// which of the two cases applied.
+var ErrInvalidHome = errors.New("stub: invalid env.Home")
+
 // validEnvHome rejects an empty or non-absolute env.Home. Every path
 // function above joins a filename onto env.Home with filepath.Join,
 // which happily returns a path relative to the caller's current working
@@ -43,10 +56,10 @@ func marker(run harness.RunSpec) string {
 // scattering state files across the working directory.
 func validEnvHome(env *harness.Env) error {
 	if env.Home == "" {
-		return fmt.Errorf("env.Home must not be empty")
+		return fmt.Errorf("%w: must not be empty", ErrInvalidHome)
 	}
 	if !filepath.IsAbs(env.Home) {
-		return fmt.Errorf("env.Home must be an absolute path, got %q", env.Home)
+		return fmt.Errorf("%w: must be an absolute path", ErrInvalidHome)
 	}
 	return nil
 }

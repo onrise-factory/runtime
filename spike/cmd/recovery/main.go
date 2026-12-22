@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,8 +22,8 @@ import (
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub"
 	_ "github.com/onrise-factory/runtime/spike/dbos" // registers "dbos" (P0-06)
 	"github.com/onrise-factory/runtime/spike/harness"
-	_ "github.com/onrise-factory/runtime/spike/harness/stub" // registers "stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"
-	_ "github.com/onrise-factory/runtime/spike/sqlitesm"     // registers "sqlitesm"
+	harnessstub "github.com/onrise-factory/runtime/spike/harness/stub" // registers "stub", "stub-missing-marker", "stub-double-approval", "stub-leaked-child"
+	_ "github.com/onrise-factory/runtime/spike/sqlitesm"               // registers "sqlitesm"
 )
 
 var validKillPoints = map[string]bool{"K1": true, "K2": true, "K3": true, "K4": true, "K5": true, "K6": true, "K7": true}
@@ -168,10 +169,32 @@ func runChild(cfg childConfig, stderr io.Writer) int {
 	}
 
 	if err != nil {
-		fmt.Fprintf(stderr, "recovery: action %q on engine %q failed: %v\n", cfg.action, cfg.engine, err) //nolint:errcheck // best-effort diagnostic
+		fmt.Fprintf(stderr, "recovery: action %q on engine %q failed: %s\n", cfg.action, cfg.engine, childFailureCause(err)) //nolint:errcheck // best-effort diagnostic
 		return 1
 	}
 	return 0
+}
+
+// childFailureCause reduces err to a diagnostic safe for runChild to
+// write to this child's captured stderr -- spike/harness/run.go's
+// classifyChildStderr later reads that stderr from a less-trusted
+// position (this process has already exited, possibly having run
+// arbitrary agent code) and must never be handed err's own %v text
+// verbatim, since a real Engine implementation's error can carry a
+// path, a secret or a control character. The one case this recognizes,
+// via errors.Is rather than any text match, is the stub engine's own
+// validEnvHome check (spike/harness/stub/common.go) rejecting env.Home
+// before ever touching a state file: that failure is common enough (a
+// misconfigured child invocation) and safe enough (ErrInvalidHome's own
+// text never embeds env.Home) to deserve a fixed, literal label of its
+// own, "invalid-home", instead of collapsing into the same generic
+// shape as every other action failure. Anything else falls back to
+// err's own %v text, exactly as before this diagnostic existed.
+func childFailureCause(err error) string {
+	if errors.Is(err, harnessstub.ErrInvalidHome) {
+		return "invalid-home"
+	}
+	return fmt.Sprintf("%v", err)
 }
 
 // checkAnnouncingFDs is the second check behind the AnnouncingFDsEnv

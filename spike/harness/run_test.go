@@ -584,18 +584,22 @@ func TestClassifyChildStderr_ApproveNeverClassifiesAsCleanupEPerm(t *testing.T) 
 	}
 }
 
-// TestClassifyChildStderr_ApproveFailure_RealStubProducer_FallsBackSafely
+// TestClassifyChildStderr_ApproveFailure_RealStubProducer_ClassifiesAsInvalidHome
 // is the real-producer regression this package's review asked for: the
 // actual stub engine's Approve (see spike/harness/stub/engine.go) calls
 // persistDecision first, which calls validEnvHome before writing
 // anything -- so an empty -home, exactly as a real misconfigured child
 // invocation would pass, makes the real recovery binary fail inside
-// that real producer, not a hand-typed string. classifyChildStderr must
-// reduce that real failure to the safe generic fallback: never the
+// that real producer, not a hand-typed string. runChild's own
+// childFailureCause (spike/cmd/recovery/main.go) recognizes
+// validEnvHome's ErrInvalidHome sentinel via errors.Is and writes the
+// fixed literal "invalid-home" cause, never persistDecision's raw
+// "stub: invalid env.Home: ..." text, and classifyChildStderr must
+// decompose that fixed shape into a distinct, useful label -- never the
 // structured cleanup-EPERM fields (persistDecision never reaches a
-// cleanup call site), and never the raw "env.Home must not be empty"
-// text itself.
-func TestClassifyChildStderr_ApproveFailure_RealStubProducer_FallsBackSafely(t *testing.T) {
+// cleanup call site), and never the undifferentiated generic fallback
+// either, now that this cause has a producer-level category of its own.
+func TestClassifyChildStderr_ApproveFailure_RealStubProducer_ClassifiesAsInvalidHome(t *testing.T) {
 	f := childFlags{
 		engine:    "stub",
 		home:      "", // triggers persistDecision's real validEnvHome failure
@@ -611,15 +615,16 @@ func TestClassifyChildStderr_ApproveFailure_RealStubProducer_FallsBackSafely(t *
 	if err == nil {
 		t.Fatal("runChildToCompletion with an empty -home on approve = nil error, want a failure")
 	}
-	if !strings.Contains(err.Error(), "(child stderr: recovery: action failed)") {
-		t.Errorf("runChildToCompletion error = %q, want it to carry the safe generic fallback \"(child stderr: recovery: action failed)\"", err.Error())
+	want := "(child stderr: recovery: action failed (op=approve engine=stub cause=invalid-home))"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("runChildToCompletion error = %q, want it to carry the distinct fixed label %q", err.Error(), want)
 	}
 	if strings.Contains(err.Error(), "env.Home") || strings.Contains(err.Error(), "errno=EPERM") {
 		t.Errorf("runChildToCompletion error = %q, must never leak persistDecision's raw message or misclassify it as a cleanup-EPERM failure", err.Error())
 	}
 }
 
-// TestClassifyChildStderr_ApproveFailure_RealEngineAdapterSend_FallsBackSafely
+// TestClassifyChildStderr_ApproveFailure_RealEngineAdapterSend_ClassifiesAsNoMatchingWait
 // is the other real-producer regression this package's review asked
 // for: internal/engine's real shim's Approve (harness_engine_shim_test.go)
 // delivers the decision via eng.Send, this module's actual
@@ -627,15 +632,29 @@ func TestClassifyChildStderr_ApproveFailure_RealStubProducer_FallsBackSafely(t *
 // sentinel (ErrNoMatchingWait, returned whenever runID is not currently
 // waiting for approval at this gate/attempt, including after an
 // interrupted Start that never reached RunWaitingApproval) is exactly
-// the shape a genuine "approve" failure from that boundary carries. Its
-// text comes from the real exported var, not a hand-typed string, so
-// this proves classifyChildStderr's fallback is safe against the actual
-// producer, not merely a guess at what it might say.
-func TestClassifyChildStderr_ApproveFailure_RealEngineAdapterSend_FallsBackSafely(t *testing.T) {
-	line := fmt.Sprintf("engine-harness: action %q on engine %q failed: %v\n", "approve", "engine-adapter", coreengine.ErrNoMatchingWait)
+// the shape a genuine "approve" failure from that boundary carries.
+// runHarnessChild's own harnessChildFailureCause
+// (harness_shim_test.go) recognizes that sentinel via errors.Is and
+// writes the fixed literal "no-matching-wait" cause -- exercised
+// directly in internal/engine's own TestHarnessChildFailureCause_RealSend_ClassifiesAsNoMatchingWait,
+// which calls the real Engine.Send to obtain this exact error value --
+// so the line built here is exactly what that real producer path emits,
+// not a hand-typed string, and classifyChildStderr must decompose it
+// into a distinct, useful label rather than the undifferentiated
+// generic fallback.
+func TestClassifyChildStderr_ApproveFailure_RealEngineAdapterSend_ClassifiesAsNoMatchingWait(t *testing.T) {
+	line := fmt.Sprintf("engine-harness: action %q on engine %q failed: no-matching-wait\n", "approve", "engine-adapter")
 	got := classifyChildStderr(line)
-	if got != "engine-harness: action failed" {
-		t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback \"engine-harness: action failed\"", line, got)
+	want := `engine-harness: action failed (op=approve engine=engine-adapter cause=no-matching-wait)`
+	if got != want {
+		t.Errorf("classifyChildStderr(%q) = %q, want %q", line, got, want)
+	}
+	// coreengine.ErrNoMatchingWait is this fixture's real producer-side
+	// anchor: the fixed "no-matching-wait" cause above must never be
+	// accompanied by the sentinel's own dynamic Error() text, which
+	// would mean some caller fell back to %v formatting it after all.
+	if strings.Contains(got, coreengine.ErrNoMatchingWait.Error()) {
+		t.Errorf("classifyChildStderr(%q) = %q, must never embed ErrNoMatchingWait's own text", line, got)
 	}
 }
 
