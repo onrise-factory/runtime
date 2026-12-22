@@ -78,7 +78,7 @@ func buildFixture(t *testing.T, home string) (source string, factory csfs.Factor
 	}
 	runGit(t, source, "init")
 	runGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "add", ".")
-	runGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture")
+	runGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
 
 	factory, verrs, unsupported, err := csfs.Load(source, home)
 	if err != nil || len(verrs) > 0 || len(unsupported) > 0 {
