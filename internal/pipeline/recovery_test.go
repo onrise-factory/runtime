@@ -1032,7 +1032,7 @@ func TestRecover_RealPipelineHelperCustodyVerifiedCleanupBeforeReplay(t *testing
 // it is safe to call more than once (a t.Cleanup calls it again as a
 // safety net using LIFO ordering, after any explicit call the test
 // itself already made).
-func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID int, release func()) {
+func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs.LaunchHandle, descendantPID, helperPID int, release func()) {
 	t.Helper()
 	becomeSubreaperForTest(t)
 
@@ -1099,6 +1099,17 @@ func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs
 		t.Fatal("test setup: descendant died before recovery could observe it")
 	}
 
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := lock.Read()
+	_ = lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperPID = record.HelperPID
+
 	release = func() {
 		if hold == nil {
 			return
@@ -1108,7 +1119,7 @@ func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs
 		hold = nil
 	}
 	t.Cleanup(release)
-	return h, descendantPID, release
+	return h, descendantPID, helperPID, release
 }
 
 // TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequired
@@ -1122,7 +1133,7 @@ func realHelperCustodyLaunchWithDyingLeader(t *testing.T, home string) (h *procs
 // effect.
 func TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequired(t *testing.T) {
 	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
-	_, descendantPID, _ := realHelperCustodyLaunchWithDyingLeader(t, home)
+	_, descendantPID, _, _ := realHelperCustodyLaunchWithDyingLeader(t, home)
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
@@ -1149,12 +1160,19 @@ func TestRecover_ManagedAttemptLiveHelperDeadLeaderLiveDescendantIsReconcileRequ
 // above within one run.
 func TestRecover_ManagedAttemptDeadLeaderDescendantReapedAfterHeldCleanupReplaysSafely(t *testing.T) {
 	p, home, spy := managedAttemptFixture(t, testManagedStepID, "attempt1")
-	h, descendantPID, release := realHelperCustodyLaunchWithDyingLeader(t, home)
+	h, descendantPID, helperPID, release := realHelperCustodyLaunchWithDyingLeader(t, home)
 
 	release()
 	if outcome := h.Run(context.Background(), nil); outcome.CleanupErr != nil {
 		t.Fatal(outcome.CleanupErr)
 	}
+	// Run's own report returning is not enough to prove the real,
+	// re-exec'd helper process has actually finished (and so has
+	// genuinely committed its own Complete record) -- only once that
+	// process itself is confirmed gone, then its descendant
+	// deterministically reaped, is the state Recover re-reads certain
+	// to be final.
+	waitForProcessGone(t, helperPID)
 	reapDescendant(t, descendantPID)
 
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
