@@ -29,15 +29,23 @@ func (fakeBlobStore) Get(context.Context, string) (io.ReadCloser, error) {
 func (fakeBlobStore) Exists(context.Context, string) (bool, error) { return false, nil }
 
 func TestSelect_Level0ReturnsWorkingHostExecutor(t *testing.T) {
-	exec, err := executor.Select(0, fakeBlobStore{}, t.TempDir())
+	home := t.TempDir()
+	exec, err := executor.Select(0, fakeBlobStore{}, home)
 	if err != nil {
 		t.Fatalf("Select(0): %v", err)
 	}
 	if exec == nil {
 		t.Fatal("Select(0) executor = nil, want non-nil")
 	}
-	if _, ok := exec.(*host.Executor); !ok {
-		t.Errorf("Select(0) executor type = %T, want *host.Executor", exec)
+	hostExec, ok := exec.(*host.Executor)
+	if !ok {
+		t.Fatalf("Select(0) executor type = %T, want *host.Executor", exec)
+	}
+	// Factory #100's default activation: every level-0 selection carries
+	// the real fenced host launch for its own home, never a legacy
+	// unfenced Executor nobody admits.
+	if got := hostExec.FencedHome(); got != home {
+		t.Errorf("Select(0) executor.FencedHome() = %q, want %q (home)", got, home)
 	}
 }
 
