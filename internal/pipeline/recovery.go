@@ -60,20 +60,45 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// attempts", design notes at c104b9b). verifyCurrentAttemptOwnership
 	// checks every shape that evidence can take, regardless of StepID; an
 	// attempt with none of those shapes keeps using only the legacy sweep
-	// below, unchanged.
+	// below, unchanged. Every governed attempt is verified here, not only
+	// currentAttempt: an earlier attempt's own unproven cleanup must block
+	// a later attempt's reset/replay exactly as the current attempt's own
+	// would, before either ever happens (pass 2 review, blocker 3).
 	ownershipForced := false
-	if currentAttempt != "" {
-		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, currentAttempt, current.StepID)
+	earlierOwnershipUnverified := false
+	for _, attempt := range attempts {
+		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempt)); statErr != nil {
+			continue // no ownership evidence: the legacy sweep below handles this attempt
+		}
+		// The launch-match requirement inside verifyCurrentAttemptOwnership
+		// only makes sense for the current attempt's own, genuinely
+		// interrupted run_agent step -- no other step kind, and no other
+		// attempt, ever has a StepID a launch could be keyed to (blocker
+		// 4). Every governed attempt's existing launches are still fully
+		// verified regardless; only the "stepID names a launch missing
+		// from evidence" check is scoped this way.
+		stepID := ""
+		if attempt == currentAttempt && current.Kind == core.StepRunAgent {
+			stepID = current.StepID
+		}
+		forced, err := verifyCurrentAttemptOwnership(ctx, p.options.Home, attempt, stepID)
 		if err != nil {
 			return err
 		}
-		ownershipForced = forced
+		if !forced {
+			continue
+		}
+		if attempt == currentAttempt {
+			ownershipForced = true
+		} else {
+			earlierOwnershipUnverified = true
+		}
 	}
 
 	for _, attempt := range attempts {
 		if _, statErr := os.Stat(ownership.AttemptDir(p.options.Home, attempt)); statErr == nil {
-			// Governed by ownership alone (above): never signalled by
-			// the legacy sweep, proven-safe or not.
+			// Governed by ownership alone (verified above): never
+			// signalled by the legacy sweep, proven-safe or not.
 			continue
 		}
 		path, err := attemptFile(p.options.Home, runID, attempt, identitiesFile)
@@ -110,6 +135,29 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	}
 	if run.State == core.RunBlocked || currentAttempt == "" {
 		return nil
+	}
+	if earlierOwnershipUnverified {
+		// An earlier attempt's own cleanup is still unproven: never reset
+		// or replay currentAttempt's step while that is true, and never
+		// attribute the cause to currentAttempt's own record -- it is
+		// left exactly as it was, with no reason or status signal written
+		// to it, only the run itself moved to needs_reconcile.
+		return p.options.Store.WithTx(ctx, func(tx core.StoreTx) error {
+			latest, err := tx.GetRun(ctx, runID)
+			if err != nil {
+				return err
+			}
+			if latest.State == core.RunNeedsReconcile {
+				return nil
+			}
+			if latest.State == core.RunQueued || latest.State == core.RunWaitingApproval {
+				if err := tx.UpdateRunState(ctx, runID, latest.Version, core.RunRunning); err != nil {
+					return err
+				}
+				latest.Version++
+			}
+			return tx.UpdateRunState(ctx, runID, latest.Version, core.RunNeedsReconcile)
+		})
 	}
 	label := p.options.StepLabel
 	if label == nil {

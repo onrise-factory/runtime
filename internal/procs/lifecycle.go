@@ -305,6 +305,38 @@ var signalGroupFn = signalGroup
 // timeout.
 var cmdWaitFn = func(agent *exec.Cmd) error { return agent.Wait() }
 
+// TestCleanupHoldFIFOEnv, when it names a FIFO, makes
+// awaitTestCleanupRelease block there -- never set in production, and
+// read only by this dedicated launch parent's own process, which
+// inherits its environment from whatever started it. This is the one
+// test seam that reaches across the real re-exec boundary: an
+// overridden Go var in the test process has no effect on this process's
+// own copy, but an inherited environment variable does. Exported so a
+// test outside this package may set it (e.g. via t.Setenv) before its
+// own call to LaunchFenced.
+const TestCleanupHoldFIFOEnv = "ONRISE_PROCS_TEST_CLEANUP_HOLD_FIFO"
+
+// awaitTestCleanupRelease is a no-op unless TestCleanupHoldFIFOEnv names
+// a FIFO, in which case it blocks opening it for reading until a test
+// opens the same path for writing and releases it -- a genuine,
+// bounded rendezvous, not a sleep or a race against this package's own
+// timing, giving a test exact, deterministic control over the instant
+// between ownership being confirmed and the group actually being
+// signalled.
+func awaitTestCleanupRelease() {
+	path := os.Getenv(TestCleanupHoldFIFOEnv)
+	if path == "" {
+		return
+	}
+	f, err := os.Open(path) //nolint:gosec // test-only rendezvous named by this process's own inherited environment, never agent input
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	var buf [1]byte
+	_, _ = f.Read(buf[:])
+}
+
 // boundedCmdWait performs the sole Wait on agent, bounded by timeout,
 // never itself signalling it -- used when ownership could not be
 // established and right after an authorized SIGKILL, which cannot
@@ -340,6 +372,8 @@ func killAndConfirmAgent(agent *exec.Cmd, id Identity, timeout time.Duration) (w
 	if err := confirmOwnedGroup(id); err != nil {
 		return boundedCmdWait(agent, timeout), err
 	}
+
+	awaitTestCleanupRelease()
 
 	signalErr := signalGroupFn(id.GroupID, syscall.SIGKILL)
 	if signalErr != nil && !inconclusiveGroupSignalErr(signalErr) {
