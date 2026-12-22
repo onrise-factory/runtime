@@ -37,7 +37,13 @@ jobs:
         env:
           CI: 'true'
         run: go test ./internal/executor/srt/... -run 'TestRealSRT_' -count=1 -v
+      - name: Verify sandbox isolation (macOS, levels 0 and 1)
+        if: runner.os == 'macOS'
+        run: go test ./test/isolation/... -count=1 -v -args -require-levels=0,1
       - run: go build ./...
+      - name: Verify sandbox isolation (Linux, level 0)
+        if: runner.os == 'Linux'
+        run: go test ./test/isolation/... -count=1 -v -args -require-levels=0
       # Temporary #97: owner manually verifies real SRT on Ubuntu; remove this skip to restore hosted coverage.
       - name: Test (Ubuntu, excluding real SRT)
         if: runner.os == 'Linux'
