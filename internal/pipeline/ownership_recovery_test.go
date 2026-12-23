@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/ownership"
@@ -190,5 +192,148 @@ func TestRecover_LiveLeader_NeverResetsAndParksNeedsReconcile(t *testing.T) {
 	}
 	if run.State != core.RunNeedsReconcile || record.Status != stepNeedsReconcile {
 		t.Fatalf("run=%+v record=%+v", run, record)
+	}
+}
+
+// TestRecover_CrossedAuthorizationWithVerifiedDrainProof_AllowsReset proves
+// this package's Factory #100 activation: a managed launch whose record
+// crossed authorization is no longer parked at needs_reconcile forever once
+// its agent genuinely exited. reconcileLaunch now escalates through
+// procs.VerifyLaunchReplaySafe -- the same function internal/engine.Engine.Recover
+// uses, never a locally reimplemented decision -- to a real kernel-verified
+// drain-proof query (ownership.FenceDrained via internal/drainpeer) against
+// the exact helper this launch's own record names. Only once that live
+// reply confirms the agent drained does this test expect a reset.
+func TestRecover_CrossedAuthorizationWithVerifiedDrainProof_AllowsReset(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("DrainProofDrained (full coverage) is Linux-only; see internal/procs's own Darwin-pinned sibling test")
+	}
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	dir, err := ownership.LaunchDir(home, "attempt1", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.EnsureDir(home, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	permit := ownership.Record{Attempt: filepath.Base(dir), Generation: 7, Nonce: "drain-proof-nonce"}
+	// Blocks on stdin instead of exiting immediately, so this test
+	// controls exactly when the agent goes away (mirrors
+	// internal/engine's own TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofProvesSafeReplay).
+	agent := exec.Command("/bin/sh", "-c", "cat >/dev/null")
+	probe, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := procs.LaunchFenced(ctx, exec.Command(probe), agent, dir, permit) //nolint:gosec // test-only: probe resolved via LookPath
+	if err != nil {
+		t.Fatalf("procs.LaunchFenced: %v", err)
+	}
+	t.Cleanup(handle.Close)
+	if _, err := handle.ResolveStartup(ctx); err != nil {
+		t.Fatalf("ResolveStartup: %v", err)
+	}
+	if err := handle.Stdin.Close(); err != nil {
+		t.Fatalf("close agent stdin: %v", err)
+	}
+	if _, err := handle.Wait(ctx); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (real kernel-verified drain proof independently proved safe replay)", spy.resets)
+	}
+	stepRecord, err := readStep(home, "run1", "attempt1")
+	if err != nil || stepRecord.Status != stepResetDone {
+		t.Fatalf("record=%+v err=%v", stepRecord, err)
+	}
+}
+
+// TestRecover_EarlierAttemptUnsafeEvidence_BlocksLaterAttemptReplay proves
+// the ordering this package's doc comments require: every attempt's own
+// durable ownership evidence is inspected before any reset or replay, not
+// only the current attempt's -- an earlier attempt's own still-unresolved
+// crossed-authorization launch blocks the later, current attempt's replay
+// exactly as the current attempt's own unresolved evidence would.
+func TestRecover_EarlierAttemptUnsafeEvidence_BlocksLaterAttemptReplay(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	helper := deadProcess(t)
+	reserveAndFailSpawn(t, home, "attempt1", "0/run_agent", helper)
+
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (an earlier attempt's own unresolved launch evidence must block a later attempt's replay)", spy.resets)
+	}
+	run := getRecoveryRun(t, p)
+	stepRecord, err := readStep(home, "run1", "attempt2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != core.RunNeedsReconcile || stepRecord.Status != stepNeedsReconcile {
+		t.Fatalf("run=%+v record=%+v", run, stepRecord)
+	}
+}
+
+// TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNeverResetsOrSignals
+// proves the legacy identities.json survivor sweep and the managed
+// ownership gate stay independent and correctly ordered when a run mixes
+// both kinds of attempt: the legacy attempt's own recorded identity is
+// still stopped (unchanged behavior), the managed attempt's still-live
+// leader is never signalled (protected exactly as a lone managed attempt
+// would be), and the run is parked at needs_reconcile rather than reset.
+func TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNeverResetsOrSignals(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	legacy := liveProcess(t)
+	recordIdentity(t, home, "attempt1", legacy)
+
+	live := exec.Command("sleep", "30") //nolint:gosec // fixed test command
+	helperHandle, err := procs.Start(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = helperHandle.Stop(context.Background(), procs.StopOptions{}) })
+	reserveAndLaunch(t, home, "attempt2", "0/run_agent", helperHandle.Identity(), deadProcess(t).PID)
+
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if procs.IsAlive(legacy.PID) {
+		t.Fatal("legacy identity survivor was not swept")
+	}
+	if !procs.IsAlive(helperHandle.Identity().PID) {
+		t.Fatal("managed live leader was signalled despite being unresolved and protected")
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (unresolved managed evidence must block replay even alongside a swept legacy attempt)", spy.resets)
+	}
+	run := getRecoveryRun(t, p)
+	if run.State != core.RunNeedsReconcile {
+		t.Fatalf("run.State = %s, want needs_reconcile", run.State)
 	}
 }
