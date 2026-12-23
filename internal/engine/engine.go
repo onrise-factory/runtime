@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -633,7 +634,7 @@ func validRunPathPart(s string) bool {
 // than passing as "not committed".
 func durableStageCommitted(workDir, attemptID string, stage int) bool {
 	if _, err := runGit(workDir, "rev-parse", "--verify", "-q", "HEAD"); err != nil {
-		return false
+		return !headUnresolvableBecauseNeverCommitted(workDir, err)
 	}
 	out, err := runGit(workDir, "log", "--format=%B%x00", "HEAD")
 	if err != nil {
@@ -652,6 +653,34 @@ func durableStageCommitted(workDir, attemptID string, stage int) bool {
 		}
 	}
 	return false
+}
+
+// headUnresolvableBecauseNeverCommitted affirmatively proves that
+// workDir's "rev-parse --verify -q HEAD" failed only because the
+// worktree is genuinely fresh or never initialized -- never because
+// git itself couldn't run, and never because HEAD merely points
+// somewhere broken while a real commit still sits on another ref.
+// Exit code alone cannot distinguish an unborn branch from a dangling
+// symbolic ref to a deleted branch: both just exit nonzero with -q's
+// message suppressed, identically. A worktree directory that was
+// never even created (the common case: an attempt whose later stage
+// never started) is unambiguous on its own -- nothing can have been
+// committed to a path that does not exist -- and is checked first, so
+// it never depends on git running at all. Otherwise, only a nonzero
+// exit (git ran and HEAD truly has nothing) earns a second,
+// affirmative check; a headErr from git never starting (missing or
+// unusable binary, say) is no evidence of anything and fails closed
+// immediately, same as a git-log error already does above.
+func headUnresolvableBecauseNeverCommitted(workDir string, headErr error) bool {
+	if _, err := os.Stat(workDir); errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(headErr, &exitErr) {
+		return false
+	}
+	out, err := runGit(workDir, "rev-list", "--all", "--count")
+	return err == nil && strings.TrimSpace(out) == "0"
 }
 
 // attemptGate lets an executor refuse a specific attempt before
