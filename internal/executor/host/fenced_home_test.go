@@ -108,7 +108,8 @@ func TestFencedHomeDerivesDistinctDirsSharingOneGeneration(t *testing.T) {
 	home := t.TempDir()
 	blobs := newFakeBlobStore()
 	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
-	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)), host.WithFencedHome(home))
+	stdinOut := filepath.Join(t.TempDir(), "stdin")
+	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script, "FAKECLAUDE_STDIN_OUT="+stdinOut)), host.WithFencedHome(home))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	// BindGeneration is idempotent: calling it here first, before either
@@ -121,9 +122,26 @@ func TestFencedHomeDerivesDistinctDirsSharingOneGeneration(t *testing.T) {
 	}
 
 	for _, step := range []string{"0/run_agent", "1/run_agent"} {
-		result, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"}, generation)
+		// FAKECLAUDE_STDIN_OUT makes fakeclaude block reading stdin until
+		// runFenced writes the prompt and closes it, which happens only
+		// after this launch's own startup (including the launch parent's
+		// process-group verification) has already resolved -- so the
+		// fake agent can never race that verification with a fast
+		// success exit, the flake a prior run surfaced on a loaded
+		// macOS runner. Reading the marker right after each call, before
+		// the next call's write overwrites it, also proves each step
+		// sent its own prompt rather than one leaking into the other.
+		prompt := "prompt-for-" + step
+		result, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), Prompt: prompt, RunID: "r", StepID: step, AttemptID: "shared-attempt"}, generation)
 		if err != nil || result.Status != core.StepSucceeded {
 			t.Fatalf("RunManaged(%s): result=%+v err=%v", step, result, err)
+		}
+		gotStdin, err := os.ReadFile(stdinOut) //nolint:gosec // test-only: stdinOut is a path this test built itself under t.TempDir()
+		if err != nil {
+			t.Fatalf("reading stdin-out for %s: %v", step, err)
+		}
+		if string(gotStdin) != prompt {
+			t.Fatalf("stdin for %s = %q, want %q", step, string(gotStdin), prompt)
 		}
 	}
 
@@ -248,7 +266,8 @@ func TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor(t *t
 	home := t.TempDir()
 	blobs := newFakeBlobStore()
 	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
-	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)), host.WithFencedHome(home))
+	stdinOut := filepath.Join(t.TempDir(), "stdin")
+	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script, "FAKECLAUDE_STDIN_OUT="+stdinOut)), host.WithFencedHome(home))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -265,13 +284,37 @@ func TestFencedHomeRunManagedAuthorizesIndependentAttemptsOnASharedExecutor(t *t
 		t.Fatalf("unauthorized attempt-c Run error = %v, want ErrUnauthorizedLaunch", err)
 	}
 
-	resultA, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"}, genA)
+	// FAKECLAUDE_STDIN_OUT makes fakeclaude block reading stdin until
+	// runFenced writes the prompt and closes it, which happens only
+	// after this launch's own startup (including the launch parent's
+	// process-group verification) has already resolved -- so the fake
+	// agent can never race that verification with a fast success exit,
+	// the flake a prior run surfaced on a loaded macOS runner. Reading
+	// the marker right after each call, before the other attempt's call
+	// overwrites it, also proves each attempt sent its own prompt on
+	// this shared Executor rather than one leaking into the other.
+	resultA, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), Prompt: "prompt-for-attempt-a", RunID: "r", AttemptID: "attempt-a", StepID: "0/run_agent"}, genA)
 	if err != nil || resultA.Status != core.StepSucceeded {
 		t.Fatalf("RunManaged(attempt-a) = %+v, err %v", resultA, err)
 	}
-	resultB, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"}, genB)
+	gotA, err := os.ReadFile(stdinOut) //nolint:gosec // test-only: stdinOut is a path this test built itself under t.TempDir()
+	if err != nil {
+		t.Fatalf("reading stdin-out for attempt-a: %v", err)
+	}
+	if string(gotA) != "prompt-for-attempt-a" {
+		t.Fatalf("stdin for attempt-a = %q, want %q", string(gotA), "prompt-for-attempt-a")
+	}
+
+	resultB, err := e.RunManaged(ctx, core.StepInput{WorkDir: t.TempDir(), Prompt: "prompt-for-attempt-b", RunID: "r", AttemptID: "attempt-b", StepID: "0/run_agent"}, genB)
 	if err != nil || resultB.Status != core.StepSucceeded {
 		t.Fatalf("RunManaged(attempt-b) = %+v, err %v; want attempt-a's call to leave this one unaffected", resultB, err)
+	}
+	gotB, err := os.ReadFile(stdinOut) //nolint:gosec // test-only: stdinOut is a path this test built itself under t.TempDir()
+	if err != nil {
+		t.Fatalf("reading stdin-out for attempt-b: %v", err)
+	}
+	if string(gotB) != "prompt-for-attempt-b" {
+		t.Fatalf("stdin for attempt-b = %q, want %q", string(gotB), "prompt-for-attempt-b")
 	}
 }
 
