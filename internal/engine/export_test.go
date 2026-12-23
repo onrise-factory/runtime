@@ -230,6 +230,17 @@ func WithDetachedDispatchTokenForTest(base context.Context, token any) context.C
 	return context.WithValue(base, dispatchTokenKey{}, token)
 }
 
+// DeleteStepExecutionEntryForTest removes attemptID's live stepExecs
+// entry directly, without cancelling its context -- simulating
+// beginStepExec's own cleanup (its deferred endStepExec, which only
+// deletes the map entry and closes done; it never calls cancel) racing
+// ahead of AdmitStepLaunch's final decision, the way a step that
+// genuinely returns, rather than one explicitly stopped by Cancel,
+// behaves.
+func DeleteStepExecutionEntryForTest(e *Engine, attemptID string) {
+	e.stepExecs.Delete(attemptID)
+}
+
 // CancelStepExecutionForTest cancels attemptID's live stepExecution
 // context directly, without waiting (unlike Cancel) for the step
 // itself to observe it and return -- letting a test deterministically

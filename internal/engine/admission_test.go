@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -304,29 +305,65 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurn(t *testing.T) {
 	}
 }
 
+// writeGenuineCompletionRecord drives a real ownership.Lock through its
+// full exported lifecycle (Reserved -> Launching -> Running ->
+// Complete) -- the same sequence a genuine host adapter would use,
+// minus actually spawning a process, which this package's own tests
+// must never do -- so a test can construct real, Lock.Read-verifiable
+// Phase==ownership.Complete evidence tied to this generation, rather
+// than merely creating a directory. Record.Attempt is the launch's own
+// identity (its directory's basename), never the business attempt ID
+// -- Lock.Read itself refuses any other value.
+func writeGenuineCompletionRecord(t *testing.T, home, attemptID, step string, generation uint64) {
+	t.Helper()
+	dir, err := ownership.LaunchDir(home, attemptID, step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.EnsureDir(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := ownership.Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	r := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "n", HelperPID: 1, HelperStart: 1}
+	if err := lock.Begin(r); err != nil {
+		t.Fatal(err)
+	}
+	r.AgentPID = 1
+	if err := lock.Running(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps proves the fix does
 // not break legitimate multi-stage execution: once 0/run_agent is
-// genuinely admitted and its launch evidence exists (simulating the
-// real launch that would follow), the SAME live dispatch may then be
-// admitted for 1/run_agent -- proving later genuine steps stay
-// possible, and that the ordering check is dynamic rather than
-// hardcoding step 0 as forever "the" first step.
+// genuinely admitted and real completion evidence for it exists --
+// Phase ownership.Complete, tied to this exact attempt and generation,
+// written through ownership.Lock's own exported API, never a bare
+// directory -- the SAME live dispatch may then be admitted for
+// 1/run_agent, with the correct Step()/Generation() on each. This
+// proves later genuine steps stay possible and that the ordering check
+// is dynamic rather than hardcoding step 0 as forever "the" first step.
 func TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps(t *testing.T) {
 	var admission0, admission1 engine.Admission
 	var err0, err1 error
 	probe := &dispatchProbe{steps: []string{"0/run_agent", "1/run_agent"}}
 	probe.probe = func(ctx context.Context, input core.StepInput) {
+		generation, ok, err := ownership.ReadGeneration(probe.home, input.AttemptID)
+		if err != nil || !ok {
+			t.Fatalf("read generation: ok=%v err=%v", ok, err)
+		}
 		admission0, err0 = probe.eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, "deadbeef", "0/run_agent")
 		if err0 != nil {
 			return
 		}
-		launchDir, err := ownership.LaunchDir(probe.home, input.AttemptID, "0/run_agent")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := ownership.EnsureDir(probe.home, launchDir); err != nil {
-			t.Fatal(err)
-		}
+		writeGenuineCompletionRecord(t, probe.home, input.AttemptID, "0/run_agent", generation)
 		admission1, err1 = probe.eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, "deadbeef", "1/run_agent")
 	}
 	newDispatchedAttempt(t, probe)
@@ -337,10 +374,151 @@ func TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps(t *testing.T) {
 		t.Fatalf("admission0.Step() = %q, want 0/run_agent", admission0.Step())
 	}
 	if err1 != nil {
-		t.Fatalf("admitting 1/run_agent after 0/run_agent genuinely launched: %v", err1)
+		t.Fatalf("admitting 1/run_agent after 0/run_agent genuinely completed: %v", err1)
 	}
 	if admission1.Step() != "1/run_agent" {
 		t.Fatalf("admission1.Step() = %q, want 1/run_agent", admission1.Step())
+	}
+}
+
+// TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence is pass-4's
+// regression: TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps used to
+// prove that a bare ownership.EnsureDir -- an empty directory, no
+// durable record, no agent ever having run -- was enough to admit the
+// next step. os.Stat alone also cannot tell a trusted directory from a
+// regular file, a symlink, or a launch still genuinely in flight
+// (Running, never Complete). None of these is lawful stage progression;
+// each case here must still deny 1/run_agent, and write nothing new.
+func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, home, attemptID, dir string, generation uint64)
+	}{
+		{"bare empty directory (EnsureDir only, no record)", func(t *testing.T, home, _, dir string, _ uint64) {
+			if err := ownership.EnsureDir(home, dir); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"regular file in place of the launch directory", func(t *testing.T, _, _, dir string, _ uint64) {
+			if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dir, []byte("not a trusted record"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink in place of the launch directory", func(t *testing.T, _, _, dir string, _ uint64) {
+			target := filepath.Join(filepath.Dir(dir), "elsewhere")
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, dir); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"still-live, unresolved launch (Running, never Complete)", func(t *testing.T, home, _, dir string, generation uint64) {
+			if err := ownership.EnsureDir(home, dir); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := ownership.Acquire(context.Background(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = lock.Close() }()
+			r := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "n", HelperPID: 1, HelperStart: 1}
+			if err := lock.Begin(r); err != nil {
+				t.Fatal(err)
+			}
+			r.AgentPID = 1
+			if err := lock.Running(r); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var admitErr error
+			var attemptID string
+			probe := &dispatchProbe{steps: []string{"0/run_agent", "1/run_agent"}}
+			probe.probe = func(ctx context.Context, input core.StepInput) {
+				attemptID = input.AttemptID
+				generation, ok, err := ownership.ReadGeneration(probe.home, attemptID)
+				if err != nil || !ok {
+					t.Fatalf("read generation: ok=%v err=%v", ok, err)
+				}
+				dir, err := ownership.LaunchDir(probe.home, attemptID, "0/run_agent")
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.setup(t, probe.home, attemptID, dir, generation)
+				_, admitErr = probe.eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, "deadbeef", "1/run_agent")
+			}
+			newDispatchedAttempt(t, probe)
+			if admitErr == nil {
+				t.Fatalf("%s: want rejection admitting a later step without genuine prior completion evidence", c.name)
+			}
+			dir1, err := ownership.LaunchDir(probe.home, attemptID, "1/run_agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, statErr := os.Stat(dir1); statErr == nil {
+				t.Fatalf("%s: denial wrote a launch directory for the later step", c.name)
+			}
+		})
+	}
+}
+
+// TestAdmitStepLaunch_RejectsAnAdmissionWhoseDispatchEndedBeforeDecision
+// closes the gap in pass-3's liveness re-check: a step that genuinely
+// returns deletes only its stepExecs entry (beginStepExec's own
+// cleanup never calls cancel), so checking ctx.Err()/se.ctx.Err() alone
+// at the decision point would miss it. A storeExpireStepExecAfterTx
+// deterministically deletes the live entry the instant the one Store
+// transaction (the run-liveness check) returns -- the same gap pass-3
+// landed its cancellation test in -- with no explicit cancellation at
+// all, proving the decision point re-verifies the stepExecs entry
+// itself, not only its context.
+type storeExpireStepExecAfterTx struct {
+	core.Store
+	expire func()
+}
+
+func (s *storeExpireStepExecAfterTx) WithTx(ctx context.Context, fn func(core.StoreTx) error) error {
+	err := s.Store.WithTx(ctx, fn)
+	s.expire()
+	return err
+}
+
+func TestAdmitStepLaunch_RejectsAnAdmissionWhoseDispatchEndedBeforeDecision(t *testing.T) {
+	home := t.TempDir()
+	realStore, err := sqlite.Open(context.Background(), sqlite.WithRoot(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expire := func() {} // replaced once the probe knows its own attemptID
+	wrapped := &storeExpireStepExecAfterTx{Store: realStore, expire: func() { expire() }}
+	probe := &dispatchProbe{}
+	var admitErr error
+	probe.probe = func(ctx context.Context, input core.StepInput) {
+		expire = func() { engine.DeleteStepExecutionEntryForTest(probe.eng, input.AttemptID) }
+		_, admitErr = probe.eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, "deadbeef", "run_agent")
+	}
+	eng, err := engine.Open(context.Background(), home, wrapped, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	probe.eng, probe.home, probe.store = eng, home, wrapped
+	run := createRun(t, realStore, "run1")
+	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}
+	if _, err := ownership.BindGeneration(home, string(attempt.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(context.Background(), run.ID, attempt, "approval-gate"); err != nil {
+		t.Fatal(err)
+	}
+	if admitErr == nil {
+		t.Fatal("want rejection: this attempt's dispatch ended (its stepExecs entry was deleted) before the decision point, with no explicit cancellation at all")
 	}
 }
 

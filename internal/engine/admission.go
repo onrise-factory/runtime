@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/ownership"
@@ -57,40 +58,57 @@ func (a Admission) Step() string { return a.step }
 //     step, foreclosing both of those cases and the "foreign step on a
 //     dead run" variant in one check;
 //   - step is exactly this attempt's trusted current step: the
-//     earliest of its own declared canonical steps (the executor's
-//     ManagedLaunchSteps, in their fixed stage order) that has not yet
-//     been launched. A live dispatch token is bound only to the
-//     attempt, not to any one step, because a single core.Executor.Run
-//     invocation may legitimately walk several canonical steps in
-//     turn -- so step membership alone is not enough: asking ahead of
-//     turn (e.g. step 1 while step 0 has not yet launched, even though
-//     1 is a genuine canonical step and 1's own launch directory is
-//     still empty) is refused without writing anything, and asking for
-//     a step already launched is refused too, not replayed here;
+//     earliest of its own declared canonical steps (ManagedLaunchSteps,
+//     in fixed stage order) not yet genuinely, lawfully completed. One
+//     live token spans several canonical steps in turn, so step
+//     membership alone is not enough: step 1 while step 0 has not
+//     genuinely completed is refused, writing nothing, even when step
+//     0's own path already exists -- a path existing is never itself
+//     trusted progression, whether empty, a record short of
+//     ownership.Complete, or a regular file/symlink where a directory
+//     belongs. Only a genuine ownership.Record at step 0's own launch
+//     directory, read back through ownership.Acquire+Lock.Read (never a
+//     bare stat), Phase == ownership.Complete, Generation matching this
+//     attempt's durably bound value, counts. A step already itself
+//     holding any evidence at all is refused too, not replayed here;
 //   - the attempt's generation is already durably bound (read-only,
 //     never minted here); and
-//   - ctx (the caller-supplied context) and the dispatch's own trusted
-//     context (e.stepExecs' live entry, not whatever ctx the caller
-//     passed) are both still live at the moment of decision -- checked
-//     last, so a cancellation delivered at any point during these
-//     checks, including one a caller tries to hide by presenting a
-//     context detached from the real dispatch's cancellation chain but
-//     still carrying its token value, still denies.
+//   - ctx, the dispatch's own trusted context (se, e.stepExecs' live
+//     entry -- never whatever ctx the caller passed), and that entry's
+//     continued presence under attemptID are all still true at the
+//     decision point, checked last. A step that itself genuinely
+//     returns only deletes its stepExecs entry (beginStepExec's cleanup
+//     never cancels; only Cancel does), so ctx.Err()/se.ctx.Err() alone
+//     would miss that; re-loading stepExecs and requiring the identical
+//     *stepExecution pointer closes it, and also closes a different
+//     dispatch for attemptID having since begun and replaced the entry.
+//     A caller hiding a stale or cancelled parent behind a context
+//     detached from the real chain, but still carrying its token value,
+//     is still caught by se.ctx itself.
 //
-// Because the dispatch token lives on this Engine's own in-memory
-// e.stepExecs, a token minted by one Engine instance (one home) never
-// satisfies another instance's AdmitStepLaunch, even for identical
-// IDs: there is nothing to substitute across runs, homes, attempts or
-// steps by raw generation or ID alone.
+// Because the token lives on this Engine's own in-memory e.stepExecs, a
+// token minted by one Engine instance (one home) never satisfies
+// another's AdmitStepLaunch, even for identical IDs: nothing to
+// substitute across runs, homes, attempts or steps by generation or ID.
 //
-// The launch-directory ordering is scoped to fresh admission only: it
+// The launch-ordering check is scoped to fresh admission only: it
 // denies a second first-time launch of the same step, not a lawful
-// recovery-authorized replay of one already fenced. Recovery has its
+// recovery-authorized replay of one already fenced -- recovery has its
 // own, separate proof (proveManagedLaunches/AdmitManagedAttempt) for
-// deciding when a replay is safe; AdmitStepLaunch does not attempt that
-// decision and must not be read as permanently foreclosing it. Every
-// check here is read-only: a denial never writes, signals, or mints
-// anything.
+// that, never attempted or foreclosed here. Every check is read-only: a
+// denial never writes, signals, or mints anything.
+//
+// Integration this package alone cannot provide: nothing currently
+// wired into this binary ever calls ownership.Lock.Complete. Only
+// whatever actually executes a step -- the host adapter, not yet wired
+// into this PR (preserved at 91a8cee) -- can supply that evidence: it
+// must call ownership.Acquire + Lock.Complete at that step's own
+// LaunchDir, with Attempt/Generation set to this attempt's values, only
+// once it has independently confirmed the step's process exited
+// cleanly, and only before the engine is asked to admit the next
+// canonical step. Until that caller exists, this fix refuses
+// advancement without genuine evidence; it cannot manufacture that
+// evidence itself.
 func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (Admission, error) {
 	token, ok := ctx.Value(dispatchTokenKey{}).(*dispatchToken)
 	if !ok || token == nil || token.attemptID != attemptID {
@@ -131,36 +149,62 @@ func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseComm
 		return Admission{}, err
 	}
 	// Scan canonical steps in their fixed stage order: the trusted
-	// current step is exactly the first one not yet launched. A later
-	// canonical step is refused out of turn even though it is a genuine
-	// member of steps and its own directory is empty, closing the gap
-	// where a live, attempt-scoped (not step-scoped) token could
-	// otherwise admit any not-yet-launched step regardless of order.
+	// current step is exactly the first one not yet genuinely
+	// completed. A later canonical step is refused out of turn even
+	// though it is a genuine member of steps and even though a path
+	// already exists at its own launch directory -- existence alone,
+	// whatever it is (an empty directory, a mid-flight record, a
+	// regular file, a symlink), is never trusted stage progression.
 	found := false
 	for _, s := range steps {
 		dir, dirErr := ownership.LaunchDir(e.home, attemptID, s)
 		if dirErr != nil {
 			return Admission{}, dirErr
 		}
-		if _, statErr := os.Stat(dir); statErr == nil {
-			if s == step {
-				return Admission{}, ErrStepNotAdmitted // already launched, not a replay here
+		if s == step {
+			if _, statErr := os.Stat(dir); statErr == nil {
+				return Admission{}, ErrStepNotAdmitted // something already exists here, not a replay here
+			} else if !os.IsNotExist(statErr) {
+				return Admission{}, statErr
 			}
-			continue // s already launched; the current step is later
-		} else if !os.IsNotExist(statErr) {
-			return Admission{}, statErr
+			found = true
+			break
 		}
-		if s != step {
-			return Admission{}, ErrStepNotAdmitted // step is out of turn
+		if !e.stepGenuinelyCompleted(ctx, dir, generation) {
+			return Admission{}, ErrStepNotAdmitted // s is out of turn's predecessor, not genuinely done
 		}
-		found = true
-		break
 	}
 	if !found {
+		return Admission{}, ErrStepNotAdmitted
+	}
+	if v2, ok := e.stepExecs.Load(attemptID); !ok || v2.(*stepExecution) != se {
 		return Admission{}, ErrStepNotAdmitted
 	}
 	if ctx.Err() != nil || se.ctx.Err() != nil {
 		return Admission{}, ErrStepNotAdmitted
 	}
 	return Admission{generation: generation, step: step}, nil
+}
+
+// stepGenuinelyCompleted reports whether dir holds real evidence -- an
+// ownership.Record read back through ownership.Acquire+Lock.Read, never
+// a bare stat -- that this step genuinely completed under generation:
+// Phase == ownership.Complete, Generation == generation. record.Attempt
+// == filepath.Base(dir) restates an invariant Read already enforces
+// (Record.Attempt is the launch's own identity, never the business
+// attempt ID), matching engine.go's own existing recovery check. Any
+// other outcome -- missing path, non-directory, lock contention, any
+// other phase -- reports false, never an error: absent or ambiguous
+// evidence is exactly "not completed," the safe default.
+func (e *Engine) stepGenuinelyCompleted(ctx context.Context, dir string, generation uint64) bool {
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = lock.Close() }()
+	record, err := lock.Read()
+	if err != nil {
+		return false
+	}
+	return record.Phase == ownership.Complete && record.Attempt == filepath.Base(dir) && record.Generation == generation
 }
