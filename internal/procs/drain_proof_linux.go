@@ -3,6 +3,9 @@
 package procs
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net"
 
 	"golang.org/x/sys/unix"
@@ -14,6 +17,15 @@ import (
 // in reapAdoptedDescendants. A test may flip this to exercise Darwin's
 // fail-closed path.
 var drainProofFullCoverage = true
+
+// drainProofAddrHash derives a short, fixed-length socket name from one
+// attempt's own identity, never from fencedDir's length, so an ordinary
+// (long or deep) attempt directory can never push a real address past
+// AF_UNIX's limit. Server and client compute it identically, no extra IPC.
+func drainProofAddrHash(fencedDir string, generation uint64, nonce string, helperPID int, helperStart int64) string {
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s\x00%d\x00%d", fencedDir, generation, nonce, helperPID, helperStart)))
+	return hex.EncodeToString(h[:12])
+}
 
 // openDrainProofListener binds to Linux's abstract AF_UNIX namespace,
 // sidestepping sun_path's 108-byte limit and needing no filesystem
