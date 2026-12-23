@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/onrise-factory/runtime/internal/executor"
 	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -88,10 +90,20 @@ func (blockingAgentExecutorAdapter) Run(context.Context, core.StepInput) (core.S
 }
 
 // crashTestClaudeScript answers --version, records each real invocation to
-// ONRISE_PIPELINE_TEST_INVOCATIONS, sleeps 1s after EOF (observable
-// mid-launch), then reports success.
+// ONRISE_PIPELINE_TEST_INVOCATIONS, then blocks (observable mid-launch)
+// until ONRISE_PIPELINE_TEST_PROCEED exists before reporting success. A
+// fixed sleep here would race the parent's own kill of the orchestrating
+// process: on a slow enough scheduler, the script could run to completion
+// entirely on its own, with no crash ever having interrupted anything, and
+// a later "replay" would really be observing a run that had already
+// succeeded. Waiting on a file the parent creates only once it has
+// confirmed the orchestrating process is actually dead turns that race into
+// a real happens-before edge. The 200*50ms bound is a leak guard only, for
+// a test that aborts before ever creating the file -- not the signal
+// itself.
 const crashTestClaudeScript = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
-	"cat >/dev/null\necho x >> \"$ONRISE_PIPELINE_TEST_INVOCATIONS\"\nsleep 1\n" +
+	"cat >/dev/null\necho x >> \"$ONRISE_PIPELINE_TEST_INVOCATIONS\"\n" +
+	"i=0\nwhile [ ! -f \"$ONRISE_PIPELINE_TEST_PROCEED\" ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n" +
 	"echo changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
 
 func mustErr(t *testing.T, err error) {
@@ -176,11 +188,17 @@ func realFencedHostAgentForTest(t *testing.T, home, claudeDir string) FencedHost
 // replay path, never an unmanaged substitute: both halves use FencedHostAgent, so the original's real agent
 // and its detached helper survive the parent's SIGKILL; a second *Pipeline replays via Reopen+Recover alone.
 // Before interrupting it, a deterministic barrier on the real ownership record -- not an elapsed-time guess --
-// proves the launch genuinely active and the attempt genuinely incomplete; after replay succeeds, the same
-// launch directory's record must show the identical helper now fenced, and the script's own invocation count
-// must show a second real run: either failing would mean this test could pass on a skipped or fabricated proof.
+// proves the launch genuinely active; the real agent process is then independently confirmed still alive right
+// through the orchestrator's own death, and its later exit is awaited (never assumed) before replay is even
+// attempted. Proof that the right launch was drained before the new one runs comes from durable, per-invocation
+// evidence collected at moments nothing else can still be mutating -- never from re-reading the one launch
+// directory a concurrent replay can itself already have re-reserved: the script's own invocation count must
+// show exactly one real run before the crash and exactly one more after, and the directory's own final record,
+// read only once the whole replay has already succeeded, must hold a distinct identity from the original's.
+// Either failing would mean this test could pass on a skipped or fabricated proof.
 func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testing.T) {
 	counterPath := filepath.Join(t.TempDir(), "invocations")
+	proceedPath := filepath.Join(t.TempDir(), "proceed")
 	if home := os.Getenv("ONRISE_PIPELINE_TEST_CRASH_HOME"); home != "" {
 		runCrashingOriginalForTest(t, home, os.Getenv("ONRISE_PIPELINE_TEST_CLAUDE_DIR"), os.Getenv("ONRISE_PIPELINE_TEST_INVOCATIONS"))
 		return
@@ -195,11 +213,20 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	mustErr(t, os.WriteFile(filepath.Join(launcherDir, "claude"), []byte(crashTestClaudeScript), 0o700))             //nolint:gosec // temp launcher must be executable, no credential
 	cmd := exec.Command(os.Args[0], "-test.run=^TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine$") //nolint:gosec // this binary only, fixed selector
 	cmd.Env = append(os.Environ(),
-		"ONRISE_PIPELINE_TEST_CRASH_HOME="+home, "ONRISE_PIPELINE_TEST_CLAUDE_DIR="+launcherDir, "ONRISE_PIPELINE_TEST_INVOCATIONS="+counterPath)
+		"ONRISE_PIPELINE_TEST_CRASH_HOME="+home, "ONRISE_PIPELINE_TEST_CLAUDE_DIR="+launcherDir,
+		"ONRISE_PIPELINE_TEST_INVOCATIONS="+counterPath, "ONRISE_PIPELINE_TEST_PROCEED="+proceedPath)
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
 	mustErr(t, err)
 	mustErr(t, cmd.Start())
+	// Registered immediately, so every exit from here on -- t.Fatal from
+	// any check below included, not only the happy path -- still kills
+	// and reaps the orchestrating process exactly once (sync.Once guards
+	// against the explicit call below running too, since Wait must never
+	// be called twice on the same *exec.Cmd).
+	var killOrchestrator sync.Once
+	killOrchestratorOnce := func() { killOrchestrator.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }) }
+	t.Cleanup(killOrchestratorOnce)
 	ready := make(chan string, 1)
 	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); ready <- line }()
 	var attemptID, base string
@@ -211,8 +238,6 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 		}
 		attemptID, base = fields[1], fields[2]
 	case <-time.After(10 * time.Second):
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		t.Fatal("original process did not report readiness")
 	}
 	// Independently re-read the real launch record rather than trust
@@ -225,13 +250,40 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	if n := invocationCount(t, counterPath); n != 1 {
 		t.Fatalf("invocation count = %d before the crash, want exactly 1 (the original's one real launch)", n)
 	}
-	// Genuine crash mid-launch: kill outright, never Close.
-	mustErr(t, cmd.Process.Kill())
-	_ = cmd.Wait()
+	if !procs.IsAlive(preKill.AgentPID) {
+		t.Fatalf("real agent pid %d already gone before the crash: negative control failed", preKill.AgentPID)
+	}
+	// Genuine crash mid-launch: kill the orchestrator outright, never
+	// Close -- and only once that kill is confirmed landed (Wait
+	// returned) does the real agent, blocked on proceedPath, even learn
+	// it may finish. A fixed sleep here instead would race this exact
+	// kill: on a slow enough scheduler the agent could finish entirely
+	// on its own first, and the "replay" below would then really be
+	// observing a run that had already succeeded without ever crashing.
+	killOrchestratorOnce()
+	// Proves the real agent is not merely a child the orchestrator's own
+	// death happened to leave behind for a moment, but genuinely
+	// survives it under its own detached helper, exactly as the fenced
+	// host design requires.
+	if !procs.IsAlive(preKill.AgentPID) {
+		t.Fatalf("real agent pid %d did not survive the orchestrator's death", preKill.AgentPID)
+	}
+	mustErr(t, os.WriteFile(proceedPath, nil, 0o600))
+	// Wait for the real agent to actually exit -- never assumed from a
+	// fixed duration -- so the replay below is attempted only once the
+	// original launch has something genuine to drain.
+	drainDeadline := time.Now().Add(10 * time.Second)
+	for procs.IsAlive(preKill.AgentPID) {
+		if time.Now().After(drainDeadline) {
+			t.Fatalf("real agent pid %d never exited after being released", preKill.AgentPID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
 	mustErr(t, err)
 	defer func() { _ = store.Close() }()
 	t.Setenv("ONRISE_PIPELINE_TEST_INVOCATIONS", counterPath)
+	t.Setenv("ONRISE_PIPELINE_TEST_PROCEED", proceedPath)
 	agent := realFencedHostAgentForTest(t, home, launcherDir)
 	restarted, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
 	mustErr(t, err)
@@ -240,18 +292,6 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	mustErr(t, err)
 	defer func() { _ = eng.Close() }()
 	mustErr(t, eng.Recover(ctx))
-	// Recover's own admission check (proveManagedLaunches) fences the
-	// original launch synchronously, before the replay it then starts
-	// re-Reserves that exact directory for its own second real launch:
-	// read it right now, the only moment this directory still holds
-	// the original's identity, to prove the admission that let replay
-	// proceed really did verify this exact helper, not a fabricated
-	// or mismatched one.
-	postAdmission := readLaunchRecordForTest(t, home, attemptID)
-	if postAdmission.Phase != ownership.Fenced || postAdmission.Nonce != preKill.Nonce ||
-		postAdmission.HelperPID != preKill.HelperPID || postAdmission.AgentPID != preKill.AgentPID {
-		t.Fatalf("ownership record right after Recover = %+v, want the exact pre-kill launch (%+v) now fenced", postAdmission, preKill)
-	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		run := getRecoveryRun(t, restarted)
@@ -265,6 +305,17 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	}
 	if n := invocationCount(t, counterPath); n != 2 {
 		t.Fatalf("invocation count = %d after a succeeded replay, want exactly 2 (the crashed original plus one genuine second real run)", n)
+	}
+	// Safe only now: the whole replay has already succeeded, so nothing
+	// else is still Reserving this directory. A distinct identity from
+	// preKill proves the replay's own second real launch, not the
+	// original's identity merely echoed back or left untouched.
+	final := readLaunchRecordForTest(t, home, attemptID)
+	if final.Phase != ownership.Fenced {
+		t.Fatalf("final ownership record phase = %q, want %q once the replay's own launch finished", final.Phase, ownership.Fenced)
+	}
+	if final.Nonce == preKill.Nonce || final.HelperPID == preKill.HelperPID || final.AgentPID == preKill.AgentPID {
+		t.Fatalf("final ownership record = %+v, want a genuinely distinct second launch from the original (%+v), not it reused or left untouched", final, preKill)
 	}
 }
 

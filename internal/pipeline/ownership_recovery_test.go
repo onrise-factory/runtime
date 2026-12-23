@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -200,7 +201,18 @@ func TestRecover_LiveLeader_NeverResetsAndParksNeedsReconcile(t *testing.T) {
 // TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile
 // proves a managed crash before ownership.Reserve, after writeStep
 // marked the stage in_progress, denies replay rather than treat the
-// missing launch directory as an unreached, safe-to-replay stage.
+// missing launch directory as an unreached, safe-to-replay stage. It
+// then proves this evidence survives, byte for byte, across the actual
+// sequence pass 4 found broken: a second Recover call (a restarted
+// process re-running recovery) and a direct Reopen->Engine.Recover call
+// (the path Pipeline.Recover's own RunNeedsReconcile short-circuit at
+// its own top never covers). Recover used to overwrite this exact
+// marker to needs_reconcile once it decided replay was unsafe, which
+// would have erased the one signal a later, direct engine.Recover (via
+// Reopen, bypassing this method entirely) depends on to keep refusing
+// the same stale prefix -- re-proving engine's own admission decision
+// from that signal is #117's own job, not duplicated here; this proves
+// only that pipeline's side of the contract leaves the signal standing.
 func TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile(t *testing.T) {
 	ctx := context.Background()
 	home, _, manager := repoFixture(t)
@@ -248,7 +260,56 @@ func TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.State != core.RunNeedsReconcile || record.Status != stepNeedsReconcile {
+	// The run is parked for an operator, but the step's own marker must
+	// stay exactly stepInProgress -- the durable signal a later direct
+	// engine.Recover still depends on -- not be overwritten to
+	// needs_reconcile, which would erase it.
+	if run.State != core.RunNeedsReconcile || record.Status != stepInProgress || record.Reason != "" {
 		t.Fatalf("run=%+v record=%+v", run, record)
+	}
+
+	// A second Recover call -- a restarted process re-running recovery
+	// against the same durable state -- must change nothing further:
+	// the run's own RunNeedsReconcile short-circuit (recovery.go's own
+	// top check) makes this trivially true for the run, but confirms
+	// the marker is never touched a second time either.
+	if err := p.Recover(ctx, load, "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d after a second Recover, want 0", spy.resets)
+	}
+	runAgain := getRecoveryRun(t, p)
+	recordAgain, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runAgain != run || !reflect.DeepEqual(recordAgain, record) {
+		t.Fatalf("second Recover changed state: run=%+v record=%+v", runAgain, recordAgain)
+	}
+
+	// The actual sequence pass 4 flagged: a direct Reopen -> Engine.Recover
+	// call, the path that bypasses Pipeline.Recover's own RunNeedsReconcile
+	// short-circuit entirely. It must neither error nor disturb the
+	// preserved marker or the parked run -- whatever admission decision
+	// engine.Recover itself reaches from that marker is proven by #117's
+	// own tests, not re-proven here.
+	eng, err := p.Reopen(ctx, load, "run1", core.Attempt{ID: "attempt1", BaseCommit: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d after Reopen+Engine.Recover, want 0", spy.resets)
+	}
+	runAfterReopen := getRecoveryRun(t, p)
+	recordAfterReopen, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runAfterReopen != run || !reflect.DeepEqual(recordAfterReopen, record) {
+		t.Fatalf("Reopen+Engine.Recover changed state: run=%+v record=%+v", runAfterReopen, recordAfterReopen)
 	}
 }

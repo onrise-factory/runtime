@@ -169,6 +169,16 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// ownership.Reserve, so this never applies to them.
 	fha, isFencedHost := p.options.Agent.(FencedHostAgent)
 	managed := isFencedHost && fha.fencedHome() == p.options.Home
+	// currentLaunchUnproven tracks, separately from the replaySafe
+	// aggregate above, whether this in_progress marker names a stage
+	// with no launch directory at all -- the one case engine's own
+	// pendingRunAgentLaunch (engine.go, #117) also keys off this exact
+	// marker to deny, below. A launch directory that does exist but is
+	// unsafe for some other verified reason (crossed authorization, a
+	// still-live leader) is already caught by its own check once
+	// admitted, so that case keeps the marker's prior needs_reconcile
+	// handling unchanged.
+	var currentLaunchUnproven bool
 	if managed && current.Kind == core.StepRunAgent && current.Status == stepInProgress {
 		idx := stageIndexByName(load.Factory.Pipeline.Stages, current.Stage)
 		if idx < 0 {
@@ -178,12 +188,17 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 			if err != nil {
 				return err
 			}
-			safe, err := reconcileLaunch(ctx, dir)
-			if err != nil {
-				return err
-			}
-			if !safe {
+			if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
 				replaySafe = false
+				currentLaunchUnproven = true
+			} else {
+				safe, err := reconcileLaunch(ctx, dir)
+				if err != nil {
+					return err
+				}
+				if !safe {
+					replaySafe = false
+				}
 			}
 		}
 	}
@@ -238,7 +253,14 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		current.Status = stepResetDone
 		return writeStep(p.options.Home, runID, currentAttempt, current)
 	}
-	if current.Status != stepNeedsReconcile {
+	// currentLaunchUnproven's own in_progress marker, with no
+	// independent launch evidence to back it, is exactly what a later
+	// direct engine.Recover (reached through Reopen, bypassing this
+	// method entirely) depends on to keep refusing the same stale
+	// prefix. Overwriting it to needs_reconcile here would erase that
+	// proof and let such a call admit it. Record the run-level
+	// reconciliation below as usual; leave this one marker untouched.
+	if current.Status != stepNeedsReconcile && !currentLaunchUnproven {
 		status, err := p.options.Worktrees.Status(ctx, runID)
 		if err != nil {
 			return err
