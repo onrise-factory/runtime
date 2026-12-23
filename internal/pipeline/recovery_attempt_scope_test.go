@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -37,8 +38,7 @@ func (e *callCountingExecutor) Run(_ context.Context, input core.StepInput) (cor
 func (e *callCountingExecutor) ManagedLaunchSteps() []string { return e.steps }
 
 // TestAttemptScopedExecutor_RejectsMismatchedInputBeforeDelegating proves
-// the executor Reopen hands to engine.Open never delegates for a
-// mismatched run or attempt.
+// the executor Reopen hands engine.Open never delegates a mismatched run.
 func TestAttemptScopedExecutor_RejectsMismatchedInputBeforeDelegating(t *testing.T) {
 	inner := &callCountingExecutor{steps: []string{"0/run_agent", "1/run_agent"}}
 	scoped := &attemptScopedExecutor{runID: "run-a", attemptID: "attempt-a", inner: inner}
@@ -93,8 +93,14 @@ func (blockingAgentExecutorAdapter) Run(context.Context, core.StepInput) (core.S
 // ONRISE_PIPELINE_TEST_INVOCATIONS, then blocks until
 // ONRISE_PIPELINE_TEST_PROCEED exists before reporting success -- a fixed
 // sleep would race the parent's own kill. The 200*50ms bound is a leak
-// guard only, for a test that aborts before creating the file.
-const crashTestClaudeScript = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
+// guard only, for a test that aborts before creating the file. When
+// ONRISE_PIPELINE_TEST_PROBE_SNAPSHOT is set, --version also copies the
+// current record there before exiting -- happens-before, since
+// procs.launch.go sends "prepared" (unblocking this attempt's Reserve)
+// only once this process has actually exited.
+const crashTestClaudeScript = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n" +
+	"if [ -n \"$ONRISE_PIPELINE_TEST_PROBE_SNAPSHOT\" ]; then cp \"$ONRISE_PIPELINE_TEST_RECORD_PATH\" \"$ONRISE_PIPELINE_TEST_PROBE_SNAPSHOT\" 2>/dev/null; fi\n" +
+	"echo fake-1; exit 0; fi\n" +
 	"cat >/dev/null\necho x >> \"$ONRISE_PIPELINE_TEST_INVOCATIONS\"\n" +
 	"i=0\nwhile [ ! -f \"$ONRISE_PIPELINE_TEST_PROCEED\" ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n" +
 	"echo changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
@@ -176,17 +182,14 @@ func realFencedHostAgentForTest(t *testing.T, home, claudeDir string) FencedHost
 // TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine proves
 // the real managed drain-proof replay path: both halves use
 // FencedHostAgent, so the original's agent and helper survive SIGKILL; a
-// second *Pipeline replays via Reopen+Recover alone. A deterministic
-// ownership-record barrier (never an elapsed-time guess) proves the
-// launch active before interrupting it; proof the original drained
-// before replay comes from durable, per-invocation evidence read at
-// moments nothing else can still be mutating, never from re-reading the
-// one launch directory a concurrent replay can already have re-reserved.
+// second *Pipeline replays via Reopen+Recover alone. Proof the original
+// drained before replay comes from the replay's own probe, read at a
+// moment nothing else can be mutating it, never from re-reading the one
+// launch directory a concurrent replay can already have re-reserved.
 func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testing.T) {
 	counterPath := filepath.Join(t.TempDir(), "invocations")
 	proceedPath := filepath.Join(t.TempDir(), "proceed")
-	// proceedPath2 gates only the replay's second real invocation,
-	// independently of proceedPath above.
+	// proceedPath2 gates only the replay's second invocation.
 	proceedPath2 := filepath.Join(t.TempDir(), "proceed2")
 	if home := os.Getenv("ONRISE_PIPELINE_TEST_CRASH_HOME"); home != "" {
 		runCrashingOriginalForTest(t, home, os.Getenv("ONRISE_PIPELINE_TEST_CLAUDE_DIR"), os.Getenv("ONRISE_PIPELINE_TEST_INVOCATIONS"), []csfs.Stage{{Name: "write", Prompt: "write"}})
@@ -213,8 +216,6 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	var killOrchestrator sync.Once
 	killOrchestratorOnce := func() { killOrchestrator.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }) }
 	t.Cleanup(killOrchestratorOnce)
-	// attemptID is read through this closure at whatever it holds when
-	// cleanup runs. StopIdentity re-verifies liveness before signalling.
 	var attemptID, base string
 	t.Cleanup(func() {
 		if attemptID == "" {
@@ -240,8 +241,7 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	case <-time.After(10 * time.Second):
 		t.Fatal("original process did not report readiness")
 	}
-	// Independently re-read the real record rather than trust the READY line.
-	preKill := readLaunchRecordForTest(t, home, attemptID)
+	preKill := readLaunchRecordForTest(t, home, attemptID) // never trust the READY line alone
 	if preKill.Phase != ownership.RunningPhase || preKill.AgentPID <= 0 {
 		t.Fatalf("pre-kill ownership record = %+v, want a running, agent-bound real launch", preKill)
 	}
@@ -261,6 +261,12 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	defer func() { _ = store.Close() }()
 	t.Setenv("ONRISE_PIPELINE_TEST_INVOCATIONS", counterPath)
 	t.Setenv("ONRISE_PIPELINE_TEST_PROCEED", proceedPath2)
+	// Only the replay's own probe sets these (the original already ran).
+	launchDir, err := ownership.LaunchDir(home, attemptID, "0/run_agent")
+	mustErr(t, err)
+	probeSnapshotPath := filepath.Join(t.TempDir(), "probe-snapshot.json")
+	t.Setenv("ONRISE_PIPELINE_TEST_PROBE_SNAPSHOT", probeSnapshotPath)
+	t.Setenv("ONRISE_PIPELINE_TEST_RECORD_PATH", filepath.Join(launchDir, "ownership.json"))
 	agent := realFencedHostAgentForTest(t, home, launcherDir)
 	restarted, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
 	mustErr(t, err)
@@ -268,9 +274,8 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	eng, err := restarted.Reopen(ctx, load, "run1", attempt)
 	mustErr(t, err)
 	defer func() { _ = eng.Close() }()
-	// Engine.Recover's own admission must authenticate the drain itself,
-	// not this test calling the same channel first (which would make
-	// Recover's own check a no-op). Safe to retry: admission is cached.
+	// Admission must authenticate the drain itself, not this test calling
+	// the same channel first. Safe to retry: admission is cached.
 	deadline := time.Now().Add(10 * time.Second)
 	secondLaunchReleased := false
 	for {
@@ -279,9 +284,7 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 		if run.State == core.RunSucceeded {
 			break
 		}
-		// The counter reaching 2 is the proof: the script records itself
-		// before checking proceedPath2, so a second invocation exists
-		// only once admission found the original drained.
+		// The counter reaching 2 means a second real invocation started.
 		if !secondLaunchReleased && invocationCount(t, counterPath) == 2 {
 			secondLaunchReleased = true
 			mustErr(t, os.WriteFile(proceedPath2, nil, 0o600))
@@ -297,23 +300,26 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	if n := invocationCount(t, counterPath); n != 2 {
 		t.Fatalf("invocation count = %d after a succeeded replay, want exactly 2 (the crashed original plus one genuine second real run)", n)
 	}
-	// Production never moves a launch's record past RunningPhase on a
-	// normal success (Lock.Complete has no production caller); a distinct
-	// identity from preKill is what proves the replay's own real launch.
+	// Production never moves a record past RunningPhase on success.
 	final := readLaunchRecordForTest(t, home, attemptID)
 	if final.Phase != ownership.RunningPhase || final.AgentPID <= 0 {
 		t.Fatalf("final ownership record = %+v, want a running, agent-bound launch once the replay succeeded", final)
 	}
-	// A deterministic, non-racing proof that the original drained BEFORE the
-	// replay, not a timing-dependent poll: ownership.Reserve (coordination.go)
-	// only ever overwrites an existing record when it finds Phase == Fenced --
-	// any other phase returns ErrTransition, which procs.Launch would have
-	// propagated, and the run would never have reached RunSucceeded. So this
-	// replay's own Reserve call, succeeding with a fresh Nonce, is itself the
-	// evidence that admission had already fenced the original -- true no
-	// matter how soon after admission the replay's Reserve ran.
+	// A fresh Nonce alone is not proof: Reserve also succeeds via ENOENT
+	// (coordination.go) on nothing to fence, so a regression that deleted
+	// rather than fenced the original would pass this too.
 	if final.Nonce == preKill.Nonce || final.HelperPID == preKill.HelperPID || final.AgentPID == preKill.AgentPID {
 		t.Fatalf("final ownership record = %+v, want a genuinely distinct second launch from the original (%+v), not it reused or left untouched", final, preKill)
+	}
+	// The actual, independent proof: the probe copied the record it saw
+	// while still running, strictly before "prepared" could unblock this
+	// attempt's Reserve. Reject it missing, or any nonce/phase but Fenced.
+	snapshotData, err := os.ReadFile(probeSnapshotPath) //nolint:gosec // test-owned temp path
+	mustErr(t, err)
+	var observed ownership.Record
+	mustErr(t, json.Unmarshal(snapshotData, &observed))
+	if observed.Nonce != preKill.Nonce || observed.Phase != ownership.Fenced {
+		t.Fatalf("replay's own probe observed %+v before its Reserve call, want the original (%+v) already Fenced", observed, preKill)
 	}
 }
 
@@ -373,13 +379,11 @@ func runCrashingOriginalForTest(t *testing.T, home, claudeDir, counterPath strin
 }
 
 // TestEngineRecover_FabricatedMissingLaterStageNeverDispatches reuses the
-// crash fixture with a genuine second stage, closing the synthetic
-// missing-launch test's gap (no eng.Start there, so admission was a
-// no-op). Stage 0's crash is real, fenced via ownership's public
-// protocol (fixture setup for the EARLIER step). A positive control
-// proves admission would otherwise succeed; only then is stage 1
-// fabricated in-progress with no launch directory. Recover and a real
-// Reopen->Engine.Recover against the genuine row must refuse, repeatedly.
+// crash fixture with a genuine second stage: stage 0's crash is real,
+// fenced via ownership's public protocol (fixture setup for the EARLIER
+// step). A positive control proves admission would otherwise succeed;
+// only then is stage 1 fabricated in-progress with no launch directory.
+// Recover and a real Reopen->Engine.Recover must refuse, repeatedly.
 func TestEngineRecover_FabricatedMissingLaterStageNeverDispatches(t *testing.T) {
 	counterPath := filepath.Join(t.TempDir(), "invocations")
 	proceedPath := filepath.Join(t.TempDir(), "proceed")
