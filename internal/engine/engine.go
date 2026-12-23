@@ -140,10 +140,8 @@ type Engine struct {
 	admitted sync.Map
 	claimsMu sync.Mutex
 	claims   map[string]*os.File
-	// recoveryLocks serializes ensureLaunchedForAttempt per attemptID
-	// (map[string]*sync.Mutex), so concurrent RecoverAttempt calls for
-	// the SAME attempt can never interleave their claim, recovery and
-	// release -- without serializing unrelated attempts.
+	// recoveryLocks (map[string]*sync.Mutex) serializes
+	// ensureLaunchedForAttempt per attemptID, never across attempts.
 	recoveryLocks sync.Map
 
 	// managedGeneration, set by WithManagedGeneration, is the durable
@@ -772,10 +770,8 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 // interrupted (a fresh process, after Recover's own Launch already
 // replayed it).
 func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID string) error {
-	// Register before the generic sweep below can recover attemptID's
-	// own dead executor and resume it straight to a checkpoint signal:
-	// registering after would risk that signal firing with nobody yet
-	// listening, dropped forever (fix round 4 pass 4, blocker 2).
+	// Register before the sweep below can resume attemptID's dead
+	// executor straight to a checkpoint signal with nobody listening.
 	if err := e.ensureEngineLaunchedOnly(); err != nil {
 		return err
 	}
