@@ -10,9 +10,10 @@ import (
 )
 
 // ErrStepNotAdmitted means AdmitStepLaunch found no genuine evidence for
-// this run/attempt/step: no matching Store row, a non-current or
-// terminal (cancelled/succeeded/failed) run, no bound generation, a
-// non-canonical (foreign) step, or a step already launched.
+// this run/attempt/step: ctx did not carry this attempt's own, live
+// dispatch token, no matching Store row, a non-current or terminal
+// (cancelled/succeeded/failed) run, no bound generation, a non-canonical
+// (foreign) step, or a step already launched.
 var ErrStepNotAdmitted = errors.New("engine: step launch not admitted")
 
 // Admission is the one value AdmitStepLaunch can produce: proof that
@@ -29,12 +30,21 @@ type Admission struct {
 func (a Admission) Generation() uint64 { return a.generation }
 
 // AdmitStepLaunch is the one trusted check a per-step grant may be
-// minted from, for a fresh (first-ever) launch of step. Caller-supplied
-// IDs, a matching Store row, and a durably bound generation are each
-// individually forgeable or re-derivable by anyone who merely knows
-// plausible strings; none of them, alone or combined, is authority.
-// AdmitStepLaunch instead requires all of:
+// minted from, for a fresh (first-ever) launch of step. Non-terminal is
+// not dispatched: caller-supplied IDs, a matching Store row, a durably
+// bound generation and a merely-live run are each individually
+// forgeable or re-derivable by anyone who only knows plausible strings
+// and calls from an unrelated context (context.Background() included) --
+// none of them, alone or combined, is authority. AdmitStepLaunch instead
+// requires all of:
 //
+//   - ctx carries attemptID's own current dispatch token -- the one
+//     beginStepExec embedded into the exact context core.Executor.Run
+//     itself received for this attempt's one in-flight invocation, still
+//     live in e.stepExecs. This is inseparable from genuine engine
+//     dispatch: unreachable from any other context, a stale token from a
+//     step that already returned (its stepExecs entry is deleted), or by
+//     naming a different attemptID than the token's own;
 //   - a real attempts row for runID/attemptID/baseCommit, written by
 //     this Engine's own Start, never a caller's claim;
 //   - the run is not terminal (not cancelled, succeeded or failed) --
@@ -48,14 +58,33 @@ func (a Admission) Generation() uint64 { return a.generation }
 //     never minted here); and
 //   - no launch directory exists for this run/attempt/step yet.
 //
-// The last check is scoped to fresh admission only: it denies a second
-// first-time launch of the same step, not a lawful recovery-authorized
-// replay of one already fenced. Recovery has its own, separate proof
-// (proveManagedLaunches/AdmitManagedAttempt) for deciding when a
-// replay is safe; AdmitStepLaunch does not attempt that decision and
-// must not be read as permanently foreclosing it. Every check here is
-// read-only: a denial never writes, signals, or mints anything.
+// Because the dispatch token lives on this Engine's own in-memory
+// e.stepExecs, a token minted by one Engine instance (one home) never
+// satisfies another instance's AdmitStepLaunch, even for identical
+// IDs: there is nothing to substitute across runs, homes, attempts or
+// steps by raw generation or ID alone.
+//
+// The launch-directory check is scoped to fresh admission only: it
+// denies a second first-time launch of the same step, not a lawful
+// recovery-authorized replay of one already fenced. Recovery has its
+// own, separate proof (proveManagedLaunches/AdmitManagedAttempt) for
+// deciding when a replay is safe; AdmitStepLaunch does not attempt that
+// decision and must not be read as permanently foreclosing it. Every
+// check here is read-only: a denial never writes, signals, or mints
+// anything.
 func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (Admission, error) {
+	token, ok := ctx.Value(dispatchTokenKey{}).(*dispatchToken)
+	if !ok || token == nil || token.attemptID != attemptID {
+		return Admission{}, ErrStepNotAdmitted
+	}
+	v, ok := e.stepExecs.Load(attemptID)
+	if !ok {
+		return Admission{}, ErrStepNotAdmitted
+	}
+	se, ok := v.(*stepExecution)
+	if !ok || se.token != token {
+		return Admission{}, ErrStepNotAdmitted
+	}
 	var dbBaseCommit string
 	if err := e.db.QueryRowContext(ctx, `SELECT base_commit FROM attempts WHERE id = ? AND run_id = ?`, attemptID, runID).Scan(&dbBaseCommit); err != nil || dbBaseCommit != baseCommit {
 		return Admission{}, ErrStepNotAdmitted
