@@ -283,3 +283,15 @@ func TryLockAttemptRecoveryForTest(e *Engine, attemptID string) bool {
 	mu.Unlock()
 	return true
 }
+
+// WaiterCountForTest reports how many WaitForEvent/Start subscribers attemptID currently has registered.
+func WaiterCountForTest(e *Engine, attemptID string) int {
+	v, ok := e.waiters.Load(attemptID)
+	if !ok {
+		return 0
+	}
+	wg := v.(*waiterGroup)
+	wg.mu.Lock()
+	defer wg.mu.Unlock()
+	return len(wg.subs)
+}
