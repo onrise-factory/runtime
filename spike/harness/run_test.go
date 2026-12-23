@@ -739,6 +739,68 @@ func TestClassifyChildStderr_RealEngineAdapterCleanupFailure_UnsafeRoleFallsBack
 	}
 }
 
+// TestClassifyChildStderr_ResumeCleanupViaTagCleanupFailure_AgentEPermStillDecomposed
+// is the pass 2 review's positive regression: tightening
+// TagCleanupFailure's exemption to require sig.err == syscall.EPERM
+// exactly must not disturb the one case it is still meant to leave
+// untouched. This drives the real production pipeline -- wrapKillErr
+// (the real producer, as shimEngine.Resume's own leading cleanup sweep
+// would hit it) through TagCleanupFailure (as Resume's own call site
+// applies it) into the exact line format runHarnessChild writes to
+// stderr -- and confirms classifyChildStderr still decomposes it via
+// classifyCleanupEPerm's structured fields, never the coarser
+// cleanup-stage label. No signal is actually sent: wrapKillErr is called
+// directly with the sentinel, exactly as a genuine signaling failure
+// would already have been resolved into it by the time this runs.
+func TestClassifyChildStderr_ResumeCleanupViaTagCleanupFailure_AgentEPermStillDecomposed(t *testing.T) {
+	tagged := TagCleanupFailure(wrapKillErr(syscall.EPERM, 4242, "agent"))
+	line := fmt.Sprintf("engine-harness: action %q on engine %q failed: %v\n", "resume", "engine-adapter", tagged)
+	got := classifyChildStderr(line)
+	want := `engine-harness: action failed (op=resume engine=engine-adapter role=agent pgid=4242 errno=EPERM)`
+	if got != want {
+		t.Errorf("classifyChildStderr(%q) = %q, want %q", line, got, want)
+	}
+}
+
+// TestClassifyChildStderr_ResumeCleanupViaTagCleanupFailure_AgentNonEpermGetsBoundedLabel
+// is the pass 2 review's negative regression: wrapKillErr never
+// restricts what error it wraps, so a role-"agent" signal failure is not
+// by itself proof of the one shape classifyCleanupEPerm can decompose.
+// Before this fix, TagCleanupFailure's role-only check would have
+// exempted this from tagging entirely, and classifyChildStderr -- whose
+// classifyCleanupEPerm only matches a line ending in exactly "operation
+// not permitted" -- would then have collapsed it to the same
+// undifferentiated generic fallback the whole K2 cleanup classification
+// gap was about. Both cases (an unrelated errno, and EPERM reached only
+// through a wrapping layer, so the formatted line no longer ends
+// immediately in "operation not permitted") must now still produce
+// CleanupFailureClass's bounded "other" label via the real production
+// pipeline -- wrapKillErr, TagCleanupFailure, the real stderr line
+// format, classifyChildStderr -- never a raw errno or the wrapper's own
+// text. No signal is actually sent.
+func TestClassifyChildStderr_ResumeCleanupViaTagCleanupFailure_AgentNonEpermGetsBoundedLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"unrelated errno", syscall.EINVAL},
+		{"EPERM reached only through a wrapper", fmt.Errorf("retrying: %w", syscall.EPERM)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tagged := TagCleanupFailure(wrapKillErr(tc.err, 4242, "agent"))
+			line := fmt.Sprintf("engine-harness: action %q on engine %q failed: %v\n", "resume", "engine-adapter", tagged)
+			got := classifyChildStderr(line)
+			want := `engine-harness: action failed (op=resume engine=engine-adapter cleanup=other)`
+			if got != want {
+				t.Errorf("classifyChildStderr(%q) = %q, want %q (bounded, not exempted)", line, got, want)
+			}
+			if strings.Contains(got, "4242") || strings.Contains(got, "EPERM") || strings.Contains(got, "EINVAL") || strings.Contains(got, "retrying") {
+				t.Errorf("classifyChildStderr(%q) = %q leaked raw detail instead of the bounded label", line, got)
+			}
+		})
+	}
+}
+
 // TestNewAnnouncingChild_DescendantInheritsStderr_WaitDoesNotHang is the
 // regression for a real hang: when cmd.Stderr is a plain io.Writer (not
 // an *os.File), the exec package pipes it through its own internal

@@ -462,6 +462,45 @@ func classifyResumeStage(line string) (label string, ok bool) {
 	return fmt.Sprintf("%s: action failed (op=resume engine=%s stage=%s class=%s)", prefix, engine, stage, class), true
 }
 
+// actionFailureCleanupStagePattern matches the fixed, producer-level
+// "cleanup-stage=<class>" diagnostic internal/engine's harness shim
+// (harness_engine_shim_test.go's shimEngine.Resume, via its own
+// harness.TagCleanupFailure) writes when its leading leftover-cleanup
+// sweep (KillLeftoverProcesses) fails for any reason other than the one
+// shape actionFailureCleanupEPermPattern already decomposes with more
+// detail (an agent-role group signal EPERM) -- closing the K2 cleanup
+// classification gap next to actionFailureResumeStagePattern's own
+// (Factory #100). class is CleanupFailureClass's own fixed, bounded enum,
+// never the wrapped error's own text. engine-adapter/prefix are
+// restricted exactly as actionFailureResumeStagePattern's are, for the
+// same reasons.
+var actionFailureCleanupStagePattern = regexp.MustCompile(
+	`^(?P<prefix>engine-harness): action "resume" on engine "(?P<engine>engine-adapter)" failed: cleanup-stage=(?P<class>deadline|identity|evidence|child-evidence|other): `,
+)
+
+// classifyCleanupStage decomposes line against actionFailureCleanupStagePattern
+// into a diagnostic carrying the bounded cleanup-failure class, instead of
+// collapsing it to classifyChildStderr's generic "unrecognized diagnostic"
+// fallback. The captured field comes from the pattern's own restricted
+// enum, never a free-form character class.
+func classifyCleanupStage(line string) (label string, ok bool) {
+	m := actionFailureCleanupStagePattern.FindStringSubmatch(line)
+	if m == nil {
+		return "", false
+	}
+	names := actionFailureCleanupStagePattern.SubexpNames()
+	group := func(name string) string {
+		for i, n := range names {
+			if n == name && m[i] != "" {
+				return m[i]
+			}
+		}
+		return ""
+	}
+	prefix, engine, class := group("prefix"), group("engine"), group("class")
+	return fmt.Sprintf("%s: action failed (op=resume engine=%s cleanup=%s)", prefix, engine, class), true
+}
+
 // classifyFixedCauseMatch decomposes line against pattern -- one of the
 // fixed, literal-suffix shapes above, each written only by this
 // codebase's own producer-side diagnostic code, never by formatting an
@@ -503,6 +542,9 @@ func classifyActionFailure(line string) (label string, ok bool) {
 		return label, true
 	}
 	if label, ok := classifyResumeStage(line); ok {
+		return label, true
+	}
+	if label, ok := classifyCleanupStage(line); ok {
 		return label, true
 	}
 	if label, ok := classifyFixedCauseMatch(line, actionFailureInvalidHomePattern, "invalid-home"); ok {
