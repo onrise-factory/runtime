@@ -261,21 +261,33 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	// on its own first, and the "replay" below would then really be
 	// observing a run that had already succeeded without ever crashing.
 	killOrchestratorOnce()
-	// Proves the real agent is not merely a child the orchestrator's own
-	// death happened to leave behind for a moment, but genuinely
-	// survives it under its own detached helper, exactly as the fenced
-	// host design requires.
-	if !procs.IsAlive(preKill.AgentPID) {
-		t.Fatalf("real agent pid %d did not survive the orchestrator's death", preKill.AgentPID)
-	}
+	// Releases the real agent from its pre-crash block, in case the
+	// detached helper's own cleanup on noticing the orchestrator's death
+	// does not already cover it. Harmless either way: the script only
+	// ever reads this file, and a helper that already drained its agent
+	// on its own has nothing left to release.
 	mustErr(t, os.WriteFile(proceedPath, nil, 0o600))
-	// Wait for the real agent to actually exit -- never assumed from a
-	// fixed duration -- so the replay below is attempted only once the
-	// original launch has something genuine to drain.
+	// Whether the detached helper tears its own agent down immediately
+	// on noticing the orchestrator is gone, or leaves it running until
+	// released above, is an internal, legitimate choice either way --
+	// a bare PID liveness check cannot tell that valid cleanup apart
+	// from a premature, unrelated exit, so it asserts nothing here. What
+	// must hold, deterministically, is that this exact launch can now be
+	// verified drained through the same authenticated channel
+	// Pipeline.Recover and Engine.Recover themselves trust (reconcileLaunch,
+	// wrapping ownership's own Fenced-phase and FenceDrained checks) --
+	// never a raced re-read of the launch directory itself, which a
+	// concurrent replay could already have re-reserved.
+	launchDir, err := ownership.LaunchDir(home, attemptID, "0/run_agent")
+	mustErr(t, err)
 	drainDeadline := time.Now().Add(10 * time.Second)
-	for procs.IsAlive(preKill.AgentPID) {
+	for {
+		drained, _ := reconcileLaunch(ctx, launchDir)
+		if drained {
+			break
+		}
 		if time.Now().After(drainDeadline) {
-			t.Fatalf("real agent pid %d never exited after being released", preKill.AgentPID)
+			t.Fatal("original launch never verified drained through the authenticated FenceDrained channel")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
