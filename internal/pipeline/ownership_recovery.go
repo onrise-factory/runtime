@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
@@ -52,14 +51,4 @@ func reconcileLaunch(ctx context.Context, launchDir string) (bool, error) {
 		return false, nil
 	}
 	return decision == ownership.FencedDecision, nil
-}
-
-// stageIndexByName returns name's position among stages, or -1.
-func stageIndexByName(stages []csfs.Stage, name string) int {
-	for i, s := range stages {
-		if s.Name == name {
-			return i
-		}
-	}
-	return -1
 }

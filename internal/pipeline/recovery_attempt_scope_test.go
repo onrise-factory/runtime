@@ -199,8 +199,13 @@ func realFencedHostAgentForTest(t *testing.T, home, claudeDir string) FencedHost
 func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testing.T) {
 	counterPath := filepath.Join(t.TempDir(), "invocations")
 	proceedPath := filepath.Join(t.TempDir(), "proceed")
+	// proceedPath2 gates the replay's own second real invocation,
+	// independently of proceedPath above: it does not exist yet when
+	// that second invocation is spawned, so it blocks exactly where the
+	// original did, after recording itself but before finishing.
+	proceedPath2 := filepath.Join(t.TempDir(), "proceed2")
 	if home := os.Getenv("ONRISE_PIPELINE_TEST_CRASH_HOME"); home != "" {
-		runCrashingOriginalForTest(t, home, os.Getenv("ONRISE_PIPELINE_TEST_CLAUDE_DIR"), os.Getenv("ONRISE_PIPELINE_TEST_INVOCATIONS"))
+		runCrashingOriginalForTest(t, home, os.Getenv("ONRISE_PIPELINE_TEST_CLAUDE_DIR"), os.Getenv("ONRISE_PIPELINE_TEST_INVOCATIONS"), []csfs.Stage{{Name: "write", Prompt: "write"}})
 		return
 	}
 	if runtime.GOOS == "darwin" { // no subreaper equivalent; see TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch
@@ -227,9 +232,25 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	var killOrchestrator sync.Once
 	killOrchestratorOnce := func() { killOrchestrator.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }) }
 	t.Cleanup(killOrchestratorOnce)
+	// attemptID is read through this closure at whatever value it holds
+	// when cleanup runs: a no-op if empty, else this test's own owned
+	// detached helper group, which nothing else ever stops. StopIdentity,
+	// never a bare signal to a remembered PID, re-verifies liveness first.
+	var attemptID, base string
+	t.Cleanup(func() {
+		if attemptID == "" {
+			return
+		}
+		record := tryReadLaunchRecordForTest(home, attemptID)
+		if record.HelperPID <= 0 {
+			return
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = procs.StopIdentity(stopCtx, procs.Identity{PID: record.HelperPID, StartTime: record.HelperStart, GroupID: record.HelperPID}, procs.StopOptions{})
+	})
 	ready := make(chan string, 1)
 	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); ready <- line }()
-	var attemptID, base string
 	select {
 	case line := <-ready:
 		fields := strings.Fields(line)
@@ -271,7 +292,7 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	mustErr(t, err)
 	defer func() { _ = store.Close() }()
 	t.Setenv("ONRISE_PIPELINE_TEST_INVOCATIONS", counterPath)
-	t.Setenv("ONRISE_PIPELINE_TEST_PROCEED", proceedPath)
+	t.Setenv("ONRISE_PIPELINE_TEST_PROCEED", proceedPath2)
 	agent := realFencedHostAgentForTest(t, home, launcherDir)
 	restarted, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
 	mustErr(t, err)
@@ -293,16 +314,36 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	// exactly the realistic caller pattern for "not drained yet", not a
 	// substitute for its own verification.
 	deadline := time.Now().Add(10 * time.Second)
+	secondLaunchReleased := false
 	for {
 		mustErr(t, eng.Recover(ctx))
 		run := getRecoveryRun(t, restarted)
 		if run.State == core.RunSucceeded {
 			break
 		}
+		// The invocation counter (outside ownership's own launch
+		// directory, never overwritten by a Reserve) first reaching 2
+		// is itself the proof: the real agent script records itself
+		// there before ever checking proceedPath2, so a second real
+		// invocation existing at all is only possible once production's
+		// own admission -- Engine.Recover's proveManagedLaunches,
+		// #117 -- already ran, synchronously, inside some earlier
+		// iteration of this same loop, and found the original's launch
+		// verified drained; no other code path ever reaches a second
+		// RunManaged call. Observed here, at the one deterministic
+		// moment the second invocation has started but is still
+		// blocked (not yet finished), rather than performed or guessed.
+		if !secondLaunchReleased && invocationCount(t, counterPath) == 2 {
+			secondLaunchReleased = true
+			mustErr(t, os.WriteFile(proceedPath2, nil, 0o600))
+		}
 		if time.Now().After(deadline) {
 			t.Fatalf("run state = %q after waiting for the restarted engine to replay attempt %s, want %q", run.State, attemptID, core.RunSucceeded)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !secondLaunchReleased {
+		t.Fatal("run reached RunSucceeded without this test ever observing a second real invocation start")
 	}
 	if n := invocationCount(t, counterPath); n != 2 {
 		t.Fatalf("invocation count = %d after a succeeded replay, want exactly 2 (the crashed original plus one genuine second real run)", n)
@@ -330,14 +371,14 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 // runCrashingOriginalForTest is the child half above: launches the real FencedHostAgent bridge, waits for its
 // own ownership record to prove the real agent genuinely active (never an elapsed-time guess), confirms the
 // attempt is still genuinely incomplete, reports the attempt on stdout, then blocks until killed.
-func runCrashingOriginalForTest(t *testing.T, home, claudeDir, counterPath string) {
+func runCrashingOriginalForTest(t *testing.T, home, claudeDir, counterPath string, stages []csfs.Stage) {
 	t.Helper()
 	ctx := context.Background()
 	manager, err := worktree.New(filepath.Join(filepath.Dir(home), "source"), worktree.WithRoot(home))
 	mustErr(t, err)
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
 	mustErr(t, err)
-	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: stages}}}
 	agent := realFencedHostAgentForTest(t, home, claudeDir)
 	original, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
 	mustErr(t, err)
@@ -386,6 +427,188 @@ func runCrashingOriginalForTest(t *testing.T, home, claudeDir, counterPath strin
 	_, err = fmt.Fprintf(os.Stdout, "READY %s %s\n", attemptID, base)
 	mustErr(t, err)
 	select {} // never returns; the parent kills this process first.
+}
+
+// TestEngineRecover_FabricatedMissingLaterStageNeverDispatches reuses the
+// crash fixture above with a genuine second stage, closing the gap
+// TestRecover_MissingLatestManagedLaunchNeverResetsAndParksNeedsReconcile
+// could not: that attempt never went through eng.Start, so Engine.Recover's
+// row-admission loop was a structural no-op for it. Stage 0's crash here is
+// real; stage 0's launch is then fenced directly through ownership's public
+// protocol -- fixture setup for the EARLIER step, not the stage under test,
+// so this never performs the drain-proof work Pipeline.Recover is asked to
+// prove for stage 1. A paired positive control (Recover resetting stage 0
+// cleanly while the marker still truthfully names it) proves admission
+// would otherwise be possible; only then is the marker overwritten, in this
+// attempt's own isolated data, to claim stage 1 (by name and its durable
+// index) is in progress with no launch directory -- never a timing guess
+// or a new production hook. Both Recover and a real Reopen->Engine.Recover
+// against the genuine engine_attempts row must then refuse, across
+// repeated calls: no second real invocation, no reset, marker untouched,
+// an unrelated run never touched.
+func TestEngineRecover_FabricatedMissingLaterStageNeverDispatches(t *testing.T) {
+	counterPath := filepath.Join(t.TempDir(), "invocations")
+	proceedPath := filepath.Join(t.TempDir(), "proceed")
+	stages := []csfs.Stage{{Name: "write", Prompt: "write"}, {Name: "second", Prompt: "second"}}
+	if home := os.Getenv("ONRISE_PIPELINE_TEST_CRASH_HOME3"); home != "" {
+		runCrashingOriginalForTest(t, home, os.Getenv("ONRISE_PIPELINE_TEST_CLAUDE_DIR"), os.Getenv("ONRISE_PIPELINE_TEST_INVOCATIONS"), stages)
+		return
+	}
+	if runtime.GOOS == "darwin" {
+		t.Skip("drain-proof full coverage is linux-only")
+	}
+	ctx := context.Background()
+	home, _, manager := repoFixture(t)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: stages}}}
+	launcherDir := t.TempDir()
+	mustErr(t, os.WriteFile(filepath.Join(launcherDir, "claude"), []byte(crashTestClaudeScript), 0o700))        //nolint:gosec // temp launcher must be executable, no credential
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEngineRecover_FabricatedMissingLaterStageNeverDispatches$") //nolint:gosec // this binary only, fixed selector
+	cmd.Env = append(os.Environ(),
+		"ONRISE_PIPELINE_TEST_CRASH_HOME3="+home, "ONRISE_PIPELINE_TEST_CLAUDE_DIR="+launcherDir,
+		"ONRISE_PIPELINE_TEST_INVOCATIONS="+counterPath, "ONRISE_PIPELINE_TEST_PROCEED="+proceedPath)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	mustErr(t, err)
+	mustErr(t, cmd.Start())
+	var killOrchestrator sync.Once
+	killOrchestratorOnce := func() { killOrchestrator.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }) }
+	t.Cleanup(killOrchestratorOnce)
+	// Bounded safe cleanup via StopIdentity, as the restart-path test above.
+	var attemptID string
+	t.Cleanup(func() {
+		if attemptID == "" {
+			return
+		}
+		record := tryReadLaunchRecordForTest(home, attemptID)
+		if record.HelperPID <= 0 {
+			return
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = procs.StopIdentity(stopCtx, procs.Identity{PID: record.HelperPID, StartTime: record.HelperStart, GroupID: record.HelperPID}, procs.StopOptions{})
+	})
+	ready := make(chan string, 1)
+	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); ready <- line }()
+	var base string
+	select {
+	case line := <-ready:
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[0] != "READY" {
+			t.Fatalf("original process startup: %q", line)
+		}
+		attemptID, base = fields[1], fields[2]
+	case <-time.After(10 * time.Second):
+		t.Fatal("original process did not report readiness")
+	}
+	preKill := readLaunchRecordForTest(t, home, attemptID)
+	if preKill.Phase != ownership.RunningPhase || preKill.AgentPID <= 0 {
+		t.Fatalf("pre-kill ownership record = %+v, want a running, agent-bound real launch", preKill)
+	}
+	killOrchestratorOnce()
+	mustErr(t, os.WriteFile(proceedPath, nil, 0o600))
+
+	// Fixture setup for stage 0 (the EARLIER step, not the stage under
+	// test): the same public ownership protocol production calls,
+	// establishing a genuinely fenced prefix -- not the test performing
+	// the work either assertion below claims production proved.
+	dir0, err := ownership.LaunchDir(home, attemptID, "0/run_agent")
+	mustErr(t, err)
+	fenceDeadline := time.Now().Add(10 * time.Second)
+	for {
+		decision, _ := procs.VerifyLaunchReplaySafe(ctx, dir0)
+		if decision == ownership.FencedDecision {
+			break
+		}
+		if time.Now().After(fenceDeadline) {
+			t.Fatal("stage 0's real crashed launch was never verified drained")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
+	mustErr(t, err)
+	defer func() { _ = store.Close() }()
+	// Unrelated run, present throughout: proves none of what follows mutates it.
+	mustErr(t, store.WithTx(ctx, func(tx core.StoreTx) error {
+		return tx.CreateRun(ctx, core.Run{ID: "bystander", Factory: "demo", State: core.RunRunning, CreatedAt: time.Now(), Version: 1})
+	}))
+	var bystanderBefore core.Run
+	mustErr(t, store.WithTx(ctx, func(tx core.StoreTx) error {
+		var err error
+		bystanderBefore, err = tx.GetRun(ctx, "bystander")
+		return err
+	}))
+
+	p, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: realFencedHostAgentForTest(t, home, launcherDir), GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	mustErr(t, err)
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	// Positive, paired control: stage 0 alone, truthfully marked, resets --
+	// admission would otherwise be possible absent the fabrication below.
+	mustErr(t, p.Recover(ctx, load, "run1"))
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (stage 0's genuinely fenced launch must reset cleanly before any fabrication)", spy.resets)
+	}
+	positiveRecord, err := readStep(home, "run1", attemptID)
+	mustErr(t, err)
+	if positiveRecord.Status != stepResetDone {
+		t.Fatalf("record = %+v, want %q (stage 0's own prefix must be eligible for replay on its own)", positiveRecord, stepResetDone)
+	}
+
+	// Arrange the missing later launch evidence directly in isolated test
+	// data (a real crash exactly between writeStep and Reserve for stage 1
+	// is unreachable without a new hook). StageIndex: 1 matches this
+	// factory's declared position for "second", not a caller-trusted name.
+	mustErr(t, writeStep(home, "run1", attemptID, interruptedStep{Stage: "second", StageIndex: 1, Kind: core.StepRunAgent, Status: stepInProgress}))
+
+	mustErr(t, p.Recover(ctx, load, "run1"))
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want still 1 (the fabricated later-stage marker must never be reset or replayed)", spy.resets)
+	}
+	fabricatedRecord, err := readStep(home, "run1", attemptID)
+	mustErr(t, err)
+	if fabricatedRecord.Status != stepInProgress || fabricatedRecord.Stage != "second" {
+		t.Fatalf("record = %+v, want the fabricated marker preserved untouched", fabricatedRecord)
+	}
+	run := getRecoveryRun(t, p)
+	if run.State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", run.State, core.RunNeedsReconcile)
+	}
+
+	// Engine.Recover via Reopen (the path Recover's own short-circuit
+	// never covers) must also refuse, against the genuine engine_attempts
+	// row; repeated calls (safe to retry) must never make progress.
+	t.Setenv("ONRISE_PIPELINE_TEST_INVOCATIONS", counterPath)
+	t.Setenv("ONRISE_PIPELINE_TEST_PROCEED", proceedPath)
+	attempt := core.Attempt{ID: core.AttemptID(attemptID), BaseCommit: base, StartedAt: time.Now().UTC()}
+	eng, err := p.Reopen(ctx, load, "run1", attempt)
+	mustErr(t, err)
+	defer func() { _ = eng.Close() }()
+	for i := 0; i < 5; i++ {
+		mustErr(t, eng.Recover(ctx))
+	}
+	if n := invocationCount(t, counterPath); n != 1 {
+		t.Fatalf("invocation count = %d after repeated Engine.Recover calls, want exactly 1 (no replay ever dispatched for the fabricated stage)", n)
+	}
+	runAfter := getRecoveryRun(t, p)
+	if runAfter.State != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q after Engine.Recover, want %q", runAfter.State, core.RunNeedsReconcile)
+	}
+	afterRecord, err := readStep(home, "run1", attemptID)
+	mustErr(t, err)
+	if afterRecord.Status != stepInProgress || afterRecord.Stage != "second" {
+		t.Fatalf("record = %+v after Engine.Recover, want the fabricated marker still untouched", afterRecord)
+	}
+	var bystanderAfter core.Run
+	mustErr(t, store.WithTx(ctx, func(tx core.StoreTx) error {
+		var err error
+		bystanderAfter, err = tx.GetRun(ctx, "bystander")
+		return err
+	}))
+	if bystanderAfter != bystanderBefore {
+		t.Fatalf("bystander run = %+v, want unchanged %+v", bystanderAfter, bystanderBefore)
+	}
 }
 
 // TestReopen_RejectsAttemptNotPersistedUnderGivenRun proves a wrong

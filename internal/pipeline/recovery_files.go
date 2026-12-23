@@ -22,12 +22,15 @@ const (
 )
 
 type interruptedStep struct {
-	Stage     string        `json:"stage"`
-	Kind      core.StepKind `json:"kind"`
-	Status    string        `json:"status"`
-	Reason    string        `json:"reason,omitempty"`
-	Changed   []string      `json:"changed,omitempty"`
-	Untracked []string      `json:"untracked,omitempty"`
+	Stage string `json:"stage"`
+	// StageIndex is Stage's durable position at write time (executor.go):
+	// what a later Recover checks Stage against, not a fresh by-name lookup.
+	StageIndex int           `json:"stage_index"`
+	Kind       core.StepKind `json:"kind"`
+	Status     string        `json:"status"`
+	Reason     string        `json:"reason,omitempty"`
+	Changed    []string      `json:"changed,omitempty"`
+	Untracked  []string      `json:"untracked,omitempty"`
 }
 
 func validPart(s string) bool {

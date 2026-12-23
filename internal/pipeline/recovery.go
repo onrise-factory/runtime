@@ -180,9 +180,15 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	// handling unchanged.
 	var currentLaunchUnproven bool
 	if managed && current.Kind == core.StepRunAgent && current.Status == stepInProgress {
-		idx := stageIndexByName(load.Factory.Pipeline.Stages, current.Stage)
-		if idx < 0 {
+		stages := load.Factory.Pipeline.Stages
+		idx := current.StageIndex
+		// idx is this marker's own durable position (executor.go), never
+		// re-derived by name against whatever factory this call is given:
+		// a reordered factory could otherwise point this at a different
+		// stage's launch directory. Unprovable here is as unsafe as missing.
+		if idx < 0 || idx >= len(stages) || stages[idx].Name != current.Stage {
 			replaySafe = false
+			currentLaunchUnproven = true
 		} else {
 			dir, err := ownership.LaunchDir(p.options.Home, currentAttempt, strconv.Itoa(idx)+"/"+string(current.Kind))
 			if err != nil {
