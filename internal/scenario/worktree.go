@@ -1,0 +1,160 @@
+package scenario
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// ErrCommitNotFound is wrapped into the error Evaluate returns when
+// Params.Commit does not resolve to a commit in the source repository.
+var ErrCommitNotFound = errors.New("scenario: commit not found")
+
+// ErrWorktreeExists is wrapped into the error Evaluate returns when
+// ONRISE_HOME/holdout-worktrees/<run>/<attempt> already exists, in
+// any form. It is never reused or removed to make room (A9); no git
+// command runs when this error fires.
+var ErrWorktreeExists = errors.New("scenario: holdout worktree path already exists")
+
+// removeTimeout bounds removeHoldoutWorktree's own internal context,
+// built fresh rather than taking the caller's ctx, so cleanup still
+// runs to completion when the caller's own ctx is already cancelled.
+const removeTimeout = 30 * time.Second
+
+// gitResult joins ctx's own error into a command failure if ctx was
+// cancelled, so errors.Is(result, ctx.Err()) holds; otherwise it
+// returns a plain wrapped error.
+func gitResult(ctx context.Context, out []byte, args []string, err error) (string, error) {
+	if err == nil {
+		return string(out), nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", errors.Join(ctxErr, fmt.Errorf("scenario: git %v: %w: %s", args, err, out))
+	}
+	return "", fmt.Errorf("scenario: git %v: %w: %s", args, err, out)
+}
+
+// runGit runs git -c core.hooksPath=/dev/null -C dir args... and
+// returns its combined output. Every git command this package runs
+// goes through this function (or runGitWorktree below), so hooks are
+// always disabled (A6).
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	fullArgs := append([]string{"-c", "core.hooksPath=/dev/null", "-C", dir}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // dir and args are package-internal values, never raw user input
+	out, err := cmd.CombinedOutput()
+	return gitResult(ctx, out, args, err)
+}
+
+// runGitWorktree runs git -c core.hooksPath=/dev/null --git-dir=gitDir
+// --work-tree=workTree args..., never "git -C <dir>": if a case's own
+// command deleted or replaced the worktree's .git file, -C would
+// search parent directories and could reach an unrelated enclosing
+// repository, which explicit --git-dir/--work-tree never does.
+func runGitWorktree(ctx context.Context, cwd, gitDir, workTree string, args ...string) (string, error) {
+	fullArgs := append([]string{"-c", "core.hooksPath=/dev/null", "--git-dir=" + gitDir, "--work-tree=" + workTree}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // cwd, gitDir, workTree and args are package-internal values, never raw user input
+	cmd.Dir = cwd
+	out, err := cmd.CombinedOutput()
+	return gitResult(ctx, out, args, err)
+}
+
+// resolveCommit resolves commit to a full commit SHA in sourceRepo.
+// commit empty or starting with "-" is rejected before git runs.
+func resolveCommit(ctx context.Context, sourceRepo, commit string) (string, error) {
+	if commit == "" || strings.HasPrefix(commit, "-") {
+		return "", fmt.Errorf("scenario: invalid commit %q: %w", commit, ErrCommitNotFound)
+	}
+	out, err := runGit(ctx, sourceRepo, "rev-parse", "--verify", commit+"^{commit}")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("scenario: resolve commit %q: %w: %w", commit, err, ErrCommitNotFound)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// createHoldoutWorktree creates a detached git worktree for run's
+// attempt at holdoutWorktreesDir/run/attempt, checked out at
+// resolvedCommit, and returns its path and its own git directory
+// (for resetWorktree's explicit --git-dir use). An existing entry at
+// the attempt path, in any form, is ErrWorktreeExists; no git command
+// runs in that case.
+func createHoldoutWorktree(ctx context.Context, sourceRepo, holdoutWorktreesDir, run, attempt, resolvedCommit string, logger *slog.Logger) (attemptDir, gitDir string, err error) {
+	if err := validateComponent(run); err != nil {
+		return "", "", err
+	}
+	if err := validateComponent(attempt); err != nil {
+		return "", "", err
+	}
+
+	runDir := filepath.Join(holdoutWorktreesDir, run)
+	if err := ensureDirNoSymlink(runDir, logger); err != nil {
+		return "", "", err
+	}
+
+	attemptPath := filepath.Join(runDir, attempt)
+	if _, statErr := os.Lstat(attemptPath); statErr == nil {
+		return "", "", fmt.Errorf("scenario: %s already exists: %w", attemptPath, ErrWorktreeExists)
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return "", "", fmt.Errorf("scenario: lstat %s: %w", attemptPath, statErr)
+	}
+
+	if _, err := runGit(ctx, sourceRepo, "worktree", "add", "--detach", attemptPath, resolvedCommit); err != nil {
+		return "", "", err
+	}
+
+	head, err := runGit(ctx, attemptPath, "rev-parse", "HEAD")
+	if err != nil {
+		return "", "", err
+	}
+	head = strings.TrimSpace(head)
+	if head != resolvedCommit {
+		return "", "", fmt.Errorf("scenario: worktree %s HEAD is %s, not the resolved commit %s", attemptPath, head, resolvedCommit)
+	}
+
+	gitDirOut, err := runGit(ctx, attemptPath, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", "", err
+	}
+	return attemptPath, strings.TrimSpace(gitDirOut), nil
+}
+
+// resetWorktree restores attemptDir's tracked files to resolvedCommit
+// and removes untracked, non-ignored files, leaving ignored files
+// alone and every branch in the source repository untouched (owner
+// decision 1). It always uses the worktree's own recorded gitDir via
+// --git-dir/--work-tree, never "git -C attemptDir".
+func resetWorktree(ctx context.Context, gitDir, attemptDir, resolvedCommit string) error {
+	if _, err := runGitWorktree(ctx, attemptDir, gitDir, attemptDir, "checkout", "--force", "--detach", resolvedCommit); err != nil {
+		return err
+	}
+	if _, err := runGitWorktree(ctx, attemptDir, gitDir, attemptDir, "clean", "-ffd"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// removeHoldoutWorktree removes attemptDir and prunes sourceRepo's
+// worktree administrative entries. It takes no context.Context: it
+// always builds its own, bounded by removeTimeout, so cleanup still
+// runs to completion when the caller's own ctx is already cancelled.
+func removeHoldoutWorktree(sourceRepo, attemptDir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
+	defer cancel()
+
+	if err := os.RemoveAll(attemptDir); err != nil {
+		return fmt.Errorf("scenario: remove %s: %w", attemptDir, err)
+	}
+	if _, err := runGit(ctx, sourceRepo, "worktree", "prune"); err != nil {
+		return err
+	}
+	return nil
+}
