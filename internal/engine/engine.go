@@ -120,8 +120,13 @@ type Engine struct {
 	// to exercise the "still active" path without a real multi-second wait.
 	shutdownTimeout time.Duration
 
-	launchOnce       sync.Once
-	launchErr        error
+	launchOnce sync.Once
+	launchErr  error
+	// sweepOnce/sweepErr gate ensureGenericSweepOnce separately from
+	// launchOnce, so RecoverAttempt winning launchOnce first doesn't
+	// skip the sweep for Start/WaitForEvent/Recover.
+	sweepOnce        sync.Once
+	sweepErr         error
 	prelaunchCheck   func() error
 	onLaunchAttempt  func()
 	onWaitSignal     func(string, waitSignal)
@@ -397,21 +402,26 @@ func (e *Engine) Close() error {
 	return e.cleanup()
 }
 
-// ensureLaunched calls tdbos.Context.Launch exactly once per Engine, then
-// recovers PENDING workflows whose prior executor is no longer active.
-// Start, WaitForEvent and Recover all need this to have happened before
-// RunWorkflow/Recv can do anything useful, but Launch itself must run at
-// most once (research.md's own finding: a second Launch on an
-// already-launched Context is not what any of these methods want).
+// ensureLaunched is Start, WaitForEvent and Recover's shared bootstrap:
+// the one-shot DBOS Launch, then the home-wide sweep -- separately
+// gated so RecoverAttempt winning the Launch race first never skips
+// the sweep for whichever of these three runs it first.
 func (e *Engine) ensureLaunched() error {
+	if err := e.ensureEngineLaunchedOnly(); err != nil {
+		return err
+	}
+	return e.ensureGenericSweepOnce()
+}
+
+// ensureEngineLaunchedOnly runs tdbos.Context.Launch exactly once per
+// Engine -- shared by ensureLaunched and RecoverAttempt's own narrower
+// bootstrap. Nothing claimed or recovered here, so winning this race
+// first never by itself decides whether the sweep below ever runs.
+func (e *Engine) ensureEngineLaunchedOnly() error {
 	if e.onLaunchAttempt != nil {
 		e.onLaunchAttempt()
 	}
 	e.launchOnce.Do(func() {
-		if err := e.claimPendingManaged(); err != nil {
-			e.launchErr = err
-			return
-		}
 		if e.prelaunchCheck != nil {
 			if err := e.prelaunchCheck(); err != nil {
 				e.launchErr = err
@@ -419,11 +429,24 @@ func (e *Engine) ensureLaunched() error {
 			}
 		}
 		e.launchErr = e.ctx.Launch()
-		if e.launchErr == nil {
-			e.launchErr = e.recoverInactiveExecutors()
-		}
 	})
 	return e.launchErr
+}
+
+// ensureGenericSweepOnce claims every pending managed attempt and
+// recovers every inactive executor's PENDING workflows, home-wide,
+// exactly once per Engine -- run by Start, WaitForEvent or Recover,
+// never by RecoverAttempt's own per-attempt bootstrap, and gated
+// separately from launchOnce so a later generic caller still runs it.
+func (e *Engine) ensureGenericSweepOnce() error {
+	e.sweepOnce.Do(func() {
+		if err := e.claimPendingManaged(); err != nil {
+			e.sweepErr = err
+			return
+		}
+		e.sweepErr = e.recoverInactiveExecutors()
+	})
+	return e.sweepErr
 }
 
 // claimPendingManaged runs before DBOS Launch, which may itself replay PENDING workflows.

@@ -159,12 +159,11 @@ func (e *Engine) recoverMissingAttemptRow(ctx context.Context, runID, attemptID 
 	return e.markNeedsReconcile(ctx, runID)
 }
 
-// ensureLaunchedForAttempt ensures DBOS is launched (ensureEngineLaunchedOnly,
-// gated by launchOnce, at most once ever), then claims and recovers
-// exactly attemptID's own stake in the shared home, freshly, on every
-// call -- never gated by launchOnce, never cached: a second
-// RecoverAttempt for a different attempt, or a retry for the same one,
-// both re-evaluate from scratch rather than reusing a prior result.
+// ensureLaunchedForAttempt shares ensureEngineLaunchedOnly's one-shot
+// Launch with Start/WaitForEvent/Recover, but never their generic
+// sweep; it then claims and recovers only attemptID's own stake,
+// freshly, on every call -- never cached, so a different attempt or a
+// retry of this one both re-evaluate from scratch.
 func (e *Engine) ensureLaunchedForAttempt(ctx context.Context, attemptID string) error {
 	if err := e.ensureEngineLaunchedOnly(); err != nil {
 		return err
@@ -182,41 +181,17 @@ func (e *Engine) ensureLaunchedForAttempt(ctx context.Context, attemptID string)
 	return nil
 }
 
-// ensureEngineLaunchedOnly is the one true engine-wide bootstrap step
-// RecoverAttempt shares with Start, WaitForEvent and Recover's own
-// ensureLaunched: DBOS's one-shot tdbos.Context.Launch, gated by the
-// single e.launchOnce every caller shares -- whichever reaches it first
-// decides which body runs, and every later caller gets that cached
-// result back. Its body is engine initialization only -- prelaunchCheck
-// and Launch, nothing attempt-specific -- since a per-attempt claim or
-// recovery run once here would, by launchOnce's own nature, never run
-// again for any other attempt this Engine is later asked to recover.
-func (e *Engine) ensureEngineLaunchedOnly() error {
-	if e.onLaunchAttempt != nil {
-		e.onLaunchAttempt()
-	}
-	e.launchOnce.Do(func() {
-		if e.prelaunchCheck != nil {
-			if err := e.prelaunchCheck(); err != nil {
-				e.launchErr = err
-				return
-			}
-		}
-		e.launchErr = e.ctx.Launch()
-	})
-	return e.launchErr
-}
-
 // claimPendingManagedFor is claimPendingManaged's single-attempt
-// counterpart (engine.go's own claims every non-terminal managed row in
-// the home). It claims attemptID's own managed-executor lock only if
-// attemptID is itself managed and its run is not yet terminal, and
-// never looks at any other attempt's row. A different attempt's claim
-// already held by a live, independent engine neither blocks this call
-// nor is touched by it. freshlyClaimed reports whether this call newly
-// acquired the lock (false if this Engine already held it), so a
-// caller that later fails closed knows whether releasing it is its own
-// to do.
+// counterpart: it claims attemptID's own managed-executor lock only if
+// attemptID is managed and not yet terminal, and never touches any
+// other attempt's claim. The check-whether-already-held and the
+// claim-if-not are one atomic step under claimsMu (inlined from
+// claimManaged rather than composed from a separate hasClaim call), so
+// concurrent callers for the same attemptID -- two racing RecoverAttempt
+// calls, or this and another claimManaged caller like
+// AdmitManagedAttempt -- can never both see themselves as the fresh
+// claimant; freshlyClaimed is true for at most one caller ever, so only
+// that one may later release it.
 func (e *Engine) claimPendingManagedFor(ctx context.Context, attemptID string) (freshlyClaimed bool, err error) {
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
@@ -235,11 +210,17 @@ func (e *Engine) claimPendingManagedFor(ctx context.Context, attemptID string) (
 	if run.State.IsTerminal() {
 		return false, nil
 	}
-	alreadyClaimed := e.hasClaim(attemptID)
-	if !e.claimManaged(attemptID) {
+	e.claimsMu.Lock()
+	defer e.claimsMu.Unlock()
+	if e.claims[attemptID] != nil {
+		return false, nil
+	}
+	claim, ok, lockErr := tryExecutorLock(e.home, "managed:"+attemptID)
+	if lockErr != nil || !ok {
 		return false, fmt.Errorf("engine: managed attempt %s is claimed by another engine", attemptID)
 	}
-	return !alreadyClaimed, nil
+	e.claims[attemptID] = claim
+	return true, nil
 }
 
 // releaseManagedClaim releases attemptID's managed-executor lock if

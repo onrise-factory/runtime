@@ -229,3 +229,10 @@ func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID
 func HasManagedClaimForTest(e *Engine, attemptID string) bool {
 	return e.hasClaim(attemptID)
 }
+
+// ClaimPendingManagedForTest calls claimPendingManagedFor directly, so
+// a test can race many concurrent calls for one attemptID and check
+// freshlyClaimed's exclusivity.
+func ClaimPendingManagedForTest(ctx context.Context, e *Engine, attemptID string) (bool, error) {
+	return e.claimPendingManagedFor(ctx, attemptID)
+}

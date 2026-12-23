@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -647,4 +649,113 @@ func TestRecoverAttempt_ManagedUnadmittedPendingApproval_NeverDeliversDecision(t
 	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
 		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
 	}
+}
+
+// N concurrent claims for one managed attempt must report exactly one
+// freshlyClaimed=true (the atomic check-and-set fix); -race also
+// catches any unsynchronized access.
+func TestClaimPendingManagedFor_ConcurrentCallsForSameAttempt_ExactlyOneFresh(t *testing.T) {
+	root, store := openRootedStore(t)
+	eng := mustOpenEngine(t, root, store, &countedExecutor{}, "")
+	t.Cleanup(func() { _ = eng.Close() })
+
+	run := createRun(t, store, "recover-attempt-concurrent-claim")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, 7); err != nil {
+		t.Fatalf("BindManagedAttemptForTest: %v", err)
+	}
+
+	const n = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var freshCount, errCount atomic.Int64
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			fresh, err := engine.ClaimPendingManagedForTest(context.Background(), eng, string(attempt.ID))
+			if err != nil {
+				errCount.Add(1)
+				return
+			}
+			if fresh {
+				freshCount.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := freshCount.Load(); got != 1 {
+		t.Fatalf("freshlyClaimed count = %d across %d concurrent callers, want exactly 1", got, n)
+	}
+	if got := errCount.Load(); got != 0 {
+		t.Fatalf("claim errors = %d, want 0 (the lock is this Engine's own)", got)
+	}
+	if !engine.HasManagedClaimForTest(eng, string(attempt.ID)) {
+		t.Fatal("managed claim not held after the concurrent claims")
+	}
+}
+
+// RecoverAttempt(A) must not itself claim unrelated managed B; a later
+// Recover on the same Engine must still claim B, prove it and dispatch
+// it to success.
+func TestRecoverAttempt_ThenRecover_StillClaimsEligibleManagedAttempt(t *testing.T) {
+	root, store := openRootedStore(t)
+	exec := &countedExecutor{}
+	runA, attemptA := mustStartGatedThenClose(t, root, store, exec, "recover-attempt-sweep-a")
+
+	runB := createRun(t, store, "recover-attempt-sweep-b")
+	attemptB := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attemptB.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second := mustOpenEngine(t, root, store, exec, "second")
+	t.Cleanup(func() { _ = second.Close() })
+	if err := engine.BindManagedAttemptForTest(context.Background(), second, runB.ID, attemptB, generation); err != nil {
+		t.Fatalf("bind B: %v", err)
+	}
+	reserveOwnershipEvidence(t, second, string(attemptB.ID), generation)
+
+	if err := second.RecoverAttempt(context.Background(), runA.ID, string(attemptA.ID)); err != nil {
+		t.Fatalf("RecoverAttempt(A): %v", err)
+	}
+	if engine.HasManagedClaimForTest(second, string(attemptB.ID)) {
+		t.Fatal("RecoverAttempt(A) must not itself claim an unrelated managed attempt")
+	}
+
+	if err := second.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runB.ID).State })
+}
+
+// After RecoverAttempt(A), WaitForEvent(B) for an unrelated attempt
+// whose workflow is PENDING under its own dead executor must still
+// run the sweep and recover it, not time out.
+func TestRecoverAttempt_ThenWaitForEvent_StillRecoversPendingAttempt(t *testing.T) {
+	root, store := openRootedStore(t)
+	exec := &countedExecutor{}
+	runA, attemptA, runB, attemptB := mustStartTwoGatedOnDistinctEnginesThenClose(t, root, store, exec, "recover-attempt-sweep-wait-a", "recover-attempt-sweep-wait-b")
+
+	second := mustOpenEngine(t, root, store, exec, "second")
+	t.Cleanup(func() { _ = second.Close() })
+
+	if err := second.RecoverAttempt(context.Background(), runA.ID, string(attemptA.ID)); err != nil {
+		t.Fatalf("RecoverAttempt(A): %v", err)
+	}
+	if err := second.WaitForEvent(context.Background(), runB.ID, string(attemptB.ID)); err != nil {
+		t.Fatalf("WaitForEvent(B) = %v, want nil (the generic sweep must still recover B's dead executor)", err)
+	}
+	// B's workflow checkpoints PENDING again once resumed and re-waiting
+	// at Recv -- that status alone does not prove recovery happened, so
+	// the real proof is that a decision delivered now actually resolves
+	// the run, which only a resumed (not still-orphaned) workflow does.
+	if err := second.Send(context.Background(), runB.ID, "approval", string(attemptB.ID), "alice", true); err != nil {
+		t.Fatalf("Send(B): %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runB.ID).State })
 }
