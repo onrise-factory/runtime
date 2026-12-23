@@ -74,21 +74,28 @@ func TestK2FailureEvidenceReportsResumeStage(t *testing.T) {
 // TestK2FailureEvidenceNeverLeaksStatusOrI4Prose is the regression for
 // review pass 1's finding: k2FailureEvidence's resumeStage parameter must
 // never be fed runRestartTrackingStatus's i4detail, which still embeds
-// CheckI4's own unvalidated %q status text (a string the runtime-under-test
+// CheckI4's own unvalidated status text (a string the runtime-under-test
 // child fully controls over fd 3 -- killpoint.go's Announcer.Status,
 // invariant.go's CheckI4) and exit-description prose, even when I2 (not
-// I4) is the invariant this evidence line exists for. It drives the real,
-// unmodified, non-spawning CheckI4 with a poll func returning malformed,
-// oversized, and forged ("fake tag") status strings -- including one
-// shaped exactly like a legitimate resume-stage classification -- proving
-// (a) i4detail genuinely embeds that status verbatim (the risk is real,
-// not already mitigated inside CheckI4 itself) and (b) k2FailureEvidence's
-// own output never contains that status, i4detail, or any substring of
-// either, no matter what resumeStage it is given, as long as resumeStage
-// itself stays within classifyChildStderr's bounded output -- exactly the
-// contract runOneAttempt's call site now upholds by construction (it binds
-// resumeStage only to runRestartTrackingStatus's separate
-// resumeStageClass return value, never to i4detail).
+// I4) is the invariant this evidence line exists for.
+//
+// CheckI4 (invariant.go:335) embeds that status via "%q", i.e.
+// fmt.Sprintf's Go-quoting (strconv.Quote): double quotes, backslashes and
+// control bytes in the raw status are escaped, so i4detail never contains
+// the raw status's own bytes verbatim once it needs escaping -- only its
+// %q-quoted form does. Review pass 2's correction: the test must assert
+// against that quoted form (computed the same way CheckI4 computes it,
+// not hand-guessed), and the leak check on k2FailureEvidence's own output
+// must cover both the raw and the %q-escaped form, since either could
+// appear depending on what a future caller passes.
+//
+// It also ties the assertion to the real production classification step,
+// not a hand-built stand-in: resumeStage is derived by calling
+// classifyChildStderr -- the exact function runRestartTrackingStatus's
+// own !sawStatus branch calls on a resumed child's captured stderr --
+// against a representative k2TagResumeStage-shaped stderr line, so this
+// proves the actual classification -> evidence connection, not merely
+// that k2FailureEvidence echoes whatever string it is handed.
 func TestK2FailureEvidenceNeverLeaksStatusOrI4Prose(t *testing.T) {
 	maliciousStatuses := []string{
 		`engine-harness: action "resume" on engine "engine-adapter" failed: k2-resume-stage=open class=EPERM: /etc/shadow`,
@@ -108,14 +115,28 @@ func TestK2FailureEvidenceNeverLeaksStatusOrI4Prose(t *testing.T) {
 			if i4ok {
 				t.Fatalf("CheckI4(%q) unexpectedly reported recovery", status)
 			}
-			if !strings.Contains(i4detail, status) {
-				t.Fatalf("test setup invalid: CheckI4's own detail %q does not embed the status %q -- CheckI4's behavior changed, re-derive this regression", i4detail, status)
+			// The exact rendering CheckI4 itself uses (invariant.go:335's
+			// "status %q had not recovered..."), not a guess at how Go
+			// escapes status's bytes: if CheckI4's own formatting ever
+			// changes, this setup check -- not a false negative further
+			// down -- is what fails first.
+			quotedStatus := fmt.Sprintf("%q", status)
+			if !strings.Contains(i4detail, quotedStatus) {
+				t.Fatalf("test setup invalid: CheckI4's own detail %q does not embed the %%q-quoted status %q -- CheckI4's behavior changed, re-derive this regression", i4detail, quotedStatus)
 			}
 
-			// A legitimate, bounded classification, built with no path
-			// through i4detail or status at all -- exactly the shape
-			// runOneAttempt's own call site now produces.
-			const resumeStage = "engine-harness: action failed (op=resume engine=engine-adapter stage=recover class=deadline)"
+			// The real production classification step: the same
+			// classifyChildStderr call runRestartTrackingStatus's
+			// !sawStatus branch makes against a resumed child's captured
+			// stderr, given a representative k2TagResumeStage-shaped
+			// line (internal/engine's shimEngine.Resume), not a
+			// hardcoded stand-in for its output.
+			const stderrLine = `engine-harness: action "resume" on engine "engine-adapter" failed: k2-resume-stage=recover class=deadline: boom`
+			resumeStage := classifyChildStderr(stderrLine)
+			const wantResumeStage = "engine-harness: action failed (op=resume engine=engine-adapter stage=recover class=deadline)"
+			if resumeStage != wantResumeStage {
+				t.Fatalf("test setup invalid: classifyChildStderr(%q) = %q, want %q -- the production classifier changed, re-derive this regression", stderrLine, resumeStage, wantResumeStage)
+			}
 
 			home := t.TempDir()
 			worktree := filepath.Join(home, "worktree")
@@ -125,11 +146,10 @@ func TestK2FailureEvidenceNeverLeaksStatusOrI4Prose(t *testing.T) {
 			rec := &RunRecord{Pass: false, FailedInvariant: "I2", Detail: "dirty worktree", InvariantResults: map[string]bool{"I4": false, "I5": true}}
 			evidence := k2FailureEvidence(rec, home, worktree, resumeStage)
 
-			if strings.Contains(evidence, status) {
-				t.Errorf("k2FailureEvidence leaked the malicious status %q into: %q", status, evidence)
-			}
-			if strings.Contains(evidence, i4detail) {
-				t.Errorf("k2FailureEvidence leaked CheckI4's own i4detail prose %q into: %q", i4detail, evidence)
+			for _, leaked := range []string{status, quotedStatus, i4detail, "boom"} {
+				if strings.Contains(evidence, leaked) {
+					t.Errorf("k2FailureEvidence leaked %q into: %q", leaked, evidence)
+				}
 			}
 			if !strings.Contains(evidence, "resume_stage="+resumeStage) {
 				t.Errorf("k2FailureEvidence missing the allowlisted resume_stage: %q", evidence)
@@ -207,5 +227,46 @@ func TestClassifyChildStderr_ResumeStage(t *testing.T) {
 				t.Errorf("classifyChildStderr(%q) = %q leaked the wrapped error's own text", tc.line, got)
 			}
 		})
+	}
+}
+
+// TestCapturedStderr_AwaitedTwiceAddsNoSecondTimeout is the regression for
+// review pass 2's question: runRestartTrackingStatus's !sawStatus branch
+// now calls stderr.awaited() twice -- once inside the pre-existing
+// stderrSuffix(stderr) call, once directly for resumeStageClass -- and
+// this proves the second call adds no new wait. done is closed exactly
+// once, by drain's own deferred close, so every awaited() call after the
+// first only ever receives from an already-closed channel, which Go
+// defines as an immediate, non-blocking receive; it never re-arms
+// childStderrDrainTimeout or re-runs drain. Uses a real os.Pipe (no
+// process spawned) so drain's own goroutine runs exactly as it does in
+// production, just without startChild's child process.
+func TestCapturedStderr_AwaitedTwiceAddsNoSecondTimeout(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	cs := newCapturedStderr(4096)
+	go cs.drain(r)
+	if _, err := w.Write([]byte("boom\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	cs.signalExited()
+
+	first := cs.awaited()
+	start := time.Now()
+	second := cs.awaited()
+	elapsed := time.Since(start)
+	if elapsed > 50*time.Millisecond {
+		t.Errorf("second awaited() call took %s, want near-instant -- it must not wait on childStderrDrainTimeout (%s) again", elapsed, childStderrDrainTimeout)
+	}
+	if first != second {
+		t.Errorf("awaited() returned %q then %q, want the same capture both times", first, second)
+	}
+	if first != "boom" {
+		t.Errorf("awaited() = %q, want %q", first, "boom")
 	}
 }
