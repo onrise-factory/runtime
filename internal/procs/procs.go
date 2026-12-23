@@ -235,6 +235,14 @@ func validateGroupID(pgid int) error {
 // stopGroup sends SIGTERM to the group led by pgid, waits for it to empty
 // (polling with signal 0), then SIGKILL if it is still non-empty after
 // grace, and keeps polling until it is empty or ctx is done.
+//
+// Either send's error is checked with inconclusiveGroupSignalErr, the same
+// test killAndConfirmAgent (lifecycle.go) already applies to its own
+// SIGKILL send: ESRCH, or EPERM for a real signal aimed at a group holding
+// only an already-exited, unreaped zombie leader (observed on Darwin).
+// Neither is proof the signal was, or was not, delivered to every member,
+// so neither short-circuits Stop; the emptiness probes below, which still
+// treat an EPERM from their own signal-0 check as not-empty, decide.
 func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 	if err := validateGroupID(pgid); err != nil {
 		return err
@@ -245,7 +253,7 @@ func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 		grace = defaultGrace
 	}
 
-	if err := signalGroup(pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := signalGroupFn(pgid, syscall.SIGTERM); err != nil && !inconclusiveGroupSignalErr(err) {
 		return err
 	}
 
@@ -257,7 +265,7 @@ func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 		return nil
 	}
 
-	if err := signalGroup(pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := signalGroupFn(pgid, syscall.SIGKILL); err != nil && !inconclusiveGroupSignalErr(err) {
 		return err
 	}
 

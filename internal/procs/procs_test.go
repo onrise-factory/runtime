@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -125,6 +126,105 @@ func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing
 	}
 	if !processGone(h.Identity().PID) {
 		t.Errorf("process %d still alive after Stop returned", h.Identity().PID)
+	}
+}
+
+// TestStop_SIGTERMInconclusiveSignalErr_FallsBackToGroupIsEmpty reproduces
+// the CI regression (Factory #100): on Darwin, killpg with a real signal
+// (unlike signal 0) aimed at a group holding only an already-exited,
+// unreaped zombie leader returns EPERM, not ESRCH. stopGroup's SIGTERM
+// send must treat that the same inconclusive way lifecycle.go's
+// killAndConfirmAgent already does for its own SIGKILL send: never trust
+// it as proof of anything, and let the real group-emptiness probe (here,
+// the concurrent reaper in stopLocked plus pollGroupEmpty's signal-0
+// check) decide. The command here exits immediately, so by the time
+// Stop runs, the reaper goroutine racing stopGroup usually reaps it
+// almost at once regardless of host OS; the injected EPERM proves
+// stopGroup itself no longer gives up on that error alone.
+func TestStop_SIGTERMInconclusiveSignalErr_FallsBackToGroupIsEmpty(t *testing.T) {
+	cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	h, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ensureHandleCleanup(t, h)
+
+	orig := signalGroupFn
+	var sigtermCalls int32
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		if sig == syscall.SIGTERM {
+			atomic.AddInt32(&sigtermCalls, 1)
+			_ = orig(pgid, sig)
+			return syscall.EPERM
+		}
+		return orig(pgid, sig)
+	}
+	defer func() { signalGroupFn = orig }()
+
+	if err := h.Stop(context.Background(), StopOptions{Grace: 500 * time.Millisecond}); err != nil {
+		t.Fatalf("Stop: %v, want nil: an EPERM from the SIGTERM send alone must not fail Stop once the group is confirmed empty", err)
+	}
+	if atomic.LoadInt32(&sigtermCalls) == 0 {
+		t.Fatal("signalGroupFn was never called with SIGTERM")
+	}
+}
+
+// TestStop_SIGKILLInconclusiveSignalErr_FallsBackToGroupIsEmptyAfterKill is
+// the same proof for the SIGKILL send, which stopGroup only reaches once
+// grace has elapsed with the group still alive: a helper that ignores
+// SIGTERM forces that path, and the injected EPERM proves it does not
+// short-circuit Stop before the real, underlying SIGKILL (still sent via
+// orig) has a chance to actually empty the group.
+func TestStop_SIGKILLInconclusiveSignalErr_FallsBackToGroupIsEmptyAfterKill(t *testing.T) {
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	orig := signalGroupFn
+	var sigkillCalls int32
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			atomic.AddInt32(&sigkillCalls, 1)
+			_ = orig(pgid, sig)
+			return syscall.EPERM
+		}
+		return orig(pgid, sig)
+	}
+	defer func() { signalGroupFn = orig }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.Stop(ctx, StopOptions{Grace: 100 * time.Millisecond}); err != nil {
+		t.Fatalf("Stop: %v, want nil: an EPERM from the SIGKILL send alone must not fail Stop once the group is confirmed empty", err)
+	}
+	if atomic.LoadInt32(&sigkillCalls) == 0 {
+		t.Fatal("signalGroupFn was never called with SIGKILL")
+	}
+	if !processGone(h.Identity().PID) {
+		t.Errorf("process %d still alive after Stop returned", h.Identity().PID)
+	}
+}
+
+// TestStop_SIGTERMUnexpectedSignalErr_StillPropagates guards against
+// overcorrecting the fix above into a blanket ignore: a genuine,
+// non-ESRCH/EPERM error from the signal send (e.g. an unrelated OS
+// failure) must still fail Stop immediately, without ever polling for
+// group emptiness.
+func TestStop_SIGTERMUnexpectedSignalErr_StillPropagates(t *testing.T) {
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	boom := errors.New("boom")
+	orig := signalGroupFn
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		if sig == syscall.SIGTERM {
+			return boom
+		}
+		return orig(pgid, sig)
+	}
+	defer func() { signalGroupFn = orig }()
+
+	if err := h.Stop(context.Background(), StopOptions{Grace: 200 * time.Millisecond}); !errors.Is(err, boom) {
+		t.Fatalf("Stop err = %v, want %v", err, boom)
 	}
 }
 
