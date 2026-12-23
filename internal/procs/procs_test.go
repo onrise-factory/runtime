@@ -296,31 +296,56 @@ func TestStop_SIGKILLDeniedWithNoDelivery_BoundedTimeoutPreservesEPERM(t *testin
 	}
 }
 
-// TestStop_SIGKILLDeniedWithNoDelivery_CallerDeadlineStillWins proves the
-// fix does not weaken an existing, tighter caller timeout: even though
-// killConfirmTimeout here is longer than ctx's own deadline, ctx's
-// deadline must still be what ends the wait, and Stop's error must be
-// the plain ctx error (matching every other ctx-bounded poll in this
-// package), not the internal-budget-exceeded wrapped EPERM -- the two
-// outcomes are distinguishable, and a caller relying on
-// errors.Is(err, context.DeadlineExceeded) elsewhere in this codebase
-// must keep seeing exactly that here too.
+// TestStop_SIGKILLDeniedWithNoDelivery_CallerDeadlineStillWins reproduces
+// review's pass-2 blocker on the public Stop API: with every real signal
+// path Stop can take -- both of stopGroup's own sends and stopLocked's
+// last-resort recovery send -- denied and never actually delivered (all
+// three go through the single signalGroupFn indirection mockDeniedSIGKILL
+// overrides, so nothing in this call graph can kill the target for
+// real), a caller's own, tighter ctx deadline firing inside
+// confirmGroupEmptyAfterDeniedKill used to hand off to stopLocked's
+// forced-SIGKILL-then-unbounded-wait recovery, which would then block
+// forever on a leader that is genuinely never reaped -- defeating the
+// very deadline that just fired, and the whole point of this test's
+// -timeout-bounded CI run.
+//
+// Stop must instead return within a bounded total time, reporting every
+// independent true fact via errors.Is: context.DeadlineExceeded from the
+// caller's own ctx (the deadline is honored, not overridden by the
+// longer internal killConfirmTimeout budget), syscall.EPERM from the
+// forced recovery's own denied send (not silently discarded), and
+// ErrCleanupUncertain since the leader's fate is genuinely unconfirmed
+// (no lost ownership). The target must still be reported alive: Stop
+// never claims a false success, and the regression this reproduces is a
+// hang, not a wrong answer.
 func TestStop_SIGKILLDeniedWithNoDelivery_CallerDeadlineStillWins(t *testing.T) {
-	withKillConfirmTimeout(t, 5*time.Second)
+	withKillConfirmTimeout(t, 300*time.Millisecond)
 	mockDeniedSIGKILL(t)
 
 	h, _ := startReadyHelper(t, "sleep-ignore-term")
 	ensureHandleCleanup(t, h)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
-	err := h.Stop(ctx, StopOptions{Grace: 30 * time.Millisecond})
+
+	start := time.Now()
+	err := h.Stop(ctx, StopOptions{Grace: 10 * time.Millisecond})
+	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Stop err = %v, want context.DeadlineExceeded", err)
+		t.Fatalf("Stop err = %v, want a wrapped context.DeadlineExceeded (the caller's own deadline)", err)
 	}
-	if errors.Is(err, syscall.EPERM) {
-		t.Fatalf("Stop err = %v, want the caller's own deadline, not the longer internal killConfirmTimeout budget, to end the wait", err)
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("Stop err = %v, want a wrapped syscall.EPERM from the forced recovery's own denied send", err)
+	}
+	if !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("Stop err = %v, want a wrapped ErrCleanupUncertain: the leader's fate is genuinely unconfirmed", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("Stop took %s; want bounded even with every signal path denied and the leader never reaped", elapsed)
+	}
+	if processGone(h.Identity().PID) {
+		t.Fatalf("process %d reported gone, but no path ever actually signalled it: false success", h.Identity().PID)
 	}
 }
 

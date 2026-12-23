@@ -210,11 +210,29 @@ func (h *Handle) stopLocked(ctx context.Context, opts StopOptions) error {
 	err := stopGroup(ctx, h.identity.GroupID, opts)
 	if err != nil {
 		if ctx.Err() != nil {
-			// The context ran out while a group member (e.g. one ignoring
-			// SIGTERM) was still alive: force it down so Stop never
-			// returns leaving the group, or the reaper above, running.
-			_ = signalGroup(h.identity.GroupID, syscall.SIGKILL)
-			<-waitDone
+			// The caller's own ctx ended while a group member was still
+			// alive, or unconfirmed empty after a denied SIGKILL: force
+			// it down so Stop does not return leaving the group, or the
+			// reaper above, running. This last-resort send goes through
+			// signalGroupFn, the same indirection stopGroup's own sends
+			// use, so nothing Stop can do to the real process ever
+			// bypasses a caller's mock of every signal path; its error
+			// is never silently discarded, exactly like the sends in
+			// stopGroup.
+			//
+			// This wait is itself bounded by killConfirmTimeout: if the
+			// leader is still genuinely alive and this is a real,
+			// persistent permission denial rather than the transient
+			// Darwin zombie-timing quirk the rest of this package
+			// tolerates, waiting here without a bound would defeat the
+			// caller's own deadline entirely -- the one guarantee
+			// ctx.Err() having already fired is supposed to give back.
+			killErr := signalGroupFn(h.identity.GroupID, syscall.SIGKILL)
+			select {
+			case <-waitDone:
+			case <-time.After(killConfirmTimeout):
+				return errors.Join(err, cleanupUncertainAfterForcedKill(killErr))
+			}
 		}
 		return err
 	}
@@ -225,6 +243,21 @@ func (h *Handle) stopLocked(ctx context.Context, opts StopOptions) error {
 		return h.waitErr
 	}
 	return nil
+}
+
+// cleanupUncertainAfterForcedKill reports that stopLocked's own
+// last-resort SIGKILL could not be confirmed to have reaped the leader
+// within killConfirmTimeout: the directly-started process may still be
+// alive, so this is never success and never silently dropped. It wraps
+// ErrCleanupUncertain -- the same sentinel lifecycle.go's
+// killAndConfirmAgent already uses for an unconfirmed cleanup -- and, if
+// the forced send itself reported an error, that error too with %w, so a
+// caller can still detect, for example, syscall.EPERM with errors.Is.
+func cleanupUncertainAfterForcedKill(killErr error) error {
+	if killErr == nil {
+		return ErrCleanupUncertain
+	}
+	return fmt.Errorf("%w: forced SIGKILL reported %w", ErrCleanupUncertain, killErr)
 }
 
 // validateGroupID refuses a group id that is not safe to signal: zero,
