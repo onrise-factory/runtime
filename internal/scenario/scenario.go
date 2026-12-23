@@ -5,12 +5,13 @@
 // worktree or transcript.
 //
 // A case's command runs with the user's own rights. This package
-// detects when the command has moved or replaced the holdout
-// worktree or the output directory and, when it has, returns an
+// detects only a direct replacement or removal of the holdout
+// worktree or the output directory at its own path, and returns an
 // error instead of a score rather than trust that nothing changed.
-// It cannot stop the command from copying files out to some other
-// location first; stopping that needs a sandbox placed around the
-// command itself, which this package does not provide.
+// Any other way the command could relocate those directories' files
+// — through a parent directory, say — or copy them out elsewhere
+// first, goes undetected; stopping that needs a sandbox placed
+// around the command itself, which this package does not provide.
 package scenario
 
 import (

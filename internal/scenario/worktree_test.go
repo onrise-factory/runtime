@@ -136,7 +136,7 @@ func TestCreateHoldoutWorktree_ChecksOutDetachedAtResolvedCommit(t *testing.T) {
 	ctx := context.Background()
 	holdoutDir := t.TempDir()
 
-	attemptDir, gitDir, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	attemptDir, gitDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestCreateHoldoutWorktree_ExistingAttemptPathReturnsErrWorktreeExists(t *te
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	if _, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default()); !errors.Is(err, ErrWorktreeExists) {
+	if _, _, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default()); !errors.Is(err, ErrWorktreeExists) {
 		t.Errorf("createHoldoutWorktree error = %v, want ErrWorktreeExists", err)
 	}
 	if _, err := os.Stat(marker); err != nil {
@@ -196,18 +196,56 @@ func assertWorktreeRemoved(t *testing.T, repoDir, attemptPath string) {
 }
 
 func TestCreateHoldoutWorktree_CleansUpAfterFailureFollowingSuccessfulAdd(t *testing.T) {
-	repoDir, baseCommit := initTestRepo(t)
-	holdoutDir := t.TempDir()
-	installFakeGit(t, `
+	tests := []struct {
+		name   string
+		script func(attemptPath string) string
+	}{
+		{
+			name: "rev-parse --absolute-git-dir fails",
+			script: func(string) string {
+				return `
 for a in "$@"; do
   if [ "$a" = "--absolute-git-dir" ]; then exit 1; fi
-done`)
-
-	_, _, err := createHoldoutWorktree(context.Background(), repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
-	if err == nil {
-		t.Fatal("createHoldoutWorktree error = nil, want non-nil (rev-parse --absolute-git-dir was made to fail)")
+done`
+			},
+		},
+		{
+			// The git call itself succeeds, but something else (another
+			// process, or a wrapper around git) moves the attempt
+			// directory away right after: the os.Lstat createHoldoutWorktree
+			// takes on it once git is done must still route its own
+			// failure through cleanup, not return early with the
+			// directory still registered as a worktree.
+			name: "attempt directory vanishes right after a successful absolute-git-dir",
+			script: func(attemptPath string) string {
+				return fmt.Sprintf(`
+for a in "$@"; do
+  if [ "$a" = "--absolute-git-dir" ]; then
+    out="$("$REAL_GIT" "$@")"
+    status=$?
+    rm -rf %q
+    echo "$out"
+    exit $status
+  fi
+done`, attemptPath)
+			},
+		},
 	}
-	assertWorktreeRemoved(t, repoDir, filepath.Join(holdoutDir, "run1", "attempt1"))
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repoDir, baseCommit := initTestRepo(t)
+			holdoutDir := t.TempDir()
+			attemptPath := filepath.Join(holdoutDir, "run1", "attempt1")
+			installFakeGit(t, tt.script(attemptPath))
+
+			_, _, _, err := createHoldoutWorktree(context.Background(), repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+			if err == nil {
+				t.Fatal("createHoldoutWorktree error = nil, want non-nil")
+			}
+			assertWorktreeRemoved(t, repoDir, attemptPath)
+		})
+	}
 }
 
 func TestCreateHoldoutWorktree_CancelledDuringCreationStillCleansUp(t *testing.T) {
@@ -233,7 +271,7 @@ done`, marker))
 		cancel()
 	}()
 
-	_, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	_, _, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("createHoldoutWorktree error = %v, want context.Canceled", err)
 	}
@@ -255,7 +293,7 @@ func TestHoldoutWorktree_HooksAreDisabledOnCreateAndReset(t *testing.T) {
 		t.Fatalf("WriteFile hook: %v", err)
 	}
 
-	attemptDir, gitDir, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	attemptDir, gitDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}
@@ -288,7 +326,7 @@ func TestResetWorktree_RestoresTrackedDeletesUntrackedKeepsIgnored(t *testing.T)
 	ctx := context.Background()
 	holdoutDir := t.TempDir()
 
-	attemptDir, gitDir, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	attemptDir, gitDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}
@@ -339,7 +377,7 @@ func TestResetWorktree_LeavesSourceBranchesAlone(t *testing.T) {
 
 	ctx := context.Background()
 	holdoutDir := t.TempDir()
-	attemptDir, gitDir, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", newerCommit, slog.Default())
+	attemptDir, gitDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", newerCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}
@@ -386,7 +424,7 @@ func TestResetWorktree_DoesNotTouchEnclosingRepository(t *testing.T) {
 	}
 
 	holdoutDir := filepath.Join(outerRepoDir, "holdout-worktrees")
-	attemptDir, gitDir, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	attemptDir, gitDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}
@@ -413,7 +451,7 @@ func TestRemoveHoldoutWorktree_RemovesDirtyWorktreeAndDeregisters(t *testing.T) 
 	ctx := context.Background()
 	holdoutDir := t.TempDir()
 
-	attemptDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	attemptDir, _, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}
@@ -435,7 +473,7 @@ func TestRemoveHoldoutWorktree_ReportsFailure(t *testing.T) {
 	ctx := context.Background()
 	holdoutDir := t.TempDir()
 
-	attemptDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	attemptDir, _, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}

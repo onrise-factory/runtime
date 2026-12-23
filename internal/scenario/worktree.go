@@ -93,54 +93,62 @@ func resolveCommit(ctx context.Context, sourceRepo, commit string) (string, erro
 
 // createHoldoutWorktree creates a detached git worktree for run's
 // attempt at holdoutWorktreesDir/run/attempt, checked out at
-// resolvedCommit, and returns its path and its own git directory
-// (for resetWorktree's explicit --git-dir use). An existing entry at
-// the attempt path, in any form, is ErrWorktreeExists; no git command
-// runs in that case.
-func createHoldoutWorktree(ctx context.Context, sourceRepo, holdoutWorktreesDir, run, attempt, resolvedCommit string, logger *slog.Logger) (attemptDir, gitDir string, err error) {
+// resolvedCommit, and returns its path, its own git directory (for
+// resetWorktree's explicit --git-dir use), and an os.FileInfo
+// identifying the attempt directory it created (for Evaluate to
+// confirm, later, that a path still names that same directory). An
+// existing entry at the attempt path, in any form, is
+// ErrWorktreeExists; no git command runs in that case.
+func createHoldoutWorktree(ctx context.Context, sourceRepo, holdoutWorktreesDir, run, attempt, resolvedCommit string, logger *slog.Logger) (attemptDir, gitDir string, attemptInfo os.FileInfo, err error) {
 	if err := validateComponent(run); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if err := validateComponent(attempt); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	runDir := filepath.Join(holdoutWorktreesDir, run)
 	if err := ensureDirNoSymlink(runDir, logger); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	attemptPath := filepath.Join(runDir, attempt)
 	if _, statErr := os.Lstat(attemptPath); statErr == nil {
-		return "", "", fmt.Errorf("scenario: %s already exists: %w", attemptPath, ErrWorktreeExists)
+		return "", "", nil, fmt.Errorf("scenario: %s already exists: %w", attemptPath, ErrWorktreeExists)
 	} else if !errors.Is(statErr, fs.ErrNotExist) {
-		return "", "", fmt.Errorf("scenario: lstat %s: %w", attemptPath, statErr)
+		return "", "", nil, fmt.Errorf("scenario: lstat %s: %w", attemptPath, statErr)
 	}
 
-	// From here on, "git worktree add" has started: any failure below
-	// must remove whatever it left at attemptPath before returning,
-	// joining a cleanup failure to the original error. attemptPath
-	// never existed before this call (checked above), so this never
-	// touches a worktree this call did not itself create.
+	// From here on, "git worktree add" has started: every return below
+	// must either carry a confirmed attemptInfo or have gone through
+	// cleanupAfterFailedCreate first — including the final os.Lstat,
+	// so that even something else moving or removing the directory
+	// right after git is done with it is still cleaned up here, not
+	// left for a caller that has not yet registered its own cleanup.
 	if _, err := runGit(ctx, sourceRepo, "worktree", "add", "--detach", attemptPath, resolvedCommit); err != nil {
-		return "", "", cleanupAfterFailedCreate(sourceRepo, attemptPath, err)
+		return "", "", nil, cleanupAfterFailedCreate(sourceRepo, attemptPath, err)
 	}
 
 	head, err := runGit(ctx, attemptPath, "rev-parse", "HEAD")
 	if err != nil {
-		return "", "", cleanupAfterFailedCreate(sourceRepo, attemptPath, err)
+		return "", "", nil, cleanupAfterFailedCreate(sourceRepo, attemptPath, err)
 	}
 	head = strings.TrimSpace(head)
 	if head != resolvedCommit {
 		mismatch := fmt.Errorf("scenario: worktree %s HEAD is %s, not the resolved commit %s", attemptPath, head, resolvedCommit)
-		return "", "", cleanupAfterFailedCreate(sourceRepo, attemptPath, mismatch)
+		return "", "", nil, cleanupAfterFailedCreate(sourceRepo, attemptPath, mismatch)
 	}
 
 	gitDirOut, err := runGit(ctx, attemptPath, "rev-parse", "--absolute-git-dir")
 	if err != nil {
-		return "", "", cleanupAfterFailedCreate(sourceRepo, attemptPath, err)
+		return "", "", nil, cleanupAfterFailedCreate(sourceRepo, attemptPath, err)
 	}
-	return attemptPath, strings.TrimSpace(gitDirOut), nil
+
+	info, statErr := os.Lstat(attemptPath)
+	if statErr != nil {
+		return "", "", nil, cleanupAfterFailedCreate(sourceRepo, attemptPath, fmt.Errorf("scenario: lstat %s: %w", attemptPath, statErr))
+	}
+	return attemptPath, strings.TrimSpace(gitDirOut), info, nil
 }
 
 // cleanupAfterFailedCreate removes attemptPath after a createHoldoutWorktree

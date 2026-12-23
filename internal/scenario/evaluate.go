@@ -82,13 +82,9 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 		return Result{}, AgentReport{}, err
 	}
 
-	attemptDir, gitDir, err := createHoldoutWorktree(ctx, e.sourceRepo, e.holdoutWorktreesDir, p.Run, p.Attempt, resolvedCommit, e.logger)
+	attemptDir, gitDir, attemptInfo, err := createHoldoutWorktree(ctx, e.sourceRepo, e.holdoutWorktreesDir, p.Run, p.Attempt, resolvedCommit, e.logger)
 	if err != nil {
 		return Result{}, AgentReport{}, err
-	}
-	attemptInfo, err := os.Lstat(attemptDir)
-	if err != nil {
-		return Result{}, AgentReport{}, fmt.Errorf("scenario: lstat %s: %w", attemptDir, err)
 	}
 	defer func() {
 		rmErr := removeOrReportVanished(e.sourceRepo, attemptDir, attemptInfo)
