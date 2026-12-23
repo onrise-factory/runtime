@@ -174,11 +174,14 @@ func validateRecordFields(data []byte) error {
 	return nil
 }
 
+// Fenced may carry AgentPID == 0 (never launched) or > 0 (FenceDrained's
+// proven-drained record, kept as its audit trail) -- never negative.
 func valid(r Record) bool {
 	return r.Attempt != "" && r.Generation != 0 && r.Nonce != "" &&
 		r.HelperPID > 0 && r.HelperStart != 0 &&
-		((r.Phase == Reserved || r.Phase == Launching || r.Phase == Fenced) && r.AgentPID == 0 ||
-			(r.Phase == RunningPhase || r.Phase == Complete) && r.AgentPID > 0)
+		((r.Phase == Reserved || r.Phase == Launching) && r.AgentPID == 0 ||
+			(r.Phase == RunningPhase || r.Phase == Complete) && r.AgentPID > 0 ||
+			r.Phase == Fenced && r.AgentPID >= 0)
 }
 
 func sameLaunch(a, b Record) bool {
