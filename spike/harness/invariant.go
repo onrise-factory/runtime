@@ -902,23 +902,43 @@ func CleanupFailureClass(err error) string {
 // classifyChildStderr can decompose into one of CleanupFailureClass's safe
 // labels (Factory #100's K2 cleanup classification gap) -- except for the
 // one shape classifyCleanupEPerm already decomposes with far more detail
-// (an agent-role group signal failure, always exactly syscall.EPERM),
-// which is returned untouched so that existing, more specific diagnostic
-// is never replaced by this coarser one. That one shape is identified by
-// type and field (a *signalFailureError whose role is exactly "agent"),
-// never by matching err's formatted text against a fixed substring: pass
-// 1's review found a substring check here would wrongly exempt an
-// unrelated error (e.g. an *os.PathError opening a path under a home
-// directory whose name happens to contain the same substring) from ever
-// being classified at all. err is still wrapped (%w) in the tagged case,
-// so a caller that inspects the result with errors.Is/As continues to
-// see the original cause.
+// (an agent-role group signal failure), which is returned untouched so
+// that existing, more specific diagnostic is never replaced by this
+// coarser one.
+//
+// That one shape is identified by type and field -- a *signalFailureError
+// whose role is exactly "agent" -- never by matching err's formatted text
+// against a fixed substring: pass 1's review found a substring check here
+// would wrongly exempt an unrelated error (e.g. an *os.PathError opening a
+// path under a home directory whose name happens to contain the same
+// substring) from ever being classified at all.
+//
+// The role check alone is not enough, though (pass 2 review):
+// wrapKillErr never restricts what error it wraps, so a
+// *signalFailureError with role "agent" can in principle carry anything,
+// not only the syscall.EPERM every real caller in this file happens to
+// pass today. classifyCleanupEPerm's own regex only matches when the
+// formatted line ends, immediately after the role parenthetical, in
+// exactly "operation not permitted" and nothing else -- which is only
+// ever true when sig.err is the bare syscall.EPERM value itself, never
+// one merely satisfying errors.Is(sig.err, syscall.EPERM) through a
+// wrapping layer (whose own %v text would add a prefix before "operation
+// not permitted", breaking that anchor) and never any other errno. So
+// the exemption additionally requires sig.err == syscall.EPERM exactly:
+// a genuine, precisely parseable agent EPERM. Anything else with role
+// "agent" -- a different errno, or EPERM reached only through a wrapper
+// -- still gets CleanupFailureClass's bounded label below, rather than
+// being silently exempted from classification like the EPERM shape.
+//
+// err is still wrapped (%w) in the tagged case, so a caller that
+// inspects the result with errors.Is/As continues to see the original
+// cause.
 func TagCleanupFailure(err error) error {
 	if err == nil {
 		return nil
 	}
 	var sig *signalFailureError
-	if errors.As(err, &sig) && sig.role == "agent" {
+	if errors.As(err, &sig) && sig.role == "agent" && sig.err == syscall.EPERM {
 		return err
 	}
 	return fmt.Errorf("cleanup-stage=%s: %w", CleanupFailureClass(err), err)
