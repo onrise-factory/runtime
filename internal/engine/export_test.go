@@ -212,40 +212,29 @@ func OwnershipLaunchDirForTest(e *Engine, attemptID string) (string, error) {
 // distinct messages Send actually delivered to DBOS, independent of
 // this package's own engine_attempts bookkeeping (fix round 4 pass 2,
 // issue 3).
-// DispatchTokenValueForTest extracts, as an opaque value, the dispatch
-// token ctx carries (beginStepExec's own, unexported type), so a test
-// can rebuild a context that carries a genuine token's value but is
-// detached from its real dispatch's own cancellation chain, proving
-// AdmitStepLaunch still consults the trusted dispatch, not the value
-// alone.
+// DispatchTokenValueForTest extracts ctx's dispatch token as an opaque
+// value, so a test can rebuild a context carrying a genuine token's
+// value but detached from its dispatch's own cancellation chain.
 func DispatchTokenValueForTest(ctx context.Context) any {
 	return ctx.Value(dispatchTokenKey{})
 }
 
-// WithDetachedDispatchTokenForTest embeds token (from
-// DispatchTokenValueForTest) into base, which never itself cancels --
-// simulating a caller who presents a context carrying a stale/stolen
-// token value without inheriting the real dispatch's cancellation.
+// WithDetachedDispatchTokenForTest embeds token into base, which
+// never itself cancels -- a caller presenting a stale/stolen token
+// value without inheriting the real dispatch's cancellation.
 func WithDetachedDispatchTokenForTest(base context.Context, token any) context.Context {
 	return context.WithValue(base, dispatchTokenKey{}, token)
 }
 
 // DeleteStepExecutionEntryForTest removes attemptID's live stepExecs
-// entry directly, without cancelling its context -- simulating
-// beginStepExec's own cleanup (its deferred endStepExec, which only
-// deletes the map entry and closes done; it never calls cancel) racing
-// ahead of AdmitStepLaunch's final decision, the way a step that
-// genuinely returns, rather than one explicitly stopped by Cancel,
-// behaves.
+// entry without cancelling its context -- simulating endStepExec's
+// own cleanup, which only deletes the entry, never cancels.
 func DeleteStepExecutionEntryForTest(e *Engine, attemptID string) {
 	e.stepExecs.Delete(attemptID)
 }
 
 // CancelStepExecutionForTest cancels attemptID's live stepExecution
-// context directly, without waiting (unlike Cancel) for the step
-// itself to observe it and return -- letting a test deterministically
-// put a dispatch into "cancelled but not yet unwound" without a
-// goroutine race or a sleep.
+// context directly, without waiting for the step to unwind.
 func CancelStepExecutionForTest(e *Engine, attemptID string) bool {
 	v, ok := e.stepExecs.Load(attemptID)
 	if !ok {

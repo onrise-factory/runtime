@@ -2,8 +2,11 @@ package engine_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,12 +17,10 @@ import (
 )
 
 // dispatchProbe is a core.Executor whose Run calls probe with the exact
-// ctx the engine itself dispatched -- the one carrying this attempt's
-// live dispatch token -- so a test can call AdmitStepLaunch from inside
-// genuine engine-authorized execution, not from an unrelated context.
-// eng, home and store are filled in by newDispatchedAttempt before
-// Start ever calls Run, so probe's own closure can already close over
-// this exact probe value and reach them once it actually runs.
+// ctx the engine dispatched, carrying this attempt's live dispatch
+// token, so a test can call AdmitStepLaunch from inside genuine
+// engine-authorized execution, not an unrelated context. eng, home and
+// store are filled in by newDispatchedAttempt before Start calls Run.
 type dispatchProbe struct {
 	eng   *engine.Engine
 	home  string
@@ -34,10 +35,7 @@ func (p *dispatchProbe) Run(ctx context.Context, input core.StepInput) (core.Ste
 }
 
 // ManagedLaunchSteps lets a test declare a multi-stage attempt (e.g.
-// {"0/run_agent", "1/run_agent"}), exercising a single core.Executor.Run
-// invocation that may legitimately admit several canonical steps in
-// turn. Defaults to the engine's own single-step name, matching every
-// other test here that never sets steps.
+// {"0/run_agent", "1/run_agent"}); defaults to the single-step name.
 func (p *dispatchProbe) ManagedLaunchSteps() []string {
 	if len(p.steps) == 0 {
 		return []string{"run_agent"}
@@ -45,16 +43,21 @@ func (p *dispatchProbe) ManagedLaunchSteps() []string {
 	return p.steps
 }
 
-// newDispatchedAttempt opens an engine around probe, durably binds
-// attempt's generation (mirroring Pipeline.Run's own prelaunch check),
-// and starts the attempt behind an approval gate so probe.Run executes
-// with a genuine dispatch ctx before Start returns.
-func newDispatchedAttempt(t *testing.T, probe *dispatchProbe) (home string, attempt core.Attempt) {
+// newDispatchedAttempt opens an engine around probe, binds a
+// generation, and starts it behind an approval gate so probe.Run gets
+// a genuine dispatch ctx before Start returns. wrap, if given,
+// decorates the real store -- shared setup for the race-window tests
+// below, which act the instant the one Store transaction returns.
+func newDispatchedAttempt(t *testing.T, probe *dispatchProbe, wrap ...func(core.Store) core.Store) (home string, attempt core.Attempt) {
 	t.Helper()
 	home = t.TempDir()
+	var store core.Store
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(home))
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
+	}
+	if len(wrap) == 1 {
+		store = wrap[0](store)
 	}
 	eng, err := engine.Open(context.Background(), home, store, probe)
 	if err != nil {
@@ -73,12 +76,9 @@ func newDispatchedAttempt(t *testing.T, probe *dispatchProbe) (home string, atte
 	return home, attempt
 }
 
-// TestAdmitStepLaunch_RejectsAnUnrelatedContext is the mandated
-// regression: a caller holding only public IDs and an independently
-// read generation, calling from context.Background() -- not from
-// inside the engine's own dispatch -- must never be admitted, even
-// though the run is merely non-terminal (RunWaitingApproval). Before
-// this fix, this exact call succeeded: non-terminal is not dispatched.
+// TestAdmitStepLaunch_RejectsAnUnrelatedContext: public IDs plus an
+// independently read generation, called from context.Background() --
+// not the engine's own dispatch -- must never be admitted.
 func TestAdmitStepLaunch_RejectsAnUnrelatedContext(t *testing.T) {
 	probe := &dispatchProbe{probe: func(context.Context, core.StepInput) {}}
 	home, attempt := newDispatchedAttempt(t, probe)
@@ -90,9 +90,8 @@ func TestAdmitStepLaunch_RejectsAnUnrelatedContext(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_SucceedsFromInsideTheEnginesOwnDispatch is the
-// real positive: called with the exact ctx core.Executor.Run itself
-// received, admission succeeds and returns the durable generation.
+// TestAdmitStepLaunch_SucceedsFromInsideTheEnginesOwnDispatch: called
+// with core.Executor.Run's own ctx, admission succeeds.
 func TestAdmitStepLaunch_SucceedsFromInsideTheEnginesOwnDispatch(t *testing.T) {
 	var admission engine.Admission
 	var admitErr error
@@ -109,9 +108,8 @@ func TestAdmitStepLaunch_SucceedsFromInsideTheEnginesOwnDispatch(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned proves a
-// context captured from a dispatch that has already returned -- its
-// stepExecs entry deleted -- no longer admits, even reused immediately.
+// TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned: a ctx
+// from a dispatch that already returned no longer admits.
 func TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned(t *testing.T) {
 	var captured context.Context
 	probe := &dispatchProbe{probe: func(ctx context.Context, _ core.StepInput) { captured = ctx }}
@@ -121,9 +119,8 @@ func TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken proves a
-// genuinely live token for one attempt's dispatch does not extend to a
-// different run, attempt or step named in the same call.
+// TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken: a live
+// token never extends to a different run, attempt or step.
 func TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken(t *testing.T) {
 	var results []error
 	probe := &dispatchProbe{}
@@ -143,9 +140,8 @@ func TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsATokenFromADifferentEngineInstance proves
-// a token genuinely live on one Engine (one home) never admits through
-// a second, unrelated Engine instance, even for identical IDs.
+// TestAdmitStepLaunch_RejectsATokenFromADifferentEngineInstance: a
+// token live on one Engine never admits through another, same IDs.
 func TestAdmitStepLaunch_RejectsATokenFromADifferentEngineInstance(t *testing.T) {
 	var captured context.Context
 	probe := &dispatchProbe{probe: func(ctx context.Context, _ core.StepInput) { captured = ctx }}
@@ -183,11 +179,8 @@ func TestAdmitStepLaunch_RejectsAMismatchedRunOrBaseCommit(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsATerminalRun proves that even with a
-// genuinely live dispatch token, a run that has moved to a terminal
-// state (here: cancelled by a concurrent actor mid-dispatch) is refused
-// -- closing the non-current/cancelled/finished gap, not just the
-// foreign-step one.
+// TestAdmitStepLaunch_RejectsATerminalRun: even with a live token, a
+// run moved to a terminal state (cancelled mid-dispatch) is refused.
 func TestAdmitStepLaunch_RejectsATerminalRun(t *testing.T) {
 	var admitErr error
 	probe := &dispatchProbe{}
@@ -223,8 +216,8 @@ func TestAdmitStepLaunch_RejectsANonCanonicalStep(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAnUnboundGeneration proves a genuinely
-// dispatched attempt whose generation was never bound is still refused.
+// TestAdmitStepLaunch_RejectsAnUnboundGeneration: a dispatched attempt
+// whose generation was never bound is still refused.
 func TestAdmitStepLaunch_RejectsAnUnboundGeneration(t *testing.T) {
 	var admitErr error
 	probe := &dispatchProbe{}
@@ -244,8 +237,7 @@ func TestAdmitStepLaunch_RejectsAnUnboundGeneration(t *testing.T) {
 	probe.eng, probe.home, probe.store = eng, home, store
 	run := createRun(t, store, "run1")
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}
-	// No ownership.BindGeneration here: the attempt dispatches genuinely,
-	// but its generation stays unbound.
+	// No ownership.BindGeneration: this attempt's generation stays unbound.
 	if err := eng.Start(context.Background(), run.ID, attempt, "approval-gate"); err != nil {
 		t.Fatal(err)
 	}
@@ -273,15 +265,9 @@ func TestAdmitStepLaunch_RejectsAStepAlreadyLaunched(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAStepOutOfTurn is pass-3 blocker 1's
-// regression: a live dispatch token is bound only to the attempt, not
-// to any one step (a single core.Executor.Run invocation may walk
-// several canonical steps in turn), so asking for a later canonical
-// step (1/run_agent) while an earlier one (0/run_agent) has not yet
-// launched must be denied -- even though 1/run_agent is itself a
-// genuine member of ManagedLaunchSteps and its own launch directory is
-// still empty. The denial must not write anything: this asserts no
-// launch directory exists for either step afterward.
+// TestAdmitStepLaunch_RejectsAStepOutOfTurn: a live token binds only
+// to the attempt, not one step, so 1/run_agent while 0/run_agent has
+// not launched must deny, writing nothing for either step.
 func TestAdmitStepLaunch_RejectsAStepOutOfTurn(t *testing.T) {
 	var admitErr error
 	var attemptID string
@@ -305,15 +291,11 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurn(t *testing.T) {
 	}
 }
 
-// writeGenuineCompletionRecord drives a real ownership.Lock through its
-// full exported lifecycle (Reserved -> Launching -> Running ->
-// Complete) -- the same sequence a genuine host adapter would use,
-// minus actually spawning a process, which this package's own tests
-// must never do -- so a test can construct real, Lock.Read-verifiable
-// Phase==ownership.Complete evidence tied to this generation, rather
-// than merely creating a directory. Record.Attempt is the launch's own
-// identity (its directory's basename), never the business attempt ID
-// -- Lock.Read itself refuses any other value.
+// writeGenuineCompletionRecord drives a real ownership.Lock through
+// Reserved->Launching->Running->Complete (no process spawned) for
+// real, Lock.Read-verifiable Phase==ownership.Complete evidence tied
+// to this generation. Record.Attempt is the launch's own identity
+// (its directory's basename), never the business attempt ID.
 func writeGenuineCompletionRecord(t *testing.T, home, attemptID, step string, generation uint64) {
 	t.Helper()
 	dir, err := ownership.LaunchDir(home, attemptID, step)
@@ -341,15 +323,11 @@ func writeGenuineCompletionRecord(t *testing.T, home, attemptID, step string, ge
 	}
 }
 
-// TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps proves the fix does
-// not break legitimate multi-stage execution: once 0/run_agent is
-// genuinely admitted and real completion evidence for it exists --
-// Phase ownership.Complete, tied to this exact attempt and generation,
-// written through ownership.Lock's own exported API, never a bare
-// directory -- the SAME live dispatch may then be admitted for
-// 1/run_agent, with the correct Step()/Generation() on each. This
-// proves later genuine steps stay possible and that the ordering check
-// is dynamic rather than hardcoding step 0 as forever "the" first step.
+// TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps proves legitimate
+// multi-stage execution still works: once 0/run_agent is admitted and
+// real Phase==ownership.Complete evidence exists for it, the same live
+// dispatch may then be admitted for 1/run_agent, with the right
+// Step()/Generation() on each.
 func TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps(t *testing.T) {
 	var admission0, admission1 engine.Admission
 	var err0, err1 error
@@ -381,25 +359,26 @@ func TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence is pass-4's
-// regression: TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps used to
-// prove that a bare ownership.EnsureDir -- an empty directory, no
-// durable record, no agent ever having run -- was enough to admit the
-// next step. os.Stat alone also cannot tell a trusted directory from a
-// regular file, a symlink, or a launch still genuinely in flight
-// (Running, never Complete). None of these is lawful stage progression;
-// each case here must still deny 1/run_agent, and write nothing new.
+// TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence covers
+// pass-4's two blockers on one shared harness: weak evidence at dir0
+// (empty, a file, a symlink, or a still-live Running record) must not
+// read as "completed," and checking it must create nothing; and a
+// dangling symlink at dir1, the requested step, must not read as
+// "nothing here" (Stat follows it; Lstat must not). No case may
+// admit, or write, remove or replace anything at either path.
 func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(t *testing.T, home, attemptID, dir string, generation uint64)
+		name string
+		// step0/step1 place a weak entry at that step's path; one per case.
+		step0 func(t *testing.T, home, dir string, generation uint64)
+		step1 func(t *testing.T, dir string)
 	}{
-		{"bare empty directory (EnsureDir only, no record)", func(t *testing.T, home, _, dir string, _ uint64) {
+		{name: "bare empty directory (EnsureDir only, no record)", step0: func(t *testing.T, home, dir string, _ uint64) {
 			if err := ownership.EnsureDir(home, dir); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"regular file in place of the launch directory", func(t *testing.T, _, _, dir string, _ uint64) {
+		{name: "regular file in place of the launch directory", step0: func(t *testing.T, _, dir string, _ uint64) {
 			if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -407,7 +386,7 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) 
 				t.Fatal(err)
 			}
 		}},
-		{"symlink in place of the launch directory", func(t *testing.T, _, _, dir string, _ uint64) {
+		{name: "symlink in place of the launch directory", step0: func(t *testing.T, _, dir string, _ uint64) {
 			target := filepath.Join(filepath.Dir(dir), "elsewhere")
 			if err := os.MkdirAll(target, 0o700); err != nil {
 				t.Fatal(err)
@@ -416,7 +395,7 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) 
 				t.Fatal(err)
 			}
 		}},
-		{"still-live, unresolved launch (Running, never Complete)", func(t *testing.T, home, _, dir string, generation uint64) {
+		{name: "still-live, unresolved launch (Running, never Complete)", step0: func(t *testing.T, home, dir string, generation uint64) {
 			if err := ownership.EnsureDir(home, dir); err != nil {
 				t.Fatal(err)
 			}
@@ -434,11 +413,20 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) 
 				t.Fatal(err)
 			}
 		}},
+		{name: "dangling symlink at the requested step", step1: func(t *testing.T, dir string) {
+			if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(filepath.Dir(dir), "never-existed"), dir); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var admitErr error
 			var attemptID string
+			var dir0, dir1, fp0Before, fp1Before string
 			probe := &dispatchProbe{steps: []string{"0/run_agent", "1/run_agent"}}
 			probe.probe = func(ctx context.Context, input core.StepInput) {
 				attemptID = input.AttemptID
@@ -446,38 +434,79 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) 
 				if err != nil || !ok {
 					t.Fatalf("read generation: ok=%v err=%v", ok, err)
 				}
-				dir, err := ownership.LaunchDir(probe.home, attemptID, "0/run_agent")
+				dir0, err = ownership.LaunchDir(probe.home, attemptID, "0/run_agent")
 				if err != nil {
 					t.Fatal(err)
 				}
-				c.setup(t, probe.home, attemptID, dir, generation)
+				dir1, err = ownership.LaunchDir(probe.home, attemptID, "1/run_agent")
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch {
+				case c.step0 != nil:
+					c.step0(t, probe.home, dir0, generation)
+				case c.step1 != nil:
+					writeGenuineCompletionRecord(t, probe.home, attemptID, "0/run_agent", generation)
+					c.step1(t, dir1)
+				}
+				// Fingerprinted after setup: denial must add nothing more.
+				fp0Before, fp1Before = pathFingerprint(t, dir0), pathFingerprint(t, dir1)
 				_, admitErr = probe.eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, "deadbeef", "1/run_agent")
 			}
 			newDispatchedAttempt(t, probe)
 			if admitErr == nil {
 				t.Fatalf("%s: want rejection admitting a later step without genuine prior completion evidence", c.name)
 			}
-			dir1, err := ownership.LaunchDir(probe.home, attemptID, "1/run_agent")
-			if err != nil {
-				t.Fatal(err)
+			if got := pathFingerprint(t, dir0); got != fp0Before {
+				t.Fatalf("%s: denial changed dir0: before=%q after=%q", c.name, fp0Before, got)
 			}
-			if _, statErr := os.Stat(dir1); statErr == nil {
-				t.Fatalf("%s: denial wrote a launch directory for the later step", c.name)
+			if got := pathFingerprint(t, dir1); got != fp1Before {
+				t.Fatalf("%s: denial changed dir1: before=%q after=%q", c.name, fp1Before, got)
 			}
 		})
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAnAdmissionWhoseDispatchEndedBeforeDecision
-// closes the gap in pass-3's liveness re-check: a step that genuinely
-// returns deletes only its stepExecs entry (beginStepExec's own
-// cleanup never calls cancel), so checking ctx.Err()/se.ctx.Err() alone
-// at the decision point would miss it. A storeExpireStepExecAfterTx
-// deterministically deletes the live entry the instant the one Store
-// transaction (the run-liveness check) returns -- the same gap pass-3
-// landed its cancellation test in -- with no explicit cancellation at
-// all, proving the decision point re-verifies the stepExecs entry
-// itself, not only its context.
+// pathFingerprint describes path's exact state (absent, a file's size,
+// a symlink's target, or a directory's sorted entries) so a test can
+// assert a denial changed nothing there.
+func pathFingerprint(t *testing.T, path string) string {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "absent"
+		}
+		t.Fatal(err)
+	}
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "symlink:" + target
+	case info.IsDir():
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		sort.Strings(names)
+		return "dir:" + strings.Join(names, ",")
+	default:
+		return fmt.Sprintf("file:%d", info.Size())
+	}
+}
+
+// storeExpireStepExecAfterTx deletes the live stepExecs entry the
+// instant the one Store transaction returns, with no cancellation at
+// all -- closing the gap in pass-3's liveness re-check: a step that
+// genuinely returns only deletes its entry (cleanup never cancels),
+// so ctx.Err()/se.ctx.Err() alone would miss it.
 type storeExpireStepExecAfterTx struct {
 	core.Store
 	expire func()
@@ -490,44 +519,24 @@ func (s *storeExpireStepExecAfterTx) WithTx(ctx context.Context, fn func(core.St
 }
 
 func TestAdmitStepLaunch_RejectsAnAdmissionWhoseDispatchEndedBeforeDecision(t *testing.T) {
-	home := t.TempDir()
-	realStore, err := sqlite.Open(context.Background(), sqlite.WithRoot(home))
-	if err != nil {
-		t.Fatal(err)
-	}
 	expire := func() {} // replaced once the probe knows its own attemptID
-	wrapped := &storeExpireStepExecAfterTx{Store: realStore, expire: func() { expire() }}
 	probe := &dispatchProbe{}
 	var admitErr error
 	probe.probe = func(ctx context.Context, input core.StepInput) {
 		expire = func() { engine.DeleteStepExecutionEntryForTest(probe.eng, input.AttemptID) }
 		_, admitErr = probe.eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, "deadbeef", "run_agent")
 	}
-	eng, err := engine.Open(context.Background(), home, wrapped, probe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = eng.Close() })
-	probe.eng, probe.home, probe.store = eng, home, wrapped
-	run := createRun(t, realStore, "run1")
-	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}
-	if _, err := ownership.BindGeneration(home, string(attempt.ID)); err != nil {
-		t.Fatal(err)
-	}
-	if err := eng.Start(context.Background(), run.ID, attempt, "approval-gate"); err != nil {
-		t.Fatal(err)
-	}
+	newDispatchedAttempt(t, probe, func(s core.Store) core.Store {
+		return &storeExpireStepExecAfterTx{Store: s, expire: func() { expire() }}
+	})
 	if admitErr == nil {
 		t.Fatal("want rejection: this attempt's dispatch ended (its stepExecs entry was deleted) before the decision point, with no explicit cancellation at all")
 	}
 }
 
-// storeCancelAfterTx wraps a real core.Store, calling cancel the
-// instant its own WithTx returns -- synchronously, so a test can place
-// a cancellation deterministically right after AdmitStepLaunch's one
-// Store transaction (the run-liveness check), in the exact gap pass-3
-// blocker 2 named: before generation/step/stat checks and the final
-// decision, none of which themselves consult ctx again.
+// storeCancelAfterTx calls cancel the instant its own WithTx returns,
+// landing a cancellation deterministically in the gap between the one
+// Store transaction and the final decision.
 type storeCancelAfterTx struct {
 	core.Store
 	cancel func()
@@ -539,21 +548,10 @@ func (s *storeCancelAfterTx) WithTx(ctx context.Context, fn func(core.StoreTx) e
 	return err
 }
 
-// TestAdmitStepLaunch_RejectsASuppliedContextCancelledBeforeDecision is
-// pass-3 blocker 2's first half: cancelling the literal ctx argument
-// deterministically right after the Store transaction returns -- the
-// exact gap named ("generation/step/stat checks after Store
-// transaction still permits success") -- must still deny admission,
-// re-checked right at the decision point rather than only at entry or
-// inside the one Store call that happens to look at ctx itself.
+// TestAdmitStepLaunch_RejectsASuppliedContextCancelledBeforeDecision:
+// cancelling ctx right after the Store transaction returns must deny.
 func TestAdmitStepLaunch_RejectsASuppliedContextCancelledBeforeDecision(t *testing.T) {
-	home := t.TempDir()
-	realStore, err := sqlite.Open(context.Background(), sqlite.WithRoot(home))
-	if err != nil {
-		t.Fatal(err)
-	}
 	cancel := func() {} // replaced once the probe derives the real dispatch's cancellable context
-	wrapped := &storeCancelAfterTx{Store: realStore, cancel: func() { cancel() }}
 	probe := &dispatchProbe{}
 	var admitErr error
 	probe.probe = func(ctx context.Context, input core.StepInput) {
@@ -562,33 +560,17 @@ func TestAdmitStepLaunch_RejectsASuppliedContextCancelledBeforeDecision(t *testi
 		cancel = cancelFn
 		_, admitErr = probe.eng.AdmitStepLaunch(liveCtx, input.RunID, input.AttemptID, "deadbeef", "run_agent")
 	}
-	eng, err := engine.Open(context.Background(), home, wrapped, probe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = eng.Close() })
-	probe.eng, probe.home, probe.store = eng, home, wrapped
-	run := createRun(t, wrapped, "run1")
-	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}
-	if _, err := ownership.BindGeneration(home, string(attempt.ID)); err != nil {
-		t.Fatal(err)
-	}
-	if err := eng.Start(context.Background(), run.ID, attempt, "approval-gate"); err != nil {
-		t.Fatal(err)
-	}
+	newDispatchedAttempt(t, probe, func(s core.Store) core.Store {
+		return &storeCancelAfterTx{Store: s, cancel: func() { cancel() }}
+	})
 	if admitErr == nil {
 		t.Fatal("want rejection: ctx was cancelled right after the Store transaction returned, before the decision point")
 	}
 }
 
-// TestAdmitStepLaunch_RejectsADetachedContextCarryingAStaleToken is
-// pass-3 blocker 2's second half: a context detached from the real
-// dispatch's own cancellation chain -- so its own Err() never reports
-// anything -- but still carrying that dispatch's genuine token value,
-// must still be denied once the real, trusted dispatch (looked up via
-// the engine's own live stepExecs entry, not the caller's ctx) has
-// itself been cancelled. This defeats a caller who strips a token out
-// of its real context to hide a stale or cancelled parent.
+// TestAdmitStepLaunch_RejectsADetachedContextCarryingAStaleToken: a
+// context detached from the real dispatch's chain, but still carrying
+// its genuine token, must deny once the real dispatch is cancelled.
 func TestAdmitStepLaunch_RejectsADetachedContextCarryingAStaleToken(t *testing.T) {
 	var admitErr error
 	var attempted bool

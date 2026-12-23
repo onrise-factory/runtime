@@ -130,3 +130,46 @@ func TestAttemptLockContention(t *testing.T) {
 		t.Fatal("closed lock permitted a write")
 	}
 }
+
+// TestHasRecord_NeverCreatesAnythingOnAbsentOrEmptyEvidence: checking
+// for evidence must never itself create a lock file or record.
+func TestHasRecord_NeverCreatesAnythingOnAbsentOrEmptyEvidence(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "never-reserved")
+	if has, err := HasRecord(missing); err != nil || has {
+		t.Fatalf("HasRecord(missing) = %v, %v; want false, nil", has, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("HasRecord created the missing directory itself: %v", err)
+	}
+
+	dir := filepath.Join(base, "empty")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := HasRecord(dir); err != nil || has {
+		t.Fatalf("HasRecord(empty dir) = %v, %v; want false, nil", has, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("HasRecord wrote into an empty directory: %v", entries)
+	}
+
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Record{Attempt: "empty", Generation: 1, Nonce: "n", HelperPID: 1, HelperStart: 1}
+	if err := lock.Begin(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := HasRecord(dir); err != nil || !has {
+		t.Fatalf("HasRecord(dir with a real record) = %v, %v; want true, nil", has, err)
+	}
+}

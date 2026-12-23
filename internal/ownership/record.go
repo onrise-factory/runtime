@@ -106,6 +106,23 @@ func Acquire(ctx context.Context, dir string) (*Lock, error) {
 // Close releases the lock; the stable lock file remains in place.
 func (l *Lock) Close() error { return l.file.Close() }
 
+// HasRecord reports whether dir already holds a persisted record, via
+// a read-only Lstat of recordName, creating or opening nothing --
+// check this before Acquire, whose lock file open is O_CREAT and
+// would otherwise create one on an empty or never-reserved directory
+// as a side effect of a check that ultimately denies. Every write path
+// opens the lock via Acquire before writing recordName, so recordName
+// existing implies the lock file already does too.
+func HasRecord(dir string) (bool, error) {
+	if _, err := os.Lstat(filepath.Join(dir, recordName)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func (l *Lock) Read() (Record, error) {
 	if _, err := l.file.Stat(); err != nil {
 		return Record{}, err
