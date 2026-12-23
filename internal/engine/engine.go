@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // appName is DBOS Config.AppName: required, and must match
@@ -299,7 +301,9 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 		opt(e)
 	}
 	if e.ownershipRecover == nil {
-		e.ownershipRecover = ownership.Recover
+		// Extends ownership.Recover with drain proof; also used by
+		// internal/pipeline.Pipeline.Recover, so verdicts never diverge.
+		e.ownershipRecover = procs.VerifyLaunchReplaySafe
 	}
 	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
@@ -436,6 +440,11 @@ func (e *Engine) claimPendingManaged() error {
 		if !row.Managed {
 			continue
 		}
+		// Leave an unadmitted row alone: claiming it would block its
+		// own correctly-scoped Reopen for this Engine's whole lifetime.
+		if !e.admitsAttempt(row.RunID, row.AttemptID) {
+			continue
+		}
 		run, err := e.getRun(context.Background(), row.RunID)
 		if err != nil {
 			return err
@@ -491,9 +500,14 @@ func (e *Engine) managedLaunchSteps() ([]string, error) {
 	return steps, nil
 }
 
-// proveManagedLaunches accepts only the first expected launch fenced before
-// authorization and no other launch evidence. Any later or foreign record
-// means the attempt may already have progressed and needs reconciliation.
+// proveManagedLaunches accepts any prefix of row's expected managed
+// launch steps, as long as every launch it has is independently fenced
+// before authorization; a gap, a stray name, or one uncertain entry
+// fails closed. A missing directory for the last reached stage is never
+// mistaken for a shorter valid prefix: the launch helper durably writes
+// ownership.Reserve before ever authorizing a run
+// (internal/procs/launch.go:355-363, gated by
+// internal/executor/host/fenced.go:21-23).
 func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool {
 	var baseCommit string
 	if err := e.db.QueryRowContext(ctx, `SELECT base_commit FROM attempts WHERE id = ? AND run_id = ?`, row.AttemptID, row.RunID).Scan(&baseCommit); err != nil || baseCommit != row.BaseCommit {
@@ -516,30 +530,147 @@ func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool 
 			return false
 		}
 	}
+	// want maps each expected step to its index; matched indices must
+	// form the prefix [0,len(entries)).
 	dir := filepath.Join(ownership.AttemptDir(e.home, row.AttemptID), ownership.LaunchesSubdir)
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 {
+	if err != nil || len(entries) == 0 || len(entries) > len(steps) {
 		return false
 	}
-	want, err := ownership.LaunchID(row.AttemptID, steps[0])
-	if err != nil || entries[0].Name() != want || !entries[0].IsDir() {
+	want := make(map[string]int, len(steps))
+	for i, step := range steps {
+		id, err := ownership.LaunchID(row.AttemptID, step)
+		if err != nil {
+			return false
+		}
+		want[id] = i
+	}
+	seen := make([]bool, len(steps))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			return false
+		}
+		idx, ok := want[entry.Name()]
+		if !ok || seen[idx] {
+			return false
+		}
+		seen[idx] = true
+	}
+	for i := range entries {
+		if !seen[i] {
+			return false
+		}
+		launchDir, err := ownership.LaunchDir(e.home, row.AttemptID, steps[i])
+		if err != nil {
+			return false
+		}
+		decision, err := e.ownershipRecover(ctx, launchDir)
+		if err != nil || decision != ownership.FencedDecision {
+			return false
+		}
+		lock, err := ownership.Acquire(ctx, launchDir)
+		if err != nil {
+			return false
+		}
+		record, err := lock.Read()
+		_ = lock.Close()
+		if err != nil || record.Phase != ownership.Fenced || record.Generation != row.Generation || record.Attempt != filepath.Base(launchDir) || strings.TrimSpace(record.Nonce) == "" {
+			return false
+		}
+	}
+	// A stage beyond the proven prefix already committed: fail closed
+	// rather than reset/replay from a stale shorter prefix.
+	for i := len(entries); i < len(steps); i++ {
+		if durableStageCommitted(row.WorkDir, row.AttemptID, i) {
+			return false
+		}
+	}
+	// writeStep (pipeline/executor.go) marks a step in_progress before
+	// its real fenced launch runs, so a crash in that exact gap leaves
+	// no launch directory above and no commit for durableStageCommitted
+	// to find either. Fail closed rather than mistake that gap for a
+	// clean, never-reached stage.
+	if len(entries) < len(steps) && pendingRunAgentLaunch(e.home, row.RunID, row.AttemptID) {
 		return false
 	}
-	launchDir, err := ownership.LaunchDir(e.home, row.AttemptID, steps[0])
+	return true
+}
+
+// pendingRunAgentLaunch reads pipeline's own interrupted-step file
+// (recovery_files.go's stepFile, duplicated here since pipeline
+// imports engine): true if it currently names a RunAgent step
+// in_progress, or if it exists but can't be read or parsed -- only a
+// clean absence, or a status the file itself calls done, is ever clear.
+func pendingRunAgentLaunch(home, runID, attemptID string) bool {
+	if !validRunPathPart(runID) || !validRunPathPart(attemptID) {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(home, "runs", runID, "attempts", attemptID, "interrupted-step.json")) //nolint:gosec // validated path parts
 	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	var step struct {
+		Kind   string `json:"kind"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(data, &step); err != nil {
+		return true
+	}
+	return step.Kind == string(core.StepRunAgent) && step.Status == "in_progress"
+}
+
+func validRunPathPart(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\\x00\r\n") && filepath.Base(s) == s
+}
+
+// durableStageCommitted checks row's worktree for stage's commit
+// trailers (pipeline/git.go's convention), duplicated here since
+// pipeline imports engine. No HEAD at all -- an uninitialized worktree
+// or a real, empty one -- is a legitimately unreached stage: nothing
+// has ever been committed there to find. Once HEAD resolves, though,
+// a log that still can't be read (a corrupt or permission-denied
+// object, say) proves nothing either way, so it fails closed rather
+// than passing as "not committed".
+func durableStageCommitted(workDir, attemptID string, stage int) bool {
+	if _, err := runGit(workDir, "rev-parse", "--verify", "-q", "HEAD"); err != nil {
 		return false
 	}
-	decision, err := e.ownershipRecover(ctx, launchDir)
-	if err != nil || decision != ownership.FencedDecision {
-		return false
-	}
-	lock, err := ownership.Acquire(ctx, launchDir)
+	out, err := runGit(workDir, "log", "--format=%B%x00", "HEAD")
 	if err != nil {
-		return false
+		return true
 	}
-	defer func() { _ = lock.Close() }()
-	record, err := lock.Read()
-	return err == nil && record.Phase == ownership.Fenced && record.Generation == row.Generation && record.Attempt == filepath.Base(launchDir) && strings.TrimSpace(record.Nonce) != ""
+	wantAttempt, wantStage := "Onrise-Attempt: "+attemptID, "Onrise-Stage: "+strconv.Itoa(stage)
+	for _, commit := range strings.Split(out, "\x00") {
+		var foundAttempt, foundStage bool
+		for _, line := range strings.Split(commit, "\n") {
+			line = strings.TrimSpace(line)
+			foundAttempt = foundAttempt || line == wantAttempt
+			foundStage = foundStage || line == wantStage
+		}
+		if foundAttempt && foundStage {
+			return true
+		}
+	}
+	return false
+}
+
+// attemptGate lets an executor refuse a specific attempt before
+// Engine creates its workflow, reclaims it, or resets its worktree.
+// An executor that doesn't implement it admits everything.
+type attemptGate interface {
+	AdmitsAttempt(runID, attemptID string) bool
+}
+
+func (e *Engine) admitsAttempt(runID, attemptID string) bool {
+	gate, ok := e.exec.(attemptGate)
+	return !ok || gate.AdmitsAttempt(runID, attemptID)
+}
+
+// attemptRunID looks up attemptID's run ID for the gate check below.
+func (e *Engine) attemptRunID(attemptID string) (string, error) {
+	var runID string
+	err := e.db.QueryRow("SELECT run_id FROM engine_attempts WHERE attempt_id = ?", attemptID).Scan(&runID)
+	return runID, err
 }
 
 // DBOS Launch only auto-recovers this engine's unique executor ID. Claim each
@@ -582,6 +713,7 @@ func (e *Engine) recoverInactiveExecutors() error {
 		if queryErr != nil {
 			return errors.Join(queryErr, unlockExecutor(owner))
 		}
+		gate, hasGate := e.exec.(attemptGate)
 		var incompatible string
 		for pending.Next() {
 			var workflowID string
@@ -591,6 +723,14 @@ func (e *Engine) recoverInactiveExecutors() error {
 			}
 			if !version.Valid || version.String != e.ctx.GetApplicationVersion() {
 				incompatible = workflowID
+			}
+			if incompatible == "" && hasGate {
+				// PENDING workflows reclaim together by executor ID: one
+				// unadmitted workflow leaves the whole executor untouched.
+				runID, rerr := e.attemptRunID(workflowID)
+				if rerr != nil || !gate.AdmitsAttempt(runID, workflowID) {
+					incompatible = workflowID
+				}
 			}
 		}
 		if queryErr == nil {
@@ -954,18 +1094,10 @@ func (e *Engine) Cancel(ctx context.Context, runID string, attempt core.Attempt,
 // recorded, this is just the Launch call, which returns in well under a
 // second (AC4).
 //
-// Before touching any managed, unadmitted attempt, Recover first asks the
-// verified ownership layer (ownership.Recover, over the launch directory
-// its own real launch reserved) whether that attempt's launch evidence
-// proves replay is safe. Only a launch that never crossed authorization
-// (ownership.FencedDecision) admits it, in this process only, exactly as
-// AdmitManagedAttempt would; any other answer -- including no evidence at
-// all, a live launch still outstanding, or a lock this call cannot
-// acquire -- changes nothing here, so the attempt stays parked (a workflow
-// with no DBOS record yet is moved to needs_reconcile below; one already
-// mid-flight keeps parking itself at its own awaitAdmission call). Nothing
-// here ever signals the attempt or its process: admitting only lets the
-// existing replay path proceed on its own.
+// Before touching any managed, unadmitted attempt, Recover first asks
+// e.ownershipRecover over the launch directory its own launch
+// reserved. Only a verified safe answer admits it; any other answer
+// leaves the attempt parked.
 func (e *Engine) Recover(ctx context.Context) error {
 	if err := e.ensureLaunched(); err != nil {
 		return err
@@ -999,6 +1131,11 @@ func (e *Engine) Recover(ctx context.Context) error {
 			if !errors.Is(err, tdbos.ErrNonExistentWorkflow) {
 				return err
 			}
+			// No workflow for row yet; the first real effect on this
+			// attempt -- never for a row this executor isn't scoped to.
+			if !e.admitsAttempt(row.RunID, row.AttemptID) {
+				continue
+			}
 			if row.Managed && !e.isAttemptAdmittedNow(row.AttemptID) {
 				if err := e.markNeedsReconcile(ctx, row.RunID); err != nil {
 					return err
@@ -1021,7 +1158,8 @@ func (e *Engine) Recover(ctx context.Context) error {
 		// idempotency key (fix round 4 pass 2) makes this safe even if
 		// the earlier, crashed call's own dbos.Send had actually landed
 		// moments before the crash: redelivering adds no second message.
-		if row.Decided && !row.Delivered {
+		// Skip a row this executor isn't scoped to: A's Reopen must not notify B.
+		if row.Decided && !row.Delivered && e.admitsAttempt(row.RunID, row.AttemptID) {
 			run, err := e.getRun(ctx, row.RunID)
 			if err != nil {
 				return err
@@ -1044,7 +1182,9 @@ func (e *Engine) Recover(ctx context.Context) error {
 		return err
 	}
 	for _, sa := range storeAttempts {
-		if known[sa.AttemptID] {
+		// Also skip a row this executor isn't scoped to: A's Reopen
+		// must never reconcile an unrelated B's Store-only intent.
+		if known[sa.AttemptID] || !e.admitsAttempt(sa.RunID, sa.AttemptID) {
 			continue
 		}
 		if err := e.markNeedsReconcile(ctx, sa.RunID); err != nil {
