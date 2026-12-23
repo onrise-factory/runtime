@@ -160,6 +160,12 @@ func runHelperMode(mode string) int {
 		return joinGroupAndSleep()
 	case "adopt-scenario":
 		return runAdoptionScenario()
+	case "drain-proof-scenario":
+		return runDrainProofScenario()
+	case "drain-proof-launcher":
+		return runDrainProofLauncher()
+	case "drain-proof-client":
+		return runDrainProofClient()
 	default:
 		fmt.Fprintf(os.Stderr, "procs test helper: unknown mode %q\n", mode)
 		return 1

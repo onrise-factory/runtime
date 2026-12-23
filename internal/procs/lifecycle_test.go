@@ -455,7 +455,7 @@ func TestWaitAndRun_RealTimeoutCleanupError_SurvivesTransportToPublicAPI(t *test
 	block := make(chan struct{})
 	cmdWaitFn = func(*exec.Cmd) error { <-block; return nil }
 	var statusBuf bytes.Buffer
-	runAgentLifecycle(json.NewEncoder(&statusBuf), cmd, id, stopR)
+	runAgentLifecycle(json.NewEncoder(&statusBuf), cmd, id, stopR, nil)
 	cmdWaitFn = orig
 	close(block)
 
