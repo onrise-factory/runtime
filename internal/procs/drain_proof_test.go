@@ -189,6 +189,15 @@ func launchFencedWithAgent(t *testing.T, agentMode string) (context.Context, str
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand(agentMode), dir, permit)
+	if h != nil {
+		// Register before any fatal path below, including the error
+		// check right after and recordFromDisk's own t.Fatalf: a
+		// drain-replay-gated-exit agent blocks on its own stdin until
+		// closed, and Close only releases local pipe fds (it never
+		// signals), which is exactly what lets that agent see EOF and
+		// exit instead of leaking as a live, un-cleaned-up process.
+		t.Cleanup(h.Close)
+	}
 	if err != nil {
 		t.Fatalf("LaunchFenced: %v", err)
 	}
