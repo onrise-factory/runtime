@@ -621,47 +621,146 @@ func TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked(t *testing.T) {
 	}
 }
 
-// TestCleanupFailureClass is the regression for Factory #100's K2 cleanup
-// classification gap: every shape KillLeftoverProcesses can return other
-// than the one agent-role EPERM wrapKillErr produces (TagCleanupFailure's
-// own job, tested separately below) must reduce to one of
-// CleanupFailureClass's five fixed labels, purely from the error's type or
-// its own fixed message fragments -- never by inspecting, let alone
-// reproducing, any dynamic content (a pid, a path, a role) those messages
-// also carry.
-func TestCleanupFailureClass(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"nil", nil, ""},
-		{"main-loop deadline", fmt.Errorf("process(es) for pid %d did not fully exit within %s", 4242, 5*time.Second), "deadline"},
-		{"recorded-child deadline", fmt.Errorf("recorded child %d in group %d did not exit before cleanup deadline", 7, 4242), "deadline"},
-		{"no recorded start time (single)", fmt.Errorf("pid %d is alive but has no recorded start time to verify against: refusing to signal it", 4242), "identity"},
-		{"reused pid (single)", fmt.Errorf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal it", 4242, 2, 1), "identity"},
-		{"no recorded start time (group)", fmt.Errorf("group %d has no valid recorded start time: refusing to signal", 4242), "identity"},
-		{"no longer group leader", fmt.Errorf("pid %d is alive but no longer leads process group %d: refusing to signal it", 4242, 4242), "identity"},
-		{"unsafe pid", fmt.Errorf("refusing to signal pid %d from procs.json: not a valid leftover-process record", 0), "identity"},
-		{"recorded child gone, group live", fmt.Errorf("recorded child %d is gone while group %d remains live", 7, 4242), "child-evidence"},
-		{"checking group after child exit", fmt.Errorf("checking group %d after recorded child exit: %w", 4242, errors.New("boom")), "child-evidence"},
-		{"no attributable child", fmt.Errorf("no attributable child identity for live group %d", 4242), "child-evidence"},
-		{"no child record", fmt.Errorf("checking group %d without a child record: %w", 4242, errors.New("boom")), "child-evidence"},
-		{"invalid child identity", fmt.Errorf("invalid child identity for group %d", 4242), "child-evidence"},
-		{"lookup failure (single)", fmt.Errorf("looking up pid %d: %w", 4242, errors.New("boom")), "evidence"},
-		{"lookup failure (group leader)", fmt.Errorf("looking up group leader pid %d: %w", 4242, errors.New("boom")), "evidence"},
-		{"invalid start time probe", fmt.Errorf("checking group %d with invalid start time: %w", 4242, errors.New("boom")), "evidence"},
-		{"byte limit", fmt.Errorf("%s is over the %d byte limit", "/tmp/procs.json", 1<<20), "evidence"},
-		{"path error", &os.PathError{Op: "open", Path: "/tmp/procs.json", Err: errors.New("permission denied")}, "evidence"},
-		{"wrapped path error", fmt.Errorf("reading procs.json: %w", &os.PathError{Op: "read", Path: "/tmp/procs.json", Err: errors.New("boom")}), "evidence"},
-		{"json syntax error", &json.SyntaxError{}, "evidence"},
-		{"unrecognized", errors.New("something this function was never written to expect"), "other"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := CleanupFailureClass(tc.err); got != tc.want {
-				t.Errorf("CleanupFailureClass(%v) = %q, want %q", tc.err, got, tc.want)
-			}
-		})
+// TestCleanupFailureClass_FromRealProducers is the regression for Factory
+// #100's K2 cleanup classification gap, exercised against this package's
+// own real error-producing functions (unsafePID, VerifySingleLeftover,
+// VerifyGroupLeftover, wrapKillErr) rather than hand-constructed
+// stand-ins: each must reduce to one of CleanupFailureClass's five fixed
+// labels purely by the real producer's error type, never by matching any
+// dynamic content (a pid, a path, a role) the error's own formatted text
+// happens to carry (pass 1 review: a hand-built fmt.Errorf mimicking a
+// producer's wording is not the same guarantee as the producer itself).
+func TestCleanupFailureClass_FromRealProducers(t *testing.T) {
+	t.Run("nil", func(t *testing.T) {
+		if got := CleanupFailureClass(nil); got != "" {
+			t.Errorf("CleanupFailureClass(nil) = %q, want \"\"", got)
+		}
+	})
+
+	t.Run("unsafePID: invalid pid", func(t *testing.T) {
+		if got, want := CleanupFailureClass(unsafePID(0)), "identity"; got != want {
+			t.Errorf("CleanupFailureClass(unsafePID(0)) = %q, want %q", got, want)
+		}
+	})
+	t.Run("unsafePID: own pid", func(t *testing.T) {
+		if got, want := CleanupFailureClass(unsafePID(os.Getpid())), "identity"; got != want {
+			t.Errorf("CleanupFailureClass(unsafePID(own pid)) = %q, want %q", got, want)
+		}
+	})
+
+	withLookup := func(fn func(int) (procs.Identity, error)) func() {
+		prev := procs.DefaultLookup
+		procs.DefaultLookup = fn
+		return func() { procs.DefaultLookup = prev }
+	}
+	withProbe := func(fn func(int) (bool, error)) func() {
+		prev := processGroupLiveness
+		processGroupLiveness = fn
+		return func() { processGroupLiveness = prev }
+	}
+
+	t.Run("VerifySingleLeftover: lookup failure", func(t *testing.T) {
+		defer withLookup(func(int) (procs.Identity, error) { return procs.Identity{}, errors.New("boom") })()
+		_, err := VerifySingleLeftover(4242, 111)
+		if got, want := CleanupFailureClass(err), "evidence"; got != want {
+			t.Errorf("CleanupFailureClass(lookup failure) = %q, want %q", got, want)
+		}
+	})
+	t.Run("VerifySingleLeftover: no recorded start time", func(t *testing.T) {
+		defer withLookup(func(int) (procs.Identity, error) { return procs.Identity{PID: 4242, StartTime: 111}, nil })()
+		_, err := VerifySingleLeftover(4242, 0)
+		if got, want := CleanupFailureClass(err), "identity"; got != want {
+			t.Errorf("CleanupFailureClass(no start time) = %q, want %q", got, want)
+		}
+	})
+	t.Run("VerifySingleLeftover: reused pid", func(t *testing.T) {
+		defer withLookup(func(int) (procs.Identity, error) { return procs.Identity{PID: 4242, StartTime: 222}, nil })()
+		_, err := VerifySingleLeftover(4242, 111)
+		if got, want := CleanupFailureClass(err), "identity"; got != want {
+			t.Errorf("CleanupFailureClass(reused pid) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("VerifyGroupLeftover: invalid start time, probe failure", func(t *testing.T) {
+		defer withProbe(func(int) (bool, error) { return false, errors.New("boom") })()
+		_, err := VerifyGroupLeftover(4242, 0)
+		if got, want := CleanupFailureClass(err), "evidence"; got != want {
+			t.Errorf("CleanupFailureClass(invalid start time, probe failure) = %q, want %q", got, want)
+		}
+	})
+	t.Run("VerifyGroupLeftover: invalid start time, group alive", func(t *testing.T) {
+		defer withProbe(func(int) (bool, error) { return true, nil })()
+		_, err := VerifyGroupLeftover(4242, 0)
+		if got, want := CleanupFailureClass(err), "identity"; got != want {
+			t.Errorf("CleanupFailureClass(invalid start time, group alive) = %q, want %q", got, want)
+		}
+	})
+	t.Run("VerifyGroupLeftover: leader lookup failure", func(t *testing.T) {
+		defer withLookup(func(int) (procs.Identity, error) { return procs.Identity{}, errors.New("boom") })()
+		_, err := VerifyGroupLeftover(4242, 111)
+		if got, want := CleanupFailureClass(err), "evidence"; got != want {
+			t.Errorf("CleanupFailureClass(leader lookup failure) = %q, want %q", got, want)
+		}
+	})
+	t.Run("VerifyGroupLeftover: reused pid", func(t *testing.T) {
+		defer withLookup(func(int) (procs.Identity, error) {
+			return procs.Identity{PID: 4242, StartTime: 222, GroupID: 4242}, nil
+		})()
+		_, err := VerifyGroupLeftover(4242, 111)
+		if got, want := CleanupFailureClass(err), "identity"; got != want {
+			t.Errorf("CleanupFailureClass(reused pid, group) = %q, want %q", got, want)
+		}
+	})
+	t.Run("VerifyGroupLeftover: no longer leads group", func(t *testing.T) {
+		defer withLookup(func(int) (procs.Identity, error) { return procs.Identity{PID: 4242, StartTime: 111, GroupID: 1}, nil })()
+		_, err := VerifyGroupLeftover(4242, 111)
+		if got, want := CleanupFailureClass(err), "identity"; got != want {
+			t.Errorf("CleanupFailureClass(no longer leads group) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("wrapKillErr: agent-child role EPERM falls to other", func(t *testing.T) {
+		if got, want := CleanupFailureClass(wrapKillErr(syscall.EPERM, 99, "agent-child")), "other"; got != want {
+			t.Errorf("CleanupFailureClass(agent-child EPERM) = %q, want %q", got, want)
+		}
+	})
+	t.Run("unrecognized", func(t *testing.T) {
+		if got, want := CleanupFailureClass(errors.New("something this function was never written to expect")), "other"; got != want {
+			t.Errorf("CleanupFailureClass(unrecognized) = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestKillLeftoverProcesses_OversizedFileUnderDeadlineLikeHomeName is the
+// regression for pass 1 review finding 2: the oversized-procs-file error
+// (KillLeftoverProcesses, "%s is over the %d byte limit") interpolates
+// procsPath, which is derived from ONRISE_HOME, directly into its
+// message. Before this fix, CleanupFailureClass classified that message
+// by searching its own text for fixed fragments, so a procsPath whose
+// directory happened to contain another diagnostic's exact wording (here,
+// "did not fully exit within", the deadline fragment) would flip the
+// classification to "deadline" instead of the real cause, "evidence" (an
+// oversized file). This writes a real oversized procs.json under exactly
+// such a directory and drives the actual KillLeftoverProcesses function
+// end to end, confirming the fixed, type-based CleanupFailureClass is
+// immune to it.
+func TestKillLeftoverProcesses_OversizedFileUnderDeadlineLikeHomeName(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "did not fully exit within 5s")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "procs.json")
+	oversized := make([]byte, maxProcsFileBytes+1)
+	if err := os.WriteFile(path, oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := KillLeftoverProcesses(path, time.Second)
+	if err == nil {
+		t.Fatal("KillLeftoverProcesses(oversized file) = nil, want an error")
+	}
+	if got, want := CleanupFailureClass(err), "evidence"; got != want {
+		t.Errorf("CleanupFailureClass(%v) = %q, want %q -- the embedded path text misclassified it", err, got, want)
 	}
 }
 
@@ -691,13 +790,12 @@ func TestTagCleanupFailure_AgentRoleEPermLeftUntouched(t *testing.T) {
 	}
 }
 
-// TestTagCleanupFailure_EverythingElseGetsTagged covers both a non-agent
-// role EPERM (wrapKillErr's "agent-child" shape, which classifyCleanupEPerm
-// can never decompose -- its role enum only ever matches "agent") and an
-// ordinary non-EPERM cleanup failure: both must come back wrapped with a
-// fixed "cleanup-stage=<class>: " prefix carrying CleanupFailureClass's own
-// label, with errors.Is/As still reaching the original cause through %w.
-func TestTagCleanupFailure_EverythingElseGetsTagged(t *testing.T) {
+// TestTagCleanupFailure_AgentChildRoleGetsTagged covers wrapKillErr's
+// "agent-child" shape (from stopRecordedChild), which classifyCleanupEPerm
+// can never decompose -- its role enum only ever matches "agent": it must
+// come back wrapped with a fixed "cleanup-stage=other: " prefix, with
+// errors.Is still reaching syscall.EPERM through %w.
+func TestTagCleanupFailure_AgentChildRoleGetsTagged(t *testing.T) {
 	agentChild := wrapKillErr(syscall.EPERM, 99, "agent-child")
 	got := TagCleanupFailure(agentChild)
 	if !strings.HasPrefix(got.Error(), "cleanup-stage=other: ") {
@@ -706,15 +804,70 @@ func TestTagCleanupFailure_EverythingElseGetsTagged(t *testing.T) {
 	if !errors.Is(got, syscall.EPERM) {
 		t.Errorf("TagCleanupFailure(%v) = %v lost errors.Is(syscall.EPERM)", agentChild, got)
 	}
+}
 
-	sentinel := errors.New("deadline sentinel")
-	deadline := fmt.Errorf("process(es) for pid %d did not fully exit within %s: %w", 4242, 5*time.Second, sentinel)
-	got = TagCleanupFailure(deadline)
-	if !strings.HasPrefix(got.Error(), "cleanup-stage=deadline: ") {
-		t.Errorf("TagCleanupFailure(%v) = %q, want it prefixed with cleanup-stage=deadline", deadline, got)
+// TestTagCleanupFailure_DeadlineGetsTagged exercises a real deadline
+// failure from KillLeftoverProcesses itself through TagCleanupFailure,
+// confirming it comes back wrapped with "cleanup-stage=deadline: " and
+// that errors.Is/As still reach the real producer's own error. No
+// process is spawned: procs.DefaultLookup is stubbed to always report a
+// live, identity-matching process (so the entry never appears to exit)
+// and signalPID to a no-op (so the kill attempt never errors on its
+// own), which is enough for KillLeftoverProcesses's own retry loop to
+// run out its deadline purely in-process.
+func TestTagCleanupFailure_DeadlineGetsTagged(t *testing.T) {
+	const fakePID = 2_000_000_001
+	const fakeStart = 111
+
+	prevLookup := procs.DefaultLookup
+	procs.DefaultLookup = func(pid int) (procs.Identity, error) {
+		return procs.Identity{PID: pid, StartTime: fakeStart}, nil
 	}
-	if !errors.Is(got, sentinel) {
-		t.Errorf("TagCleanupFailure(%v) = %v lost errors.Is(sentinel)", deadline, got)
+	t.Cleanup(func() { procs.DefaultLookup = prevLookup })
+
+	prevSignal := signalPID
+	signalPID = func(int, syscall.Signal) error { return nil }
+	t.Cleanup(func() { signalPID = prevSignal })
+
+	path := writeProcEntries(t, procEntry{PID: fakePID, Role: "", StartTime: fakeStart})
+
+	deadlineErr := KillLeftoverProcesses(path, 20*time.Millisecond)
+	if deadlineErr == nil {
+		t.Fatal("KillLeftoverProcesses with an always-alive stub = nil, want a deadline error")
+	}
+
+	got := TagCleanupFailure(deadlineErr)
+	if !strings.HasPrefix(got.Error(), "cleanup-stage=deadline: ") {
+		t.Errorf("TagCleanupFailure(%v) = %q, want it prefixed with cleanup-stage=deadline", deadlineErr, got)
+	}
+	if !errors.Is(got, deadlineErr) {
+		t.Errorf("TagCleanupFailure(%v) = %v lost errors.Is to the original error", deadlineErr, got)
+	}
+}
+
+// TestTagCleanupFailure_PathErrorWithAgentMarkerTextNotExempted is the
+// regression for pass 1 review finding 1: TagCleanupFailure used to
+// exempt any error whose formatted text merely contained the substring
+// `(role="agent"):`, regardless of the error's real type or source. An
+// *os.PathError from opening a path under a home directory whose name
+// happens to embed that exact substring -- plausible, since ONRISE_HOME
+// is never validated against it -- would then wrongly bypass
+// classification and lose its real "evidence" diagnosis, exactly as if
+// it were the one agent-role signal failure classifyCleanupEPerm already
+// decomposes. The fixed, type-based check (a *signalFailureError whose
+// role field is exactly "agent") cannot be fooled by any such text.
+func TestTagCleanupFailure_PathErrorWithAgentMarkerTextNotExempted(t *testing.T) {
+	pathErr := &os.PathError{
+		Op:   "open",
+		Path: `/home/x/(role="agent"): leftover/procs.json`,
+		Err:  syscall.EPERM,
+	}
+	got := TagCleanupFailure(pathErr)
+	if !strings.HasPrefix(got.Error(), "cleanup-stage=evidence: ") {
+		t.Errorf("TagCleanupFailure(%v) = %q, want it prefixed with cleanup-stage=evidence, not exempted", pathErr, got)
+	}
+	if !errors.Is(got, syscall.EPERM) {
+		t.Errorf("TagCleanupFailure(%v) = %v lost errors.Is(syscall.EPERM)", pathErr, got)
 	}
 }
 
