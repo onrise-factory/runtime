@@ -237,8 +237,14 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 func newSelectedHostAgent(t *testing.T, home string, blobs core.BlobStore) FencedHostAgent {
 	t.Helper()
 	launcherDir := t.TempDir()
+	// Reads (and discards) the real prompt on stdin before doing anything
+	// else, so this process stays alive -- Getpgid-observable, not yet a
+	// zombie -- through the fenced launch's own process-group capture,
+	// which runs immediately after this process starts and otherwise
+	// races an agent that exits as fast as this one did. --version stays
+	// immediate: Select probes it before any fenced launch exists.
 	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
-		"echo changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
+		"cat >/dev/null\necho changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
 	if err := os.WriteFile(filepath.Join(launcherDir, "claude"), []byte(script), 0o700); err != nil { //nolint:gosec // this temporary launcher must be executable and contains no credential
 		t.Fatal(err)
 	}

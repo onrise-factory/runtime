@@ -111,6 +111,21 @@ func runHelperMode(mode string) int {
 			return 1
 		}
 		return 0
+	case "drain-replay-gated-exit":
+		// Blocks on its own stdin instead of exiting immediately, so a
+		// caller that holds the write end controls exactly when this
+		// process goes away: it stays alive (and thus Getpgid-observable,
+		// with no need for the exited-child fallback) until the caller
+		// closes stdin, then exits cleanly. See
+		// TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch,
+		// which needs its agent to still be alive while LaunchFenced
+		// captures its process group, not racing that capture against an
+		// agent exiting as fast as waitability-child-fast does.
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	case "mark-start-sleep":
 		if err := os.WriteFile(os.Getenv(startMarkerEnv), []byte("started"), 0600); err != nil { //nolint:gosec // test-owned marker path
 			return 1
