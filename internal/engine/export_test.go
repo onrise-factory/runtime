@@ -197,6 +197,23 @@ func MarkManagedForTest(ctx context.Context, e *Engine, attemptID string, genera
 	return err
 }
 
+// AdmitFreshManagedAttemptForTest calls admitFreshManagedAttempt directly
+// against attemptID's own loaded row, so a test can exercise its guards
+// in isolation, without driving a full Start call through to parking.
+func AdmitFreshManagedAttemptForTest(ctx context.Context, e *Engine, attemptID string) (bool, error) {
+	row, err := e.loadAttemptRow(ctx, attemptID)
+	if err != nil {
+		return false, err
+	}
+	return e.admitFreshManagedAttempt(ctx, row)
+}
+
+// IsAdmittedForTest reports whether attemptID is admitted in this
+// Engine's own in-memory admission set.
+func IsAdmittedForTest(e *Engine, attemptID string) bool {
+	return e.isAttemptAdmittedNow(attemptID)
+}
+
 // OwnershipLaunchDirForTest returns the ownership launch directory
 // Recover's own ownership-verified admission consults for attemptID, so a
 // test can reserve/launch real evidence at exactly the path the production
