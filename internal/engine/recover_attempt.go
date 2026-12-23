@@ -11,64 +11,33 @@ import (
 	"github.com/onrise-factory/runtime/internal/core"
 )
 
-// ErrAttemptRunMismatch means RecoverAttempt was asked to recover attemptID
-// under a runID that does not match this package's own bookkeeping for it.
-// Returned before any mutation, and before this call ever triggers DBOS
-// Launch: the mismatched call changes nothing and starts nothing.
+// ErrAttemptRunMismatch means attemptID does not belong to runID in this
+// package's own bookkeeping. Returned before any mutation or DBOS Launch.
 var ErrAttemptRunMismatch = errors.New("engine: attempt does not belong to the given run")
 
-// ErrAttemptUnknown means RecoverAttempt found neither this package's own
-// attemptRow nor a matching unfinished core.Store intent for runID and
-// attemptID together. There is nothing to recover, and nothing was
-// mutated or launched.
+// ErrAttemptUnknown means no attemptRow and no matching unfinished
+// core.Store intent exist for runID and attemptID. Nothing was mutated.
 var ErrAttemptUnknown = errors.New("engine: no recoverable attempt for this run and attempt ID")
 
-// ErrAttemptRecoverySharedExecutor means attemptID's own PENDING DBOS
-// workflow sits on an executor this call cannot safely recover alone:
-// either that executor also owns another PENDING workflow for a
-// different attempt (DBOS has no narrower, per-workflow recovery
-// primitive -- recovering the executor would recover that other
-// attempt too), or the executor is still live and its lock could not be
-// acquired. Returned before any claim or DBOS recovery call: attemptID,
-// and whatever else shares that executor, is left exactly PENDING as
-// found.
+// ErrAttemptRecoverySharedExecutor means attemptID's executor also
+// owns another attempt's PENDING workflow (DBOS recovers only by
+// executor ID), or is still live. Nothing on it is touched.
 var ErrAttemptRecoverySharedExecutor = errors.New("engine: attempt's executor cannot be recovered in isolation")
 
-// RecoverAttempt is Recover's narrow counterpart: a fresh process that
-// already knows exactly which run and attempt it owns resumes that one
-// attempt without Recover's own scan over every row. Admission check,
-// missing-workflow dispatch and pending-decision redelivery are all
-// scoped to exactly runID and attemptID: no other attempt is admitted,
-// redelivered, dispatched or parked by this call, and it never
-// re-creates a run via Start nor resumes a different attempt's workflow.
+// RecoverAttempt is Recover's narrow counterpart: a process that knows
+// exactly which run and attempt it owns resumes that one, scoped to
+// exactly runID and attemptID, without scanning every row.
 //
-// Validation runs before any side effect: loadAttemptRow (or, with no
-// row yet, a read-only check of core.Store's own intent) runs first, and
-// a mismatch or unknown pair returns immediately -- before DBOS Launch,
-// any managed-attempt claim, or any executor's PENDING workflows.
-//
-// Once validated, RecoverAttempt ensures this Engine's one true
-// one-time bootstrap has run (DBOS's tdbos.Context.Launch, via the
-// single launchOnce every caller -- Start, WaitForEvent, Recover, or an
-// earlier RecoverAttempt -- shares). Only that engine initialization is
-// ever cached: attemptID's own managed-attempt claim and its own PENDING
-// workflow's executor recovery (only when that executor owns no other
-// attempt's PENDING workflow -- ErrAttemptRecoverySharedExecutor
-// otherwise, since DBOS can only recover an executor's PENDING
-// workflows as a whole) both run fresh on every call. A second
-// RecoverAttempt for a different attempt is not skipped because an
-// earlier one already ran, and a retry for the same attempt, once
-// whatever made it fail closed no longer applies, is not permanently
-// refused by a cached result. A claim this call freshly acquires is
-// released again if the recovery that follows it fails closed, so a
-// failed attempt never leaves a claim held for no benefit.
+// Validation runs before any side effect: a mismatch or unknown pair
+// returns before DBOS Launch, any claim, or any executor recovery.
+// Once validated, it ensures the Engine's one-time Launch has run
+// (launchOnce, shared with Start/WaitForEvent/Recover), then
+// re-evaluates attemptID's own claim and executor recovery fresh on
+// every call -- never cached. A claim freshly acquired here is
+// released again if the recovery that follows it fails closed.
 //
 // A managed attempt whose ownership cannot be (re-)proven safe to
-// replay in this process -- including one already admitted in an
-// earlier, crashed process, since admission is never persisted -- is
-// parked at needs_reconcile before any dispatch or message: no
-// RunWorkflow call and no decision delivery are ever reached for it,
-// and an already-reserved, undelivered decision stays undelivered.
+// replay is parked at needs_reconcile before any dispatch or message.
 func (e *Engine) RecoverAttempt(ctx context.Context, runID, attemptID string) error {
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
@@ -81,8 +50,6 @@ func (e *Engine) RecoverAttempt(ctx context.Context, runID, attemptID string) er
 		return fmt.Errorf("%w: attempt %s belongs to run %s", ErrAttemptRunMismatch, attemptID, row.RunID)
 	}
 
-	// Validated above: row exists and belongs to runID. Only now does
-	// this call trigger (or join) this Engine's one-time DBOS bootstrap.
 	if err := e.ensureLaunchedForAttempt(ctx, attemptID); err != nil {
 		return err
 	}
@@ -100,11 +67,8 @@ func (e *Engine) RecoverAttempt(ctx context.Context, runID, attemptID string) er
 			e.admitted.Store(attemptID, row.Generation)
 		}
 	}
-	// A managed attempt still unadmitted after that attempt is parked,
-	// full stop -- before either a dispatch (its workflow may not even
-	// exist yet) or a message (its workflow may already be parked at
-	// Recv, waiting on exactly the decision below): verified admission
-	// gates both, uniformly, rather than only the dispatch branch.
+	// Verified admission gates both dispatch and decision delivery
+	// below, uniformly -- not only the dispatch branch.
 	if row.Managed && !e.isAttemptAdmittedNow(attemptID) {
 		return e.markNeedsReconcile(ctx, runID)
 	}
@@ -135,14 +99,9 @@ func (e *Engine) RecoverAttempt(ctx context.Context, runID, attemptID string) er
 	return nil
 }
 
-// recoverMissingAttemptRow handles an attempt this package's own
-// bookkeeping has no row for at all, scoped to exactly runID and
-// attemptID: a crash between Start's two writes leaves core.Store's
-// intent durably recorded with no attemptRow to resume from, so the run
-// is moved to needs_reconcile instead of guessed at. If core.Store never
-// recorded this pair either, nothing is mutated. Neither branch needs
-// DBOS launched -- there is no workflow to dispatch or query -- so this
-// never triggers ensureLaunchedForAttempt.
+// recoverMissingAttemptRow handles a crash between Start's two writes:
+// core.Store's intent exists but no attemptRow does, so the run moves
+// to needs_reconcile instead of being guessed at. Never launches DBOS.
 func (e *Engine) recoverMissingAttemptRow(ctx context.Context, runID, attemptID string) error {
 	var state string
 	err := e.db.QueryRowContext(ctx, `
@@ -159,11 +118,9 @@ func (e *Engine) recoverMissingAttemptRow(ctx context.Context, runID, attemptID 
 	return e.markNeedsReconcile(ctx, runID)
 }
 
-// ensureLaunchedForAttempt shares ensureEngineLaunchedOnly's one-shot
-// Launch with Start/WaitForEvent/Recover, but never their generic
-// sweep; it then claims and recovers only attemptID's own stake,
-// freshly, on every call -- never cached, so a different attempt or a
-// retry of this one both re-evaluate from scratch.
+// ensureLaunchedForAttempt shares the one-shot Launch with
+// Start/WaitForEvent/Recover, but never their generic sweep; it then
+// claims and recovers only attemptID's own stake, fresh every call.
 func (e *Engine) ensureLaunchedForAttempt(ctx context.Context, attemptID string) error {
 	if err := e.ensureEngineLaunchedOnly(); err != nil {
 		return err
@@ -182,16 +139,13 @@ func (e *Engine) ensureLaunchedForAttempt(ctx context.Context, attemptID string)
 }
 
 // claimPendingManagedFor is claimPendingManaged's single-attempt
-// counterpart: it claims attemptID's own managed-executor lock only if
-// attemptID is managed and not yet terminal, and never touches any
-// other attempt's claim. The check-whether-already-held and the
-// claim-if-not are one atomic step under claimsMu (inlined from
-// claimManaged rather than composed from a separate hasClaim call), so
-// concurrent callers for the same attemptID -- two racing RecoverAttempt
-// calls, or this and another claimManaged caller like
-// AdmitManagedAttempt -- can never both see themselves as the fresh
-// claimant; freshlyClaimed is true for at most one caller ever, so only
-// that one may later release it.
+// counterpart: claims attemptID's lock only if managed and not yet
+// terminal, never touching another attempt's claim. The check and set
+// are one atomic step under claimsMu (inlined from claimManaged, not
+// composed from a separate hasClaim call), so concurrent callers for
+// the same attemptID -- racing RecoverAttempt calls, or this and
+// another claimManaged caller like AdmitManagedAttempt -- can never
+// both see themselves as fresh; freshlyClaimed is true for at most one.
 func (e *Engine) claimPendingManagedFor(ctx context.Context, attemptID string) (freshlyClaimed bool, err error) {
 	row, err := e.loadAttemptRow(ctx, attemptID)
 	if err != nil {
@@ -223,11 +177,9 @@ func (e *Engine) claimPendingManagedFor(ctx context.Context, attemptID string) (
 	return true, nil
 }
 
-// releaseManagedClaim releases attemptID's managed-executor lock if
-// held, and is a no-op otherwise. Used only to undo a claim
-// ensureLaunchedForAttempt itself just took for an attempt whose
-// executor recovery then failed closed -- never for a claim an earlier,
-// successful call already relied on.
+// releaseManagedClaim releases attemptID's lock if held (no-op
+// otherwise) -- only to undo a claim just taken for an attempt whose
+// executor recovery then failed closed.
 func (e *Engine) releaseManagedClaim(attemptID string) error {
 	e.claimsMu.Lock()
 	claim, ok := e.claims[attemptID]
@@ -241,24 +193,11 @@ func (e *Engine) releaseManagedClaim(attemptID string) error {
 	return unlockExecutor(claim)
 }
 
-// recoverInactiveExecutorForAttempt is recoverInactiveExecutors' single-
-// attempt counterpart. engine.go's own version claims every inactive
-// executor with a PENDING workflow and moves every one of its PENDING
-// workflows, for any attempt, back into DBOS's queue -- DBOS's
-// RecoverWorkflows (dbos-transact-golang v1.11.0) has no narrower,
-// per-workflow-ID form, only executor IDs.
-//
-// This inspects only attemptID's own workflow_status row. If it is not
-// PENDING, or already owned by this Engine's own executor ID, there is
-// nothing to do -- RecoverAttempt's dispatch-if-missing step covers the
-// rest. If it is PENDING under a different executor owning no other
-// PENDING workflow for this application, that executor's group is
-// exactly {attemptID}, so recovering it is equivalent to recovering
-// attemptID alone. If that executor is still live (lock unavailable) or
-// owns any other attempt's PENDING workflow too -- inseparable -- this
-// returns ErrAttemptRecoverySharedExecutor without ever acquiring a
-// lock or calling RecoverWorkflows: nothing moves, and whatever else
-// shares that executor stays exactly PENDING.
+// recoverInactiveExecutorForAttempt inspects only attemptID's own
+// workflow_status row (DBOS recovers only by executor ID): not
+// PENDING, or already this Engine's own executor, is a no-op. PENDING
+// under a different, exclusively-owning executor is recovered; shared
+// or still live returns ErrAttemptRecoverySharedExecutor untouched.
 func (e *Engine) recoverInactiveExecutorForAttempt(ctx context.Context, attemptID string) error {
 	var executorID, status string
 	var version sql.NullString
@@ -288,10 +227,7 @@ func (e *Engine) recoverInactiveExecutorForAttempt(ctx context.Context, attemptI
 		return fmt.Errorf("%w: executor %s has a live owner", ErrAttemptRecoverySharedExecutor, executorID)
 	}
 
-	// Re-verify under the lock: a second PENDING workflow may have
-	// landed on this executor between the first check and acquiring its
-	// lock, and the version check (matching recoverInactiveExecutors'
-	// own incompatible-version handling) needs the lock held too.
+	// Re-verify under the lock: a PENDING workflow may have landed since.
 	if err := e.failClosedIfExecutorShared(ctx, executorID, attemptID); err != nil {
 		return errors.Join(err, unlockExecutor(owner))
 	}
@@ -303,9 +239,8 @@ func (e *Engine) recoverInactiveExecutorForAttempt(ctx context.Context, attemptI
 	return errors.Join(err, unlockExecutor(owner))
 }
 
-// failClosedIfExecutorShared returns ErrAttemptRecoverySharedExecutor if
-// executorID owns any PENDING workflow other than attemptID's own, for
-// this application.
+// failClosedIfExecutorShared errors if executorID owns any PENDING
+// workflow other than attemptID's own.
 func (e *Engine) failClosedIfExecutorShared(ctx context.Context, executorID, attemptID string) error {
 	var n int
 	err := e.db.QueryRowContext(ctx,

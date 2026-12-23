@@ -122,9 +122,7 @@ type Engine struct {
 
 	launchOnce sync.Once
 	launchErr  error
-	// sweepOnce/sweepErr gate ensureGenericSweepOnce separately from
-	// launchOnce, so RecoverAttempt winning launchOnce first doesn't
-	// skip the sweep for Start/WaitForEvent/Recover.
+	// sweepOnce gates ensureGenericSweepOnce separately from launchOnce.
 	sweepOnce        sync.Once
 	sweepErr         error
 	prelaunchCheck   func() error
@@ -402,10 +400,8 @@ func (e *Engine) Close() error {
 	return e.cleanup()
 }
 
-// ensureLaunched is Start, WaitForEvent and Recover's shared bootstrap:
-// the one-shot DBOS Launch, then the home-wide sweep -- separately
-// gated so RecoverAttempt winning the Launch race first never skips
-// the sweep for whichever of these three runs it first.
+// ensureLaunched is Start/WaitForEvent/Recover's shared bootstrap: the
+// one-shot Launch, then the home-wide sweep, separately gated.
 func (e *Engine) ensureLaunched() error {
 	if err := e.ensureEngineLaunchedOnly(); err != nil {
 		return err
@@ -413,10 +409,9 @@ func (e *Engine) ensureLaunched() error {
 	return e.ensureGenericSweepOnce()
 }
 
-// ensureEngineLaunchedOnly runs tdbos.Context.Launch exactly once per
-// Engine -- shared by ensureLaunched and RecoverAttempt's own narrower
-// bootstrap. Nothing claimed or recovered here, so winning this race
-// first never by itself decides whether the sweep below ever runs.
+// ensureEngineLaunchedOnly runs tdbos.Context.Launch exactly once,
+// shared by ensureLaunched and RecoverAttempt's narrower bootstrap.
+// Nothing claimed or recovered here.
 func (e *Engine) ensureEngineLaunchedOnly() error {
 	if e.onLaunchAttempt != nil {
 		e.onLaunchAttempt()
@@ -433,11 +428,9 @@ func (e *Engine) ensureEngineLaunchedOnly() error {
 	return e.launchErr
 }
 
-// ensureGenericSweepOnce claims every pending managed attempt and
-// recovers every inactive executor's PENDING workflows, home-wide,
-// exactly once per Engine -- run by Start, WaitForEvent or Recover,
-// never by RecoverAttempt's own per-attempt bootstrap, and gated
-// separately from launchOnce so a later generic caller still runs it.
+// ensureGenericSweepOnce claims pending managed attempts and recovers
+// inactive executors, home-wide, once per Engine -- run by Start,
+// WaitForEvent or Recover, never by RecoverAttempt.
 func (e *Engine) ensureGenericSweepOnce() error {
 	e.sweepOnce.Do(func() {
 		if err := e.claimPendingManaged(); err != nil {

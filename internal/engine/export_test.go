@@ -221,18 +221,14 @@ func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID
 	return n, err
 }
 
-// HasManagedClaimForTest reports whether this Engine currently holds
-// attemptID's own managed-executor lock, letting a test prove
-// ensureLaunchedForAttempt released a claim it had freshly acquired
-// once that attempt's executor recovery failed closed, rather than
-// leaving it abandoned until Close.
+// HasManagedClaimForTest reports whether this Engine holds attemptID's
+// managed-executor lock, so a test can prove a claim was released
+// rather than left abandoned.
 func HasManagedClaimForTest(e *Engine, attemptID string) bool {
 	return e.hasClaim(attemptID)
 }
 
-// ClaimPendingManagedForTest calls claimPendingManagedFor directly, so
-// a test can race many concurrent calls for one attemptID and check
-// freshlyClaimed's exclusivity.
+// ClaimPendingManagedForTest races claimPendingManagedFor directly.
 func ClaimPendingManagedForTest(ctx context.Context, e *Engine, attemptID string) (bool, error) {
 	return e.claimPendingManagedFor(ctx, attemptID)
 }

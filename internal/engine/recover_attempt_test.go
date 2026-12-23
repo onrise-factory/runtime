@@ -18,10 +18,8 @@ import (
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
-// mustOpenEngine opens an Engine over root/store/exec or fails the test,
-// trimming the repeated open-and-check boilerplate every case below
-// needs at least once. label, if non-empty, is folded into the failure
-// message to tell multiple opens in one test apart.
+// mustOpenEngine opens an Engine or fails the test; label, if
+// non-empty, tells multiple opens in one test apart.
 func mustOpenEngine(t *testing.T, root string, store core.Store, exec core.Executor, label string) *engine.Engine {
 	t.Helper()
 	eng, err := engine.Open(context.Background(), root, store, exec)
@@ -34,15 +32,25 @@ func mustOpenEngine(t *testing.T, root string, store core.Store, exec core.Execu
 	return eng
 }
 
-// TestRecoverAttempt_IntentWithoutWorkflow_ResumesOnlyNamedAttempt is
-// RecoverAttempt's positive restart case: two attempts (A and B) both
-// crashed between Start's bookkeeping write and its RunWorkflow call
-// (the same gap TestRecover_IntentWithoutWorkflow_Resumes exercises for
-// the whole-home Recover). A fresh process that knows only about A's
-// run+attempt calls RecoverAttempt for A alone. A resumes to completion
-// through real DBOS; B, parked in the exact same crashed state, is left
-// untouched -- never dispatched, never moved out of core.RunQueued --
-// proving RecoverAttempt never "dispatches B through A".
+// bindManagedAttempt binds attempt as a managed row on eng, collapsing
+// the BindGeneration+BindManagedAttemptForTest pair repeated below.
+func bindManagedAttempt(t *testing.T, root string, eng *engine.Engine, runID string, attempt core.Attempt) uint64 {
+	t.Helper()
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, runID, attempt, generation); err != nil {
+		t.Fatalf("BindManagedAttemptForTest: %v", err)
+	}
+	return generation
+}
+
+// RecoverAttempt's positive restart case: A and B both crashed between
+// Start's bookkeeping write and its RunWorkflow call. A fresh process
+// that knows only A calls RecoverAttempt for A alone; A resumes to
+// completion, B is left untouched -- proving RecoverAttempt never
+// "dispatches B through A".
 func TestRecoverAttempt_IntentWithoutWorkflow_ResumesOnlyNamedAttempt(t *testing.T) {
 	root := t.TempDir()
 	store, err := sqlite.Open(context.Background(), sqlite.WithRoot(root))
@@ -91,10 +99,8 @@ func TestRecoverAttempt_IntentWithoutWorkflow_ResumesOnlyNamedAttempt(t *testing
 	}
 }
 
-// TestRecoverAttempt_RunMismatch_FailsClosedWithoutMutation proves the
-// fail-closed contract: a runID that does not match attemptID's own
-// bookkeeping is rejected before any mutation, including before the
-// missing-workflow dispatch that would otherwise have run.
+// A runID that does not match attemptID's own bookkeeping is rejected
+// before any mutation, including the missing-workflow dispatch.
 func TestRecoverAttempt_RunMismatch_FailsClosedWithoutMutation(t *testing.T) {
 	root, store := openRootedStore(t)
 	exec := &countedExecutor{}
@@ -124,10 +130,7 @@ func TestRecoverAttempt_RunMismatch_FailsClosedWithoutMutation(t *testing.T) {
 	}
 }
 
-// TestRecoverAttempt_UnknownAttempt_FailsClosed proves the other
-// fail-closed case: an attempt ID this package has no bookkeeping row
-// for, and that core.Store never recorded any intent for under the
-// given run either, has nothing to recover.
+// An attempt ID with no bookkeeping row or core.Store intent has nothing to recover.
 func TestRecoverAttempt_UnknownAttempt_FailsClosed(t *testing.T) {
 	root, store := openRootedStore(t)
 	eng := mustOpenEngine(t, root, store, &countedExecutor{}, "")
@@ -140,27 +143,18 @@ func TestRecoverAttempt_UnknownAttempt_FailsClosed(t *testing.T) {
 	}
 }
 
-// TestRecoverAttempt_ManagedOwnershipProvesSafeReplay is
-// TestRecover_ManagedAttemptNeverLaunched_OwnershipProvesSafeReplay's
-// narrow counterpart, over real DBOS: a managed attempt whose launch
-// evidence never crossed authorization is admitted and dispatched by
-// RecoverAttempt alone, with no whole-home Recover call at all.
+// A managed attempt whose launch evidence never crossed authorization
+// is admitted and dispatched by RecoverAttempt alone, no Recover call.
 func TestRecoverAttempt_ManagedOwnershipProvesSafeReplay(t *testing.T) {
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "recover-attempt-managed-fenced")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	generation, err := ownership.BindGeneration(root, string(attempt.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	exec := &countedExecutor{}
 	eng := mustOpenEngine(t, root, store, exec, "")
 	t.Cleanup(func() { _ = eng.Close() })
 
-	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
-		t.Fatalf("bind: %v", err)
-	}
+	generation := bindManagedAttempt(t, root, eng, run.ID, attempt)
 	reserveOwnershipEvidence(t, eng, string(attempt.ID), generation)
 
 	if err := eng.RecoverAttempt(context.Background(), run.ID, string(attempt.ID)); err != nil {
@@ -172,28 +166,19 @@ func TestRecoverAttempt_ManagedOwnershipProvesSafeReplay(t *testing.T) {
 	}
 }
 
-// TestRecoverAttempt_ManagedOwnershipUnresolved_ParksWithoutDispatch is
-// TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile's
-// narrow counterpart: launch evidence that crossed authorization cannot
-// be proven safe to replay, so RecoverAttempt parks the run at
-// needs_reconcile without admitting, dispatching or signalling it --
-// the "fail closed ... on unresolved ownership" requirement.
+// Launch evidence that crossed authorization cannot be proven safe to
+// replay, so RecoverAttempt parks at needs_reconcile without
+// admitting, dispatching or signalling it.
 func TestRecoverAttempt_ManagedOwnershipUnresolved_ParksWithoutDispatch(t *testing.T) {
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "recover-attempt-managed-running")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	generation, err := ownership.BindGeneration(root, string(attempt.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	exec := &countedExecutor{}
 	eng := mustOpenEngine(t, root, store, exec, "")
 	t.Cleanup(func() { _ = eng.Close() })
 
-	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
-		t.Fatalf("bind: %v", err)
-	}
+	generation := bindManagedAttempt(t, root, eng, run.ID, attempt)
 	dir, record := reserveOwnershipEvidence(t, eng, string(attempt.ID), generation)
 	if err := ownership.Launch(context.Background(), dir, record, func() (int, error) { return 424243, nil }); err != nil {
 		t.Fatalf("ownership.Launch: %v", err)
@@ -210,13 +195,10 @@ func TestRecoverAttempt_ManagedOwnershipUnresolved_ParksWithoutDispatch(t *testi
 	}
 }
 
-// TestRecoverAttempt_PendingDecision_RedeliveredWithoutTouchingOtherRun
-// proves the redelivery path stays scoped: attempt A has a decision
-// reserved but never confirmed delivered (the crash gap fix round 4
-// pass 2 documents); attempt B, on a different run, has its own
-// reserved-but-undelivered decision. RecoverAttempt(A) redelivers A's
-// decision and leaves B's reservation exactly as undelivered as it
-// found it.
+// The redelivery path stays scoped: A has a decision reserved but
+// never confirmed delivered; B, on a different run, has its own.
+// RecoverAttempt(A) redelivers A's decision and leaves B's reservation
+// exactly as undelivered as it found it.
 func TestRecoverAttempt_PendingDecision_RedeliveredWithoutTouchingOtherRun(t *testing.T) {
 	root, store := openRootedStore(t)
 	exec := &countedExecutor{}
@@ -261,14 +243,9 @@ func TestRecoverAttempt_PendingDecision_RedeliveredWithoutTouchingOtherRun(t *te
 	}
 }
 
-// TestRecoverAttempt_ValidatesBeforeAnyLaunch proves pass 1 review item
-// (1): a mismatched runID for an attempt row that does exist must be
-// rejected before RecoverAttempt ever triggers this Engine's one-time
-// DBOS bootstrap. If validation ran after ensureLaunched, a fresh Engine
-// would still pay for (and could still be poisoned by) a home-wide
-// Launch/claim pass before ever learning the request was invalid. This
-// proves the opposite: the bootstrap plumbing (onLaunchAttempt's own
-// observation hook) is never even reached.
+// A mismatched runID for an existing attempt row must be rejected
+// before RecoverAttempt ever triggers this Engine's one-time DBOS
+// bootstrap: the observation hook is never even reached.
 func TestRecoverAttempt_ValidatesBeforeAnyLaunch(t *testing.T) {
 	root, store := openRootedStore(t)
 	eng := mustOpenEngine(t, root, store, &countedExecutor{}, "")
@@ -307,6 +284,18 @@ func TestRecoverAttempt_ValidatesBeforeAnyLaunch(t *testing.T) {
 	}
 }
 
+// startGated starts a single gated attempt on eng, collapsing the
+// createRun+attempt+Start triple the fixtures below each repeat.
+func startGated(t *testing.T, store core.Store, eng *engine.Engine, name string) (core.Run, core.Attempt) {
+	t.Helper()
+	run := createRun(t, store, name)
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	if err := eng.Start(context.Background(), run.ID, attempt, "approval"); err != nil {
+		t.Fatalf("Start %s: %v", name, err)
+	}
+	return run, attempt
+}
+
 // mustStartGatedThenClose starts a single gated attempt, confirms it
 // reaches core.RunWaitingApproval (real DBOS PENDING at tdbos.Recv), and
 // closes its Engine, leaving its workflow PENDING under an executor
@@ -314,11 +303,7 @@ func TestRecoverAttempt_ValidatesBeforeAnyLaunch(t *testing.T) {
 func mustStartGatedThenClose(t *testing.T, root string, store core.Store, exec core.Executor, runName string) (core.Run, core.Attempt) {
 	t.Helper()
 	eng := mustOpenEngine(t, root, store, exec, "")
-	run := createRun(t, store, runName)
-	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	if err := eng.Start(context.Background(), run.ID, attempt, "approval"); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	run, attempt := startGated(t, store, eng, runName)
 	if got := getRun(t, store, run.ID).State; got != core.RunWaitingApproval {
 		t.Fatalf("run state after Start = %q, want %q", got, core.RunWaitingApproval)
 	}
@@ -334,43 +319,25 @@ func mustStartGatedThenClose(t *testing.T, root string, store core.Store, exec c
 func mustStartTwoGatedOnOneEngineThenClose(t *testing.T, root string, store core.Store, exec core.Executor, nameA, nameB string) (runA core.Run, attemptA core.Attempt, runB core.Run, attemptB core.Attempt) {
 	t.Helper()
 	eng := mustOpenEngine(t, root, store, exec, "")
-	runA = createRun(t, store, nameA)
-	attemptA = core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	if err := eng.Start(context.Background(), runA.ID, attemptA, "approval"); err != nil {
-		t.Fatalf("Start A: %v", err)
-	}
-	runB = createRun(t, store, nameB)
-	attemptB = core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	if err := eng.Start(context.Background(), runB.ID, attemptB, "approval"); err != nil {
-		t.Fatalf("Start B: %v", err)
-	}
+	runA, attemptA = startGated(t, store, eng, nameA)
+	runB, attemptB = startGated(t, store, eng, nameB)
 	if err := eng.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	return runA, attemptA, runB, attemptB
 }
 
-// mustStartTwoGatedOnDistinctEnginesThenClose starts attemptA, then
-// attemptB on a second Engine opened while the first is still alive --
-// so that Engine's own generic bootstrap (which opportunistically
-// recovers any dead executor home-wide) finds A's executor still live
-// and leaves it alone -- then closes both, leaving A and B PENDING
-// under two genuinely distinct, independently dead executors.
+// mustStartTwoGatedOnDistinctEnginesThenClose starts attemptB on a
+// second Engine opened while the first (A's) is still alive, so its
+// own sweep finds A's executor live and leaves it alone, then closes
+// both -- A and B end up PENDING under two distinct dead executors.
 func mustStartTwoGatedOnDistinctEnginesThenClose(t *testing.T, root string, store core.Store, exec core.Executor, nameA, nameB string) (runA core.Run, attemptA core.Attempt, runB core.Run, attemptB core.Attempt) {
 	t.Helper()
 	engA := mustOpenEngine(t, root, store, exec, "A")
-	runA = createRun(t, store, nameA)
-	attemptA = core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	if err := engA.Start(context.Background(), runA.ID, attemptA, "approval"); err != nil {
-		t.Fatalf("Start A: %v", err)
-	}
+	runA, attemptA = startGated(t, store, engA, nameA)
 
 	engB := mustOpenEngine(t, root, store, exec, "B")
-	runB = createRun(t, store, nameB)
-	attemptB = core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	if err := engB.Start(context.Background(), runB.ID, attemptB, "approval"); err != nil {
-		t.Fatalf("Start B: %v", err)
-	}
+	runB, attemptB = startGated(t, store, engB, nameB)
 
 	if err := engA.Close(); err != nil {
 		t.Fatalf("Close A: %v", err)
@@ -396,11 +363,9 @@ func workflowStatus(t *testing.T, root, attemptID string) string {
 	return status
 }
 
-// TestRecoverAttempt_ExclusiveInactiveExecutor_RecoversAndMakesProgress
-// proves pass 1 review item (2)'s positive half over real DBOS: A's
-// executor dies with the first Engine and owns no other PENDING
-// workflow. RecoverAttempt alone -- no whole-home Recover -- claims and
-// recovers it; A makes real progress to core.RunSucceeded.
+// A's executor dies with the first Engine and owns no other PENDING
+// workflow. RecoverAttempt alone, no Recover, claims and recovers it;
+// A reaches core.RunSucceeded.
 func TestRecoverAttempt_ExclusiveInactiveExecutor_RecoversAndMakesProgress(t *testing.T) {
 	root, store := openRootedStore(t)
 	exec := &countedExecutor{}
@@ -418,12 +383,9 @@ func TestRecoverAttempt_ExclusiveInactiveExecutor_RecoversAndMakesProgress(t *te
 	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
 }
 
-// TestRecoverAttempt_SharedInactiveExecutor_FailsClosedWithoutMutatingB
-// proves pass 1 review item (2)'s negative half: A and B share one dead,
-// inseparable executor. RecoverAttempt(A) must fail closed with
-// ErrAttemptRecoverySharedExecutor rather than recovering the whole
-// executor (which would also replay B): neither row moves off PENDING,
-// neither run's state changes.
+// A and B share one dead, inseparable executor. RecoverAttempt(A) must
+// fail closed with ErrAttemptRecoverySharedExecutor rather than
+// recovering the whole executor (which would also replay B).
 func TestRecoverAttempt_SharedInactiveExecutor_FailsClosedWithoutMutatingB(t *testing.T) {
 	root, store := openRootedStore(t)
 	exec := &countedExecutor{}
@@ -449,13 +411,11 @@ func TestRecoverAttempt_SharedInactiveExecutor_FailsClosedWithoutMutatingB(t *te
 	}
 }
 
-// TestRecoverAttempt_SequentialCallsOnOneEngine_BothMakeProgress proves
-// pass 2 review item (1): A and B have real PENDING workflows under two
-// DISTINCT dead executors. RecoverAttempt(A) then RecoverAttempt(B) on
-// the SAME Engine must each independently claim and recover their own
-// executor -- not return nil for B while leaving it stuck PENDING under
-// its own unclaimed executor, which caching the claim/recovery inside
-// launchOnce's one-shot body did. Both must reach core.RunSucceeded.
+// A and B have real PENDING workflows under two distinct dead
+// executors. RecoverAttempt(A) then RecoverAttempt(B) on the SAME
+// Engine must each independently claim and recover their own
+// executor, not leave B stuck PENDING because the first call cached
+// the claim/recovery inside launchOnce. Both reach core.RunSucceeded.
 func TestRecoverAttempt_SequentialCallsOnOneEngine_BothMakeProgress(t *testing.T) {
 	root, store := openRootedStore(t)
 	exec := &countedExecutor{}
@@ -481,13 +441,11 @@ func TestRecoverAttempt_SequentialCallsOnOneEngine_BothMakeProgress(t *testing.T
 	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runB.ID).State })
 }
 
-// TestRecoverAttempt_SharedExecutorFailure_RetriesCleanlyAfterBCancels
-// proves pass 2 review item (2): RecoverAttempt(A) first fails closed
-// with ErrAttemptRecoverySharedExecutor (A and B share one dead
-// executor) and must not cache that forever, nor abandon any claim it
-// took for A. Cancelling B makes the executor separable again; a retry
-// on the SAME Engine must re-evaluate from scratch and actually recover
-// A (status moves off PENDING) rather than replay the stale failure.
+// RecoverAttempt(A) first fails closed with ErrAttemptRecoverySharedExecutor
+// (A and B share one dead executor) and must not cache that forever,
+// nor abandon any claim it took for A. Cancelling B makes the executor
+// separable again; a retry on the SAME Engine must re-evaluate from
+// scratch and actually recover A, not replay the stale failure.
 func TestRecoverAttempt_SharedExecutorFailure_RetriesCleanlyAfterBCancels(t *testing.T) {
 	root, store := openRootedStore(t)
 	exec := &countedExecutor{}
@@ -525,33 +483,21 @@ func TestRecoverAttempt_SharedExecutorFailure_RetriesCleanlyAfterBCancels(t *tes
 	}
 }
 
-// TestRecoverAttempt_UnrelatedLiveManagedClaim_DoesNotBlockEligibleAttempt
-// proves pass 1 review item (3): managed attempt B's own executor-lock
-// claim is held live by a separate, still-open Engine throughout this
-// test. A fresh Engine recovering unrelated managed attempt A, whose own
-// launch evidence proves safe replay, must not be blocked by B's
-// independent claim: the old, whole-home claimPendingManaged would have
-// failed this call outright the moment it tried (and failed) to claim
-// B too. A reaches core.RunSucceeded; B's own claim and parked state are
-// left exactly as engineLive put them.
+// Managed attempt B's executor-lock claim is held live by a separate,
+// still-open Engine. A fresh Engine recovering unrelated managed A,
+// whose launch evidence proves safe replay, must not be blocked by
+// B's independent claim. A reaches core.RunSucceeded; B's claim and
+// parked state are left exactly as engineLive put them.
 func TestRecoverAttempt_UnrelatedLiveManagedClaim_DoesNotBlockEligibleAttempt(t *testing.T) {
 	root, store := openRootedStore(t)
 
 	runB := createRun(t, store, "recover-attempt-live-claim-b")
 	attemptB := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	genB, err := ownership.BindGeneration(root, string(attemptB.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
 	engineLive := mustOpenEngine(t, root, store, &countedExecutor{}, "live")
 	t.Cleanup(func() { _ = engineLive.Close() })
-	if err := engine.BindManagedAttemptForTest(context.Background(), engineLive, runB.ID, attemptB, genB); err != nil {
-		t.Fatalf("bind B: %v", err)
-	}
-	// No ownership evidence for B: this leaves B parked at
-	// needs_reconcile, but -- critically -- claims B's own
-	// managed-executor lock live, in this still-open Engine, for the
-	// rest of the test.
+	bindManagedAttempt(t, root, engineLive, runB.ID, attemptB)
+	// No ownership evidence for B: parks it at needs_reconcile but
+	// claims its managed-executor lock live for the rest of the test.
 	if err := engineLive.Recover(context.Background()); err != nil {
 		t.Fatalf("Recover (live, claims B): %v", err)
 	}
@@ -561,16 +507,10 @@ func TestRecoverAttempt_UnrelatedLiveManagedClaim_DoesNotBlockEligibleAttempt(t 
 
 	runA := createRun(t, store, "recover-attempt-live-claim-a")
 	attemptA := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	genA, err := ownership.BindGeneration(root, string(attemptA.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
 	exec := &countedExecutor{}
 	engineFresh := mustOpenEngine(t, root, store, exec, "fresh")
 	t.Cleanup(func() { _ = engineFresh.Close() })
-	if err := engine.BindManagedAttemptForTest(context.Background(), engineFresh, runA.ID, attemptA, genA); err != nil {
-		t.Fatalf("bind A: %v", err)
-	}
+	genA := bindManagedAttempt(t, root, engineFresh, runA.ID, attemptA)
 	reserveOwnershipEvidence(t, engineFresh, string(attemptA.ID), genA)
 
 	if err := engineFresh.RecoverAttempt(context.Background(), runA.ID, string(attemptA.ID)); err != nil {
@@ -586,22 +526,13 @@ func TestRecoverAttempt_UnrelatedLiveManagedClaim_DoesNotBlockEligibleAttempt(t 
 	}
 }
 
-// TestRecoverAttempt_ManagedUnadmittedPendingApproval_NeverDeliversDecision
-// proves pass 1 review item (4): a managed attempt admitted (here,
-// forced, exactly as startParkedForAdmission's own existing sibling
-// tests already do) and run in an earlier process reaches
-// core.RunWaitingApproval and has a decision reserved there (Send's own
-// admission guard requires admission before ever reserving one, so this
-// is exactly how such a row arises) -- but a fresh process's admitted
-// map starts empty, and this attempt's generation was never bound via
-// ownership.BindGeneration at all, so proveManagedLaunches's own
-// ownership.ReserveGeneration call reports it fresh and never re-admits
-// it. A real DBOS workflow already exists, parked at tdbos.Recv -- so,
-// unlike the "missing workflow" case, nothing here ever reaches
-// tdbos.RetrieveWorkflow's ErrNonExistentWorkflow branch. RecoverAttempt
-// must still never call deliverAndMarkDecision: the reserved decision
-// stays exactly undelivered (zero DBOS notifications), the step never
-// re-runs, and the run parks at needs_reconcile.
+// A managed attempt admitted (forced) and run in an earlier process
+// reaches core.RunWaitingApproval with a decision reserved there, but a
+// fresh process's admitted map starts empty and its generation was
+// never bound, so proveManagedLaunches never re-admits it. A real
+// workflow already exists, parked at tdbos.Recv. RecoverAttempt must
+// still never deliver the reserved decision: it stays undelivered and
+// the run parks at needs_reconcile.
 func TestRecoverAttempt_ManagedUnadmittedPendingApproval_NeverDeliversDecision(t *testing.T) {
 	root, first, store, run, attempt, exec1, startErr := startParkedForAdmission(t, "recover-attempt-managed-pending-approval", "approval")
 
@@ -708,16 +639,10 @@ func TestRecoverAttempt_ThenRecover_StillClaimsEligibleManagedAttempt(t *testing
 
 	runB := createRun(t, store, "recover-attempt-sweep-b")
 	attemptB := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
-	generation, err := ownership.BindGeneration(root, string(attemptB.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	second := mustOpenEngine(t, root, store, exec, "second")
 	t.Cleanup(func() { _ = second.Close() })
-	if err := engine.BindManagedAttemptForTest(context.Background(), second, runB.ID, attemptB, generation); err != nil {
-		t.Fatalf("bind B: %v", err)
-	}
+	generation := bindManagedAttempt(t, root, second, runB.ID, attemptB)
 	reserveOwnershipEvidence(t, second, string(attemptB.ID), generation)
 
 	if err := second.RecoverAttempt(context.Background(), runA.ID, string(attemptA.ID)); err != nil {
@@ -750,10 +675,8 @@ func TestRecoverAttempt_ThenWaitForEvent_StillRecoversPendingAttempt(t *testing.
 	if err := second.WaitForEvent(context.Background(), runB.ID, string(attemptB.ID)); err != nil {
 		t.Fatalf("WaitForEvent(B) = %v, want nil (the generic sweep must still recover B's dead executor)", err)
 	}
-	// B's workflow checkpoints PENDING again once resumed and re-waiting
-	// at Recv -- that status alone does not prove recovery happened, so
-	// the real proof is that a decision delivered now actually resolves
-	// the run, which only a resumed (not still-orphaned) workflow does.
+	// B re-checkpoints PENDING at Recv once resumed, so the real proof
+	// is that a decision now actually resolves the run.
 	if err := second.Send(context.Background(), runB.ID, "approval", string(attemptB.ID), "alice", true); err != nil {
 		t.Fatalf("Send(B): %v", err)
 	}
