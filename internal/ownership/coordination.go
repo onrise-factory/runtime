@@ -188,9 +188,10 @@ var afterFenceDrainedReply func()
 // an already-fenced row is re-verified the same way first, so a stale
 // identity a fresh Reserve has already superseded can never be mistaken
 // for this record's own current success. ctx is checked again
-// immediately before the only write: cancellation there -- including
-// between the reply's decode and this commit -- reports Reconcile,
-// never a replay-eligible fence.
+// immediately before reporting FencedDecision at all -- on the
+// already-Fenced shortcut exactly as on the one write that first sets
+// it: cancellation there, including between the reply's decode and
+// this decision, reports Reconcile, never a replay-eligible fence.
 func FenceDrained(ctx context.Context, dir string) (Decision, error) {
 	l, err := Acquire(ctx, dir)
 	if err != nil {
@@ -245,17 +246,14 @@ func FenceDrained(ctx context.Context, dir string) (Decision, error) {
 	}
 	verified := reply.Status == drainReplyStatus && reply.HelperPID == r.HelperPID &&
 		reply.HelperStart == r.HelperStart && reply.Identity.PID == r.AgentPID
-	if r.Phase == Fenced {
-		if !verified {
-			return Reconcile, ErrTransition
-		}
-		return FencedDecision, nil
-	}
 	if !verified {
 		return Reconcile, ErrTransition
 	}
 	if err := ctx.Err(); err != nil {
 		return Reconcile, err
+	}
+	if r.Phase == Fenced {
+		return FencedDecision, nil
 	}
 	r.Phase = Fenced
 	if err := l.write(r); err != nil {

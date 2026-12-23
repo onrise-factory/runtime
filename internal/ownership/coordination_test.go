@@ -605,6 +605,73 @@ func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
 	}
 }
 
+// TestFenceDrained_AlreadyFencedRespectsCancellationBeforeDecision closes
+// the gap TestFenceDrained_RespectsCancellationBeforeCommit only proved
+// for the not-yet-fenced branch: the already-Fenced shortcut must obey
+// the same documented contract ("ctx is checked again immediately
+// before... a replay-eligible fence") rather than returning
+// FencedDecision the moment its re-verification reply checks out,
+// before ever consulting ctx.Err(). A first subtest re-verifies with no
+// cancellation at all, as a success control proving this fixture's own
+// genuine, serveGenuineHelper-backed reply really does re-fence when
+// nothing else is wrong -- without it, the cancellation subtest below
+// could pass for the wrong reason (a fixture that never fences at all).
+func TestFenceDrained_AlreadyFencedRespectsCancellationBeforeDecision(t *testing.T) {
+	dir := shortSocketDir(t)
+	r := attempt()
+	realSelf(t, &r)
+	if err := Reserve(context.Background(), dir, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launch(context.Background(), dir, r, func() (int, error) { return 4242, nil }); err != nil {
+		t.Fatal(err)
+	}
+	proven, err := RecoverAuthorized(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := drainWireReply{Status: drainReplyStatus, HelperPID: proven.HelperPID, HelperStart: proven.HelperStart}
+	reply.Identity.PID = proven.AgentPID
+
+	stop := serveGenuineHelper(t, dir, proven, reply)
+	if decision, err := FenceDrained(context.Background(), dir); err != nil || decision != FencedDecision {
+		stop()
+		t.Fatalf("initial fence: %v %v", decision, err)
+	}
+	stop()
+
+	t.Run("success control: uncancelled re-verification still fences", func(t *testing.T) {
+		stop := serveGenuineHelper(t, dir, proven, reply)
+		defer stop()
+		decision, err := FenceDrained(context.Background(), dir)
+		if err != nil || decision != FencedDecision {
+			t.Fatalf("already-fenced re-verification with a live, genuine, uncancelled reply: %v %v", decision, err)
+		}
+	})
+
+	t.Run("cancellation between decode and decision denies replay", func(t *testing.T) {
+		stop := serveGenuineHelper(t, dir, proven, reply)
+		defer stop()
+		ctx, cancel := context.WithCancel(context.Background())
+		afterFenceDrainedReply = cancel
+		defer func() { afterFenceDrainedReply = nil }()
+		decision, err := FenceDrained(ctx, dir)
+		if decision != Reconcile || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled already-fenced re-verification reported success: %v %v", decision, err)
+		}
+	})
+
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	final, err := lock.Read()
+	if err != nil || final.Phase != Fenced || final.AgentPID != 4242 {
+		t.Fatalf("fenced record corrupted by re-verification: %+v %v", final, err)
+	}
+}
+
 func TestCoordinationActor(t *testing.T) {
 	mode := os.Getenv("OWNERSHIP_ACTOR")
 	if mode == "" {
