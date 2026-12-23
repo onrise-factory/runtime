@@ -212,6 +212,42 @@ func OwnershipLaunchDirForTest(e *Engine, attemptID string) (string, error) {
 // distinct messages Send actually delivered to DBOS, independent of
 // this package's own engine_attempts bookkeeping (fix round 4 pass 2,
 // issue 3).
+// DispatchTokenValueForTest extracts ctx's dispatch token as an opaque
+// value, so a test can rebuild a context carrying a genuine token's
+// value but detached from its dispatch's own cancellation chain.
+func DispatchTokenValueForTest(ctx context.Context) any {
+	return ctx.Value(dispatchTokenKey{})
+}
+
+// WithDetachedDispatchTokenForTest embeds token into base, which
+// never itself cancels -- a caller presenting a stale/stolen token
+// value without inheriting the real dispatch's cancellation.
+func WithDetachedDispatchTokenForTest(base context.Context, token any) context.Context {
+	return context.WithValue(base, dispatchTokenKey{}, token)
+}
+
+// DeleteStepExecutionEntryForTest removes attemptID's live stepExecs
+// entry without cancelling its context -- simulating endStepExec's
+// own cleanup, which only deletes the entry, never cancels.
+func DeleteStepExecutionEntryForTest(e *Engine, attemptID string) {
+	e.stepExecs.Delete(attemptID)
+}
+
+// CancelStepExecutionForTest cancels attemptID's live stepExecution
+// context directly, without waiting for the step to unwind.
+func CancelStepExecutionForTest(e *Engine, attemptID string) bool {
+	v, ok := e.stepExecs.Load(attemptID)
+	if !ok {
+		return false
+	}
+	se, ok := v.(*stepExecution)
+	if !ok {
+		return false
+	}
+	se.cancel()
+	return true
+}
+
 func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID string) (int, error) {
 	var n int
 	err := e.db.QueryRowContext(ctx,

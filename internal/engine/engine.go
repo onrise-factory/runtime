@@ -195,10 +195,36 @@ func WithManagedGeneration(generation uint64) Option {
 // stepExecution tracks one attempt's currently executing step, so Cancel
 // can interrupt it: cancel stops core.Executor.Run's context, and done
 // closes once runStep has actually returned (fix round 4, issue 2).
+// token is the one value proving a context genuinely came from this
+// specific, currently in-flight dispatch -- see AdmitStepLaunch. ctx is
+// that same dispatch's own context (the one core.Executor.Run itself
+// received): AdmitStepLaunch re-checks ctx.Err() through this trusted,
+// e.stepExecs-held reference, not only the caller-supplied ctx
+// argument, so a cancellation already delivered to the genuine dispatch
+// is still caught even if a caller presents a detached context that
+// merely carries the same token value but never itself cancels.
 type stepExecution struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	token  *dispatchToken
+	ctx    context.Context
 }
+
+// dispatchToken is engine-issued, inseparable authority for one
+// attempt's one currently in-flight step dispatch: beginStepExec embeds
+// a fresh instance into the context core.Executor.Run itself receives,
+// and stores the same pointer on stepExecs. AdmitStepLaunch requires an
+// exact pointer match against the live stepExecs entry for the named
+// attempt -- so admission is reachable only from inside the actual
+// engine-dispatched call for that attempt's current invocation, never
+// from an unrelated context, a stale one from a step that already
+// returned (beginStepExec's cleanup deletes the stepExecs entry), or by
+// supplying a different attemptID than the token's own.
+type dispatchToken struct {
+	attemptID string
+}
+
+type dispatchTokenKey struct{}
 
 // attemptRow is this package's own bookkeeping for one attempt, stored in
 // a table it owns in the shared onrise.db file (never in core.Store's own
@@ -1160,7 +1186,9 @@ func (e *Engine) defaultWorkDir(runID string) string {
 // 4, issue 2).
 func (e *Engine) beginStepExec(attemptID string) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
-	se := &stepExecution{cancel: cancel, done: make(chan struct{})}
+	token := &dispatchToken{attemptID: attemptID}
+	ctx = context.WithValue(ctx, dispatchTokenKey{}, token)
+	se := &stepExecution{cancel: cancel, done: make(chan struct{}), token: token, ctx: ctx}
 	e.stepExecs.Store(attemptID, se)
 	return ctx, func() {
 		e.stepExecs.Delete(attemptID)
