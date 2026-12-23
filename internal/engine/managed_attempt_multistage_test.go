@@ -492,3 +492,107 @@ func TestRecover_EmptyGitRepoForLaterStageStillAdmits(t *testing.T) {
 		t.Fatalf("executor calls = %d, want 1 (stage 1 is legitimately unreached, never committed; it must still admit and replay)", n)
 	}
 }
+
+// TestRecover_CorruptedHeadWithStageEvidenceOnAnotherRefFailsClosed
+// proves durableStageCommitted's rev-parse-failure branch: a corrupted
+// HEAD (pointed at a branch that was never created) fails
+// "rev-parse --verify -q HEAD" with the exact same exit code as a
+// genuinely unborn repo (both exit 1 with -q's message suppressed), so
+// the exit code alone can never tell the two apart. The stage-1
+// commit here stays fully reachable through the original branch ref
+// HEAD used to point to -- real evidence durableStageCommitted must
+// not silently discard just because HEAD itself broke.
+func TestRecover_CorruptedHeadWithStageEvidenceOnAnotherRefFailsClosed(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "corrupt-head-stage-evidence")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &multiStepExecutor{steps: []string{"0/run_agent", "1/run_agent"}}
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	workDir := t.TempDir()
+	engine.SetWorkDirForTest(eng, func(string) string { return workDir })
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatal(err)
+	}
+	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
+	if _, err := shimRunGit(workDir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shimRunGit(workDir, "commit", "-q", "--allow-empty", "-m", "Onrise-Attempt: "+string(attempt.ID)+"\n\nOnrise-Stage: 1"); err != nil {
+		t.Fatal(err)
+	}
+	// Point HEAD at a branch that was never created; the commit above
+	// stays, untouched, on the branch HEAD used to point to.
+	if err := os.WriteFile(filepath.Join(workDir, ".git", "HEAD"), []byte("ref: refs/heads/onrise-missing-branch\n"), 0o644); err != nil { //nolint:gosec // workDir is this test's own t.TempDir()
+		t.Fatal(err)
+	}
+	if _, err := shimRunGit(workDir, "rev-parse", "--verify", "-q", "HEAD"); err == nil {
+		t.Fatal("test setup: rev-parse HEAD must fail after corrupting HEAD, or this test proves nothing")
+	}
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n := exec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (a corrupted HEAD must never be mistaken for a never-committed worktree when the stage's own commit is still reachable on another ref)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_GitUnavailableForLaterStageFailsClosed proves the other
+// half of the same rev-parse-failure branch: when git itself cannot
+// even run (here, no "git" on PATH), that is not evidence of
+// anything and must never be read as "nothing was committed." The
+// failure is scoped to this test process only, via t.Setenv, which
+// os/exec's own PATH lookup consults and which testing restores
+// automatically once this test ends.
+func TestRecover_GitUnavailableForLaterStageFailsClosed(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "git-unavailable-stage-evidence")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &multiStepExecutor{steps: []string{"0/run_agent", "1/run_agent"}}
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	workDir := t.TempDir()
+	engine.SetWorkDirForTest(eng, func(string) string { return workDir })
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatal(err)
+	}
+	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
+	if _, err := shimRunGit(workDir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shimRunGit(workDir, "commit", "-q", "--allow-empty", "-m", "Onrise-Attempt: "+string(attempt.ID)+"\n\nOnrise-Stage: 1"); err != nil {
+		t.Fatal(err)
+	}
+	// Hide git from this test process only, after the fixture above is
+	// built with the real PATH; t.Setenv restores the real PATH once
+	// this test ends, so nothing outside it ever sees the change.
+	t.Setenv("PATH", t.TempDir())
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n := exec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (an unusable git binary must never be mistaken for proof that nothing was committed)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
+	}
+}
