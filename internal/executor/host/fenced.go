@@ -18,7 +18,14 @@ import (
 // construction, WithFencedLaunch) or this call's own deriveFencedLaunch
 // result (WithFencedHome) -- never read from e directly, so a fresh
 // per-attempt derivation can never be confused with another call's.
-func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, fenced *fencedLaunch) (core.StepResult, error) {
+//
+// onAuthorized, when non-nil, runs exactly once procs.LaunchFenced's own
+// ownership.Reserve has already authorized this call's launch as the
+// sole, non-duplicate one for fenced.dir -- never before. RunGranted
+// defers its metadata write to it: a rejected duplicate, or the losing
+// side of a concurrent race, returns above before onAuthorized runs. If
+// onAuthorized itself fails, the already-started launch is stopped.
+func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, fenced *fencedLaunch, onAuthorized func() error) (core.StepResult, error) {
 	if fenced.dir == "" || fenced.probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: missing trusted launch configuration", ErrFencedStartup)
 	}
@@ -52,6 +59,17 @@ func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exe
 			return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, startErr)
 		}
 		return core.StepResult{}, errors.Join(fmt.Errorf("%w: %w", ErrFencedStartup, startErr), out.CleanupErr, out.ExitErr)
+	}
+
+	if onAuthorized != nil {
+		if err := onAuthorized(); err != nil {
+			stop()
+			out := <-outcomeDone
+			_ = h.Stdin.Close()
+			_ = h.Stdout.Close()
+			_ = h.Stderr.Close()
+			return core.StepResult{}, errors.Join(fmt.Errorf("host: %w", err), out.CleanupErr, out.ExitErr)
+		}
 	}
 
 	stdinDone := make(chan struct{})

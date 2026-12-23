@@ -135,8 +135,12 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 		// every attempt, not just the current one; landing it before
 		// those are true would self-admit managed attempts no real
 		// launch evidence will ever back.
-		_, err := ownership.BindGeneration(p.options.Home, attemptID)
-		return err
+		generation, err := ownership.BindGeneration(p.options.Home, attemptID)
+		if err != nil {
+			return err
+		}
+		exec.generation = generation // the one value compositeExecutor mints per-step grants from
+		return nil
 	}))
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)

@@ -281,7 +281,7 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		}
 	}
 	if fenced != nil {
-		return e.runFenced(ctx, input, cmd, cliVersion, fenced)
+		return e.runFenced(ctx, input, cmd, cliVersion, fenced, nil)
 	}
 
 	// Plain os.Pipe() pairs, owned entirely by us, rather than

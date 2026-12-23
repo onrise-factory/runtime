@@ -2,59 +2,40 @@ package pipeline
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/executor/host"
-	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/pipeline/grant"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // GrantedAgent is the production Agent for a managed attempt's real host
-// launch: a thin bridge from a *host.Executor, constructed with
-// host.WithFencedHome, into this package's own Agent interface -- the
-// production counterpart of the test-only executorAdapter, which hands
-// Exec.Run every input string verbatim and trusts them alone.
-//
-// Every call mints a fresh ownership.StepGrant scoped to exactly this
-// call's own RunID/AttemptID/StepID, using whatever generation is
-// already durably bound for that attempt (never a value GrantedAgent
-// invents), and hands that grant to Exec.RunGranted directly as a call
-// argument -- never stored on Exec itself, never reused for another
-// call. A GrantedAgent carries no per-attempt state of its own, so one
-// instance is safe to share across every attempt a Pipeline runs.
+// launch: a thin bridge from a *host.Executor into this package's Agent
+// interface. It never mints its own authorization: Run, required by the
+// Agent interface, always refuses; the only legitimate entry to Exec is
+// RunStep, called exclusively by compositeExecutor with a grant it
+// minted via internal/pipeline/internal/mint, which GrantedAgent cannot import.
 type GrantedAgent struct {
 	Exec *host.Executor
 }
 
 var _ Agent = (*GrantedAgent)(nil)
 
-// Run implements this package's Agent interface. The identity callback is
-// never invoked: a fenced launch's replay evidence lives entirely in its
-// own ownership.Record (see ownership_recovery.go), not the
-// identitiesFile mechanism the unfenced path uses, so there is nothing
-// here for the callback to usefully receive.
-func (a *GrantedAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.Identity)) (core.StepResult, error) {
-	home := a.Exec.FencedHome()
-	if home == "" {
-		return core.StepResult{}, fmt.Errorf("%w: fenced home must not be empty", host.ErrFencedStartup)
-	}
-	// Minting looks up the attempt's own durable generation independently
-	// of whatever Pipeline.Run's prelaunch check once saw: if nothing was
-	// ever bound (fresh == true), there is no legitimate grant to mint at
-	// all, and this call must never be the one to mint it -- that would
-	// let an ordinary agent launch self-admit the very proof RunGranted
-	// is supposed to check against.
-	generation, fresh, err := ownership.ReserveGeneration(home, input.AttemptID)
-	if err != nil {
-		return core.StepResult{}, err
-	}
-	if fresh {
-		return core.StepResult{}, fmt.Errorf("%w: attempt %s has no durably bound generation yet", ownership.ErrNoStepGrant, input.AttemptID)
-	}
-	grant, err := ownership.MintStepGrant(input.RunID, input.AttemptID, input.StepID, generation)
-	if err != nil {
-		return core.StepResult{}, err
-	}
-	return a.Exec.RunGranted(ctx, input, grant)
+// errGrantedAgentRequiresGrant is returned by Run: GrantedAgent has no
+// way to obtain a trusted grant from the plain Agent interface's own
+// arguments, and must never fabricate one to compensate.
+var errGrantedAgentRequiresGrant = errors.New("pipeline: GrantedAgent requires a trusted grant; call RunStep via compositeExecutor, not Run")
+
+// Run always fails: see errGrantedAgentRequiresGrant.
+func (a *GrantedAgent) Run(context.Context, core.StepInput, func(procs.Identity)) (core.StepResult, error) {
+	return core.StepResult{}, errGrantedAgentRequiresGrant
+}
+
+// RunStep is the grant-bound entry point: g must already name exactly
+// input's own run, attempt and step. a.Exec.RunGranted independently
+// re-verifies g against home's own durable generation before anything
+// runs; RunStep itself trusts nothing about g beyond passing it through.
+func (a *GrantedAgent) RunStep(ctx context.Context, input core.StepInput, g grant.Grant) (core.StepResult, error) {
+	return a.Exec.RunGranted(ctx, input, g)
 }

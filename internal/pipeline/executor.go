@@ -2,12 +2,14 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/pipeline/internal/mint"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -27,6 +29,32 @@ type compositeExecutor struct {
 	runID   string
 	attempt core.Attempt
 	reason  string
+
+	// generation is set exactly once, by Pipeline.Run's own prelaunch
+	// check, right after it durably binds this attempt's generation --
+	// before DBOS Launch ever runs.
+	generation uint64
+}
+
+// grantedRunner is implemented by *GrantedAgent. compositeExecutor mints
+// a grant only for an Agent that satisfies this interface; any other
+// Agent keeps using the plain, grant-less Run.
+type grantedRunner interface {
+	RunStep(ctx context.Context, input core.StepInput, g mint.Grant) (core.StepResult, error)
+}
+
+// runGrantedStep mints the one grant authorizing exactly input's own
+// run/attempt/step, using e.generation, and hands it to granted.RunStep.
+// No other caller, anywhere, can produce an equivalent value.
+func (e *compositeExecutor) runGrantedStep(ctx context.Context, granted grantedRunner, input core.StepInput) (core.StepResult, error) {
+	if e.generation == 0 {
+		return core.StepResult{}, errors.New("pipeline: managed attempt has no durably bound generation")
+	}
+	g, err := mint.Mint(input.RunID, input.AttemptID, input.StepID, e.generation)
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	return granted.RunStep(ctx, input, g)
 }
 
 // ManagedLaunchSteps is the durable stage order the engine records before
@@ -78,16 +106,23 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 					continue
 				}
 				agentCtx, cancel := context.WithCancel(ctx)
-				var saveErr error
-				result, err := e.options.Agent.Run(agentCtx, core.StepInput{
+				stepInput := core.StepInput{
 					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
 					RunID: e.runID, StepID: strconv.Itoa(i) + "/" + string(kind), AttemptID: string(e.attempt.ID),
-				}, func(id procs.Identity) {
-					saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
-					if saveErr != nil {
-						cancel()
-					}
-				})
+				}
+				var saveErr error
+				var result core.StepResult
+				var err error
+				if granted, ok := e.options.Agent.(grantedRunner); ok {
+					result, err = e.runGrantedStep(agentCtx, granted, stepInput)
+				} else {
+					result, err = e.options.Agent.Run(agentCtx, stepInput, func(id procs.Identity) {
+						saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
+						if saveErr != nil {
+							cancel()
+						}
+					})
+				}
 				cancel()
 				identityPath, pathErr := attemptFile(e.options.Home, e.runID, string(e.attempt.ID), identitiesFile)
 				if pathErr != nil {
