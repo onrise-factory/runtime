@@ -682,3 +682,134 @@ func TestRecoverAttempt_ThenWaitForEvent_StillRecoversPendingAttempt(t *testing.
 	}
 	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, runB.ID).State })
 }
+
+// A concurrent RecoverAttempt(A) must block entirely while another one
+// for the SAME attempt holds the per-attempt recovery lock, so a
+// failing caller's release can never land in the middle of a
+// concurrent caller's in-flight or completed success. Managed A and B
+// start inseparable; B cancelling makes A eligible.
+func TestRecoverAttempt_ConcurrentCallsForSameAttempt_SerializeClaimAndRelease(t *testing.T) {
+	root, store := openRootedStore(t)
+	exec := &countedExecutor{}
+	runA, attemptA, runB, attemptB := mustStartTwoGatedOnOneEngineThenClose(t, root, store, exec, "recover-attempt-concurrent-a", "recover-attempt-concurrent-b")
+
+	second := mustOpenEngine(t, root, store, exec, "second")
+	t.Cleanup(func() { _ = second.Close() })
+	if err := engine.MarkManagedForTest(context.Background(), second, string(attemptA.ID), 13); err != nil {
+		t.Fatalf("MarkManagedForTest: %v", err)
+	}
+
+	locked := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	engine.SetAttemptRecoveryLockedHookForTest(second, func(id string) {
+		if id == string(attemptA.ID) {
+			once.Do(func() { close(locked) })
+			<-resume
+		}
+	})
+
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- second.RecoverAttempt(context.Background(), runA.ID, string(attemptA.ID)) }()
+
+	<-locked
+	if engine.TryLockAttemptRecoveryForTest(second, string(attemptA.ID)) {
+		t.Fatal("a second caller could lock A's recovery while the first still holds it")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- second.RecoverAttempt(context.Background(), runA.ID, string(attemptA.ID)) }()
+	select {
+	case early := <-secondDone:
+		t.Fatalf("concurrent RecoverAttempt(A) = %v, returned before the first caller released the per-attempt lock", early)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(resume)
+	if err := <-firstErr; !errors.Is(err, engine.ErrAttemptRecoverySharedExecutor) {
+		t.Fatalf("first RecoverAttempt(A) = %v, want ErrAttemptRecoverySharedExecutor", err)
+	}
+	if err := <-secondDone; !errors.Is(err, engine.ErrAttemptRecoverySharedExecutor) {
+		t.Fatalf("second RecoverAttempt(A) = %v, want ErrAttemptRecoverySharedExecutor", err)
+	}
+	if engine.HasManagedClaimForTest(second, string(attemptA.ID)) {
+		t.Fatal("A's claim left held after both concurrent callers failed closed")
+	}
+
+	waitingB := getRun(t, store, runB.ID)
+	if err := second.Cancel(context.Background(), runB.ID, attemptB, waitingB.Version); err != nil {
+		t.Fatalf("Cancel(B): %v", err)
+	}
+	if err := second.RecoverAttempt(context.Background(), runA.ID, string(attemptA.ID)); err != nil {
+		t.Fatalf("RecoverAttempt(A) after B cancels: %v", err)
+	}
+	if status := workflowStatus(t, root, string(attemptA.ID)); status == "PENDING" {
+		t.Fatal("workflow A still PENDING after a successful retry: executor was never actually recovered")
+	}
+	if !engine.HasManagedClaimForTest(second, string(attemptA.ID)) {
+		t.Fatal("A's claim must still be held by the engine that recovered it")
+	}
+
+	third := mustOpenEngine(t, root, store, exec, "third")
+	t.Cleanup(func() { _ = third.Close() })
+	if fresh, cerr := engine.ClaimPendingManagedForTest(context.Background(), third, string(attemptA.ID)); cerr == nil && fresh {
+		t.Fatal("a competing engine claimed A while the successful engine still holds it")
+	}
+}
+
+// WaitForEvent must register its waiter before its own generic sweep
+// can resume B's dead executor straight to an approval signal: pausing
+// the signal (via the existing test-only hooks) right as it fires and
+// checking registration at that exact instant proves this regardless
+// of whether the resume happens synchronously or on a later goroutine.
+func TestRecoverAttempt_WaitForEventRegistersBeforeGenericSweepCanSignal(t *testing.T) {
+	root, store := openRootedStore(t)
+	run, attempt := startManagedMidFlight(t, root, store, "waitforevent-register-before-sweep")
+
+	second, err := engine.Open(context.Background(), root, store, &countedExecutor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+
+	var registered atomic.Bool
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	releaseSignal := func() { once.Do(func() { close(release) }) }
+	defer releaseSignal()
+
+	engine.SetWaitRegisteredHookForTest(second, func(id string) {
+		if id == string(attempt.ID) {
+			registered.Store(true)
+		}
+	})
+	engine.SetWaitSignalHookForTest(second, func(id string, waiting bool) {
+		if id == string(attempt.ID) && waiting {
+			close(arrived)
+			<-release
+		}
+	})
+
+	result := make(chan error, 1)
+	go func() { result <- second.WaitForEvent(context.Background(), run.ID, string(attempt.ID)) }()
+
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the generic sweep never resumed B to its approval checkpoint")
+	}
+	if !registered.Load() {
+		t.Fatal("B's checkpoint signalled before WaitForEvent registered its waiter: the signal would have been dropped")
+	}
+	releaseSignal()
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("WaitForEvent = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForEvent did not return after the signal was released")
+	}
+}

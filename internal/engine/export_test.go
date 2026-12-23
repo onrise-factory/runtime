@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -231,4 +232,23 @@ func HasManagedClaimForTest(e *Engine, attemptID string) bool {
 // ClaimPendingManagedForTest races claimPendingManagedFor directly.
 func ClaimPendingManagedForTest(ctx context.Context, e *Engine, attemptID string) (bool, error) {
 	return e.claimPendingManagedFor(ctx, attemptID)
+}
+
+// SetAttemptRecoveryLockedHookForTest fires once ensureLaunchedForAttempt
+// has acquired attemptID's per-attempt recovery lock, letting a test
+// pause one caller there and prove a concurrent second one blocks.
+func SetAttemptRecoveryLockedHookForTest(e *Engine, hook func(string)) {
+	e.onAttemptRecoveryLockedForTest = hook
+}
+
+// TryLockAttemptRecoveryForTest reports whether attemptID's per-attempt
+// recovery lock is free right now, releasing it immediately if so.
+func TryLockAttemptRecoveryForTest(e *Engine, attemptID string) bool {
+	v, _ := e.recoveryLocks.LoadOrStore(attemptID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	if !mu.TryLock() {
+		return false
+	}
+	mu.Unlock()
+	return true
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
 
@@ -125,6 +126,12 @@ func (e *Engine) ensureLaunchedForAttempt(ctx context.Context, attemptID string)
 	if err := e.ensureEngineLaunchedOnly(); err != nil {
 		return err
 	}
+	unlock := e.lockAttemptRecovery(attemptID)
+	defer unlock()
+	if e.onAttemptRecoveryLockedForTest != nil {
+		e.onAttemptRecoveryLockedForTest(attemptID)
+	}
+
 	freshlyClaimed, err := e.claimPendingManagedFor(ctx, attemptID)
 	if err != nil {
 		return err
@@ -136,6 +143,18 @@ func (e *Engine) ensureLaunchedForAttempt(ctx context.Context, attemptID string)
 		return err
 	}
 	return nil
+}
+
+// lockAttemptRecovery serializes ensureLaunchedForAttempt's whole
+// claim-recover-release sequence per attemptID: two concurrent
+// RecoverAttempt(attemptID) calls can no longer interleave such that
+// one's failure releases a claim the other's in-flight or completed
+// success now depends on. Unrelated attempts never share a lock.
+func (e *Engine) lockAttemptRecovery(attemptID string) func() {
+	v, _ := e.recoveryLocks.LoadOrStore(attemptID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // claimPendingManagedFor is claimPendingManaged's single-attempt

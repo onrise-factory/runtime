@@ -123,13 +123,14 @@ type Engine struct {
 	launchOnce sync.Once
 	launchErr  error
 	// sweepOnce gates ensureGenericSweepOnce separately from launchOnce.
-	sweepOnce        sync.Once
-	sweepErr         error
-	prelaunchCheck   func() error
-	onLaunchAttempt  func()
-	onWaitSignal     func(string, waitSignal)
-	onWaitSignalDone func(string, waitSignal)
-	onWaitRegistered func(string)
+	sweepOnce                      sync.Once
+	sweepErr                       error
+	prelaunchCheck                 func() error
+	onLaunchAttempt                func()
+	onWaitSignal                   func(string, waitSignal)
+	onWaitSignalDone               func(string, waitSignal)
+	onWaitRegistered               func(string)
+	onAttemptRecoveryLockedForTest func(string)
 
 	waiters   sync.Map // map[string]chan waitSignal
 	stepExecs sync.Map // map[string]*stepExecution
@@ -139,6 +140,11 @@ type Engine struct {
 	admitted sync.Map
 	claimsMu sync.Mutex
 	claims   map[string]*os.File
+	// recoveryLocks serializes ensureLaunchedForAttempt per attemptID
+	// (map[string]*sync.Mutex), so concurrent RecoverAttempt calls for
+	// the SAME attempt can never interleave their claim, recovery and
+	// release -- without serializing unrelated attempts.
+	recoveryLocks sync.Map
 
 	// managedGeneration, set by WithManagedGeneration, is the durable
 	// generation (ownership.BindGeneration's own value) this Engine's one
@@ -740,17 +746,24 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 // interrupted (a fresh process, after Recover's own Launch already
 // replayed it).
 func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID string) error {
-	if err := e.ensureLaunched(); err != nil {
+	// Register before the generic sweep below can recover attemptID's
+	// own dead executor and resume it straight to a checkpoint signal:
+	// registering after would risk that signal firing with nobody yet
+	// listening, dropped forever (fix round 4 pass 4, blocker 2).
+	if err := e.ensureEngineLaunchedOnly(); err != nil {
 		return err
 	}
+	ch := e.registerWaiter(attemptID)
+	defer e.waiters.Delete(attemptID)
+
 	if done, err := e.reportIfTerminal(attemptID); err != nil {
 		return err
 	} else if done {
 		return nil
 	}
-
-	ch := e.registerWaiter(attemptID)
-	defer e.waiters.Delete(attemptID)
+	if err := e.ensureGenericSweepOnce(); err != nil {
+		return err
+	}
 
 	select {
 	case sig := <-ch:
