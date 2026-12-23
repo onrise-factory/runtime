@@ -115,26 +115,32 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	exec := &compositeExecutor{options: p.options, factory: load.Factory, runID: runID, attempt: attempt}
 	attemptID := string(attempt.ID)
 	eng, err := engine.Open(ctx, p.options.Home, p.options.Store, exec, engine.WithPrelaunchCheck(func() error {
-		// Factory #100 Gate 2: bind this attempt's generation, durably,
-		// before DBOS ever launches. exec.admitter's AdmitStepLaunch (set
-		// below) reads this file back read-only, never re-minting it.
+		// Factory #100 Gate 2: bind this attempt's own generation,
+		// durably, before DBOS ever launches its workflow. This only
+		// mints and persists the value (ownership.BindGeneration is
+		// never itself a replay or a signal); the engine's own
+		// managed-attempt binding and the host's later real launch, once
+		// activated, read this same file back instead of minting an
+		// independent one. A failure here -- including ctx already being
+		// cancelled -- leaves ensureLaunched's launchOnce holding the
+		// error, so DBOS's own Launch never runs and nothing executes.
 		//
 		// Deferred here, deliberately: wiring WithManagedGeneration and
 		// WithOriginatingAttempt into this call -- so every Pipeline.Run
-		// self-admits a managed attempt by default -- is Factory #100's
-		// next atomic activation, not this change: it depends on a real
-		// production Agent wired to the fenced host launch and on replay
-		// safety covering every attempt, not just this one.
+		// self-admits a managed attempt by default, with no flag -- is
+		// Factory #100's next atomic activation, not this change. It
+		// depends on a real production Agent actually wired to the
+		// fenced host launch (executor.Select's level 0 still defaults
+		// to the legacy unfenced path) and on replay safety that covers
+		// every attempt, not just the current one; landing it before
+		// those are true would self-admit managed attempts no real
+		// launch evidence will ever back.
 		_, err := ownership.BindGeneration(p.options.Home, attemptID)
 		return err
 	}))
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}
-	// exec.admitter is the one trusted source runGrantedStep may mint a
-	// grant from: this attempt's own live *engine.Engine, never a value
-	// cached ahead of time. See AdmitStepLaunch for what it verifies.
-	exec.admitter = eng
 	defer func() {
 		if err := eng.Close(); err != nil {
 			if errors.Is(err, engine.ErrShutdownIncomplete) {

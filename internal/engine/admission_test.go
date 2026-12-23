@@ -32,14 +32,16 @@ func newAdmissionTestEngine(t *testing.T, exec core.Executor) (*engine.Engine, c
 	return eng, store, home
 }
 
-// startedAttempt starts a real attempt through eng -- so the Store's own
-// attempts row genuinely exists, exactly as AdmitStepLaunch requires --
-// and returns it.
+// startedAttempt starts a real attempt through eng with an approval gate
+// -- so the Store's own attempts row genuinely exists, exactly as
+// AdmitStepLaunch requires, but the run stops at RunWaitingApproval
+// rather than completing to a terminal state, leaving it eligible for a
+// further step's admission.
 func startedAttempt(t *testing.T, eng *engine.Engine, store core.Store, runID string) core.Attempt {
 	t.Helper()
 	run := createRun(t, store, runID)
 	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}
-	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
+	if err := eng.Start(context.Background(), run.ID, attempt, "approval-gate"); err != nil {
 		t.Fatal(err)
 	}
 	return attempt
@@ -66,6 +68,29 @@ func TestAdmitStepLaunch_RejectsAMismatchedRunOrBaseCommit(t *testing.T) {
 	}
 }
 
+// TestAdmitStepLaunch_RejectsATerminalRun proves a cancelled, succeeded
+// or failed run never admits a further step, even with a matching
+// Store row, bound generation and canonical step -- closing the
+// non-current/cancelled/finished gap, not just the foreign-step one.
+func TestAdmitStepLaunch_RejectsATerminalRun(t *testing.T) {
+	eng, store, home := newAdmissionTestEngine(t, &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}})
+	run := createRun(t, store, "run1")
+	attempt := core.Attempt{ID: core.NewAttemptID(), BaseCommit: "deadbeef", StartedAt: time.Now().UTC()}
+	if err := eng.Start(context.Background(), run.ID, attempt, ""); err != nil {
+		t.Fatal(err)
+	}
+	got := getRun(t, store, run.ID)
+	if !got.State.IsTerminal() {
+		t.Fatalf("run state = %q, want a terminal state before testing rejection", got.State)
+	}
+	if _, err := ownership.BindGeneration(home, string(attempt.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.AdmitStepLaunch(context.Background(), "run1", string(attempt.ID), attempt.BaseCommit, "run_agent"); err == nil {
+		t.Fatal("want rejection for a terminal (succeeded) run")
+	}
+}
+
 func TestAdmitStepLaunch_RejectsAnUnboundGenerationWithoutMintingOne(t *testing.T) {
 	eng, store, home := newAdmissionTestEngine(t, &fakeExecutor{result: core.StepResult{Status: core.StepSucceeded}})
 	attempt := startedAttempt(t, eng, store, "run1")
@@ -85,7 +110,7 @@ func TestAdmitStepLaunch_RejectsANonCanonicalStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := eng.AdmitStepLaunch(context.Background(), "run1", string(attempt.ID), attempt.BaseCommit, "99/not_a_real_step"); err == nil {
-		t.Fatal("want rejection for a step this attempt never declared")
+		t.Fatal("want rejection for a step this attempt never declared (a foreign step)")
 	}
 }
 
@@ -114,11 +139,11 @@ func TestAdmitStepLaunch_SucceedsAndReturnsTheDurableGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	generation, err := eng.AdmitStepLaunch(context.Background(), "run1", string(attempt.ID), attempt.BaseCommit, "run_agent")
+	admission, err := eng.AdmitStepLaunch(context.Background(), "run1", string(attempt.ID), attempt.BaseCommit, "run_agent")
 	if err != nil {
 		t.Fatalf("AdmitStepLaunch: %v", err)
 	}
-	if generation != bound {
-		t.Fatalf("generation = %d, want %d", generation, bound)
+	if admission.Generation() != bound {
+		t.Fatalf("generation = %d, want %d", admission.Generation(), bound)
 	}
 }

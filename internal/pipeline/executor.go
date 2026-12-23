@@ -2,14 +2,12 @@ package pipeline
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
-	"github.com/onrise-factory/runtime/internal/pipeline/internal/mint"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -29,45 +27,6 @@ type compositeExecutor struct {
 	runID   string
 	attempt core.Attempt
 	reason  string
-
-	// admitter is set once, by Pipeline.Run right after engine.Open
-	// succeeds: a live *engine.Engine, the one trusted source
-	// runGrantedStep may mint a grant from. AdmitStepLaunch re-verifies
-	// genuine Store-backed admission on every call -- never a value
-	// cached ahead of time.
-	admitter stepAdmitter
-}
-
-// stepAdmitter is satisfied by *engine.Engine without importing its
-// heavy dependencies into mint/grant/host: only the resulting opaque
-// mint.Grant crosses those boundaries, never engine.Engine itself.
-type stepAdmitter interface {
-	AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (uint64, error)
-}
-
-// grantedRunner is implemented by *GrantedAgent. compositeExecutor mints
-// a grant only for an Agent that satisfies this interface; any other
-// Agent keeps using the plain, grant-less Run.
-type grantedRunner interface {
-	RunStep(ctx context.Context, input core.StepInput, g mint.Grant) (core.StepResult, error)
-}
-
-// runGrantedStep asks e.admitter to admit exactly input's own
-// run/attempt/step before minting the one grant authorizing it, then
-// hands that grant to granted.RunStep.
-func (e *compositeExecutor) runGrantedStep(ctx context.Context, granted grantedRunner, input core.StepInput) (core.StepResult, error) {
-	if e.admitter == nil {
-		return core.StepResult{}, errors.New("pipeline: managed attempt has no engine admission available")
-	}
-	generation, err := e.admitter.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, e.attempt.BaseCommit, input.StepID)
-	if err != nil {
-		return core.StepResult{}, fmt.Errorf("pipeline: step not admitted: %w", err)
-	}
-	g, err := mint.Mint(input.RunID, input.AttemptID, input.StepID, generation)
-	if err != nil {
-		return core.StepResult{}, err
-	}
-	return granted.RunStep(ctx, input, g)
 }
 
 // ManagedLaunchSteps is the durable stage order the engine records before
@@ -119,23 +78,16 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 					continue
 				}
 				agentCtx, cancel := context.WithCancel(ctx)
-				stepInput := core.StepInput{
+				var saveErr error
+				result, err := e.options.Agent.Run(agentCtx, core.StepInput{
 					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
 					RunID: e.runID, StepID: strconv.Itoa(i) + "/" + string(kind), AttemptID: string(e.attempt.ID),
-				}
-				var saveErr error
-				var result core.StepResult
-				var err error
-				if granted, ok := e.options.Agent.(grantedRunner); ok {
-					result, err = e.runGrantedStep(agentCtx, granted, stepInput)
-				} else {
-					result, err = e.options.Agent.Run(agentCtx, stepInput, func(id procs.Identity) {
-						saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
-						if saveErr != nil {
-							cancel()
-						}
-					})
-				}
+				}, func(id procs.Identity) {
+					saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
+					if saveErr != nil {
+						cancel()
+					}
+				})
 				cancel()
 				identityPath, pathErr := attemptFile(e.options.Home, e.runID, string(e.attempt.ID), identitiesFile)
 				if pathErr != nil {
