@@ -182,34 +182,6 @@ func TestCreateHoldoutWorktree_ExistingAttemptPathReturnsErrWorktreeExists(t *te
 	}
 }
 
-func TestCreateHoldoutWorktree_HooksAreDisabled(t *testing.T) {
-	repoDir, baseCommit := initTestRepo(t)
-	ctx := context.Background()
-	holdoutDir := t.TempDir()
-
-	hooksDir := filepath.Join(repoDir, ".git", "hooks")
-	hookPath := filepath.Join(hooksDir, "post-checkout")
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho fired > .hook-fired\n"), 0o700); err != nil { //nolint:gosec // test fixture hook script, must be executable
-		t.Fatalf("WriteFile hook: %v", err)
-	}
-
-	attemptDir, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
-	if err != nil {
-		t.Fatalf("createHoldoutWorktree: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(attemptDir, ".hook-fired")); err == nil {
-		t.Error("hook fired despite core.hooksPath=/dev/null")
-	}
-
-	// Negative control: the same hook, checked out a second way without
-	// the override, does fire - proving the hook would otherwise have run.
-	otherDir := filepath.Join(holdoutDir, "control")
-	fixtureGit(t, repoDir, "worktree", "add", "--detach", otherDir, baseCommit)
-	if _, err := os.Stat(filepath.Join(otherDir, ".hook-fired")); err != nil {
-		t.Errorf(".hook-fired missing in control worktree, hook did not fire as expected: %v", err)
-	}
-}
-
 // assertWorktreeRemoved checks that attemptPath no longer exists and
 // that repoDir's own worktree listing no longer mentions it.
 func assertWorktreeRemoved(t *testing.T, repoDir, attemptPath string) {
@@ -268,24 +240,27 @@ done`, marker))
 	assertWorktreeRemoved(t, repoDir, filepath.Join(holdoutDir, "run1", "attempt1"))
 }
 
-func TestResetWorktree_HooksAreDisabled(t *testing.T) {
+func TestHoldoutWorktree_HooksAreDisabledOnCreateAndReset(t *testing.T) {
 	repoDir, baseCommit := initTestRepo(t)
 	ctx := context.Background()
 	holdoutDir := t.TempDir()
+
+	// The hook's marker file must live outside attemptDir: resetWorktree's
+	// own "clean -ffd" step would otherwise delete it as untracked before
+	// an assertion below ever sees it.
+	marker := filepath.Join(t.TempDir(), "hook-fired")
+	hookPath := filepath.Join(repoDir, ".git", "hooks", "post-checkout")
+	hookBody := "#!/bin/sh\necho fired >> " + marker + "\n"
+	if err := os.WriteFile(hookPath, []byte(hookBody), 0o700); err != nil { //nolint:gosec // test fixture hook script, must be executable
+		t.Fatalf("WriteFile hook: %v", err)
+	}
 
 	attemptDir, gitDir, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
 	if err != nil {
 		t.Fatalf("createHoldoutWorktree: %v", err)
 	}
-
-	// The hook's marker file must live outside attemptDir: resetWorktree's
-	// own "clean -ffd" step would otherwise delete it as untracked before
-	// the assertion below ever sees it.
-	marker := filepath.Join(t.TempDir(), "reset-hook-fired")
-	hookPath := filepath.Join(repoDir, ".git", "hooks", "post-checkout")
-	hookBody := "#!/bin/sh\necho fired > " + marker + "\n"
-	if err := os.WriteFile(hookPath, []byte(hookBody), 0o700); err != nil { //nolint:gosec // test fixture hook script, must be executable
-		t.Fatalf("WriteFile hook: %v", err)
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("hook fired during createHoldoutWorktree despite core.hooksPath=/dev/null")
 	}
 
 	if err := resetWorktree(ctx, gitDir, attemptDir, baseCommit); err != nil {
@@ -295,10 +270,11 @@ func TestResetWorktree_HooksAreDisabled(t *testing.T) {
 		t.Error("hook fired during resetWorktree despite core.hooksPath=/dev/null")
 	}
 
-	// Negative control: the identical checkout, run a second way without
-	// the override, does fire - proving the hook would otherwise have run.
-	cmd := exec.Command("git", "--git-dir="+gitDir, "--work-tree="+attemptDir, "checkout", "--force", "--detach", baseCommit) //nolint:gosec // fixed args, test-only
-	cmd.Dir = attemptDir
+	// Negative control, shared by both assertions above: the identical
+	// hook, triggered by a plain checkout with no override, does fire -
+	// proving it would otherwise have run for either call.
+	cmd := exec.Command("git", "checkout", "-q", "--detach", baseCommit) //nolint:gosec // fixed args, test-only
+	cmd.Dir = repoDir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("control checkout: %v\n%s", err, out)
 	}

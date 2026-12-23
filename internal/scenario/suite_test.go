@@ -115,7 +115,14 @@ func TestReadSuite_UnusableCaseReturnsErrCaseNotFound(t *testing.T) {
 
 func TestReadSuite_BlankCommandReturnsErrSuiteInvalid(t *testing.T) {
 	home, factory, suite := newFixture(t)
-	writeSuiteFiles(t, home, factory, suite, validSuiteYAML, map[string]string{"case1.yaml": "title: Case One\nacceptance: It works\ncommand: \"\"\n"})
+	// command omitted entirely, not an empty or whitespace string: the
+	// schema's own pattern on "command" (\S, at least one non-blank
+	// character) already rejects any blank value when the field is
+	// present, so every blank string would pass without exercising
+	// this package's own strings.TrimSpace check. command is optional
+	// in the schema, so omitting it bypasses that pattern and reaches
+	// this package's check instead.
+	writeSuiteFiles(t, home, factory, suite, validSuiteYAML, map[string]string{"case1.yaml": "title: Case One\nacceptance: It works\n"})
 
 	if _, _, err := readSuite(home, factory, suite, slog.Default()); !errors.Is(err, ErrSuiteInvalid) {
 		t.Errorf("readSuite error = %v, want ErrSuiteInvalid", err)

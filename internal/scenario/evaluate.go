@@ -87,7 +87,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 		return Result{}, AgentReport{}, err
 	}
 	defer func() {
-		if rmErr := removeHoldoutWorktree(e.sourceRepo, attemptDir); rmErr != nil {
+		rmErr := removeOrReportVanished(e.sourceRepo, attemptDir)
+		if rmErr != nil {
 			err = errors.Join(err, rmErr)
 			result, report = Result{}, AgentReport{}
 		}
@@ -97,6 +98,11 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 	if err != nil {
 		return Result{}, AgentReport{}, err
 	}
+	outputRoot, err := openOutputRoot(outputDir)
+	if err != nil {
+		return Result{}, AgentReport{}, err
+	}
+	defer func() { _ = outputRoot.Close() }()
 
 	caseResults := make([]CaseResult, 0, len(cases))
 	var failingIDs []string
@@ -128,7 +134,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 			Duration: time.Duration(attempt.DurationMillis) * time.Millisecond,
 		})
 
-		if err := writeCaseOutput(outputDir, c.id, attempt.Stdout, attempt.Stderr); err != nil {
+		if err := writeCaseOutput(outputRoot, c.id, attempt.Stdout, attempt.Stderr); err != nil {
 			return Result{}, AgentReport{}, err
 		}
 	}
@@ -159,30 +165,77 @@ func ensureOutputDir(runsDir, run, attempt string, logger *slog.Logger) (string,
 	return dir, nil
 }
 
-// writeCaseOutput writes caseID's stdout and stderr under dir, each
-// as a new, 0600 file: a file already there is ErrOutputExists,
+// openOutputRoot opens outputDir (refusing it if it is not, right
+// now, a plain directory) as an os.Root, once, before the first
+// case runs. Every later write goes through that already-open root:
+// even if a case's own command later deletes or symlinks outputDir
+// by name, writes through the root still resolve against the
+// directory this call opened, never a path an attacker substituted
+// afterward.
+func openOutputRoot(outputDir string) (*os.Root, error) {
+	info, err := os.Lstat(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("scenario: lstat %s: %w", outputDir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("scenario: %s is not a directory: %w", outputDir, ErrInvalidName)
+	}
+	root, err := os.OpenRoot(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("scenario: open output root %s: %w", outputDir, err)
+	}
+	return root, nil
+}
+
+// writeCaseOutput writes caseID's stdout and stderr through root,
+// each as a new, 0600 file: a file already there is ErrOutputExists,
 // never overwritten or appended to.
-func writeCaseOutput(dir, caseID, stdout, stderr string) error {
-	if err := writeOutputFile(filepath.Join(dir, caseID+".stdout"), stdout); err != nil {
+func writeCaseOutput(root *os.Root, caseID, stdout, stderr string) error {
+	if err := writeOutputFile(root, caseID+".stdout", stdout); err != nil {
 		return err
 	}
-	if err := writeOutputFile(filepath.Join(dir, caseID+".stderr"), stderr); err != nil {
+	if err := writeOutputFile(root, caseID+".stderr", stderr); err != nil {
 		return err
 	}
 	return nil
 }
 
-func writeOutputFile(path, content string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path is built from this package's own validated run/attempt/case names under ONRISE_HOME, not external input
+func writeOutputFile(root *os.Root, name, content string) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("scenario: output file %s already exists: %w", path, ErrOutputExists)
+			return fmt.Errorf("scenario: output file %s already exists: %w", name, ErrOutputExists)
 		}
-		return fmt.Errorf("scenario: create %s: %w", path, err)
+		return fmt.Errorf("scenario: create %s: %w", name, err)
 	}
-	defer func() { _ = f.Close() }()
 	if _, err := f.WriteString(content); err != nil {
-		return fmt.Errorf("scenario: write %s: %w", path, err)
+		_ = f.Close()
+		return fmt.Errorf("scenario: write %s: %w", name, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("scenario: close %s: %w", name, err)
 	}
 	return nil
+}
+
+// removeOrReportVanished removes attemptDir normally when it is
+// still a real directory. If it is missing or no longer a directory
+// — a case's own command moved or replaced it — there is nothing to
+// remove by that name, so this only prunes sourceRepo's stale
+// worktree registration and reports ErrWorktreeVanished instead of
+// treating the vanished worktree as a clean removal.
+func removeOrReportVanished(sourceRepo, attemptDir string) error {
+	info, statErr := os.Lstat(attemptDir)
+	if statErr == nil && info.IsDir() {
+		return removeHoldoutWorktree(sourceRepo, attemptDir)
+	}
+
+	vanishedErr := fmt.Errorf("scenario: %s: %w", attemptDir, ErrWorktreeVanished)
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		vanishedErr = errors.Join(vanishedErr, fmt.Errorf("scenario: lstat %s: %w", attemptDir, statErr))
+	}
+	if pruneErr := pruneWorktrees(sourceRepo); pruneErr != nil {
+		vanishedErr = errors.Join(vanishedErr, pruneErr)
+	}
+	return vanishedErr
 }

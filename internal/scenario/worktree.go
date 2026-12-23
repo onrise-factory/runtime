@@ -23,6 +23,15 @@ var ErrCommitNotFound = errors.New("scenario: commit not found")
 // command runs when this error fires.
 var ErrWorktreeExists = errors.New("scenario: holdout worktree path already exists")
 
+// ErrWorktreeVanished is wrapped into the error Evaluate returns when
+// the holdout worktree directory is missing, or is no longer a
+// directory, once Evaluate starts removing it — for example because a
+// case's own command moved or deleted it. This package cannot stop a
+// case's command from relocating the worktree's files, but it must
+// never report a clean result once it can no longer confirm they are
+// where it put them.
+var ErrWorktreeVanished = errors.New("scenario: holdout worktree directory vanished before cleanup")
+
 // removeTimeout bounds removeHoldoutWorktree's own internal context,
 // built fresh rather than taking the caller's ctx, so cleanup still
 // runs to completion when the caller's own ctx is already cancelled.
@@ -160,16 +169,25 @@ func resetWorktree(ctx context.Context, gitDir, attemptDir, resolvedCommit strin
 }
 
 // removeHoldoutWorktree removes attemptDir and prunes sourceRepo's
-// worktree administrative entries. It takes no context.Context: it
-// always builds its own, bounded by removeTimeout, so cleanup still
-// runs to completion when the caller's own ctx is already cancelled.
+// worktree administrative entries. attemptDir need not exist:
+// os.RemoveAll is a no-op on a missing path, so this also safely
+// tolerates cleaning up after a worktree that was never created. It
+// takes no context.Context: it always builds its own, bounded by
+// removeTimeout, so cleanup still runs to completion when the
+// caller's own ctx is already cancelled.
 func removeHoldoutWorktree(sourceRepo, attemptDir string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
-	defer cancel()
-
 	if err := os.RemoveAll(attemptDir); err != nil {
 		return fmt.Errorf("scenario: remove %s: %w", attemptDir, err)
 	}
+	return pruneWorktrees(sourceRepo)
+}
+
+// pruneWorktrees runs "git worktree prune" in sourceRepo, deregistering
+// any worktree whose directory is gone, with its own removeTimeout-bounded
+// context so it still runs after the caller's own ctx is cancelled.
+func pruneWorktrees(sourceRepo string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
+	defer cancel()
 	if _, err := runGit(ctx, sourceRepo, "worktree", "prune"); err != nil {
 		return err
 	}

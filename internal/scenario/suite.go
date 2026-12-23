@@ -52,14 +52,6 @@ type rawCase struct {
 	Command string `yaml:"command"`
 }
 
-// permFix is one path readSuite found with wider-than-required
-// permissions, collected so every fix in one suite read is reported
-// in exactly one aggregated warning.
-type permFix struct {
-	path string
-	mode os.FileMode
-}
-
 // readSuite reads and validates the holdout suite named by factory
 // and suite under ONRISE_HOME (root), returning every listed case
 // usable to run plus the suite's own minSatisfaction.
@@ -137,11 +129,28 @@ func checkEntry(root *os.Root, name string, wantDir bool, mode os.FileMode, notF
 }
 
 func readSuiteFromRoot(scenariosRoot *os.Root, factory, suite string, logger *slog.Logger) (cases []parsedCase, minSatisfaction float64, err error) {
-	var fixes []permFix
-	track := func(path string, mode os.FileMode, needsFix bool) {
-		if needsFix {
-			fixes = append(fixes, permFix{path: path, mode: mode})
+	// Every entry found wider than required is tightened the moment
+	// it is checked, not deferred until validation succeeds: an
+	// invalid suite, or one with a missing case, must not keep wide
+	// permissions just because the read goes on to fail. All of them
+	// are still reported in exactly one aggregated warning, logged
+	// here on every return path (success or failure) rather than
+	// only on a clean one.
+	var tightened []string
+	defer func() {
+		if len(tightened) > 0 {
+			logger.Warn("tightening holdout suite permissions", "paths", tightened)
 		}
+	}()
+	tighten := func(path string, mode os.FileMode, needsFix bool) error {
+		if !needsFix {
+			return nil
+		}
+		if err := scenariosRoot.Chmod(path, mode); err != nil { //nolint:gosec // mode is this path's own target mode (0700 dir / 0600 file), not world-writable
+			return fmt.Errorf("scenario: chmod %s: %w", path, err)
+		}
+		tightened = append(tightened, path)
+		return nil
 	}
 
 	// The factory directory's own permissions are never tightened:
@@ -156,21 +165,27 @@ func readSuiteFromRoot(scenariosRoot *os.Root, factory, suite string, logger *sl
 	if err != nil {
 		return nil, 0, err
 	}
-	track(suitePath, 0o700, fix)
+	if err := tighten(suitePath, 0o700, fix); err != nil {
+		return nil, 0, err
+	}
 
 	casesDirPath := filepath.Join(suitePath, "cases")
 	fix, err = checkEntry(scenariosRoot, casesDirPath, true, 0o700, ErrSuiteNotFound)
 	if err != nil {
 		return nil, 0, err
 	}
-	track(casesDirPath, 0o700, fix)
+	if err := tighten(casesDirPath, 0o700, fix); err != nil {
+		return nil, 0, err
+	}
 
 	suiteYAMLPath := filepath.Join(suitePath, "suite.yaml")
 	fix, err = checkEntry(scenariosRoot, suiteYAMLPath, false, 0o600, ErrSuiteNotFound)
 	if err != nil {
 		return nil, 0, err
 	}
-	track(suiteYAMLPath, 0o600, fix)
+	if err := tighten(suiteYAMLPath, 0o600, fix); err != nil {
+		return nil, 0, err
+	}
 
 	suiteBytes, rerr := scenariosRoot.ReadFile(suiteYAMLPath)
 	if rerr != nil {
@@ -221,7 +236,9 @@ func readSuiteFromRoot(scenariosRoot *os.Root, factory, suite string, logger *sl
 			if err != nil {
 				return nil, 0, err
 			}
-			track(casePath, 0o600, fix)
+			if err := tighten(casePath, 0o600, fix); err != nil {
+				return nil, 0, err
+			}
 
 			caseBytes, rerr := scenariosRoot.ReadFile(casePath)
 			if rerr != nil {
@@ -254,17 +271,6 @@ func readSuiteFromRoot(scenariosRoot *os.Root, factory, suite string, logger *sl
 			return nil, 0, fmt.Errorf("scenario: case %s has no command: %w", c.id, ErrSuiteInvalid)
 		}
 		parsed = append(parsed, parsedCase{id: c.id, command: rc.Command})
-	}
-
-	if len(fixes) > 0 {
-		paths := make([]string, len(fixes))
-		for i, f := range fixes {
-			paths[i] = f.path
-			if err := scenariosRoot.Chmod(f.path, f.mode); err != nil { //nolint:gosec // f.mode is this path's own target mode (0700 dir / 0600 file), not world-writable
-				return nil, 0, fmt.Errorf("scenario: chmod %s: %w", f.path, err)
-			}
-		}
-		logger.Warn("tightening holdout suite permissions", "paths", paths)
 	}
 
 	return parsed, raw.MinSatisfaction, nil

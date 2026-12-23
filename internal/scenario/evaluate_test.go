@@ -241,6 +241,30 @@ func TestEvaluate_AgentReportCarriesOnlyFailingIDs(t *testing.T) {
 	_ = result
 }
 
+// seedUntouchedFile writes content at path (creating its parent
+// directory) and returns a closure asserting path's content is still
+// exactly what was written — used to prove Evaluate never touches
+// files outside the run/attempt output tree it owns.
+func seedUntouchedFile(t *testing.T, path, content string) func() {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return func() {
+		t.Helper()
+		got, err := os.ReadFile(path) //nolint:gosec // fixture path
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", path, err)
+		}
+		if string(got) != content {
+			t.Errorf("%s changed: got %q, want %q", path, got, content)
+		}
+	}
+}
+
 func TestEvaluate_StoresOutputFilesWithCorrectModesAndContent(t *testing.T) {
 	eval, home, factory, suite, _, baseCommit := newEvaluateFixture(t, 0, []evalCase{
 		{name: "case1", command: "echo stdout-case1; echo stderr-case1 1>&2"},
@@ -248,29 +272,8 @@ func TestEvaluate_StoresOutputFilesWithCorrectModesAndContent(t *testing.T) {
 	})
 
 	// Pre-made agent worktree and transcript, to prove Evaluate never touches either.
-	agentWorktreeDir := filepath.Join(home, "worktrees", "run1")
-	if err := os.MkdirAll(agentWorktreeDir, 0o700); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	agentFile := filepath.Join(agentWorktreeDir, "agent-owned.txt")
-	if err := os.WriteFile(agentFile, []byte("agent content\n"), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	transcriptPath := filepath.Join(home, "runs", "run1", "transcript.jsonl")
-	if err := os.MkdirAll(filepath.Dir(transcriptPath), 0o700); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(transcriptPath, []byte(`{"line":1}`+"\n"), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	beforeAgent, err := os.ReadFile(agentFile) //nolint:gosec // fixture path
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	beforeTranscript, err := os.ReadFile(transcriptPath) //nolint:gosec // fixture path
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
+	assertAgentUnchanged := seedUntouchedFile(t, filepath.Join(home, "worktrees", "run1", "agent-owned.txt"), "agent content\n")
+	assertTranscriptUnchanged := seedUntouchedFile(t, filepath.Join(home, "runs", "run1", "transcript.jsonl"), `{"line":1}`+"\n")
 
 	result, _, err := eval.Evaluate(context.Background(), baseParams(factory, suite, "run1", "attempt1", baseCommit))
 	if err != nil {
@@ -317,20 +320,8 @@ func TestEvaluate_StoresOutputFilesWithCorrectModesAndContent(t *testing.T) {
 		}
 	}
 
-	afterAgent, err := os.ReadFile(agentFile) //nolint:gosec // fixture path
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if string(afterAgent) != string(beforeAgent) {
-		t.Error("agent worktree file changed")
-	}
-	afterTranscript, err := os.ReadFile(transcriptPath) //nolint:gosec // fixture path
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if string(afterTranscript) != string(beforeTranscript) {
-		t.Error("transcript file changed")
-	}
+	assertAgentUnchanged()
+	assertTranscriptUnchanged()
 }
 
 func TestEvaluate_PreexistingOutputFileReturnsErrOutputExists(t *testing.T) {
@@ -458,5 +449,73 @@ func TestEvaluate_SymlinkedRunOrOutputDirectoryReturnsErrInvalidName(t *testing.
 				t.Errorf("symlink target is not empty: %v", entries)
 			}
 		})
+	}
+}
+
+func TestEvaluate_OutputDirReplacedBySymlinkNeverWritesThroughIt(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	home := t.TempDir()
+	factory, suite := "acme", "demo"
+	attackerDir := t.TempDir()
+
+	outputDir := filepath.Join(home, "runs", "run1", "holdout", "attempt1")
+	caseCmd := fmt.Sprintf("rm -rf %s; ln -s %s %s", outputDir, attackerDir, outputDir)
+	writeSuiteFiles(t, home, factory, suite, "name: demo\nminSatisfaction: 1\ncases:\n  - case1\n", map[string]string{
+		"case1.yaml": fmt.Sprintf("title: t\nacceptance: a\ncommand: %q\n", caseCmd),
+	})
+	eval, err := New(repoDir, WithRoot(home), WithGateRunner(gate.New(gate.WithStopGrace(200*time.Millisecond))))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	_, _, _ = eval.Evaluate(context.Background(), baseParams(factory, suite, "run1", "attempt1", baseCommit))
+
+	entries, rerr := os.ReadDir(attackerDir)
+	if rerr != nil {
+		t.Fatalf("ReadDir attacker dir: %v", rerr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("attacker directory is not empty: %v (case output was redirected there via the replaced output directory)", entries)
+	}
+}
+
+func TestEvaluate_WorktreeMovedAwayDuringCaseReturnsErrorNoScore(t *testing.T) {
+	eval, home, factory, suite, repoDir, baseCommit := newEvaluateFixture(t, 1.0, []evalCase{
+		{name: "case1", command: `mv "$(pwd)" "$(pwd).moved"`},
+	})
+
+	result, report, err := eval.Evaluate(context.Background(), baseParams(factory, suite, "run1", "attempt1", baseCommit))
+	if !errors.Is(err, ErrWorktreeVanished) {
+		t.Errorf("Evaluate error = %v, want ErrWorktreeVanished", err)
+	}
+	if !isZeroResult(result) {
+		t.Errorf("Result = %+v, want zero", result)
+	}
+	if !isZeroReport(report) {
+		t.Errorf("AgentReport = %+v, want zero", report)
+	}
+
+	attemptDir := filepath.Join(home, "holdout-worktrees", "run1", "attempt1")
+	if _, err := os.Stat(attemptDir + ".moved"); err != nil {
+		t.Errorf("moved worktree files are gone, want them left where the case put them: %v", err)
+	}
+	listing := fixtureGit(t, repoDir, "worktree", "list", "--porcelain")
+	if strings.Contains(listing, attemptDir) {
+		t.Errorf("worktree listing still mentions %s:\n%s", attemptDir, listing)
+	}
+}
+
+func TestEvaluate_ResetsWorktreeBetweenCases(t *testing.T) {
+	eval, _, factory, suite, _, baseCommit := newEvaluateFixture(t, 1.0, []evalCase{
+		{name: "case1", command: "echo dirtied > README.md; echo stray > untracked.txt"},
+		{name: "case2", command: `test "$(cat README.md)" = "test repo" && [ ! -e untracked.txt ]`},
+	})
+
+	result, _, err := eval.Evaluate(context.Background(), baseParams(factory, suite, "run1", "attempt1", baseCommit))
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if len(result.Cases) != 2 || !result.Cases[1].Passed {
+		t.Errorf("Cases = %+v, want case2 to pass against a worktree reset clean before it ran", result.Cases)
 	}
 }
