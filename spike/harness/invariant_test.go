@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/testkit/fakegithub/ghlog"
 )
 
@@ -617,5 +618,496 @@ func TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked(t *testing.T) {
 	}
 	if !containsAll(err.Error(), "4242", "unknown", "operation not permitted") {
 		t.Errorf("wrapKillErr message %q want pid, the classified role %q and the underlying error text", err.Error(), "unknown")
+	}
+}
+
+// killDeadLeaderFixture wires procs.DefaultLookup so KillProcessGroupUntilDead
+// sees pgid's leader as a verified, live identity on the very first two
+// lookups (the function's initial check plus the loop's first pass, which
+// sends exactly one signal) and as gone (procs.ErrProcessNotFound) on every
+// lookup after that -- the point at which a real leader has just been
+// killed. It also stubs signalPID so no real signal is ever sent, and
+// counts how many times it is called.
+func killDeadLeaderFixture(t *testing.T, pgid int) (signalCalls *int) {
+	t.Helper()
+	const startTime = 111
+
+	var lookups int
+	prevLookup := procs.DefaultLookup
+	procs.DefaultLookup = func(pid int) (procs.Identity, error) {
+		if pid != pgid {
+			t.Fatalf("procs.DefaultLookup called with pid %d, want %d", pid, pgid)
+		}
+		lookups++
+		if lookups <= 2 {
+			return procs.Identity{PID: pgid, StartTime: startTime, GroupID: pgid}, nil
+		}
+		return procs.Identity{}, procs.ErrProcessNotFound
+	}
+	t.Cleanup(func() { procs.DefaultLookup = prevLookup })
+
+	calls := 0
+	prevSignal := signalPID
+	signalPID = func(pid int, sig syscall.Signal) error {
+		calls++
+		return nil
+	}
+	t.Cleanup(func() { signalPID = prevSignal })
+
+	return &calls
+}
+
+// killLeaderGoneBeforeAnySignalFixture wires procs.DefaultLookup so
+// KillProcessGroupUntilDead's one-time top-level check sees pgid's leader
+// as a verified, live identity, but the loop's very first lookup -- before
+// any signal has ever been sent -- already reports it gone (the leader
+// exited on its own in the window between the two lookups). It also stubs
+// signalPID so a signal, if one were wrongly sent, would be caught and
+// counted rather than silently succeeding.
+func killLeaderGoneBeforeAnySignalFixture(t *testing.T, pgid int) (signalCalls *int) {
+	t.Helper()
+	const startTime = 111
+
+	var lookups int
+	prevLookup := procs.DefaultLookup
+	procs.DefaultLookup = func(pid int) (procs.Identity, error) {
+		if pid != pgid {
+			t.Fatalf("procs.DefaultLookup called with pid %d, want %d", pid, pgid)
+		}
+		lookups++
+		if lookups == 1 {
+			return procs.Identity{PID: pgid, StartTime: startTime, GroupID: pgid}, nil
+		}
+		return procs.Identity{}, procs.ErrProcessNotFound
+	}
+	t.Cleanup(func() { procs.DefaultLookup = prevLookup })
+
+	calls := 0
+	prevSignal := signalPID
+	signalPID = func(pid int, sig syscall.Signal) error {
+		calls++
+		return nil
+	}
+	t.Cleanup(func() { signalPID = prevSignal })
+
+	return &calls
+}
+
+// TestKillProcessGroupUntilDead_LeaderGoneBeforeAnySignal_RefusesWithoutRetry
+// is the regression for a reviewer finding on commit 699972c: the loop's
+// very first lookup can itself find the leader already gone, before
+// KillProcessGroupUntilDead has ever sent a signal (a race between the
+// top-level check and the loop's first one). That case has no verified
+// signal to justify bounded observation, so it must keep its original
+// behavior exactly: one fresh liveness check, refusing immediately on
+// anything but a confirmed-empty reading, never retried, and never
+// signalling at all.
+func TestKillProcessGroupUntilDead_LeaderGoneBeforeAnySignal_RefusesWithoutRetry(t *testing.T) {
+	const pgid = 424206
+	signalCalls := killLeaderGoneBeforeAnySignalFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		if probes == 1 {
+			return true, nil // looks live on this one and only check
+		}
+		return false, nil // would, eventually, become empty -- must never be reached
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	err := KillProcessGroupUntilDead(pgid, 500*time.Millisecond)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error: no signal was ever sent, so a live reading must refuse immediately, not retry toward a later empty one")
+	}
+	if probes != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1 (no retrying before any signal was sent)", probes)
+	}
+	if *signalCalls != 0 {
+		t.Fatalf("signalPID called %d times, want exactly 0 (leader was gone before any signal could be sent)", *signalCalls)
+	}
+}
+
+// TestKillProcessGroupUntilDead_NoSignalAfterVerifiedLeaderExits is the
+// regression for the K7 cancellation CI failure (job 158008385593,
+// TestCancel_AnnouncesK7First_ThenStopsAgent, "group ... has live or
+// unknown members but its verified leader has exited"): once the leader's
+// identity has been verified and one signal already sent, losing the
+// leader must not itself be treated as an error when the group is in fact
+// already empty, and must never cause a second signal to be sent.
+func TestKillProcessGroupUntilDead_NoSignalAfterVerifiedLeaderExits(t *testing.T) {
+	const pgid = 424201
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		return false, nil
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	if err := KillProcessGroupUntilDead(pgid, 200*time.Millisecond); err != nil {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want nil", err)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no re-signal after the verified leader exited)", *signalCalls)
+	}
+	if probes == 0 {
+		t.Fatal("processGroupLiveness was never consulted after the leader exited")
+	}
+}
+
+// TestKillProcessGroupUntilDead_TransientLiveThenEmptyAfterLeaderExit is the
+// deterministic reproduction of the CI race itself: a scan taken right
+// after the leader exits can transiently still see the group as live (the
+// signalled processes have not finished dying yet). The fix must keep
+// observing -- without ever signalling again -- until a later scan, still
+// within the original deadline, confirms the group is empty.
+func TestKillProcessGroupUntilDead_TransientLiveThenEmptyAfterLeaderExit(t *testing.T) {
+	const pgid = 424202
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		if probes < 3 {
+			return true, nil // transient: still looks live
+		}
+		return false, nil // now confirmed empty
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	if err := KillProcessGroupUntilDead(pgid, 500*time.Millisecond); err != nil {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want nil (should keep observing past a transient live scan)", err)
+	}
+	if probes < 3 {
+		t.Fatalf("processGroupLiveness consulted %d times, want at least 3 (must retry past the transient live scan)", probes)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (observation must never send a new signal)", *signalCalls)
+	}
+}
+
+// TestKillProcessGroupUntilDead_LiveThroughDeadlineAfterLeaderExit_Fails
+// confirms the bounded-observation window is bounded: a group that never
+// actually becomes empty within the original deadline must still be
+// reported as a failure, not treated as success merely because the leader
+// is gone.
+func TestKillProcessGroupUntilDead_LiveThroughDeadlineAfterLeaderExit_Fails(t *testing.T) {
+	const pgid = 424203
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	prevLiveness := processGroupLiveness
+	processGroupLiveness = func(pid int) (bool, error) {
+		return true, nil // never goes empty
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	start := time.Now()
+	err := KillProcessGroupUntilDead(pgid, 40*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error (group stayed live through the deadline)")
+	}
+	if elapsed < 30*time.Millisecond {
+		t.Fatalf("KillProcessGroupUntilDead() returned after %s, want it to have actually waited out close to the deadline instead of failing instantly", elapsed)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no new signal while merely observing)", *signalCalls)
+	}
+}
+
+// TestKillProcessGroupUntilDead_UnknownAfterLeaderExit_FailsClosedImmediately
+// confirms that once the leader is gone, an observation that itself cannot
+// determine liveness (processGroupLiveness returning an error) fails
+// closed right away, rather than retrying it until the deadline.
+func TestKillProcessGroupUntilDead_UnknownAfterLeaderExit_FailsClosedImmediately(t *testing.T) {
+	const pgid = 424204
+	signalCalls := killDeadLeaderFixture(t, pgid)
+
+	probeErr := errors.New("process table unreadable")
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(pid int) (bool, error) {
+		probes++
+		return false, probeErr
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	// A long deadline, so that "fails immediately" versus "fails only
+	// once the deadline runs out" is provable without timing the call:
+	// the exact probe count below is what distinguishes them.
+	err := KillProcessGroupUntilDead(pgid, 3*time.Second)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error (liveness is unknown)")
+	}
+	if !errors.Is(err, probeErr) {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want it to wrap the underlying probe error", err)
+	}
+	if probes != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1 (an unknown reading must not be retried)", probes)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no new signal on an unknown reading)", *signalCalls)
+	}
+}
+
+// killGroupAlreadyEmptyViaESRCHFixture wires procs.DefaultLookup so the
+// top-level check and the loop's one leader-verification lookup both see
+// pgid's leader as a verified, live identity, but the group signal itself
+// comes back ESRCH: kill(-pgid, ...) found no member of the group at all,
+// meaning it was already fully empty at the moment of the call, not
+// something this call's signal just killed. Any further
+// procs.DefaultLookup call is a test failure: a kernel-confirmed-empty
+// group must return immediately, never loop back to look the leader up
+// again. signalDelay, if non-zero, is slept inside the signal call itself
+// before it returns ESRCH, to let a test cross a short deadline during
+// the syscall.
+func killGroupAlreadyEmptyViaESRCHFixture(t *testing.T, pgid int, signalDelay time.Duration) (lookupCalls, signalCalls *int) {
+	t.Helper()
+	const startTime = 111
+
+	lookups := 0
+	prevLookup := procs.DefaultLookup
+	procs.DefaultLookup = func(pid int) (procs.Identity, error) {
+		if pid != pgid {
+			t.Fatalf("procs.DefaultLookup called with pid %d, want %d", pid, pgid)
+		}
+		lookups++
+		if lookups <= 2 {
+			return procs.Identity{PID: pgid, StartTime: startTime, GroupID: pgid}, nil
+		}
+		t.Fatalf("procs.DefaultLookup called a 3rd time after an ESRCH-confirmed absence")
+		return procs.Identity{}, procs.ErrProcessNotFound
+	}
+	t.Cleanup(func() { procs.DefaultLookup = prevLookup })
+
+	calls := 0
+	prevSignal := signalPID
+	signalPID = func(pid int, sig syscall.Signal) error {
+		calls++
+		if signalDelay > 0 {
+			time.Sleep(signalDelay)
+		}
+		return syscall.ESRCH
+	}
+	t.Cleanup(func() { signalPID = prevSignal })
+
+	return &lookups, &calls
+}
+
+// TestKillProcessGroupUntilDead_ESRCHMeansAlreadyEmptyNotASignal is the
+// regression for a reviewer finding on commit 1d27b55: killPID (and so
+// KillProcessGroupUntilDead's group-signal call) returning a nil error
+// does not mean a real signal reached a live process -- ESRCH on a group
+// signal means the kernel found zero members, so the group was already
+// empty before this call touched it. That must not be mistaken for a
+// verified signal that would authorize observeGroupAbsence's tolerance
+// for a later transient-looking live reading: it must return success
+// immediately instead, consulting neither procs.DefaultLookup nor
+// processGroupLiveness again. Its generous 500ms timeout, resolved near-
+// instantly by the fixture, also makes this the on-time companion to
+// TestKillProcessGroupUntilDead_LateESRCHAfterDeadlineRefuses below: a
+// confirmation reached well within the deadline must still succeed.
+func TestKillProcessGroupUntilDead_ESRCHMeansAlreadyEmptyNotASignal(t *testing.T) {
+	const pgid = 424208
+	lookupCalls, signalCalls := killGroupAlreadyEmptyViaESRCHFixture(t, pgid, 0)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(int) (bool, error) {
+		probes++
+		return true, nil // must never be consulted
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	if err := KillProcessGroupUntilDead(pgid, 500*time.Millisecond); err != nil {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want nil (ESRCH on the group signal already proves it is empty)", err)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1", *signalCalls)
+	}
+	if *lookupCalls != 2 {
+		t.Fatalf("procs.DefaultLookup called %d times, want exactly 2 (no further lookup once ESRCH confirmed absence)", *lookupCalls)
+	}
+	if probes != 0 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 0 (ESRCH needs no extra liveness probe)", probes)
+	}
+}
+
+// killGroupEPERMConfirmedAbsentFixture wires procs.DefaultLookup so the
+// top-level check and the loop's one leader-verification lookup both see
+// pgid's leader as a verified, live identity, the group signal itself
+// comes back EPERM, and ResolveGroupSignalError's own EPERM fallback
+// lookup (the 3rd procs.DefaultLookup call) then finds the leader gone --
+// its own processGroupLiveness probe confirming the group is in fact
+// empty. Any 4th procs.DefaultLookup call is a test failure: once that
+// fallback has freshly confirmed absence, KillProcessGroupUntilDead must
+// return immediately rather than loop back to look the leader up again.
+// probeDelay, if non-zero, is slept inside that fallback's own
+// processGroupLiveness probe before it reports empty, to let a test cross
+// a short deadline during that confirmation.
+func killGroupEPERMConfirmedAbsentFixture(t *testing.T, pgid int, probeDelay time.Duration) (lookupCalls, probeCalls, signalCalls *int) {
+	t.Helper()
+	const startTime = 111
+
+	lookups := 0
+	prevLookup := procs.DefaultLookup
+	procs.DefaultLookup = func(pid int) (procs.Identity, error) {
+		if pid != pgid {
+			t.Fatalf("procs.DefaultLookup called with pid %d, want %d", pid, pgid)
+		}
+		lookups++
+		if lookups <= 2 {
+			return procs.Identity{PID: pgid, StartTime: startTime, GroupID: pgid}, nil
+		}
+		if lookups == 3 {
+			return procs.Identity{}, procs.ErrProcessNotFound
+		}
+		t.Fatalf("procs.DefaultLookup called a 4th time after an EPERM-confirmed absence")
+		return procs.Identity{}, procs.ErrProcessNotFound
+	}
+	t.Cleanup(func() { procs.DefaultLookup = prevLookup })
+
+	calls := 0
+	prevSignal := signalPID
+	signalPID = func(pid int, sig syscall.Signal) error {
+		calls++
+		return syscall.EPERM
+	}
+	t.Cleanup(func() { signalPID = prevSignal })
+
+	probes := 0
+	prevLiveness := processGroupLiveness
+	processGroupLiveness = func(int) (bool, error) {
+		probes++
+		if probeDelay > 0 {
+			time.Sleep(probeDelay)
+		}
+		return false, nil
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	return &lookups, &probes, &calls
+}
+
+// TestKillProcessGroupUntilDead_EPERMConfirmedAbsentIsNotASignal is the
+// companion regression to the ESRCH case above: an EPERM that
+// ResolveGroupSignalError's own fallback independently confirms as
+// absent is, like ESRCH, a nil error from the group-signal attempt that
+// delivered nothing. It must not be mistaken for a verified signal
+// either, and must return success immediately without looping back for
+// another lookup. Its generous 500ms timeout, resolved near-instantly by
+// the fixture, also makes this the on-time companion to
+// TestKillProcessGroupUntilDead_LateEPERMConfirmationAfterDeadlineRefuses
+// below: a confirmation reached well within the deadline must still
+// succeed.
+func TestKillProcessGroupUntilDead_EPERMConfirmedAbsentIsNotASignal(t *testing.T) {
+	const pgid = 424209
+	lookupCalls, probeCalls, signalCalls := killGroupEPERMConfirmedAbsentFixture(t, pgid, 0)
+
+	if err := KillProcessGroupUntilDead(pgid, 500*time.Millisecond); err != nil {
+		t.Fatalf("KillProcessGroupUntilDead() = %v, want nil (ResolveGroupSignalError's fallback already confirmed the group empty)", err)
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1", *signalCalls)
+	}
+	if *lookupCalls != 3 {
+		t.Fatalf("procs.DefaultLookup called %d times, want exactly 3 (no extra lookup once EPERM-confirmed absence was established)", *lookupCalls)
+	}
+	if *probeCalls != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1", *probeCalls)
+	}
+}
+
+// TestKillProcessGroupUntilDead_LateESRCHAfterDeadlineRefuses is the
+// regression for a reviewer finding on commit 9e42278: an ESRCH-confirmed
+// absence returned success unconditionally, with no check against this
+// call's own deadline. If the raw signal syscall itself runs long enough
+// to cross the deadline before reporting ESRCH, the confirmation it
+// carries arrives too late and must be refused, not accepted as a
+// deadline bypass -- and, since nothing is signaled again on that
+// refusal, no new signal and no new lookup follow it either.
+func TestKillProcessGroupUntilDead_LateESRCHAfterDeadlineRefuses(t *testing.T) {
+	const pgid = 424211
+	lookupCalls, signalCalls := killGroupAlreadyEmptyViaESRCHFixture(t, pgid, 60*time.Millisecond)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(int) (bool, error) {
+		probes++
+		return true, nil // must never be consulted for ESRCH
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	err := KillProcessGroupUntilDead(pgid, 15*time.Millisecond)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error: ESRCH confirmed absence, but only after the deadline had already passed")
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no re-signal after a late refusal)", *signalCalls)
+	}
+	if *lookupCalls != 2 {
+		t.Fatalf("procs.DefaultLookup called %d times, want exactly 2 (no further lookup after a late refusal)", *lookupCalls)
+	}
+	if probes != 0 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 0", probes)
+	}
+}
+
+// TestKillProcessGroupUntilDead_LateEPERMConfirmationAfterDeadlineRefuses
+// is the EPERM-fallback companion to the ESRCH case above: the fallback's
+// own processGroupLiveness probe, not the signal syscall, is what takes
+// long enough to cross the deadline here, but the result must be refused
+// just the same, with no re-signal and no further lookup.
+func TestKillProcessGroupUntilDead_LateEPERMConfirmationAfterDeadlineRefuses(t *testing.T) {
+	const pgid = 424212
+	lookupCalls, probeCalls, signalCalls := killGroupEPERMConfirmedAbsentFixture(t, pgid, 60*time.Millisecond)
+
+	err := KillProcessGroupUntilDead(pgid, 15*time.Millisecond)
+	if err == nil {
+		t.Fatal("KillProcessGroupUntilDead() = nil, want an error: EPERM-confirmed absence, but only after the deadline had already passed")
+	}
+	if *signalCalls != 1 {
+		t.Fatalf("signalPID called %d times, want exactly 1 (no re-signal after a late refusal)", *signalCalls)
+	}
+	if *lookupCalls != 3 {
+		t.Fatalf("procs.DefaultLookup called %d times, want exactly 3 (no further lookup after a late refusal)", *lookupCalls)
+	}
+	if *probeCalls != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1", *probeCalls)
+	}
+}
+
+// TestObserveGroupAbsence_ProbeCrossingDeadlineNeverPasses is the
+// regression for a reviewer finding on commit 1d27b55: observeGroupAbsence
+// checked the deadline only before deciding whether to retry, not after
+// accepting a reading -- so a liveness probe that itself takes long enough
+// to return only after the deadline has already passed could still report
+// the group empty and be accepted as success. That must never pass: an
+// empty reading that only arrives once the deadline is already behind it
+// is as untrustworthy, for this call's purposes, as never getting a
+// reading at all.
+func TestObserveGroupAbsence_ProbeCrossingDeadlineNeverPasses(t *testing.T) {
+	const pgid = 424210
+	deadline := time.Now().Add(15 * time.Millisecond)
+
+	prevLiveness := processGroupLiveness
+	probes := 0
+	processGroupLiveness = func(int) (bool, error) {
+		probes++
+		time.Sleep(60 * time.Millisecond) // the probe itself crosses the deadline
+		return false, nil                 // reports empty, but only after the deadline has passed
+	}
+	t.Cleanup(func() { processGroupLiveness = prevLiveness })
+
+	if err := observeGroupAbsence(pgid, deadline); err == nil {
+		t.Fatal("observeGroupAbsence() = nil, want an error: an empty reading arriving only after the deadline must never pass")
+	}
+	if probes != 1 {
+		t.Fatalf("processGroupLiveness consulted %d times, want exactly 1", probes)
 	}
 }
