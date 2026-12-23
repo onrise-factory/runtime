@@ -304,13 +304,19 @@ func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.Ru
 // (fix round 4, issue 1) and marks it needs_reconcile; there is no
 // third case where Resume itself needs to invent a fresh attempt.
 func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
+	// The leftover-cleanup failure below is deliberately left untagged:
+	// harness.KillLeftoverProcesses's own EPERM shape is already decomposed
+	// by spike/harness/run.go's classifyCleanupEPerm into a more specific
+	// diagnostic (role, pgid, errno=EPERM) than k2TagResumeStage could add;
+	// tagging it here would only replace that with a coarser "cleanup"
+	// label.
 	if err := harness.KillLeftoverProcesses(harness.ProcsPath(env.Home), 5*time.Second); err != nil {
 		return err
 	}
 
 	eng, store, err := openShim(ctx, env, run)
 	if err != nil {
-		return err
+		return k2TagResumeStage("open", err)
 	}
 	defer func() { _ = eng.Close() }()
 
@@ -321,14 +327,14 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 		if _, loadedResult, loadErr := harness.LoadCommits(env.Home); loadErr == nil {
 			result = loadedResult
 		} else if !os.IsNotExist(loadErr) {
-			return loadErr
+			return k2TagResumeStage("read-attempt", loadErr)
 		}
 		target := adapterBase
 		if result != "" {
 			target = result
 		}
 		if err := shimResetWorktreeTo(env.WorktreeDir, env.Home, target); err != nil {
-			return err
+			return k2TagResumeStage("reset", err)
 		}
 		// (Re)write commits.json from the adapter's own record, not
 		// from whatever it already said: it may be stale, or (this
@@ -336,7 +342,7 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 		// always compare the worktree against what the adapter
 		// actually persisted.
 		if err := harness.RecordCommits(env.Home, adapterBase, result); err != nil {
-			return err
+			return k2TagResumeStage("commit-record", err)
 		}
 	case errors.Is(adapterErr, sql.ErrNoRows):
 		// Nothing persisted for this attempt: no base record to write.
@@ -345,11 +351,11 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 		// bookkeeping row (fix round 4, issue 1) — neither has a base
 		// commit this package can derive.
 	default:
-		return adapterErr
+		return k2TagResumeStage("read-attempt", adapterErr)
 	}
 
 	if err := eng.Recover(ctx); err != nil {
-		return err
+		return k2TagResumeStage("recover", err)
 	}
 
 	// Resuming has exactly one valid outcome for every kill point except
@@ -366,7 +372,7 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 	if run.Step == "K6" {
 		_, approved, decided, err := engine.DecidedDecisionForTest(ctx, eng, run.AttemptID)
 		if err != nil {
-			return err
+			return k2TagResumeStage("read-attempt", err)
 		}
 		if decided {
 			want = core.RunSucceeded
@@ -376,7 +382,54 @@ func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.R
 		}
 	}
 
-	return reportSettled(ctx, env, store, run.RunID, want)
+	if err := reportSettled(ctx, env, store, run.RunID, want); err != nil {
+		return k2TagResumeStage("settle", err)
+	}
+	return nil
+}
+
+// k2ResumeStageClass reduces err to a small, fixed error-class label for
+// k2TagResumeStage below — never err's own text, which the real
+// dependencies a shimEngine.Resume stage can fail against (sqlite driver,
+// git, the filesystem) may carry as a path or other attempt-specific
+// content. Restricted to the classes spike/harness/run.go's own
+// classifyChildStderr is prepared to decode back out of a captured child's
+// stderr for the K2 failure evidence runOneAttempt reports (Factory #100);
+// anything this switch does not recognize still gets tagged with its stage,
+// just with the generic "error" class instead of a more specific one.
+func k2ResumeStageClass(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, syscall.EPERM):
+		return "EPERM"
+	case errors.Is(err, syscall.ESRCH):
+		return "ESRCH"
+	case errors.Is(err, sql.ErrNoRows):
+		return "no-rows"
+	case errors.Is(err, os.ErrNotExist):
+		return "not-exist"
+	default:
+		return "error"
+	}
+}
+
+// k2TagResumeStage returns err annotated with stage — one of this Resume
+// call's own fixed, hardcoded steps ("open", "read-attempt", "reset",
+// "commit-record", "recover", "settle"; "cleanup" is deliberately never
+// tagged this way, see its own call site's comment above) — and
+// k2ResumeStageClass's bounded error class, as a fixed-shape prefix
+// spike/harness/run.go's own classifyChildStderr recognizes and decomposes
+// into K2 failure evidence (Factory #100) without ever relaying err's own
+// text any further than this child's own stderr, exactly as every other
+// diagnostic that package's classifyChildStderr already handles. err is
+// still wrapped (%w), so any caller that inspects the returned error with
+// errors.Is/As continues to see the original cause.
+func k2TagResumeStage(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("k2-resume-stage=%s class=%s: %w", stage, k2ResumeStageClass(err), err)
 }
 
 // Approve delivers one approval decision: see harness.Engine.Approve's

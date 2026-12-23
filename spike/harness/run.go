@@ -422,6 +422,46 @@ var actionFailureNoMatchingWaitPattern = regexp.MustCompile(
 	`^(?P<prefix>recovery|engine-harness): action "(?P<op>approve)" on engine "(?P<engine>engine-adapter)" failed: no-matching-wait$`,
 )
 
+// actionFailureResumeStagePattern matches the fixed, producer-level
+// "k2-resume-stage=<stage> class=<class>" diagnostic internal/engine's
+// harness shim (harness_engine_shim_test.go's shimEngine.Resume, via its
+// own k2TagResumeStage) writes when one of its own Resume steps -- every
+// step but the leftover-cleanup sweep, already covered by
+// actionFailureCleanupEPermPattern above -- fails: which step (a fixed,
+// hardcoded enum closing the K2 resume-stage discriminator gap, Factory
+// #100) and k2ResumeStageClass's own bounded error class, never the
+// wrapped error's own text (a path, a secret, arbitrary content from the
+// real adapter's dependencies). engine-adapter is the only registered
+// name backed by that shim; prefix is "engine-harness" only, since
+// spike/cmd/recovery's stub-based engines never produce this shape.
+var actionFailureResumeStagePattern = regexp.MustCompile(
+	`^(?P<prefix>engine-harness): action "resume" on engine "(?P<engine>engine-adapter)" failed: k2-resume-stage=(?P<stage>open|read-attempt|reset|commit-record|recover|settle) class=(?P<class>deadline|EPERM|ESRCH|no-rows|not-exist|error): `,
+)
+
+// classifyResumeStage decomposes line against actionFailureResumeStagePattern
+// into a diagnostic carrying the specific Resume step that failed and its
+// bounded error class, instead of collapsing it to classifyChildStderr's
+// generic "unrecognized diagnostic" fallback. Both captured fields come
+// from the pattern's own restricted enum, never a free-form character
+// class.
+func classifyResumeStage(line string) (label string, ok bool) {
+	m := actionFailureResumeStagePattern.FindStringSubmatch(line)
+	if m == nil {
+		return "", false
+	}
+	names := actionFailureResumeStagePattern.SubexpNames()
+	group := func(name string) string {
+		for i, n := range names {
+			if n == name && m[i] != "" {
+				return m[i]
+			}
+		}
+		return ""
+	}
+	prefix, engine, stage, class := group("prefix"), group("engine"), group("stage"), group("class")
+	return fmt.Sprintf("%s: action failed (op=resume engine=%s stage=%s class=%s)", prefix, engine, stage, class), true
+}
+
 // classifyFixedCauseMatch decomposes line against pattern -- one of the
 // fixed, literal-suffix shapes above, each written only by this
 // codebase's own producer-side diagnostic code, never by formatting an
@@ -460,6 +500,9 @@ func classifyFixedCauseMatch(line string, pattern *regexp.Regexp, cause string) 
 // a control character) never reaches this far.
 func classifyActionFailure(line string) (label string, ok bool) {
 	if label, ok := classifyCleanupEPerm(line); ok {
+		return label, true
+	}
+	if label, ok := classifyResumeStage(line); ok {
 		return label, true
 	}
 	if label, ok := classifyFixedCauseMatch(line, actionFailureInvalidHomePattern, "invalid-home"); ok {
@@ -939,7 +982,7 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 		return nil, err
 	}
 	if p.Engine == "engine-adapter" && os.Getenv("ONRISE_K2_FAILURE_EVIDENCE") == "1" && kp == "K2" && !rec.InvariantResults["I2"] {
-		fmt.Fprintln(os.Stderr, k2FailureEvidence(rec, home, worktreeDir))
+		fmt.Fprintln(os.Stderr, k2FailureEvidence(rec, home, worktreeDir, i4detail))
 	}
 	return rec, nil
 }
@@ -955,8 +998,18 @@ func cleanupAttemptHome(home string) error {
 }
 
 // k2FailureEvidence reads only the fake agent's known edit file and the
-// test shim's one-byte Resume exit record. It reports counts, never contents.
-func k2FailureEvidence(rec *RunRecord, home, worktree string) string {
+// test shim's one-byte Resume exit record. It reports counts, never
+// contents. resumeDetail is runOneAttempt's own i4detail for this attempt's
+// resume: already bounded to fixed sentence fragments, a core.RunState
+// enum value, exit-status wording, and -- when the resumed child's own
+// stderr carries one -- classifyChildStderr's classification (never a raw
+// error, stderr, path or content), so it is safe to report verbatim here,
+// and it is what closes the K2 resume-stage discriminator gap (Factory
+// #100): which of Resume's own steps (leftover cleanup, open, persisted
+// attempt/commit read, reset, commit record, recover, settled wait)
+// failed, or that none of those classifiers matched ("unrecognized
+// diagnostic").
+func k2FailureEvidence(rec *RunRecord, home, worktree, resumeDetail string) string {
 	editPath := filepath.Join(worktree, "agent-edit.txt")
 	state := "present"
 	var original, replay, unknown int
@@ -995,7 +1048,11 @@ func k2FailureEvidence(rec *RunRecord, home, worktree string) string {
 			resumeExit = string(data)
 		}
 	}
-	return fmt.Sprintf("K2 failure evidence: edit_file=%s original=%d replay=%d unknown=%d resume_exit=%s I4=%v I5=%v", state, original, replay, unknown, resumeExit, rec.InvariantResults["I4"], rec.InvariantResults["I5"])
+	detail := resumeDetail
+	if detail == "" {
+		detail = "none"
+	}
+	return fmt.Sprintf("K2 failure evidence: edit_file=%s original=%d replay=%d unknown=%d resume_exit=%s I4=%v I5=%v resume_detail=%s", state, original, replay, unknown, resumeExit, rec.InvariantResults["I4"], rec.InvariantResults["I5"], detail)
 }
 
 // checkAllInvariants runs I1..I5 against one attempt's on-disk state and
