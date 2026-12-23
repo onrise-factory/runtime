@@ -187,10 +187,11 @@ func TestClassifyChildStderr_ResumeStage(t *testing.T) {
 		}
 	}
 
-	// The leftover-cleanup EPERM shape resume's own call site leaves
-	// untagged (see k2TagResumeStage's cleanup call-site comment) must
-	// still decompose via the pre-existing classifyCleanupEPerm, not this
-	// new branch -- no regression from adding actionFailureResumeStagePattern.
+	// The one leftover-cleanup shape TagCleanupFailure leaves untagged --
+	// the agent-role group signal EPERM -- must still decompose via the
+	// pre-existing classifyCleanupEPerm, not this new branch or
+	// classifyCleanupStage below -- no regression from adding
+	// actionFailureResumeStagePattern.
 	cleanupLine := `engine-harness: action "resume" on engine "engine-adapter" failed: signaling pid 4242 (role="agent"): operation not permitted`
 	if got, want := classifyChildStderr(cleanupLine), `engine-harness: action failed (op=resume engine=engine-adapter role=agent pgid=4242 errno=EPERM)`; got != want {
 		t.Errorf("classifyChildStderr(%q) = %q, want %q", cleanupLine, got, want)
@@ -224,6 +225,47 @@ func TestClassifyChildStderr_ResumeStage(t *testing.T) {
 				t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback, not a partial stage match", tc.line, got)
 			}
 			if strings.Contains(got, "boom") || strings.Contains(got, "secret") || strings.Contains(got, "AAAA") {
+				t.Errorf("classifyChildStderr(%q) = %q leaked the wrapped error's own text", tc.line, got)
+			}
+		})
+	}
+}
+
+// TestClassifyChildStderr_CleanupStage is the regression for Factory
+// #100's K2 cleanup classification gap: every leftover-cleanup failure
+// KillLeftoverProcesses can return other than the one agent-role EPERM
+// shape classifyCleanupEPerm already decomposes previously fell through,
+// untagged, to classifyChildStderr's generic "unrecognized diagnostic"
+// fallback -- indistinguishable from any other Resume failure. With
+// TagCleanupFailure and actionFailureCleanupStagePattern in place, each of
+// CleanupFailureClass's bounded classes now decomposes to its own label,
+// and the wrapped error's own text never leaks through.
+func TestClassifyChildStderr_CleanupStage(t *testing.T) {
+	for _, class := range []string{"deadline", "identity", "evidence", "child-evidence", "other"} {
+		line := fmt.Sprintf(`engine-harness: action "resume" on engine "engine-adapter" failed: cleanup-stage=%s: boom`, class)
+		got := classifyChildStderr(line)
+		want := fmt.Sprintf("engine-harness: action failed (op=resume engine=engine-adapter cleanup=%s)", class)
+		if got != want {
+			t.Errorf("classifyChildStderr(%q) = %q, want %q", line, got, want)
+		}
+		if strings.Contains(got, "boom") {
+			t.Errorf("classifyChildStderr(%q) = %q leaked the wrapped error's own text", line, got)
+		}
+	}
+
+	for _, tc := range []struct{ name, line string }{
+		{"unrecognized class", `engine-harness: action "resume" on engine "engine-adapter" failed: cleanup-stage=bogus: boom`},
+		{"missing class", `engine-harness: action "resume" on engine "engine-adapter" failed: cleanup-stage=: boom`},
+		{"wrong action", `engine-harness: action "cancel" on engine "engine-adapter" failed: cleanup-stage=evidence: boom`},
+		{"wrong engine", `engine-harness: action "resume" on engine "sqlitesm" failed: cleanup-stage=evidence: boom`},
+		{"control characters", "engine-harness: action \"resume\" on engine \"engine-adapter\" failed: cleanup-stage=bogus: \x00\x01\x02secret"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyChildStderr(tc.line)
+			if strings.Contains(got, "cleanup=") {
+				t.Errorf("classifyChildStderr(%q) = %q, want the generic fallback, not a partial cleanup-stage match", tc.line, got)
+			}
+			if strings.Contains(got, "boom") || strings.Contains(got, "secret") {
 				t.Errorf("classifyChildStderr(%q) = %q leaked the wrapped error's own text", tc.line, got)
 			}
 		})

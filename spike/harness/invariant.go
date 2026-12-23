@@ -564,11 +564,19 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 		return err
 	}
 	if len(data) > maxProcsFileBytes {
-		return fmt.Errorf("%s is over the %d byte limit", procsPath, int64(maxProcsFileBytes))
+		// procsPath is interpolated into this message (so the limit can be
+		// traced back to the offending file), but that must never be
+		// allowed to steer CleanupFailureClass's answer: procsPath is
+		// derived from ONRISE_HOME, and a crafted or merely coincidental
+		// home directory name could otherwise contain the literal text of
+		// one of this file's own other diagnostics (Factory #100 pass 1
+		// review). newCleanupCause assigns the class here, at the source,
+		// never by matching this formatted message's text afterward.
+		return newCleanupCause("evidence", fmt.Sprintf("%s is over the %d byte limit", procsPath, int64(maxProcsFileBytes)), nil)
 	}
 	var entries []procEntry
 	if err := json.Unmarshal(data, &entries); err != nil {
-		return err
+		return newCleanupCause("evidence", err.Error(), err)
 	}
 
 	deadline := time.Now().Add(timeout)
@@ -599,7 +607,7 @@ func KillLeftoverProcesses(procsPath string, timeout time.Duration) error {
 				}
 			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("process(es) for pid %d did not fully exit within %s", e.PID, timeout)
+				return newCleanupCause("deadline", fmt.Sprintf("process(es) for pid %d did not fully exit within %s", e.PID, timeout), nil)
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
@@ -628,12 +636,12 @@ func stopRecordedChild(home string, pgid int, deadline time.Time) error {
 						return nil
 					}
 					if groupErr != nil {
-						return fmt.Errorf("checking group %d after recorded child exit: %w", pgid, groupErr)
+						return newCleanupCause("child-evidence", fmt.Sprintf("checking group %d after recorded child exit: %v", pgid, groupErr), groupErr)
 					}
-					return fmt.Errorf("recorded child %d is gone while group %d remains live", id.PID, pgid)
+					return newCleanupCause("child-evidence", fmt.Sprintf("recorded child %d is gone while group %d remains live", id.PID, pgid), nil)
 				}
 				if !time.Now().Before(deadline) {
-					return fmt.Errorf("recorded child %d in group %d did not exit before cleanup deadline", id.PID, pgid)
+					return newCleanupCause("deadline", fmt.Sprintf("recorded child %d in group %d did not exit before cleanup deadline", id.PID, pgid), nil)
 				}
 				if err := killPID(id.PID); err != nil {
 					return wrapKillErr(err, id.PID, "agent-child")
@@ -641,7 +649,7 @@ func stopRecordedChild(home string, pgid int, deadline time.Time) error {
 				time.Sleep(2 * time.Millisecond)
 				return nil
 			}
-			return fmt.Errorf("invalid child identity for group %d", pgid)
+			return newCleanupCause("child-evidence", fmt.Sprintf("invalid child identity for group %d", pgid), nil)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -652,9 +660,9 @@ func stopRecordedChild(home string, pgid int, deadline time.Time) error {
 				return nil
 			}
 			if groupErr != nil {
-				return fmt.Errorf("checking group %d without a child record: %w", pgid, groupErr)
+				return newCleanupCause("child-evidence", fmt.Sprintf("checking group %d without a child record: %v", pgid, groupErr), groupErr)
 			}
-			return fmt.Errorf("no attributable child identity for live group %d", pgid)
+			return newCleanupCause("child-evidence", fmt.Sprintf("no attributable child identity for live group %d", pgid), nil)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -670,13 +678,13 @@ func stopRecordedChild(home string, pgid int, deadline time.Time) error {
 // cleaning up a leftover process at all.
 func unsafePID(pid int) error {
 	if pid <= 1 {
-		return fmt.Errorf("refusing to signal pid %d from procs.json: not a valid leftover-process record", pid)
+		return newCleanupCause("identity", fmt.Sprintf("refusing to signal pid %d from procs.json: not a valid leftover-process record", pid), nil)
 	}
 	if pid == os.Getpid() {
-		return fmt.Errorf("refusing to signal pid %d from procs.json: it is this process's own pid", pid)
+		return newCleanupCause("identity", fmt.Sprintf("refusing to signal pid %d from procs.json: it is this process's own pid", pid), nil)
 	}
 	if pid == syscall.Getpgrp() {
-		return fmt.Errorf("refusing to signal pid %d from procs.json: it is this process's own process group", pid)
+		return newCleanupCause("identity", fmt.Sprintf("refusing to signal pid %d from procs.json: it is this process's own process group", pid), nil)
 	}
 	return nil
 }
@@ -716,13 +724,13 @@ func VerifySingleLeftover(pid int, startTime int64) (alive bool, err error) {
 		return false, nil // already gone -- nothing to signal, not a failure, regardless of startTime
 	}
 	if err != nil {
-		return false, fmt.Errorf("looking up pid %d: %w", pid, err)
+		return false, newCleanupCause("evidence", fmt.Sprintf("looking up pid %d: %v", pid, err), err)
 	}
 	if startTime <= 0 {
-		return false, fmt.Errorf("pid %d is alive but has no recorded start time to verify against: refusing to signal it", pid)
+		return false, newCleanupCause("identity", fmt.Sprintf("pid %d is alive but has no recorded start time to verify against: refusing to signal it", pid), nil)
 	}
 	if live.StartTime != startTime {
-		return false, fmt.Errorf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal it", pid, live.StartTime, startTime)
+		return false, newCleanupCause("identity", fmt.Sprintf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal it", pid, live.StartTime, startTime), nil)
 	}
 	return true, nil
 }
@@ -741,9 +749,9 @@ func VerifyGroupLeftover(pid int, startTime int64) (alive bool, err error) {
 			return false, nil
 		}
 		if probeErr != nil {
-			return false, fmt.Errorf("checking group %d with invalid start time: %w", pid, probeErr)
+			return false, newCleanupCause("evidence", fmt.Sprintf("checking group %d with invalid start time: %v", pid, probeErr), probeErr)
 		}
-		return false, fmt.Errorf("group %d has no valid recorded start time: refusing to signal", pid)
+		return false, newCleanupCause("identity", fmt.Sprintf("group %d has no valid recorded start time: refusing to signal", pid), nil)
 	}
 	live, err := procs.DefaultLookup(pid)
 	if errors.Is(err, procs.ErrProcessNotFound) {
@@ -757,16 +765,47 @@ func VerifyGroupLeftover(pid int, startTime int64) (alive bool, err error) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("looking up group leader pid %d: %w", pid, err)
+		return false, newCleanupCause("evidence", fmt.Sprintf("looking up group leader pid %d: %v", pid, err), err)
 	}
 	if live.StartTime != startTime {
-		return false, fmt.Errorf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal process group %d", pid, live.StartTime, startTime, pid)
+		return false, newCleanupCause("identity", fmt.Sprintf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal process group %d", pid, live.StartTime, startTime, pid), nil)
 	}
 	if live.GroupID != pid {
-		return false, fmt.Errorf("pid %d is alive but no longer leads process group %d: refusing to signal it", pid, pid)
+		return false, newCleanupCause("identity", fmt.Sprintf("pid %d is alive but no longer leads process group %d: refusing to signal it", pid, pid), nil)
 	}
 	return true, nil
 }
+
+// signalFailureError is wrapKillErr's own structured result: a failed
+// SIGKILL attempt against pid, attributed by the caller to the recorded
+// entry's role (exposed as typed fields, not just baked into text) --
+// so a caller such as TagCleanupFailure can identify this one specific
+// shape, and which role produced it, by type and field value instead of
+// by matching the formatted message against a fixed substring. A
+// substring match is exactly what pass 1's review flagged as unsafe
+// here: any error whose own formatted text happens to contain that same
+// substring -- for instance an *os.PathError opening a path under a
+// crafted or merely coincidental ONRISE_HOME whose name embeds it --
+// would otherwise be misidentified as this one shape and lose its real
+// diagnosis (Factory #100 pass 1 review).
+//
+// Error() reproduces exactly the text
+// fmt.Errorf("signaling pid %d (role=%q): %w", pid, role, err) produced
+// before this type existed, so every existing text-based consumer of
+// that formatted line -- in particular spike/harness/run.go's
+// classifyCleanupEPerm, which matches the fully formatted child-stderr
+// line, never this error's Go type -- keeps matching exactly as before.
+type signalFailureError struct {
+	pid  int
+	role string
+	err  error
+}
+
+func (e *signalFailureError) Error() string {
+	return fmt.Sprintf("signaling pid %d (role=%q): %v", e.pid, e.role, e.err)
+}
+
+func (e *signalFailureError) Unwrap() error { return e.err }
 
 // wrapKillErr names the pid and role a signal failure -- already
 // resolved for ESRCH ("no such process") by the caller -- tried to
@@ -779,7 +818,130 @@ func wrapKillErr(err error, pid int, role string) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("signaling pid %d (role=%q): %w", pid, role, err)
+	return &signalFailureError{pid: pid, role: role, err: err}
+}
+
+// cleanupCauseError marks an error KillLeftoverProcesses can return with
+// one of CleanupFailureClass's fixed, bounded causes -- assigned once, at
+// the exact call site that constructs the error, never inferred
+// afterward by matching any error's own formatted text. That text can
+// embed a dynamic path (procsPath, a child-record home directory), pid,
+// or duration no caller controls, and pass 1's review found exactly this
+// kind of value can coincidentally (or deliberately) contain the literal
+// wording this package's own other diagnostics use, which text matching
+// would then misclassify (Factory #100 pass 1 review). msg is exactly
+// the message that call site always produced, so no existing behavior or
+// test assertion on the formatted error text changes; err, when non-nil,
+// keeps a caller's errors.Is/As reaching the original cause.
+type cleanupCauseError struct {
+	cause string
+	msg   string
+	err   error
+}
+
+func (e *cleanupCauseError) Error() string { return e.msg }
+func (e *cleanupCauseError) Unwrap() error { return e.err }
+
+// newCleanupCause builds a cleanupCauseError reporting class as its
+// CleanupFailureClass answer, with msg as its exact message text and
+// cause (which may be nil) wrapped for errors.Is/As.
+func newCleanupCause(class, msg string, cause error) error {
+	return &cleanupCauseError{cause: class, msg: msg, err: cause}
+}
+
+// CleanupFailureClass reduces an error KillLeftoverProcesses can return to
+// one of a small, fixed set of safe diagnostic classes -- "deadline",
+// "identity", "evidence", "child-evidence", or "other" -- never err's own
+// text, which can carry a pid, a filesystem path, or a role string this
+// function has no business reproducing. It is for a caller that must
+// report which kind of cleanup failure occurred (over a child process's
+// stderr, eventually a CI log) without ever embedding any of that
+// (Factory #100's K2 cleanup classification gap).
+//
+// A signal failure wrapKillErr produced for the agent-role group entry
+// (always exactly syscall.EPERM, see wrapKillErr's own doc) is
+// deliberately excluded by this function's one caller, TagCleanupFailure,
+// never routed through here at all: spike/harness/run.go's own
+// classifyCleanupEPerm already decomposes that one shape into a far more
+// specific diagnostic (role, pgid, errno=EPERM) than this coarser class
+// could add.
+//
+// Matching is purely by type -- cleanupCauseError's own pre-assigned
+// cause, then the standard library's *os.PathError/json decode error
+// types for the plain file-I/O and JSON failures KillLeftoverProcesses's
+// own file-reading preamble can still return unwrapped -- never a
+// regular expression or substring search over any error's formatted
+// text (pass 1 review): a dynamic path, pid, role, or duration embedded
+// in that text can therefore never steer this function's answer, by
+// coincidence or by construction. Anything this does not recognize,
+// including an "agent-child" role signalFailureError (wrapKillErr from
+// stopRecordedChild, whose role classifyCleanupEPerm's own enum never
+// matches), falls safely to "other" rather than guessing from text.
+func CleanupFailureClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	var cause *cleanupCauseError
+	if errors.As(err, &cause) {
+		return cause.cause
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return "evidence"
+	}
+	var syntaxErr *json.SyntaxError
+	var unmarshalErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr) {
+		return "evidence"
+	}
+	return "other"
+}
+
+// TagCleanupFailure annotates err, returned by KillLeftoverProcesses, with
+// a fixed "cleanup-stage=<class>: " prefix spike/harness/run.go's own
+// classifyChildStderr can decompose into one of CleanupFailureClass's safe
+// labels (Factory #100's K2 cleanup classification gap) -- except for the
+// one shape classifyCleanupEPerm already decomposes with far more detail
+// (an agent-role group signal failure), which is returned untouched so
+// that existing, more specific diagnostic is never replaced by this
+// coarser one.
+//
+// That one shape is identified by type and field -- a *signalFailureError
+// whose role is exactly "agent" -- never by matching err's formatted text
+// against a fixed substring: pass 1's review found a substring check here
+// would wrongly exempt an unrelated error (e.g. an *os.PathError opening a
+// path under a home directory whose name happens to contain the same
+// substring) from ever being classified at all.
+//
+// The role check alone is not enough, though (pass 2 review):
+// wrapKillErr never restricts what error it wraps, so a
+// *signalFailureError with role "agent" can in principle carry anything,
+// not only the syscall.EPERM every real caller in this file happens to
+// pass today. classifyCleanupEPerm's own regex only matches when the
+// formatted line ends, immediately after the role parenthetical, in
+// exactly "operation not permitted" and nothing else -- which is only
+// ever true when sig.err is the bare syscall.EPERM value itself, never
+// one merely satisfying errors.Is(sig.err, syscall.EPERM) through a
+// wrapping layer (whose own %v text would add a prefix before "operation
+// not permitted", breaking that anchor) and never any other errno. So
+// the exemption additionally requires sig.err == syscall.EPERM exactly:
+// a genuine, precisely parseable agent EPERM. Anything else with role
+// "agent" -- a different errno, or EPERM reached only through a wrapper
+// -- still gets CleanupFailureClass's bounded label below, rather than
+// being silently exempted from classification like the EPERM shape.
+//
+// err is still wrapped (%w) in the tagged case, so a caller that
+// inspects the result with errors.Is/As continues to see the original
+// cause.
+func TagCleanupFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	var sig *signalFailureError
+	if errors.As(err, &sig) && sig.role == "agent" && sig.err == syscall.EPERM {
+		return err
+	}
+	return fmt.Errorf("cleanup-stage=%s: %w", CleanupFailureClass(err), err)
 }
 
 // killPID sends SIGKILL to pid (negative to target a process group),
