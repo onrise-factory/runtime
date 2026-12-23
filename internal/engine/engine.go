@@ -208,6 +208,17 @@ type stepExecution struct {
 	done   chan struct{}
 	token  *dispatchToken
 	ctx    context.Context
+
+	// claimedSteps is AdmitStepLaunch's own one-use consumption,
+	// engine-owned rather than any caller's: keyed by step, claimed
+	// atomically before minting, so two concurrent AdmitStepLaunch
+	// calls for the same step -- from any caller, not only two
+	// funneled through one *host.Executor's own gate -- never both
+	// succeed. Deleted wholesale with the stepExecs entry when this
+	// dispatch ends, so a genuinely new dispatch starts unclaimed,
+	// matching compositeExecutor's own no-retry-within-dispatch
+	// semantics.
+	claimedSteps sync.Map
 }
 
 // dispatchToken is engine-issued, inseparable authority for one

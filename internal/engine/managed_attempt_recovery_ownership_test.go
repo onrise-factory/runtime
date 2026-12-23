@@ -386,7 +386,7 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_UnreachableDrainProofKeepsNeed
 	// documented 104-byte sun_path limit. If a future layout change
 	// ever shortens this below the limit, this test must fail loudly
 	// here instead of silently asserting the wrong thing below.
-	const darwinSunPathLimit = 104 // see drainpeer_darwin.go's own DialAddr doc comment
+	const darwinSunPathLimit = 104             // see drainpeer_darwin.go's own DialAddr doc comment
 	const drainSocketName = "procs-drain.sock" // drainpeer_darwin.go's unexported drainSocketName
 	if socketPath := filepath.Join(dir, drainSocketName); len(socketPath) <= darwinSunPathLimit {
 		t.Fatalf("launch dir %q (socket path %q, %d bytes) no longer exceeds Darwin's %d-byte sun_path limit; this test's unreachable-socket precondition no longer holds", dir, socketPath, len(socketPath), darwinSunPathLimit)
@@ -421,5 +421,41 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_UnreachableDrainProofKeepsNeed
 	}
 	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
 		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
+	}
+}
+
+// TestAttemptManagedAndAdmitted_TracksGenuineRecoveryAdmission proves
+// host.Executor's own managed-host gate (Engine.AttemptManagedAndAdmitted)
+// tracks real state, never a flag a caller could set itself: false for
+// a managed row before anything has verified its recovery binding, true
+// only once Recover's own replay-safety check -- genuine ownership
+// evidence, not a test-only shortcut -- actually admits it.
+func TestAttemptManagedAndAdmitted_TracksGenuineRecoveryAdmission(t *testing.T) {
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "attempt-managed-admitted")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &countedExecutor{}
+	eng, err := engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if managed, err := eng.AttemptManagedAndAdmitted(string(attempt.ID)); err != nil || managed {
+		t.Fatalf("AttemptManagedAndAdmitted before Recover = %v, %v, want false", managed, err)
+	}
+	reserveOwnershipEvidence(t, eng, string(attempt.ID), generation)
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+	if managed, err := eng.AttemptManagedAndAdmitted(string(attempt.ID)); err != nil || !managed {
+		t.Fatalf("AttemptManagedAndAdmitted after genuine Recover admission = %v, %v, want true", managed, err)
 	}
 }

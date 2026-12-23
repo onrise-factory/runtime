@@ -85,18 +85,6 @@ type Executor struct {
 	fencedHome       string
 	fencedHomeSet    bool
 	managedHost      bool
-
-	// claims is this Executor's own in-process, single-use gate: keyed
-	// by attemptID+"/"+stepID, LoadOrStore'd atomically as the very
-	// first thing RunAdmitted does, before even asking admitter for a
-	// grant. Two concurrent RunAdmitted calls for the exact same step
-	// on this one Executor can never both proceed past it. Released on
-	// return, success or failure, so a genuine retry is never
-	// permanently blocked. A same-process complement to, never a
-	// substitute for, ownership.Reserve's own cross-process claim deep
-	// inside procs.LaunchFenced, the only authority that ever actually
-	// launches a second process.
-	claims sync.Map
 }
 
 type fencedLaunch struct {
@@ -485,46 +473,60 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 }
 
 // ErrAdmissionNotHonored means RunAdmitted refused before any side
-// effect: no admitter was supplied, admitter's own home does not
-// match this Executor's WithFencedHome, this exact step is already
-// being launched by another concurrent call on this same Executor,
-// admitter's own AdmitStepLaunch itself refused (including a
-// dispatch that has already ended, since that call re-verifies
-// liveness every time), or this Executor was never configured with
-// WithFencedHome at all. There is no weaker fallback RunAdmitted
-// ever launches instead.
+// effect: no genuine engine was supplied, its own home does not
+// match this Executor's WithFencedHome, this Executor is a managed
+// host but this attempt has no durable managed row with a verified
+// recovery binding, the engine's own AdmitStepLaunch itself refused
+// (including a dispatch that has already ended, or a concurrent call
+// for the same step that lost the engine's own one-use race, since
+// that call re-verifies liveness and uniqueness every time), or this
+// Executor was never configured with WithFencedHome at all. There is
+// no weaker fallback RunAdmitted ever launches instead.
 var ErrAdmissionNotHonored = errors.New("host: admission does not authorize this launch")
 
 // RunAdmitted is Factory #100's activation: the one production entry
-// point for a step launch this package itself never authorizes.
-// admitter is always compositeExecutor's own *engine.Engine, via
-// engine.StepAdmitter; RunAdmitted calls admitter.AdmitStepLaunch
-// itself, right here, using the exact ctx its own caller is already
-// inside, for this exact input.RunID/AttemptID/StepID -- there is no
-// separate Admission value for any caller, inside this package or
-// out, to mint once and act on later. A dispatch that has already
-// ended by the time this runs is refused by that same call, not by a
-// weaker proxy check here: AdmitStepLaunch's own dispatch-token and
-// stepExecs liveness checks (internal/engine/admission.go) run fresh,
-// every time, and admitter.Home() must equal this Executor's own
-// WithFencedHome before admitter is even asked.
+// point for a step launch this package itself never authorizes. eng
+// must be the genuine, live *engine.Engine actually dispatching this
+// attempt -- a concrete type, never engine.StepAdmitter or any other
+// interface a caller could satisfy with a wrapper that fabricates,
+// caches or retargets an Admission, since Admission's own fields are
+// unexported and there is no way to construct a non-zero one outside
+// package engine. RunAdmitted calls eng.AdmitStepLaunch itself, right
+// here, using the exact ctx its own caller is already inside, for
+// this exact input.RunID/AttemptID/StepID -- there is no separate
+// Admission value for any caller to mint once and act on later. A
+// dispatch that has already ended is refused by that same call, not
+// a weaker proxy here: its dispatch-token/stepExecs checks
+// (internal/engine/admission.go) run fresh against eng's own
+// in-memory state every time -- a different, stale, or zero-value
+// *engine.Engine shares none of it, so it can never admit anything --
+// and eng.Home() must equal this Executor's own WithFencedHome first.
 //
-// e.claims is this Executor's own single-use gate, checked and
-// atomically claimed before admitter is consulted at all: two
-// concurrent RunAdmitted calls for the same run/attempt/step on this
-// one Executor can never both proceed -- the second is refused
-// immediately, before resolveClaudePath, captureVersion, the
-// metadata write, or buildCmd. This closes the same-process race;
-// ownership.Reserve, deep inside procs.LaunchFenced via runFenced,
-// remains the only authority that ever actually launches a second
-// process, and remains the first point genuinely available to it:
-// ownership.valid (internal/ownership/record.go:193-198) requires a
-// real HelperPID/HelperStart, which procs.launch only learns once its
-// own wait-parent subprocess has started (internal/procs/launch.go:
-// 292-294) -- no caller outside that package can Reserve before that.
-// Moving captureVersion/metadata/settings after Reserve would need
-// restructuring procs.launch into two phases, or relaxing that
-// invariant; neither is done here.
+// AdmitStepLaunch's own se.claimedSteps is the one-use authority this
+// call actually consumes, atomically, as its own last check before
+// minting -- engine-owned, so two concurrent RunAdmitted calls for
+// the same run/attempt/step, from two distinct *host.Executor
+// instances or any other caller, can never both proceed, not only
+// two funneled through one Executor's own state. ownership.Reserve,
+// deep inside procs.LaunchFenced via runFenced, remains the only
+// authority that ever actually launches a second process, and the
+// first point genuinely available to it: ownership.valid
+// (internal/ownership/record.go:193-198) requires a real
+// HelperPID/HelperStart, which procs.launch only learns once its own
+// wait-parent subprocess has started (internal/procs/launch.go:
+// 292-294) -- no caller outside that package can Reserve before
+// that, short of restructuring procs.launch into two phases or
+// relaxing that invariant; neither is done here.
+//
+// When e.managedHost (host.WithManagedHost, NewManagedHostAgent's own
+// construction), eng.AttemptManagedAndAdmitted must also report true
+// first: AdmitStepLaunch admits a step regardless of managed status,
+// so without this a managed host's fenced launch could run under a
+// plain, unmanaged row with no crash-replay protection at all -- the
+// very thing WithManagedHost exists to prevent. Wiring Pipeline.Run
+// to produce a genuinely managed, admitted row is a separate,
+// still-deferred activation (see pipeline.go); until then this
+// refuses every unmanaged row outright, never silently launching one.
 //
 // Once the real process exits cleanly -- no cancellation, timeout,
 // watchdog or fatal transcript error, the same outcome Run's own
@@ -537,25 +539,29 @@ var ErrAdmissionNotHonored = errors.New("host: admission does not authorize this
 // record is not itself proof nothing crashed: it only means this
 // process's own, independently-confirmed cleanup (killAndConfirmAgent)
 // already ran and found the process group gone.
-func (e *Executor) RunAdmitted(ctx context.Context, input core.StepInput, admitter engine.StepAdmitter, baseCommit string) (core.StepResult, error) {
+func (e *Executor) RunAdmitted(ctx context.Context, input core.StepInput, eng *engine.Engine, baseCommit string) (core.StepResult, error) {
 	if err := ctx.Err(); err != nil {
 		return core.StepResult{}, fmt.Errorf("host: run cancelled before admission could be honored: %w", err)
 	}
 	if !e.fencedHomeSet || e.fencedHome == "" {
 		return core.StepResult{}, fmt.Errorf("%w: WithFencedHome was never configured", ErrAdmissionNotHonored)
 	}
-	if admitter == nil {
-		return core.StepResult{}, fmt.Errorf("%w: no admitter supplied", ErrAdmissionNotHonored)
+	if eng == nil {
+		return core.StepResult{}, fmt.Errorf("%w: no genuine engine supplied", ErrAdmissionNotHonored)
 	}
-	if admitter.Home() != e.fencedHome {
-		return core.StepResult{}, fmt.Errorf("%w: admitter home %q does not match this executor's fenced home %q", ErrAdmissionNotHonored, admitter.Home(), e.fencedHome)
+	if eng.Home() != e.fencedHome {
+		return core.StepResult{}, fmt.Errorf("%w: engine home %q does not match this executor's fenced home %q", ErrAdmissionNotHonored, eng.Home(), e.fencedHome)
 	}
-	claimKey := input.AttemptID + "/" + input.StepID
-	if _, already := e.claims.LoadOrStore(claimKey, struct{}{}); already {
-		return core.StepResult{}, fmt.Errorf("%w: this step is already being launched by another concurrent call", ErrAdmissionNotHonored)
+	if e.managedHost {
+		managed, err := eng.AttemptManagedAndAdmitted(input.AttemptID)
+		if err != nil {
+			return core.StepResult{}, fmt.Errorf("%w: checking managed attempt binding: %v", ErrAdmissionNotHonored, err)
+		}
+		if !managed {
+			return core.StepResult{}, fmt.Errorf("%w: this attempt has no durable managed row with a verified recovery binding", ErrAdmissionNotHonored)
+		}
 	}
-	defer e.claims.Delete(claimKey)
-	admission, err := admitter.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, baseCommit, input.StepID)
+	admission, err := eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, baseCommit, input.StepID)
 	if err != nil {
 		return core.StepResult{}, fmt.Errorf("%w: %w", ErrAdmissionNotHonored, err)
 	}

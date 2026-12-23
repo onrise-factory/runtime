@@ -228,26 +228,20 @@ func TestRun_HostExecutesFakeAgent(t *testing.T) {
 	}
 }
 
-// TestRun_ManagedHostAgentAdmitsAndCompletesSuccessiveStages proves
-// Factory #100's activation end to end through the real, blessed
-// production path: pipeline.NewManagedHostAgent, wired as a Pipeline's
-// own Agent, drives a real two-stage factory entirely through
-// Engine.AdmitStepLaunch and host.Executor.RunAdmitted -- no fake
-// admission, no fake engine, and the managed host's own unadmitted
-// Run never reached at all (it would refuse with host.ErrManagedHost
-// if it ever were). Both stages' own launch directories end up with a
-// genuine ownership.Complete record under the one durable generation
-// Pipeline.Run bound before either launched.
-func TestRun_ManagedHostAgentAdmitsAndCompletesSuccessiveStages(t *testing.T) {
-	home, bare, manager := repoFixture(t)
+// TestRun_ManagedHostAgentRefusesUnmanagedRow proves pipeline.go's
+// own fix: NewManagedHostAgent never launches a fenced process under
+// a Pipeline.Run attempt, since Pipeline.Run's engine.Open never
+// passes WithManagedGeneration -- every attempt gets the legacy,
+// unmanaged row, and RunAdmitted now requires a durable managed row
+// with a verified recovery binding first. Before this fix, this exact
+// combination launched a real process under a row with no
+// crash-replay protection at all; now it refuses outright.
+func TestRun_ManagedHostAgentRefusesUnmanagedRow(t *testing.T) {
+	home, _, manager := repoFixture(t)
 	counter := filepath.Join(t.TempDir(), "counter")
 	launcher := filepath.Join(t.TempDir(), "claude")
 	script := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
-		"n=$(cat \"$COUNTER_FILE\" 2>/dev/null || echo 0)\n" +
-		"n=$((n+1))\n" +
-		"echo \"$n\" > \"$COUNTER_FILE\"\n" +
-		"echo \"stage-$n\" > \"change-$n.txt\"\n" +
+		"echo ran >> \"$COUNTER_FILE\"\n" +
 		"echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
 	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil { //nolint:gosec // this temporary launcher must be executable and contains no credential
 		t.Fatal(err)
@@ -260,39 +254,15 @@ func TestRun_ManagedHostAgentAdmitsAndCompletesSuccessiveStages(t *testing.T) {
 	agent := NewManagedHostAgent(blobs, home, host.WithClaudePath(launcher), host.WithEnv(append(os.Environ(), "COUNTER_FILE="+counter)))
 	gh := &recordingGitHub{}
 	p := newIntegrationPipeline(t, home, manager, agent, gh)
-	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "first", Prompt: "one"}, {Name: "second", Prompt: "two"}}}}}
-	result, err := p.Run(context.Background(), load, "run1", "HEAD")
-	if err != nil || result.Run.State != core.RunSucceeded || len(gh.prs) != 1 || len(gh.comments) != 2 {
-		t.Fatalf("result = %+v, PRs %d, comments %d, err %v", result, len(gh.prs), len(gh.comments), err)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "first", Prompt: "one"}}}}}
+	if _, err := p.Run(context.Background(), load, "run1", "HEAD"); err == nil {
+		t.Fatal("want Run to fail: NewManagedHostAgent must refuse an unmanaged row")
 	}
-	if gitTest(t, bare, "rev-parse", "refs/heads/onrise/run1") != gitTest(t, filepath.Join(home, "worktrees", "run1"), "rev-parse", "HEAD") {
-		t.Fatal("managed host agent's commits not pushed")
+	if _, statErr := os.Stat(counter); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("launcher ran despite an unmanaged row")
 	}
-	attemptID := string(result.Attempt.ID)
-	generation, fresh, err := ownership.ReserveGeneration(home, attemptID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fresh {
-		t.Fatal("generation was not durably bound before either launch")
-	}
-	for _, step := range []string{"0/run_agent", "1/run_agent"} {
-		dir, err := ownership.LaunchDir(home, attemptID, step)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lock, err := ownership.AcquireReadOnly(context.Background(), dir)
-		if err != nil {
-			t.Fatalf("step %s: AcquireReadOnly: %v", step, err)
-		}
-		record, err := lock.Read()
-		_ = lock.Close()
-		if err != nil {
-			t.Fatalf("step %s: Read: %v", step, err)
-		}
-		if record.Phase != ownership.Complete || record.Generation != generation {
-			t.Fatalf("step %s record = %+v, want phase=complete generation=%d", step, record, generation)
-		}
+	if len(gh.prs) != 0 {
+		t.Fatal("a PR was opened despite the run never having launched")
 	}
 }
 

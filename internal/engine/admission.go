@@ -15,15 +15,15 @@ import (
 // bound generation, a foreign step, or a step already launched.
 var ErrStepNotAdmitted = errors.New("engine: step launch not admitted")
 
-// StepAdmitter is satisfied by *Engine. host.Executor.RunAdmitted
-// takes one directly and calls AdmitStepLaunch itself, at the exact
-// moment it acts, using the live ctx its caller is already inside --
-// never a separately minted Admission to hold onto, copy, or replay
-// after that dispatch ends. Home lets RunAdmitted refuse before
-// asking at all, when a caller is fenced to a different home than
-// this StepAdmitter's own: otherwise AdmitStepLaunch could verify a
-// generation that is merely, coincidentally, the same value
-// independently bound under that other home.
+// StepAdmitter is satisfied by *Engine. pipeline.AdmittedAgent and
+// compositeExecutor's own admitter field are typed against it, so
+// compositeExecutor's unit tests exercise its own routing decision
+// without a real engine. host.Executor.RunAdmitted itself takes a
+// concrete *Engine, never this interface, so nothing outside this
+// package can satisfy it with a wrapper that fabricates, caches or
+// retargets an Admission; pipeline.HostAgent.RunAdmitted type-asserts
+// its own StepAdmitter argument down to *Engine first and refuses if
+// that fails.
 type StepAdmitter interface {
 	Home() string
 	AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (Admission, error)
@@ -192,7 +192,36 @@ func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseComm
 	if ctx.Err() != nil || se.ctx.Err() != nil {
 		return Admission{}, ErrStepNotAdmitted
 	}
+	// Consume this step's one-use authority here, engine-owned on se
+	// itself, as the last check before minting: two concurrent
+	// AdmitStepLaunch calls for the same step, from any caller or
+	// *host.Executor, can never both pass this LoadOrStore, closing the
+	// race a per-Executor claims map alone cannot (that gate only ever
+	// sees calls funneled through one Executor instance). se.claimedSteps
+	// lives only as long as se does, so a later, genuinely new dispatch
+	// for this same attempt starts unclaimed.
+	if _, already := se.claimedSteps.LoadOrStore(step, struct{}{}); already {
+		return Admission{}, ErrStepNotAdmitted
+	}
 	return Admission{runID: runID, attemptID: attemptID, generation: generation, step: step}, nil
+}
+
+// AttemptManagedAndAdmitted reports whether attemptID's own durable
+// row is a managed one -- bindManagedAttempt's row, written only
+// under WithManagedGeneration, never saveAttemptRow's legacy,
+// unmanaged row -- and this process has already verified its
+// recovery binding (AdmitManagedAttempt, or Recover's own
+// replay-safety check over ownership.Recover). A host.Executor
+// configured with WithManagedHost requires this before ever acting:
+// AdmitStepLaunch's own checks above admit a step regardless of
+// managed status, since that is a distinct property this method
+// alone answers for.
+func (e *Engine) AttemptManagedAndAdmitted(attemptID string) (bool, error) {
+	managed, err := e.isAttemptManagedNow(attemptID)
+	if err != nil {
+		return false, err
+	}
+	return managed && e.isAttemptAdmittedNow(attemptID), nil
 }
 
 // stepGenuinelyCompleted reports whether dir holds real evidence,

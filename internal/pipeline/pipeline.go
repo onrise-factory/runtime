@@ -133,17 +133,21 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 	}
 	// Factory #100's activation: exec.admitter lets compositeExecutor
 	// ask Engine.AdmitStepLaunch for a fresh, exact-step grant before
-	// every core.StepRunAgent launch this attempt makes -- real for
-	// every attempt, managed or not, since
-	// AdmitStepLaunch only ever reads this package's own durably bound
-	// generation and this Engine's own attempts-table row, neither of
-	// which depends on WithManagedGeneration. An Agent that does not
-	// implement AdmittedAgent (every existing test fake) is unaffected:
-	// compositeExecutor falls back to its unmanaged Run call exactly as
-	// before. Wiring WithManagedGeneration itself -- so a crashed,
-	// never-replayed managed attempt resumes under this same admission --
-	// is a separate, still-deferred activation: it requires a
-	// self-admission path for a brand-new attempt this process just
+	// every core.StepRunAgent launch this attempt makes. An Agent that
+	// does not implement AdmittedAgent (every existing test fake) is
+	// unaffected: compositeExecutor falls back to its unmanaged Run
+	// call exactly as before. This attempt is never a managed row here
+	// -- Start below always writes the legacy, unmanaged one, since
+	// WithManagedGeneration is never passed to engine.Open -- so a
+	// managed host.Executor (host.WithManagedHost,
+	// pipeline.NewManagedHostAgent) refuses every launch this Run
+	// drives (RunAdmitted requires a durable managed row with a
+	// verified recovery binding); only a plain, non-managed HostAgent
+	// actually launches through this path today. Wiring
+	// WithManagedGeneration itself -- so a crashed, never-replayed
+	// managed attempt resumes under this same admission -- is a
+	// separate, still-deferred activation: it requires a self-admission
+	// path for a brand-new attempt this process just
 	// started, which this package does not yet have.
 	exec.admitter = eng
 	defer func() {

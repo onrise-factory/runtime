@@ -89,8 +89,14 @@ func readLaunchRecord(t *testing.T, home, attempt, step string) ownership.Record
 	return record
 }
 
+// managedExecutor builds a fenced Executor for RunAdmitted tests; it
+// never sets WithManagedHost itself, since that now additionally
+// requires a durable managed row with a verified recovery binding
+// (eng.AttemptManagedAndAdmitted) -- a property most of these tests'
+// own plain, unmanaged dispatches never have. A test that specifically
+// wants the managed-host gate passes host.WithManagedHost in opts.
 func managedExecutor(blobs core.BlobStore, home string, opts ...host.Option) *host.Executor {
-	base := []host.Option{host.WithClaudePath(fakeClaudeBin), host.WithFencedHome(home), host.WithManagedHost()}
+	base := []host.Option{host.WithClaudePath(fakeClaudeBin), host.WithFencedHome(home)}
 	return host.New(blobs, append(base, opts...)...)
 }
 
@@ -286,12 +292,102 @@ func TestRunAdmitted_ConcurrentDuplicateOnlyOneProceeds(t *testing.T) {
 func TestRun_RefusesOnManagedHost(t *testing.T) {
 	home := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "argv")
-	e := managedExecutor(newFakeBlobStore(), home, host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)))
+	e := managedExecutor(newFakeBlobStore(), home, host.WithManagedHost(), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)))
 	input := core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: "run_agent", AttemptID: "a"}
 	if _, err := e.Run(context.Background(), input); !errors.Is(err, host.ErrManagedHost) {
 		t.Fatalf("Run error = %v, want ErrManagedHost", err)
 	}
 	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("agent ran despite WithManagedHost: %v", statErr)
+	}
+}
+
+// TestRunAdmitted_TwoDistinctExecutorsSameStepOnlyOneProceeds proves
+// AdmitStepLaunch's own one-use authority (se.claimedSteps) closes a
+// race a per-Executor claims map alone cannot: two separate
+// *host.Executor instances, sharing no in-process state, both call
+// RunAdmitted for the same step inside the one live dispatch.
+func TestRunAdmitted_TwoDistinctExecutorsSameStepOnlyOneProceeds(t *testing.T) {
+	home := t.TempDir()
+	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
+	execA := managedExecutor(newFakeBlobStore(), home, host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)))
+	execB := managedExecutor(newFakeBlobStore(), home, host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)))
+	var results [2]core.StepResult
+	var errs [2]error
+	startDispatch(t, home, "run1", "base1", nil, func(ctx context.Context, eng *engine.Engine, input core.StepInput) (core.StepResult, error) {
+		execs := [2]*host.Executor{execA, execB}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for i := range 2 {
+			go func(i int) {
+				defer wg.Done()
+				results[i], errs[i] = execs[i].RunAdmitted(ctx, input, eng, "base1")
+			}(i)
+		}
+		wg.Wait()
+		return core.StepResult{Status: core.StepSucceeded}, nil
+	})
+	succeeded, refused := 0, 0
+	for i := range 2 {
+		switch {
+		case errs[i] == nil && results[i].Status == core.StepSucceeded:
+			succeeded++
+		case errors.Is(errs[i], host.ErrAdmissionNotHonored):
+			refused++
+		default:
+			t.Fatalf("call %d = %+v, %v, want either a clean success or ErrAdmissionNotHonored", i, results[i], errs[i])
+		}
+	}
+	if succeeded != 1 || refused != 1 {
+		t.Fatalf("succeeded=%d refused=%d, want exactly one of each across two distinct executors", succeeded, refused)
+	}
+}
+
+// TestRunAdmitted_RefusesStaleEngineNotTheOneDispatching proves a
+// stale or retargeted grant can never be honored: RunAdmitted takes a
+// concrete *engine.Engine, not an interface a wrapper could satisfy by
+// caching or retargeting an Admission, so a real ctx/input captured
+// from inside a live dispatch is still refused when paired with a
+// second, unrelated *engine.Engine -- its own stepExecs share nothing
+// with the engine actually dispatching this attempt.
+func TestRunAdmitted_RefusesStaleEngineNotTheOneDispatching(t *testing.T) {
+	home := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "argv")
+	exec := managedExecutor(newFakeBlobStore(), home, host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)))
+	other := &engine.Engine{}
+	var runErr error
+	startDispatch(t, home, "run1", "base1", nil, func(ctx context.Context, _ *engine.Engine, input core.StepInput) (core.StepResult, error) {
+		_, runErr = exec.RunAdmitted(ctx, input, other, "base1")
+		return core.StepResult{Status: core.StepSucceeded}, nil
+	})
+	if !errors.Is(runErr, host.ErrAdmissionNotHonored) {
+		t.Fatalf("RunAdmitted error = %v, want ErrAdmissionNotHonored", runErr)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("agent ran despite a stale, unrelated engine: %v", statErr)
+	}
+}
+
+// TestRunAdmitted_RefusesUnmanagedRowOnManagedHost proves the other
+// half of WithManagedHost's contract: a managed-host Executor refuses
+// outright when the attempt's own durable row is not a genuinely
+// managed, verified-admitted one, before eng.AdmitStepLaunch is ever
+// called. Pipeline.Run's own engine.Open never passes
+// WithManagedGeneration today, so every attempt it drives is this
+// unmanaged case.
+func TestRunAdmitted_RefusesUnmanagedRowOnManagedHost(t *testing.T) {
+	home := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "argv")
+	exec := managedExecutor(newFakeBlobStore(), home, host.WithManagedHost(), host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)))
+	var runErr error
+	startDispatch(t, home, "run1", "base1", nil, func(ctx context.Context, eng *engine.Engine, input core.StepInput) (core.StepResult, error) {
+		_, runErr = exec.RunAdmitted(ctx, input, eng, "base1")
+		return core.StepResult{Status: core.StepSucceeded}, nil
+	})
+	if !errors.Is(runErr, host.ErrAdmissionNotHonored) {
+		t.Fatalf("RunAdmitted error = %v, want ErrAdmissionNotHonored", runErr)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("agent ran despite an unmanaged row on a managed host: %v", statErr)
 	}
 }

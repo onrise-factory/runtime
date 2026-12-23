@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 
 	"github.com/onrise-factory/runtime/internal/core"
@@ -53,8 +54,15 @@ func (a HostAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.I
 
 // RunAdmitted is exactly *host.Executor.RunAdmitted, Factory #100's
 // one production entry point for a step launch this package itself
-// does not authorize: admitter's own AdmitStepLaunch is called from
-// inside it, at the moment of use, never by this method.
+// does not authorize. admitter is typed as engine.StepAdmitter only
+// because compositeExecutor's own field is (see AdmittedAgent); this
+// method requires the concrete *engine.Engine that production always
+// assigns there -- anything else is refused here, before it ever
+// reaches host.Executor's own, equally concrete parameter.
 func (a HostAgent) RunAdmitted(ctx context.Context, input core.StepInput, admitter engine.StepAdmitter, baseCommit string) (core.StepResult, error) {
-	return a.Exec.RunAdmitted(ctx, input, admitter, baseCommit)
+	eng, ok := admitter.(*engine.Engine)
+	if !ok || eng == nil {
+		return core.StepResult{}, fmt.Errorf("pipeline: admitter is not a genuine *engine.Engine")
+	}
+	return a.Exec.RunAdmitted(ctx, input, eng, baseCommit)
 }
