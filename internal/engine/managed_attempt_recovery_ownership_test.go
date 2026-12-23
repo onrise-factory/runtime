@@ -5,13 +5,16 @@ package engine_test
 import (
 	"context"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // reserveOwnershipEvidence creates attemptID's launch directory and reserves
@@ -159,6 +162,231 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile(t
 	}
 	if n := exec.calls.Load(); n != 0 {
 		t.Fatalf("executor calls = %d, want 0 (live/uncertain ownership must never be replayed)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofProvesSafeReplay
+// proves Factory #100's activation unit: a managed attempt's launch that
+// DID cross authorization (Running, with its own real agent PID) is no
+// longer stuck at needs_reconcile forever once the exact helper that
+// launch names is still reachable and gives real, kernel-verified
+// DrainProofDrained evidence for it -- procs.VerifyLaunchReplaySafe
+// (ownership.FenceDrained, via internal/drainpeer), now Engine.Recover's
+// own ownershipRecover default. This uses a genuine, separate helper
+// process (procs.LaunchFenced) and its real drain-proof socket, never a
+// fabricated PID or a test-only switch. The agent is "sh -c cat
+// >/dev/null", blocked on its own stdin: the test controls its exit
+// deterministically, by closing stdin only once it has confirmed the
+// real, launched record from disk, rather than racing an immediately
+// exiting command against LaunchFenced's own process-group capture.
+// TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile
+// above proves the same gate still refuses when no such proof exists.
+func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofProvesSafeReplay(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("DrainProofDrained (full coverage) is Linux-only; see TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsReconcile for Darwin's pinned no-full-coverage case")
+	}
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "recover-managed-drain-proof")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countedExec := &countedExecutor{}
+	eng, err := engine.Open(context.Background(), root, store, countedExec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+
+	dir, err := engine.OwnershipLaunchDirForTest(eng, string(attempt.ID))
+	if err != nil {
+		t.Fatalf("OwnershipLaunchDirForTest: %v", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir launch dir: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	permit := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "drain-proof-nonce"}
+	// Blocks on stdin instead of exiting immediately, so this test
+	// controls exactly when the agent goes away: it stays alive (and
+	// thus Getpgid-observable, matching the exact fixture rationale
+	// internal/procs's own block-until-stdin-eof helper mode documents)
+	// until stdin is closed below, then exits cleanly with no output.
+	agent := osexec.Command("/bin/sh", "-c", "cat >/dev/null")
+	// "true" is resolved via PATH, not hardcoded to /bin/true: Darwin
+	// has no /bin/true (it lives at /usr/bin/true there), the same
+	// portable-lookup convention startZombieProcess already uses in
+	// internal/procs/helper_test.go.
+	probe, err := osexec.LookPath("true")
+	if err != nil {
+		t.Fatalf("LookPath(true): %v", err)
+	}
+	handle, err := procs.LaunchFenced(ctx, osexec.Command(probe), agent, dir, permit) //nolint:gosec // test-only: probe is "true" resolved via LookPath, not attacker-controlled
+	if err != nil {
+		t.Fatalf("procs.LaunchFenced: %v", err)
+	}
+	defer handle.Close()
+	if _, err := handle.ResolveStartup(ctx); err != nil {
+		t.Fatalf("ResolveStartup: %v", err)
+	}
+
+	record, err := func() (ownership.Record, error) {
+		lock, err := ownership.Acquire(ctx, dir)
+		if err != nil {
+			return ownership.Record{}, err
+		}
+		defer func() { _ = lock.Close() }()
+		return lock.Read()
+	}()
+	if err != nil {
+		t.Fatalf("read launched record: %v", err)
+	}
+	if record.Phase != ownership.RunningPhase || record.AgentPID <= 0 {
+		t.Fatalf("record not genuinely launched: %+v", record)
+	}
+
+	// Only now, with the real launch identity confirmed from disk, let
+	// the agent exit and the helper conclude its own drain.
+	if err := handle.Stdin.Close(); err != nil {
+		t.Fatalf("close agent stdin: %v", err)
+	}
+	if _, err := handle.Wait(ctx); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+	if n := countedExec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls = %d, want 1 (real kernel-verified drain proof independently proved safe replay)", n)
+	}
+}
+
+// TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsReconcile
+// is Darwin's half of the pair above: the same genuinely crossed-
+// authorization launch, with its agent genuinely exited and the real
+// helper's own drain-proof lifecycle genuinely concluded, still yields
+// only DrainProofUncertain there -- procs.RequestDrainProof's pinned
+// platform limitation (drain_proof_darwin.go: no SO_PEERCRED-equivalent
+// full-coverage cleanup confirmation) -- so VerifyLaunchReplaySafe must
+// still refuse to replay rather than guess, leaving the run parked at
+// needs_reconcile with nothing dispatched, exactly like
+// TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile.
+// Runs only on Darwin: on Linux this same lifecycle genuinely concludes
+// DrainProofDrained (the sibling test above), so asserting Uncertain here
+// would not be testing Darwin's limitation at all.
+func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsReconcile(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("DrainProofUncertain-without-full-coverage is Darwin's own pinned limitation; see the DrainProofDrained sibling test for Linux")
+	}
+	root, store := openRootedStore(t)
+	run := createRun(t, store, "recover-managed-drain-proof-uncertain")
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	generation, err := ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countedExec := &countedExecutor{}
+	eng, err := engine.Open(context.Background(), root, store, countedExec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+
+	dir, err := engine.OwnershipLaunchDirForTest(eng, string(attempt.ID))
+	if err != nil {
+		t.Fatalf("OwnershipLaunchDirForTest: %v", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir launch dir: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	permit := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "drain-proof-uncertain-nonce"}
+	agent := osexec.Command("/bin/sh", "-c", "cat >/dev/null")
+	probe, err := osexec.LookPath("true")
+	if err != nil {
+		t.Fatalf("LookPath(true): %v", err)
+	}
+	handle, err := procs.LaunchFenced(ctx, osexec.Command(probe), agent, dir, permit) //nolint:gosec // test-only: probe is "true" resolved via LookPath, not attacker-controlled
+	if err != nil {
+		t.Fatalf("procs.LaunchFenced: %v", err)
+	}
+	defer handle.Close()
+	if _, err := handle.ResolveStartup(ctx); err != nil {
+		t.Fatalf("ResolveStartup: %v", err)
+	}
+
+	record, err := func() (ownership.Record, error) {
+		lock, err := ownership.Acquire(ctx, dir)
+		if err != nil {
+			return ownership.Record{}, err
+		}
+		defer func() { _ = lock.Close() }()
+		return lock.Read()
+	}()
+	if err != nil {
+		t.Fatalf("read launched record: %v", err)
+	}
+	if record.Phase != ownership.RunningPhase || record.AgentPID <= 0 {
+		t.Fatalf("record not genuinely launched: %+v", record)
+	}
+
+	// Only now, with the real launch identity confirmed from disk, let
+	// the agent exit and the helper conclude its own drain lifecycle --
+	// genuinely, on this platform, to DrainProofUncertain rather than
+	// DrainProofDrained.
+	if err := handle.Stdin.Close(); err != nil {
+		t.Fatalf("close agent stdin: %v", err)
+	}
+	if _, err := handle.Wait(ctx); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	// Poll the real drain-proof socket directly first, so a failure here
+	// names the actual platform behavior this test depends on, rather
+	// than only showing up as a wrong Recover outcome below.
+	req := procs.DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
+	deadline := time.Now().Add(8 * time.Second)
+	var reply procs.DrainProofReply
+	for {
+		var rerr error
+		reply, rerr = procs.RequestDrainProof(ctx, dir, req)
+		if rerr == nil && reply.Status != procs.DrainProofPending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("drain proof never concluded: reply=%+v err=%v", reply, rerr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if reply.Status != procs.DrainProofUncertain {
+		t.Fatalf("concluded drain proof status = %q, want %q (Darwin's pinned no-full-coverage limitation)", reply.Status, procs.DrainProofUncertain)
+	}
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n := countedExec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (uncertain drain proof must never be replayed)", n)
 	}
 	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
 		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)

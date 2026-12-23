@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/drainpeer"
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
@@ -392,7 +393,7 @@ func TestRequestDrainProof_UnreachableDirIsConnectionErrorNeverSuccess(t *testin
 func TestRequestDrainProof_RejectsSwappedPeerBeforeSendingRequestSecrets(t *testing.T) {
 	dir := shortTempDir(t)
 	req := DrainProofRequest{HelperPID: 1, HelperStart: 999999999, Generation: 1, Nonce: "n", AgentPID: 1}
-	addr := drainProofDialAddr(dir, req)
+	addr := drainpeer.DialAddr(dir, req.Generation, req.Nonce, req.HelperPID, req.HelperStart)
 	ln, err := net.Listen("unix", addr)
 	if err != nil {
 		t.Fatalf("net.Listen(%q): %v", addr, err)

@@ -116,7 +116,12 @@ func runHelperMode(mode string) int {
 		// mode only blocks on its own stdin, so a caller that holds the
 		// write end controls exactly when this process goes away, and
 		// it stays alive (Getpgid-observable, no exited-child fallback
-		// needed) until the caller closes stdin, then exits cleanly.
+		// needed) until the caller closes stdin, then exits cleanly. See
+		// TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch
+		// and launchFencedWithAgent's "waitability-child-fast" ->
+		// "block-until-stdin-eof" substitution, both of which need an
+		// agent still alive while LaunchFenced captures its process
+		// group, not racing that capture against an immediate exit.
 		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
