@@ -182,14 +182,38 @@ func recordFromDisk(t *testing.T, dir string) ownership.Record {
 // launchFencedWithAgent starts a fenced launch with agentMode under a
 // bounded ctx and returns the ready record read from disk -- the way a
 // brand new process, never seeing h, would obtain it.
+//
+// A "waitability-child-fast" agent exits as fast as fork+exec itself, which
+// lets LaunchFenced's own Start-to-Getpgid identity verification
+// occasionally race that exit on a loaded runner and read a stale,
+// not-yet-settled zombie snapshot (CI finding, GH job 158442736695:
+// "agent group unverified: group=0 error=procs: identity no longer matches
+// a live process" from testCancellationAfterReadFailsClosed's
+// "uncertain (no full coverage)" case). "mark-start-wait-exit" blocks on
+// its own stdin, so it is provably still alive while LaunchFenced verifies
+// it; closing h.Stdin right after a successful LaunchFenced -- the same
+// verified-startup handshake TestFencedLaunchCancellationAfterGrantRetainsActionableState
+// already uses -- then lets it exit immediately, same as
+// "waitability-child-fast" would, without racing the check.
 func launchFencedWithAgent(t *testing.T, agentMode string) (context.Context, string, ownership.Record, *LaunchHandle) {
 	t.Helper()
 	dir, permit := shortFencedAttempt(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand(agentMode), dir, permit)
+	agent := helperCommand(agentMode)
+	deterministicFastExit := agentMode == "waitability-child-fast"
+	if deterministicFastExit {
+		agent = helperCommand("mark-start-wait-exit")
+		agent.Env = append(agent.Env, startMarkerEnv+"="+filepath.Join(shortTempDir(t), "started"))
+	}
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
 	if err != nil {
 		t.Fatalf("LaunchFenced: %v", err)
+	}
+	if deterministicFastExit {
+		if err := h.Stdin.Close(); err != nil {
+			t.Fatalf("closing agent stdin to let it exit: %v", err)
+		}
 	}
 	return ctx, dir, recordFromDisk(t, dir), h
 }
