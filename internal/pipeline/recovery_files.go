@@ -22,12 +22,19 @@ const (
 )
 
 type interruptedStep struct {
-	Stage     string        `json:"stage"`
-	Kind      core.StepKind `json:"kind"`
-	Status    string        `json:"status"`
-	Reason    string        `json:"reason,omitempty"`
-	Changed   []string      `json:"changed,omitempty"`
-	Untracked []string      `json:"untracked,omitempty"`
+	Stage  string        `json:"stage"`
+	Kind   core.StepKind `json:"kind"`
+	Status string        `json:"status"`
+	// LaunchID is the real ownership.LaunchDir stepID (e.g. "0/run_agent")
+	// this StepRunAgent step's own real managed launch would use, persisted
+	// here at original dispatch -- never reconstructed later from the
+	// factory's current, possibly since-renamed or reordered stage list.
+	// Empty on a step record written before this field existed, or on any
+	// non-launching step kind.
+	LaunchID  string   `json:"launch_id,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	Changed   []string `json:"changed,omitempty"`
+	Untracked []string `json:"untracked,omitempty"`
 }
 
 func validPart(s string) bool {

@@ -37,6 +37,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	}
 	var current interruptedStep
 	var currentAttempt string
+	attemptStep := make(map[string]interruptedStep, len(attempts))
 	for _, attempt := range attempts {
 		step, err := readStep(p.options.Home, runID, attempt)
 		if errors.Is(err, os.ErrNotExist) {
@@ -45,31 +46,47 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if err != nil {
 			return err
 		}
+		attemptStep[attempt] = step
 		if step.Status == stepInProgress || step.Status == stepResetDone || step.Status == stepNeedsReconcile {
 			current, currentAttempt = step, attempt
 		}
 	}
-	if current.Status == stepResetDone {
-		return nil
-	}
-	// Every attempt's own durable ownership evidence, inspected before
-	// any survivor sweep, worktree reset or replay below -- not just the
-	// current one: the identities.json sweep that follows never sees
-	// anything for a real fenced host launch (nothing populates it
-	// there), so it alone is not enough to protect a live leader or
-	// verify a dead one, and an earlier attempt's own unresolved launch
-	// evidence is exactly as disqualifying as the current attempt's.
+	// Every attempt's own durable ownership evidence is inspected --
+	// and, for every attempt that has its own persisted step record (not
+	// only the one attempt recovery.go itself selects as "current"),
+	// matched against that attempt's own activeStepIDFor -- before any
+	// survivor sweep, worktree reset or replay below, on every call
+	// including one that finds the current step already reset_done: a
+	// stored status is never trusted in place of revalidating here. The
+	// identities.json sweep that follows never sees anything for a real
+	// fenced host launch (nothing populates it there), so it alone is
+	// not enough to protect a live leader or verify a dead one, and an
+	// earlier attempt's own unresolved launch evidence -- whether it is
+	// the attempt recovery.go selected as current or not -- is exactly
+	// as disqualifying as the current attempt's.
 	replaySafe := true
+	safeAttempt := make(map[string]bool, len(attempts))
 	for _, attempt := range attempts {
-		safe, err := ownershipReplaySafe(ctx, p.options.Home, attempt)
+		safe, err := ownershipReplaySafe(ctx, p.options.Home, attempt, activeStepIDFor(attemptStep[attempt]))
 		if err != nil {
 			return err
 		}
+		safeAttempt[attempt] = safe
 		if !safe {
 			replaySafe = false
 		}
 	}
+	// The legacy identities.json sweep is gated per attempt, never for
+	// the run as a whole: an attempt whose own managed evidence is not
+	// yet proven safe must never be signalled or have its survivor
+	// record deleted, but a sibling attempt with no such evidence, or
+	// whose own evidence is independently safe, is still swept exactly
+	// as before -- one attempt's unresolved evidence never masks
+	// another's legacy-only cleanup.
 	for _, attempt := range attempts {
+		if !safeAttempt[attempt] {
+			continue
+		}
 		path, err := attemptFile(p.options.Home, runID, attempt, identitiesFile)
 		if err != nil {
 			return err
@@ -105,20 +122,29 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if run.State == core.RunBlocked || currentAttempt == "" {
 		return nil
 	}
-	label := p.options.StepLabel
-	if label == nil {
-		label = core.StepKind.Label
-	}
-	value, ok := label(current.Kind)
-	if !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
-		return fmt.Errorf("pipeline: unknown step label for %q", current.Kind)
-	}
-	if value == core.StepReplaySafe && replaySafe {
-		if err := p.options.Worktrees.Reset(ctx, runID); err != nil {
-			return err
+	if current.Status == stepResetDone {
+		if replaySafe {
+			return nil
 		}
-		current.Status = stepResetDone
-		return writeStep(p.options.Home, runID, currentAttempt, current)
+		// Revalidation found evidence no longer safe: never reset a
+		// second time, never signal -- fall through and park
+		// needs_reconcile below exactly like any other unsafe decision.
+	} else {
+		label := p.options.StepLabel
+		if label == nil {
+			label = core.StepKind.Label
+		}
+		value, ok := label(current.Kind)
+		if !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
+			return fmt.Errorf("pipeline: unknown step label for %q", current.Kind)
+		}
+		if value == core.StepReplaySafe && replaySafe {
+			if err := p.options.Worktrees.Reset(ctx, runID); err != nil {
+				return err
+			}
+			current.Status = stepResetDone
+			return writeStep(p.options.Home, runID, currentAttempt, current)
+		}
 	}
 	if current.Status != stepNeedsReconcile {
 		status, err := p.options.Worktrees.Status(ctx, runID)
