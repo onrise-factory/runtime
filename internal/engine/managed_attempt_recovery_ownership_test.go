@@ -217,8 +217,8 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofProvesSafeReplay(t *
 	// Blocks on stdin instead of exiting immediately, so this test
 	// controls exactly when the agent goes away: it stays alive (and
 	// thus Getpgid-observable, matching the exact fixture rationale
-	// internal/procs's own drain-replay-gated-exit mode documents) until
-	// stdin is closed below, then exits cleanly with no output.
+	// internal/procs's own block-until-stdin-eof helper mode documents)
+	// until stdin is closed below, then exits cleanly with no output.
 	agent := osexec.Command("/bin/sh", "-c", "cat >/dev/null")
 	handle, err := procs.LaunchFenced(ctx, osexec.Command("/bin/true"), agent, dir, permit)
 	if err != nil {

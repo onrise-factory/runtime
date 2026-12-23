@@ -24,16 +24,14 @@ func TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch(t *te
 		drainProofGrace = 300 * time.Millisecond
 		defer func() { drainProofGrace = origGrace }()
 
-		// LaunchFenced captures the agent's process group before this call
-		// returns. drain-replay-gated-exit keeps the agent alive (blocked
-		// on its own stdin) through that capture instead of racing it the
-		// way waitability-child-fast's immediate exit can on Darwin; only
-		// closing h.Stdin here, once the record is already confirmed, lets
-		// it exit so the lifecycle -- and drain proof -- can conclude.
-		ctx, dir, record, h := launchFencedWithAgent(t, "drain-replay-gated-exit")
-		_ = h.Stdin.Close()
-		if _, err := h.Wait(ctx); err != nil {
-			t.Fatalf("Wait: %v", err)
+		// launchFencedWithAgent substitutes block-until-stdin-eof for
+		// waitability-child-fast and closes h.Stdin itself once the
+		// record is confirmed, keeping the agent alive through
+		// LaunchFenced's own process-group capture instead of racing it
+		// the way an immediate exit can on a loaded runner.
+		ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+		if code, err := h.Wait(ctx); err != nil || code != 0 {
+			t.Fatalf("Wait: code=%d err=%v", code, err)
 		}
 		t.Cleanup(h.Close)
 
@@ -67,12 +65,11 @@ func TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch(t *te
 		drainProofGrace = 300 * time.Millisecond
 		defer func() { drainProofGrace = origGrace }()
 
-		// See the "full coverage" subtest above for why this uses
-		// drain-replay-gated-exit rather than waitability-child-fast.
-		ctx, dir, record, h := launchFencedWithAgent(t, "drain-replay-gated-exit")
-		_ = h.Stdin.Close()
-		if _, err := h.Wait(ctx); err != nil {
-			t.Fatalf("Wait: %v", err)
+		// See the "full coverage" subtest above for launchFencedWithAgent's
+		// own block-until-stdin-eof substitution.
+		ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+		if code, err := h.Wait(ctx); err != nil || code != 0 {
+			t.Fatalf("Wait: code=%d err=%v", code, err)
 		}
 		t.Cleanup(h.Close)
 
@@ -128,16 +125,13 @@ func TestVerifyLaunchReplaySafe_InconclusiveProofNeverFences(t *testing.T) {
 	drainProofGrace = 50 * time.Millisecond
 	defer func() { drainProofGrace = origGrace }()
 
-	// LaunchFenced captures the agent's process group before this call
-	// returns. drain-replay-gated-exit keeps the agent alive (blocked
-	// on its own stdin) through that capture instead of racing it the
-	// way waitability-child-fast's immediate exit can on Darwin; only
-	// closing h.Stdin here, once the record is already confirmed, lets
-	// it exit so the lifecycle can conclude.
-	ctx, dir, record, h := launchFencedWithAgent(t, "drain-replay-gated-exit")
-	_ = h.Stdin.Close()
-	if _, err := h.Wait(ctx); err != nil {
-		t.Fatalf("Wait: %v", err)
+	// launchFencedWithAgent substitutes block-until-stdin-eof for
+	// waitability-child-fast and closes h.Stdin itself once the record
+	// is confirmed, so the lifecycle can conclude without racing
+	// LaunchFenced's own process-group capture.
+	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+	if code, err := h.Wait(ctx); err != nil || code != 0 {
+		t.Fatalf("Wait: code=%d err=%v", code, err)
 	}
 	t.Cleanup(h.Close)
 	time.Sleep(2 * time.Second)

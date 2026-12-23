@@ -183,23 +183,50 @@ func recordFromDisk(t *testing.T, dir string) ownership.Record {
 // launchFencedWithAgent starts a fenced launch with agentMode under a
 // bounded ctx and returns the ready record read from disk -- the way a
 // brand new process, never seeing h, would obtain it.
+//
+// A "waitability-child-fast" agent exits as fast as fork+exec itself, which
+// lets LaunchFenced's own Start-to-Getpgid identity verification
+// occasionally race that exit on a loaded runner and read a stale,
+// not-yet-settled zombie snapshot (CI finding, GH job 158442736695:
+// "agent group unverified: group=0 error=procs: identity no longer matches
+// a live process" from testCancellationAfterReadFailsClosed's
+// "uncertain (no full coverage)" case). "block-until-stdin-eof" blocks on
+// its own stdin -- no fallible setup before that wait, unlike
+// "mark-start-wait-exit" -- so it is provably still alive while
+// LaunchFenced verifies it; closing h.Stdin right after a successful
+// LaunchFenced then lets it exit immediately, same as
+// "waitability-child-fast" would, without racing the check.
 func launchFencedWithAgent(t *testing.T, agentMode string) (context.Context, string, ownership.Record, *LaunchHandle) {
 	t.Helper()
 	dir, permit := shortFencedAttempt(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand(agentMode), dir, permit)
+	agent := helperCommand(agentMode)
+	deterministicFastExit := agentMode == "waitability-child-fast"
+	if deterministicFastExit {
+		agent = helperCommand("block-until-stdin-eof")
+	}
+	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
 	if h != nil {
-		// Register before any fatal path below, including the error
-		// check right after and recordFromDisk's own t.Fatalf: a
-		// drain-replay-gated-exit agent blocks on its own stdin until
-		// closed, and Close only releases local pipe fds (it never
-		// signals), which is exactly what lets that agent see EOF and
-		// exit instead of leaking as a live, un-cleaned-up process.
+		// Register before either fatal path below -- the error check
+		// right after, and recordFromDisk's own t.Fatalf on a record
+		// read failure -- because LaunchFenced can return a nonnil
+		// handle together with a nonnil error (e.g. an
+		// ownership-registration failure after a genuine spawn): a
+		// deterministicFastExit agent is already blocked on its own
+		// stdin at that point, with nothing else ever closing it.
+		// Close only releases local pipe fds and never itself signals
+		// the process, which is exactly what lets that agent see EOF
+		// and exit on its own instead of leaking as a live process.
 		t.Cleanup(h.Close)
 	}
 	if err != nil {
 		t.Fatalf("LaunchFenced: %v", err)
+	}
+	if deterministicFastExit {
+		if err := h.Stdin.Close(); err != nil {
+			t.Fatalf("closing agent stdin to let it exit: %v", err)
+		}
 	}
 	return ctx, dir, recordFromDisk(t, dir), h
 }
@@ -265,8 +292,8 @@ func TestRequestDrainProof_HelperGoneAfterGraceIsConnectionErrorNotSuccess(t *te
 	defer func() { drainProofGrace = orig }()
 
 	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
-	if _, err := h.Wait(ctx); err != nil {
-		t.Fatalf("Wait: %v", err)
+	if code, err := h.Wait(ctx); err != nil || code != 0 {
+		t.Fatalf("Wait: code=%d err=%v", code, err)
 	}
 	// Past the grace window the helper has exited and released its
 	// listener; a query must fail to connect, never report drained from
@@ -457,8 +484,8 @@ func TestRequestDrainProof_FailsClosedDespiteGenuineCleanup(t *testing.T) {
 		defer func() { drainProofFullCoverage = origCoverage }()
 
 		ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
-		if _, err := h.Wait(ctx); err != nil {
-			t.Fatalf("Wait: %v", err)
+		if code, err := h.Wait(ctx); err != nil || code != 0 {
+			t.Fatalf("Wait: code=%d err=%v", code, err)
 		}
 		req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
 		if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofUncertain {
@@ -483,16 +510,9 @@ func testCancellationAfterReadFailsClosed(t *testing.T, fullCoverage bool) {
 	if fullCoverage {
 		wantConcluded = DrainProofDrained
 	}
-	// LaunchFenced captures the agent's process group before this call
-	// returns. drain-replay-gated-exit keeps the agent alive (blocked
-	// on its own stdin) through that capture instead of racing it the
-	// way waitability-child-fast's immediate exit can on Darwin; only
-	// closing h.Stdin here, once the record is already confirmed, lets
-	// it exit so the lifecycle -- and drain proof -- can conclude.
-	ctx, dir, record, h := launchFencedWithAgent(t, "drain-replay-gated-exit")
-	_ = h.Stdin.Close()
-	if _, err := h.Wait(ctx); err != nil {
-		t.Fatalf("Wait: %v", err)
+	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+	if code, err := h.Wait(ctx); err != nil || code != 0 {
+		t.Fatalf("Wait: code=%d err=%v", code, err)
 	}
 	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
 	if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != wantConcluded {
