@@ -18,6 +18,15 @@ import (
 func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
+		// Factory #100: the real fenced host launch (host.WithFencedHome)
+		// is deliberately not wired in here yet. It stays available as
+		// an explicit, opt-in Executor option -- this package's own
+		// callers can already construct it directly -- but defaulting
+		// every level-0 selection to it is the next atomic activation,
+		// landed together with a production Agent that actually reaches
+		// it (through its own managed-startup bridge, not yet exposed)
+		// and replay safety that covers every attempt, not just the
+		// current one.
 		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
 	case 1:
 		store, err := config.Load(config.WithHome(home))

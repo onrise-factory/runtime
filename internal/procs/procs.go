@@ -29,6 +29,19 @@ import (
 // defaultGrace is the grace period used when StopOptions.Grace is zero.
 const defaultGrace = 10 * time.Second
 
+// killConfirmLimit is killConfirmTimeout's default.
+const killConfirmLimit = 5 * time.Second
+
+// killConfirmTimeout bounds confirmGroupEmptyAfterDeniedKill regardless of
+// its ctx argument's own deadline -- the same budget lifecycle.go's
+// waitLimit gives killAndConfirmAgent for its analogous post-SIGKILL
+// confirmation. Without this, a caller supplying a context with no
+// deadline of its own (several call sites pass context.Background())
+// could otherwise block here forever on a group this process can never
+// successfully signal. A var, like launchProbeTimeout, so a test can
+// shrink or grow it instead of waiting out the real default.
+var killConfirmTimeout = killConfirmLimit
+
 // pollInterval is how often stopGroup polls for group emptiness.
 const pollInterval = 20 * time.Millisecond
 
@@ -204,11 +217,29 @@ func (h *Handle) stopLocked(ctx context.Context, opts StopOptions) error {
 	err := stopGroup(ctx, h.identity.GroupID, opts)
 	if err != nil {
 		if ctx.Err() != nil {
-			// The context ran out while a group member (e.g. one ignoring
-			// SIGTERM) was still alive: force it down so Stop never
-			// returns leaving the group, or the reaper above, running.
-			_ = signalGroup(h.identity.GroupID, syscall.SIGKILL)
-			<-waitDone
+			// The caller's own ctx ended while a group member was still
+			// alive, or unconfirmed empty after a denied SIGKILL: force
+			// it down so Stop does not return leaving the group, or the
+			// reaper above, running. This last-resort send goes through
+			// signalGroupFn, the same indirection stopGroup's own sends
+			// use, so nothing Stop can do to the real process ever
+			// bypasses a caller's mock of every signal path; its error
+			// is never silently discarded, exactly like the sends in
+			// stopGroup.
+			//
+			// This wait is itself bounded by killConfirmTimeout: if the
+			// leader is still genuinely alive and this is a real,
+			// persistent permission denial rather than the transient
+			// Darwin zombie-timing quirk the rest of this package
+			// tolerates, waiting here without a bound would defeat the
+			// caller's own deadline entirely -- the one guarantee
+			// ctx.Err() having already fired is supposed to give back.
+			killErr := signalGroupFn(h.identity.GroupID, syscall.SIGKILL)
+			select {
+			case <-waitDone:
+			case <-time.After(killConfirmTimeout):
+				return errors.Join(err, cleanupUncertainAfterForcedKill(killErr))
+			}
 		}
 		return err
 	}
@@ -219,6 +250,21 @@ func (h *Handle) stopLocked(ctx context.Context, opts StopOptions) error {
 		return h.waitErr
 	}
 	return nil
+}
+
+// cleanupUncertainAfterForcedKill reports that stopLocked's own
+// last-resort SIGKILL could not be confirmed to have reaped the leader
+// within killConfirmTimeout: the directly-started process may still be
+// alive, so this is never success and never silently dropped. It wraps
+// ErrCleanupUncertain -- the same sentinel lifecycle.go's
+// killAndConfirmAgent already uses for an unconfirmed cleanup -- and, if
+// the forced send itself reported an error, that error too with %w, so a
+// caller can still detect, for example, syscall.EPERM with errors.Is.
+func cleanupUncertainAfterForcedKill(killErr error) error {
+	if killErr == nil {
+		return ErrCleanupUncertain
+	}
+	return fmt.Errorf("%w: forced SIGKILL reported %w", ErrCleanupUncertain, killErr)
 }
 
 // validateGroupID refuses a group id that is not safe to signal: zero,
@@ -242,6 +288,15 @@ func validateGroupID(pgid int) error {
 // stopGroup sends SIGTERM to the group led by pgid, waits for it to empty
 // (polling with signal 0), then SIGKILL if it is still non-empty after
 // grace, and keeps polling until it is empty or ctx is done.
+//
+// Either send's error is checked with inconclusiveGroupSignalErr, the same
+// test killAndConfirmAgent (lifecycle.go) already applies to its own
+// SIGKILL send: ESRCH, or EPERM for a real signal aimed at a group holding
+// only an already-exited, unreaped zombie leader (observed on Darwin).
+// Neither is proof the signal was, or was not, delivered to every member,
+// so neither short-circuits Stop; the emptiness probes decide, and never
+// trust an EPERM from their own signal-0 check as proof of emptiness
+// either.
 func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 	if err := validateGroupID(pgid); err != nil {
 		return err
@@ -252,7 +307,7 @@ func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 		grace = defaultGrace
 	}
 
-	if err := signalGroup(pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := signalGroupFn(pgid, syscall.SIGTERM); err != nil && !inconclusiveGroupSignalErr(err) {
 		return err
 	}
 
@@ -264,11 +319,52 @@ func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 		return nil
 	}
 
-	if err := signalGroup(pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
+	killErr := signalGroupFn(pgid, syscall.SIGKILL)
+	if killErr != nil && !inconclusiveGroupSignalErr(killErr) {
+		return killErr
 	}
+	if killErr == nil {
+		return pollGroupEmptyNoDeadline(ctx, pgid)
+	}
+	return confirmGroupEmptyAfterDeniedKill(ctx, pgid, killErr)
+}
 
-	return pollGroupEmptyNoDeadline(ctx, pgid)
+// confirmGroupEmptyAfterDeniedKill is reached only when the SIGKILL send
+// itself returned ESRCH or EPERM: its delivery to every group member is
+// not confirmed, so groupIsEmptyAfterKill's zombie-aware scan -- safe
+// only once a real SIGKILL is known to have reached the whole group
+// atomically (see its own comment, and group_darwin.go's) -- cannot be
+// trusted here; a live member this process still cannot touch could just
+// as easily fork a new child the scan would miss. This polls only the
+// strict, zombie-blind groupIsEmpty check instead, which fails closed
+// (reports not empty) on a live, unknown, or still-signal-0-able
+// (including zombie) group, bounded by killConfirmTimeout regardless of
+// ctx's own deadline so a caller with no deadline of its own (e.g.
+// context.Background()) can never hang here forever on a group this
+// process genuinely cannot empty.
+//
+// killErr is preserved with %w in the returned error so a caller can
+// still detect, for example, syscall.EPERM with errors.Is -- except when
+// ctx's own deadline is what actually ended the wait, in which case
+// ctx.Err() is returned unwrapped, exactly like every other ctx-bounded
+// poll in this package: a caller's own, tighter deadline is never
+// overridden or outlasted by this function's internal budget.
+func confirmGroupEmptyAfterDeniedKill(ctx context.Context, pgid int, killErr error) error {
+	confirmCtx, cancel := context.WithTimeout(ctx, killConfirmTimeout)
+	defer cancel()
+	for {
+		if groupIsEmpty(pgid) {
+			return nil
+		}
+		select {
+		case <-confirmCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("procs: group %d not confirmed empty after SIGKILL: %w", pgid, killErr)
+		case <-time.After(pollInterval):
+		}
+	}
 }
 
 // pollGroupEmpty polls for up to timeout, returning (true, nil) as soon as
