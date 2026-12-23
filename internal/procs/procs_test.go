@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -125,6 +126,257 @@ func TestStop_SendsSIGTERMThenSIGKILLAfterGrace_ReturnsWhenGroupEmpty(t *testing
 	}
 	if !processGone(h.Identity().PID) {
 		t.Errorf("process %d still alive after Stop returned", h.Identity().PID)
+	}
+}
+
+// TestStop_SIGTERMInconclusiveSignalErr_FallsBackToGroupIsEmpty reproduces
+// the CI regression (Factory #100): on Darwin, killpg with a real signal
+// (unlike signal 0) aimed at a group holding only an already-exited,
+// unreaped zombie leader returns EPERM, not ESRCH. stopGroup's SIGTERM
+// send must treat that the same inconclusive way lifecycle.go's
+// killAndConfirmAgent already does for its own SIGKILL send: never trust
+// it as proof of anything, and let the real group-emptiness probe (here,
+// the concurrent reaper in stopLocked plus pollGroupEmpty's signal-0
+// check) decide. The command here exits immediately, so by the time
+// Stop runs, the reaper goroutine racing stopGroup usually reaps it
+// almost at once regardless of host OS; the injected EPERM proves
+// stopGroup itself no longer gives up on that error alone.
+func TestStop_SIGTERMInconclusiveSignalErr_FallsBackToGroupIsEmpty(t *testing.T) {
+	cmd := exec.Command("true") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	h, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ensureHandleCleanup(t, h)
+
+	orig := signalGroupFn
+	var sigtermCalls int32
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		if sig == syscall.SIGTERM {
+			atomic.AddInt32(&sigtermCalls, 1)
+			_ = orig(pgid, sig)
+			return syscall.EPERM
+		}
+		return orig(pgid, sig)
+	}
+	defer func() { signalGroupFn = orig }()
+
+	if err := h.Stop(context.Background(), StopOptions{Grace: 500 * time.Millisecond}); err != nil {
+		t.Fatalf("Stop: %v, want nil: an EPERM from the SIGTERM send alone must not fail Stop once the group is confirmed empty", err)
+	}
+	if atomic.LoadInt32(&sigtermCalls) == 0 {
+		t.Fatal("signalGroupFn was never called with SIGTERM")
+	}
+}
+
+// TestStop_SIGKILLInconclusiveSignalErr_FallsBackToGroupIsEmptyAfterKill is
+// the same proof for the SIGKILL send, which stopGroup only reaches once
+// grace has elapsed with the group still alive: a helper that ignores
+// SIGTERM forces that path, and the injected EPERM proves it does not
+// short-circuit Stop before the real, underlying SIGKILL (still sent via
+// orig) has a chance to actually empty the group.
+func TestStop_SIGKILLInconclusiveSignalErr_FallsBackToGroupIsEmptyAfterKill(t *testing.T) {
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	orig := signalGroupFn
+	var sigkillCalls int32
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			atomic.AddInt32(&sigkillCalls, 1)
+			_ = orig(pgid, sig)
+			return syscall.EPERM
+		}
+		return orig(pgid, sig)
+	}
+	defer func() { signalGroupFn = orig }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.Stop(ctx, StopOptions{Grace: 100 * time.Millisecond}); err != nil {
+		t.Fatalf("Stop: %v, want nil: an EPERM from the SIGKILL send alone must not fail Stop once the group is confirmed empty", err)
+	}
+	if atomic.LoadInt32(&sigkillCalls) == 0 {
+		t.Fatal("signalGroupFn was never called with SIGKILL")
+	}
+	if !processGone(h.Identity().PID) {
+		t.Errorf("process %d still alive after Stop returned", h.Identity().PID)
+	}
+}
+
+// TestStop_SIGTERMUnexpectedSignalErr_StillPropagates guards against
+// overcorrecting the fix above into a blanket ignore: a genuine,
+// non-ESRCH/EPERM error from the signal send (e.g. an unrelated OS
+// failure) must still fail Stop immediately, without ever polling for
+// group emptiness.
+func TestStop_SIGTERMUnexpectedSignalErr_StillPropagates(t *testing.T) {
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	boom := errors.New("boom")
+	orig := signalGroupFn
+	signalGroupFn = func(pgid int, sig syscall.Signal) error {
+		if sig == syscall.SIGTERM {
+			return boom
+		}
+		return orig(pgid, sig)
+	}
+	defer func() { signalGroupFn = orig }()
+
+	if err := h.Stop(context.Background(), StopOptions{Grace: 200 * time.Millisecond}); !errors.Is(err, boom) {
+		t.Fatalf("Stop err = %v, want %v", err, boom)
+	}
+}
+
+// withKillConfirmTimeout overrides the package var for the duration of a
+// test, restoring it on cleanup, so a test can shrink or grow the budget
+// confirmGroupEmptyAfterDeniedKill is bounded by without waiting out the
+// real default.
+func withKillConfirmTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := killConfirmTimeout
+	killConfirmTimeout = d
+	t.Cleanup(func() { killConfirmTimeout = orig })
+}
+
+// mockDeniedSIGKILL replaces signalGroupFn so SIGTERM and SIGKILL both
+// report success/denial without ever touching the real process: neither
+// call forwards to the original signalGroup, so the leader is never
+// actually sent a real signal by this send path at all -- a true
+// simulated denial, not "send a real signal then wrap its result," which
+// would leave the fix's bounding and strict-probe behavior unexercised
+// (a real SIGKILL would just kill the leader regardless of what error is
+// reported for it).
+func mockDeniedSIGKILL(t *testing.T) {
+	t.Helper()
+	orig := signalGroupFn
+	signalGroupFn = func(_ int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			return syscall.EPERM
+		}
+		return nil
+	}
+	t.Cleanup(func() { signalGroupFn = orig })
+}
+
+// TestStop_SIGKILLDeniedWithNoDelivery_BoundedTimeoutPreservesEPERM
+// reproduces the two pass-1 blockers together for a leader that
+// genuinely never dies on its own and is never actually signalled by
+// this send path (SIGTERM and SIGKILL both report success/denial
+// without any real delivery): with ctx.Background() -- the context
+// several real call sites (internal/executor/host) pass to Stop --
+// confirmGroupEmptyAfterDeniedKill must still return within
+// killConfirmTimeout rather than hang on pollGroupEmptyNoDeadline (which
+// has no deadline but ctx's own), the returned error must still match
+// syscall.EPERM via errors.Is (the original signal error is not lost
+// behind a bare timeout), and the group must be reported not empty: the
+// leader is genuinely still alive, so a false "confirmed empty" here
+// would be an unsafe probe result, not merely an inconvenient one.
+func TestStop_SIGKILLDeniedWithNoDelivery_BoundedTimeoutPreservesEPERM(t *testing.T) {
+	withKillConfirmTimeout(t, 150*time.Millisecond)
+	mockDeniedSIGKILL(t)
+
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	// context.Background() deliberately matches the exact shape
+	// internal/executor/host's own Stop call sites use.
+	start := time.Now()
+	err := h.Stop(context.Background(), StopOptions{Grace: 30 * time.Millisecond})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("Stop err = %v, want a wrapped syscall.EPERM", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Stop took %s with ctx.Background() and a never-delivered SIGKILL; want bounded by killConfirmTimeout", elapsed)
+	}
+	if processGone(h.Identity().PID) {
+		t.Fatalf("process %d reported gone, but it was genuinely never signalled: false success", h.Identity().PID)
+	}
+}
+
+// TestStop_SIGKILLDeniedWithNoDelivery_CallerDeadlineStillWins reproduces
+// review's pass-2 blocker on the public Stop API: with every real signal
+// path Stop can take -- both of stopGroup's own sends and stopLocked's
+// last-resort recovery send -- denied and never actually delivered (all
+// three go through the single signalGroupFn indirection mockDeniedSIGKILL
+// overrides, so nothing in this call graph can kill the target for
+// real), a caller's own, tighter ctx deadline firing inside
+// confirmGroupEmptyAfterDeniedKill used to hand off to stopLocked's
+// forced-SIGKILL-then-unbounded-wait recovery, which would then block
+// forever on a leader that is genuinely never reaped -- defeating the
+// very deadline that just fired, and the whole point of this test's
+// -timeout-bounded CI run.
+//
+// Stop must instead return within a bounded total time, reporting every
+// independent true fact via errors.Is: context.DeadlineExceeded from the
+// caller's own ctx (the deadline is honored, not overridden by the
+// longer internal killConfirmTimeout budget), syscall.EPERM from the
+// forced recovery's own denied send (not silently discarded), and
+// ErrCleanupUncertain since the leader's fate is genuinely unconfirmed
+// (no lost ownership). The target must still be reported alive: Stop
+// never claims a false success, and the regression this reproduces is a
+// hang, not a wrong answer.
+func TestStop_SIGKILLDeniedWithNoDelivery_CallerDeadlineStillWins(t *testing.T) {
+	withKillConfirmTimeout(t, 300*time.Millisecond)
+	mockDeniedSIGKILL(t)
+
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := h.Stop(ctx, StopOptions{Grace: 10 * time.Millisecond})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop err = %v, want a wrapped context.DeadlineExceeded (the caller's own deadline)", err)
+	}
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("Stop err = %v, want a wrapped syscall.EPERM from the forced recovery's own denied send", err)
+	}
+	if !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("Stop err = %v, want a wrapped ErrCleanupUncertain: the leader's fate is genuinely unconfirmed", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("Stop took %s; want bounded even with every signal path denied and the leader never reaped", elapsed)
+	}
+	if processGone(h.Identity().PID) {
+		t.Fatalf("process %d reported gone, but no path ever actually signalled it: false success", h.Identity().PID)
+	}
+}
+
+// TestStop_SIGKILLDeniedWithNoDelivery_GroupEmptiesOnItsOwn_Succeeds
+// proves the fix still reports the real, documented Darwin scenario as a
+// success: the leader here is never killed by this send path (SIGTERM
+// and SIGKILL both denied/no-op), but it is a real, short-lived command
+// that exits on its own partway through the wait -- exactly like a
+// Darwin leader that is already an unreaped zombie by the time a real
+// signal send returns EPERM. The strict, zombie-blind groupIsEmpty probe
+// must still notice that genuine exit (via the concurrent reaper in
+// stopLocked) and report success, proving the fix did not trade the
+// original hang/lost-error bugs for a probe that can never succeed.
+func TestStop_SIGKILLDeniedWithNoDelivery_GroupEmptiesOnItsOwn_Succeeds(t *testing.T) {
+	withKillConfirmTimeout(t, 2*time.Second)
+	mockDeniedSIGKILL(t)
+
+	cmd := exec.Command("sh", "-c", "sleep 0.3") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	h, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ensureHandleCleanup(t, h)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.Stop(ctx, StopOptions{Grace: 50 * time.Millisecond}); err != nil {
+		t.Fatalf("Stop: %v, want nil: the leader exited on its own and must still be confirmed empty", err)
+	}
+	if !processGone(h.Identity().PID) {
+		t.Fatalf("process %d still alive after Stop returned", h.Identity().PID)
 	}
 }
 
