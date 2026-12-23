@@ -130,3 +130,47 @@ func TestAttemptLockContention(t *testing.T) {
 		t.Fatal("closed lock permitted a write")
 	}
 }
+
+// TestAcquireReadOnly_NeverCreatesTheLockFile: a missing lock, with or
+// without a surviving record file, must fail open, not be created.
+func TestAcquireReadOnly_NeverCreatesTheLockFile(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "empty")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireReadOnly(context.Background(), dir); err == nil {
+		t.Fatal("want an open error for a missing lock file")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("AcquireReadOnly created something: entries=%v err=%v", entries, err)
+	}
+
+	lock, err := Acquire(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Record{Attempt: "empty", Generation: 1, Nonce: "n", HelperPID: 1, HelperStart: 1}
+	if err := lock.Begin(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ro, err := AcquireReadOnly(context.Background(), dir); err != nil {
+		t.Fatalf("AcquireReadOnly on a real lock: %v", err)
+	} else if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Partial restore: the record survives, but its lock does not.
+	if err := os.Remove(filepath.Join(dir, lockName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireReadOnly(context.Background(), dir); err == nil {
+		t.Fatal("want an open error: the record survived but the lock file did not")
+	}
+	if _, err := os.Stat(filepath.Join(dir, lockName)); !os.IsNotExist(err) {
+		t.Fatalf("AcquireReadOnly recreated the missing lock file: %v", err)
+	}
+}
