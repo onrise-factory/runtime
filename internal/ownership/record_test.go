@@ -3,6 +3,7 @@ package ownership
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,6 +55,45 @@ func TestAttemptTransitions(t *testing.T) {
 	info, err := os.Stat(filepath.Join(dir, "ownership.json"))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("record mode: %v, %v", info, err)
+	}
+}
+
+// TestRecord_FencedNegativeAgentPIDRejected proves a Fenced record
+// carrying a negative AgentPID -- never a legitimate never-launched (0)
+// or proven-drained (positive) shape -- is never treated as valid
+// evidence.
+func TestRecord_FencedNegativeAgentPIDRejected(t *testing.T) {
+	dir := attemptDir(t)
+	if err := os.WriteFile(filepath.Join(dir, recordName), []byte(`{"attempt":"a","generation":7,"nonce":"n","helper_pid":1,"helper_start":1,"agent_pid":-1,"phase":"fenced"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := Recover(context.Background(), dir)
+	if decision != Reconcile || !errors.Is(err, ErrReconciliationRequired) {
+		t.Fatalf("negative AgentPID fenced record accepted: %v %v", decision, err)
+	}
+}
+
+// TestRecord_FencedLegitimateAgentPIDsPreserved proves the two
+// legitimate Fenced shapes -- never launched (0) and proven-drained
+// (positive) -- both still read back successfully.
+func TestRecord_FencedLegitimateAgentPIDsPreserved(t *testing.T) {
+	for _, pid := range []int{0, 999} {
+		t.Run(fmt.Sprintf("pid=%d", pid), func(t *testing.T) {
+			dir := attemptDir(t)
+			r := Record{Attempt: "a", Generation: 1, Nonce: "n", HelperPID: 1, HelperStart: 1, AgentPID: pid, Phase: Fenced}
+			lock, err := Acquire(context.Background(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := lock.write(r); err != nil {
+				t.Fatal(err)
+			}
+			read, err := lock.Read()
+			_ = lock.Close()
+			if err != nil || read != r {
+				t.Fatalf("legitimate fenced record rejected: %+v %v", read, err)
+			}
+		})
 	}
 }
 
