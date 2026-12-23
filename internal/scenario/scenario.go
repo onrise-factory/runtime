@@ -3,6 +3,14 @@
 // commit, and scores the result against the suite's or stage's
 // threshold (CSFS §8). Nothing here ever touches the agent's own
 // worktree or transcript.
+//
+// A case's command runs with the user's own rights. This package
+// detects when the command has moved or replaced the holdout
+// worktree or the output directory and, when it has, returns an
+// error instead of a score rather than trust that nothing changed.
+// It cannot stop the command from copying files out to some other
+// location first; stopping that needs a sandbox placed around the
+// command itself, which this package does not provide.
 package scenario
 
 import (

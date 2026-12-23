@@ -86,8 +86,12 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 	if err != nil {
 		return Result{}, AgentReport{}, err
 	}
+	attemptInfo, err := os.Lstat(attemptDir)
+	if err != nil {
+		return Result{}, AgentReport{}, fmt.Errorf("scenario: lstat %s: %w", attemptDir, err)
+	}
 	defer func() {
-		rmErr := removeOrReportVanished(e.sourceRepo, attemptDir)
+		rmErr := removeOrReportVanished(e.sourceRepo, attemptDir, attemptInfo)
 		if rmErr != nil {
 			err = errors.Join(err, rmErr)
 			result, report = Result{}, AgentReport{}
@@ -103,6 +107,10 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 		return Result{}, AgentReport{}, err
 	}
 	defer func() { _ = outputRoot.Close() }()
+	outputRootInfo, err := outputRoot.Stat(".")
+	if err != nil {
+		return Result{}, AgentReport{}, fmt.Errorf("scenario: stat output root: %w", err)
+	}
 
 	caseResults := make([]CaseResult, 0, len(cases))
 	var failingIDs []string
@@ -134,6 +142,14 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 			Duration: time.Duration(attempt.DurationMillis) * time.Millisecond,
 		})
 
+		// A case's command runs with the user's own rights and can
+		// replace outputDir by name (for example, moving it into the
+		// agent's own worktree); the already-open outputRoot would
+		// then keep writing into wherever it was opened on, so check
+		// identity before every write rather than only once.
+		if same, _ := sameEntry(outputDir, outputRootInfo); !same {
+			return Result{}, AgentReport{}, fmt.Errorf("scenario: output directory %s no longer names the directory holdout output was opened on", outputDir)
+		}
 		if err := writeCaseOutput(outputRoot, c.id, attempt.Stdout, attempt.Stderr); err != nil {
 			return Result{}, AgentReport{}, err
 		}
@@ -165,13 +181,28 @@ func ensureOutputDir(runsDir, run, attempt string, logger *slog.Logger) (string,
 	return dir, nil
 }
 
+// sameEntry reports whether path, Lstat'd now, is the same file or
+// directory that info described earlier. A case's command runs with
+// the user's own rights and can move, remove or replace anything it
+// can reach, so this package never trusts a path name alone once it
+// matters that the name still points at the specific entry it
+// started with; it compares file identity (device and inode)
+// instead.
+func sameEntry(path string, info os.FileInfo) (bool, error) {
+	now, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(info, now), nil
+}
+
 // openOutputRoot opens outputDir (refusing it if it is not, right
 // now, a plain directory) as an os.Root, once, before the first
-// case runs. Every later write goes through that already-open root:
-// even if a case's own command later deletes or symlinks outputDir
-// by name, writes through the root still resolve against the
-// directory this call opened, never a path an attacker substituted
-// afterward.
+// case runs. Every later write goes through that already-open root,
+// which keeps resolving to the directory it was opened on even if a
+// case's own command later moves or replaces outputDir by name —
+// callers must still check sameEntry against the root's own Stat(".")
+// before relying on outputDir still naming that same directory.
 func openOutputRoot(outputDir string) (*os.Root, error) {
 	info, err := os.Lstat(outputDir)
 	if err != nil {
@@ -219,20 +250,28 @@ func writeOutputFile(root *os.Root, name, content string) error {
 }
 
 // removeOrReportVanished removes attemptDir normally when it is
-// still a real directory. If it is missing or no longer a directory
-// — a case's own command moved or replaced it — there is nothing to
-// remove by that name, so this only prunes sourceRepo's stale
-// worktree registration and reports ErrWorktreeVanished instead of
-// treating the vanished worktree as a clean removal.
-func removeOrReportVanished(sourceRepo, attemptDir string) error {
-	info, statErr := os.Lstat(attemptDir)
-	if statErr == nil && info.IsDir() {
+// still, by identity and not merely by name, the directory
+// createdInfo described. If a case's own command moved it away, or
+// moved it away and recreated an empty directory at the same path,
+// attemptDir no longer identifies that directory: there is nothing
+// of this call's own to remove by that name, so this reports
+// ErrWorktreeVanished instead of a clean removal. Whatever now
+// occupies attemptDir is still removed, since that path belongs to
+// this call — os.RemoveAll is a no-op if nothing is there, and never
+// follows a symlink out of attemptDir, only removes the link itself
+// — and sourceRepo's stale worktree registration is pruned either way.
+func removeOrReportVanished(sourceRepo, attemptDir string, createdInfo os.FileInfo) error {
+	same, statErr := sameEntry(attemptDir, createdInfo)
+	if same {
 		return removeHoldoutWorktree(sourceRepo, attemptDir)
 	}
 
 	vanishedErr := fmt.Errorf("scenario: %s: %w", attemptDir, ErrWorktreeVanished)
 	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		vanishedErr = errors.Join(vanishedErr, fmt.Errorf("scenario: lstat %s: %w", attemptDir, statErr))
+	}
+	if rmErr := os.RemoveAll(attemptDir); rmErr != nil {
+		vanishedErr = errors.Join(vanishedErr, fmt.Errorf("scenario: remove %s: %w", attemptDir, rmErr))
 	}
 	if pruneErr := pruneWorktrees(sourceRepo); pruneErr != nil {
 		vanishedErr = errors.Join(vanishedErr, pruneErr)

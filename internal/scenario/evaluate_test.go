@@ -480,28 +480,73 @@ func TestEvaluate_OutputDirReplacedBySymlinkNeverWritesThroughIt(t *testing.T) {
 }
 
 func TestEvaluate_WorktreeMovedAwayDuringCaseReturnsErrorNoScore(t *testing.T) {
-	eval, home, factory, suite, repoDir, baseCommit := newEvaluateFixture(t, 1.0, []evalCase{
-		{name: "case1", command: `mv "$(pwd)" "$(pwd).moved"`},
-	})
+	tests := []struct {
+		name    string
+		command string
+	}{
+		{name: "moved away", command: `mv "$(pwd)" "$(pwd).moved"`},
+		// The attempt path is recreated empty afterward: removeOrReportVanished
+		// must not mistake that empty replacement for the directory it
+		// created and report a clean removal.
+		{name: "moved and replaced", command: `old="$(pwd)"; mv "$old" "$old.moved" && mkdir "$old"`},
+	}
 
-	result, report, err := eval.Evaluate(context.Background(), baseParams(factory, suite, "run1", "attempt1", baseCommit))
-	if !errors.Is(err, ErrWorktreeVanished) {
-		t.Errorf("Evaluate error = %v, want ErrWorktreeVanished", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eval, home, factory, suite, repoDir, baseCommit := newEvaluateFixture(t, 1.0, []evalCase{
+				{name: "case1", command: tt.command},
+			})
+
+			result, report, err := eval.Evaluate(context.Background(), baseParams(factory, suite, "run1", "attempt1", baseCommit))
+			if !errors.Is(err, ErrWorktreeVanished) {
+				t.Errorf("Evaluate error = %v, want ErrWorktreeVanished", err)
+			}
+			if !isZeroResult(result) {
+				t.Errorf("Result = %+v, want zero", result)
+			}
+			if !isZeroReport(report) {
+				t.Errorf("AgentReport = %+v, want zero", report)
+			}
+
+			attemptDir := filepath.Join(home, "holdout-worktrees", "run1", "attempt1")
+			if _, err := os.Stat(attemptDir + ".moved"); err != nil {
+				t.Errorf("moved worktree files are gone, want them left where the case put them: %v", err)
+			}
+			listing := fixtureGit(t, repoDir, "worktree", "list", "--porcelain")
+			if strings.Contains(listing, attemptDir) {
+				t.Errorf("worktree listing still mentions %s:\n%s", attemptDir, listing)
+			}
+		})
+	}
+}
+
+func TestEvaluate_OutputDirMovedDuringCaseReturnsErrorNoScore(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	home := t.TempDir()
+	factory, suite := "acme", "demo"
+
+	outputDir := filepath.Join(home, "runs", "run1", "holdout", "attempt1")
+	agentWorktreesDir := filepath.Join(home, "worktrees", "run1")
+	caseCmd := fmt.Sprintf("mkdir -p %s && mv %s %s/", agentWorktreesDir, outputDir, agentWorktreesDir)
+	writeSuiteFiles(t, home, factory, suite, "name: demo\nminSatisfaction: 1\ncases:\n  - case1\n", map[string]string{
+		"case1.yaml": fmt.Sprintf("title: t\nacceptance: a\ncommand: %q\n", caseCmd),
+	})
+	eval, err := New(repoDir, WithRoot(home), WithGateRunner(gate.New(gate.WithStopGrace(200*time.Millisecond))))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	result, _, err := eval.Evaluate(context.Background(), baseParams(factory, suite, "run1", "attempt1", baseCommit))
+	if err == nil {
+		t.Fatal("Evaluate error = nil, want non-nil (output directory was moved into the agent's own worktree during the case)")
 	}
 	if !isZeroResult(result) {
 		t.Errorf("Result = %+v, want zero", result)
 	}
-	if !isZeroReport(report) {
-		t.Errorf("AgentReport = %+v, want zero", report)
-	}
 
-	attemptDir := filepath.Join(home, "holdout-worktrees", "run1", "attempt1")
-	if _, err := os.Stat(attemptDir + ".moved"); err != nil {
-		t.Errorf("moved worktree files are gone, want them left where the case put them: %v", err)
-	}
-	listing := fixtureGit(t, repoDir, "worktree", "list", "--porcelain")
-	if strings.Contains(listing, attemptDir) {
-		t.Errorf("worktree listing still mentions %s:\n%s", attemptDir, listing)
+	leaked := filepath.Join(agentWorktreesDir, "attempt1", "case1.stdout")
+	if _, statErr := os.Stat(leaked); statErr == nil {
+		t.Errorf("case output was written into the moved directory at %s", leaked)
 	}
 }
 
