@@ -1657,16 +1657,23 @@ func TestRun_IdleTimeoutStopsStep(t *testing.T) {
 
 // TestRun_IdleTimeoutResetsOnOutput covers AC5: output that keeps
 // arriving within the idle window, for longer in total than the idle
-// timeout, never trips it. Four lines spaced 50ms apart (each gap under
-// the 80ms idle timeout) take ~200ms in total, well past the timeout
-// itself, followed by a normal successful exit.
+// timeout, never trips it. idleTripped (host.go) judges a trip purely
+// off the real wall-clock gap between consecutive lines, so each gap
+// here must clear the 80ms idle timeout by a margin wide enough to
+// absorb ordinary scheduling jitter (process exec latency, GC pauses, a
+// loaded CI runner) on top of the fake CLI's own delay -- a 50ms gap
+// against an 80ms timeout (a 30ms margin) was observed to trip
+// spuriously under CI load despite output never actually having
+// stopped. Nine filler lines plus the final result line, spaced 20ms
+// apart (a 60ms margin per gap), take ~200ms in total, well past the
+// timeout itself, and require the watchdog to be reset ten times
+// running up to a normal successful exit.
 func TestRun_IdleTimeoutResetsOnOutput(t *testing.T) {
-	lines := []string{
-		`{"type":"system","n":1}`,
-		`{"type":"system","n":2}`,
-		`{"type":"system","n":3}`,
-		resultLine(t, map[string]any{"is_error": false, "result": "done", "session_id": "sess-idle-reset"}),
+	lines := make([]string, 0, 10)
+	for i := 1; i <= 9; i++ {
+		lines = append(lines, fmt.Sprintf(`{"type":"system","n":%d}`, i))
 	}
+	lines = append(lines, resultLine(t, map[string]any{"is_error": false, "result": "done", "session_id": "sess-idle-reset"}))
 	scriptPath := writeScript(t, fakeScript{Lines: lines})
 
 	blobs := newFakeBlobStore()
@@ -1675,7 +1682,7 @@ func TestRun_IdleTimeoutResetsOnOutput(t *testing.T) {
 		host.WithIdleTimeout(80*time.Millisecond),
 		host.WithEnv(baseEnv(
 			"FAKECLAUDE_SCRIPT="+scriptPath,
-			"FAKECLAUDE_EMIT_DELAY=50ms",
+			"FAKECLAUDE_EMIT_DELAY=20ms",
 		)),
 	)
 
