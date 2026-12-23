@@ -5,12 +5,14 @@ package procs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/drainpeer"
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
@@ -230,27 +232,35 @@ var ErrDrainProofPeerUnverified = fmt.Errorf("procs: drain proof peer is not the
 // Darwin this never reports DrainProofDrained -- the same pinned
 // limitation Start/Stop/StopIdentity have. Read-only observation, no
 // signal permission.
-func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequest) (DrainProofReply, error) {
+// dialVerifiedHelper dials fencedDir's live helper and verifies, via the
+// kernel (peerPID), that the connected peer is still the exact
+// incarnation req names -- not a reused PID, not an unrelated process on
+// the same address -- before anything is ever sent or trusted. The dial
+// and the peer check both live in drainpeer, not here, so this and
+// ownership.FenceDrained's own dial can never compute a different
+// address or disagree about what "verified" means.
+func dialVerifiedHelper(ctx context.Context, fencedDir string, req DrainProofRequest) (*net.UnixConn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, waitLimit)
 	defer cancel()
-	var d net.Dialer
-	rawConn, err := d.DialContext(dialCtx, "unix", drainProofDialAddr(fencedDir, req))
+	addr := drainpeer.DialAddr(fencedDir, req.Generation, req.Nonce, req.HelperPID, req.HelperStart)
+	conn, err := drainpeer.DialVerified(dialCtx, addr, req.HelperPID, req.HelperStart)
 	if err != nil {
-		return DrainProofReply{}, fmt.Errorf("procs: drain proof dial: %w", err)
+		if errors.Is(err, drainpeer.ErrPeerUnverified) {
+			return nil, ErrDrainProofPeerUnverified
+		}
+		return nil, fmt.Errorf("procs: drain proof dial: %w", err)
 	}
-	conn := rawConn.(*net.UnixConn)
+	return conn, nil
+}
+
+func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequest) (DrainProofReply, error) {
+	conn, err := dialVerifiedHelper(ctx, fencedDir, req)
+	if err != nil {
+		return DrainProofReply{}, err
+	}
 	defer func() { _ = conn.Close() }()
 
-	pid, err := peerPID(conn)
-	if err != nil {
-		return DrainProofReply{}, fmt.Errorf("procs: drain proof peer identity: %w", err)
-	}
-	peerStart, err := readStartTime(pid)
-	if err != nil || pid != req.HelperPID || peerStart != req.HelperStart {
-		return DrainProofReply{}, ErrDrainProofPeerUnverified
-	}
-
-	// Bounds the write/read below on ctx itself, not just dialCtx's fixed
+	// Bounds the write/read below on ctx itself, not just a fixed
 	// deadline: cancellation mid-exchange closes conn immediately.
 	done := make(chan struct{})
 	defer close(done)
@@ -263,7 +273,7 @@ func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequ
 	}()
 
 	deadline := time.Now().Add(waitLimit)
-	if d, ok := dialCtx.Deadline(); ok {
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	_ = conn.SetDeadline(deadline)
@@ -286,4 +296,35 @@ func RequestDrainProof(ctx context.Context, fencedDir string, req DrainProofRequ
 		return DrainProofReply{}, fmt.Errorf("procs: drain proof: affirmative reply does not name the requested attempt")
 	}
 	return reply, nil
+}
+
+// VerifyLaunchReplaySafe is ownership.Recover, extended with drain
+// proof for a record that crossed authorization: only seeks
+// RequestDrainProof when Recover reports ErrReconciliationRequired for
+// a record with a known agent PID. Both internal/engine.Engine.Recover
+// and internal/pipeline.Pipeline.Recover use this one function.
+func VerifyLaunchReplaySafe(ctx context.Context, dir string) (ownership.Decision, error) {
+	decision, err := ownership.Recover(ctx, dir)
+	if err == nil {
+		return decision, nil
+	}
+	if !errors.Is(err, ownership.ErrReconciliationRequired) {
+		return ownership.Reconcile, err
+	}
+	record, rerr := ownership.RecoverAuthorized(ctx, dir)
+	if rerr != nil || record.AgentPID <= 0 {
+		return ownership.Reconcile, err
+	}
+	// ownership.FenceDrained dials and verifies the live helper itself
+	// (see drainpeer), in one round trip, and fences only on a reply it
+	// decodes and checks itself: nothing this package hands it is ever
+	// trusted in place of that. Its own dial/transport error is not the
+	// caller-facing one on failure: Recover's ErrReconciliationRequired
+	// is, exactly as when no drain proof was sought at all, so a
+	// retried Recover is told to keep seeking proof, not given a
+	// transient dial error to misinterpret.
+	if decision, ferr := ownership.FenceDrained(ctx, dir); ferr == nil {
+		return decision, nil
+	}
+	return ownership.Reconcile, err
 }
