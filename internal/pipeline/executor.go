@@ -30,10 +30,19 @@ type compositeExecutor struct {
 	attempt core.Attempt
 	reason  string
 
-	// generation is set exactly once, by Pipeline.Run's own prelaunch
-	// check, right after it durably binds this attempt's generation --
-	// before DBOS Launch ever runs.
-	generation uint64
+	// admitter is set once, by Pipeline.Run right after engine.Open
+	// succeeds: a live *engine.Engine, the one trusted source
+	// runGrantedStep may mint a grant from. AdmitStepLaunch re-verifies
+	// genuine Store-backed admission on every call -- never a value
+	// cached ahead of time.
+	admitter stepAdmitter
+}
+
+// stepAdmitter is satisfied by *engine.Engine without importing its
+// heavy dependencies into mint/grant/host: only the resulting opaque
+// mint.Grant crosses those boundaries, never engine.Engine itself.
+type stepAdmitter interface {
+	AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (uint64, error)
 }
 
 // grantedRunner is implemented by *GrantedAgent. compositeExecutor mints
@@ -43,14 +52,18 @@ type grantedRunner interface {
 	RunStep(ctx context.Context, input core.StepInput, g mint.Grant) (core.StepResult, error)
 }
 
-// runGrantedStep mints the one grant authorizing exactly input's own
-// run/attempt/step, using e.generation, and hands it to granted.RunStep.
-// No other caller, anywhere, can produce an equivalent value.
+// runGrantedStep asks e.admitter to admit exactly input's own
+// run/attempt/step before minting the one grant authorizing it, then
+// hands that grant to granted.RunStep.
 func (e *compositeExecutor) runGrantedStep(ctx context.Context, granted grantedRunner, input core.StepInput) (core.StepResult, error) {
-	if e.generation == 0 {
-		return core.StepResult{}, errors.New("pipeline: managed attempt has no durably bound generation")
+	if e.admitter == nil {
+		return core.StepResult{}, errors.New("pipeline: managed attempt has no engine admission available")
 	}
-	g, err := mint.Mint(input.RunID, input.AttemptID, input.StepID, e.generation)
+	generation, err := e.admitter.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, e.attempt.BaseCommit, input.StepID)
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("pipeline: step not admitted: %w", err)
+	}
+	g, err := mint.Mint(input.RunID, input.AttemptID, input.StepID, generation)
 	if err != nil {
 		return core.StepResult{}, err
 	}

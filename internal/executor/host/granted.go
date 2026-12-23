@@ -20,12 +20,16 @@ import (
 // unless that value matches g exactly. A missing/mismatched grant or an
 // unbound generation is always a hard failure (ErrFencedStartup); it
 // never falls back to an unfenced or grant-less launch. Every durable
-// side effect, including the metadata blob RunGranted itself writes, is
-// deferred until procs.LaunchFenced's own ownership.Reserve has already
+// side effect, including the launch directory itself and the metadata
+// blob RunGranted writes, is deferred past an already-cancelled ctx and
+// until procs.LaunchFenced's own ownership.Reserve has already
 // authorized this exact launch as the sole, non-duplicate one.
 func (e *Executor) RunGranted(ctx context.Context, input core.StepInput, g grant.Grant) (core.StepResult, error) {
 	if e.fencedHome == "" {
 		return core.StepResult{}, fmt.Errorf("%w: fenced home must not be empty", ErrFencedStartup)
+	}
+	if err := ctx.Err(); err != nil {
+		return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, err)
 	}
 	actual, ok, err := ownership.ReadGeneration(e.fencedHome, input.AttemptID)
 	if err != nil {
