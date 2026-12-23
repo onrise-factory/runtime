@@ -161,17 +161,11 @@ func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseComm
 // stepGenuinelyCompleted reports whether dir holds real evidence,
 // never a bare stat, that this step genuinely completed under
 // generation: Phase==ownership.Complete, Generation==generation.
-// HasRecord is checked first so an empty or never-reserved directory
-// is denied without ever calling Acquire, whose lock file is O_CREAT
-// -- this must create nothing in a directory it ultimately denies.
-// Any other outcome reports false, never an error: absent or
-// ambiguous evidence is exactly "not completed," the safe default.
+// AcquireReadOnly, never Acquire, opens the lock, so a missing lock
+// file -- even with its record still present -- is an open error, not
+// silently created. Any other outcome reports false, never an error.
 func (e *Engine) stepGenuinelyCompleted(ctx context.Context, dir string, generation uint64) bool {
-	has, err := ownership.HasRecord(dir)
-	if err != nil || !has {
-		return false
-	}
-	lock, err := ownership.Acquire(ctx, dir)
+	lock, err := ownership.AcquireReadOnly(ctx, dir)
 	if err != nil {
 		return false
 	}

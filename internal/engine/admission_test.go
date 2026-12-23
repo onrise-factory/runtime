@@ -16,11 +16,10 @@ import (
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 )
 
-// dispatchProbe is a core.Executor whose Run calls probe with the exact
-// ctx the engine dispatched, carrying this attempt's live dispatch
-// token, so a test can call AdmitStepLaunch from inside genuine
-// engine-authorized execution, not an unrelated context. eng, home and
-// store are filled in by newDispatchedAttempt before Start calls Run.
+// dispatchProbe is a core.Executor whose Run calls probe with the
+// exact ctx the engine dispatched, carrying this attempt's live token,
+// so a test can call AdmitStepLaunch from genuine dispatch, not an
+// unrelated context. eng, home, store are filled in before Start runs.
 type dispatchProbe struct {
 	eng   *engine.Engine
 	home  string
@@ -46,8 +45,7 @@ func (p *dispatchProbe) ManagedLaunchSteps() []string {
 // newDispatchedAttempt opens an engine around probe, binds a
 // generation, and starts it behind an approval gate so probe.Run gets
 // a genuine dispatch ctx before Start returns. wrap, if given,
-// decorates the real store -- shared setup for the race-window tests
-// below, which act the instant the one Store transaction returns.
+// decorates the store -- shared setup for the race-window tests below.
 func newDispatchedAttempt(t *testing.T, probe *dispatchProbe, wrap ...func(core.Store) core.Store) (home string, attempt core.Attempt) {
 	t.Helper()
 	home = t.TempDir()
@@ -76,9 +74,8 @@ func newDispatchedAttempt(t *testing.T, probe *dispatchProbe, wrap ...func(core.
 	return home, attempt
 }
 
-// TestAdmitStepLaunch_RejectsAnUnrelatedContext: public IDs plus an
-// independently read generation, called from context.Background() --
-// not the engine's own dispatch -- must never be admitted.
+// TestAdmitStepLaunch_RejectsAnUnrelatedContext: public IDs called
+// from context.Background(), not the engine's dispatch, must deny.
 func TestAdmitStepLaunch_RejectsAnUnrelatedContext(t *testing.T) {
 	probe := &dispatchProbe{probe: func(context.Context, core.StepInput) {}}
 	home, attempt := newDispatchedAttempt(t, probe)
@@ -108,8 +105,7 @@ func TestAdmitStepLaunch_SucceedsFromInsideTheEnginesOwnDispatch(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned: a ctx
-// from a dispatch that already returned no longer admits.
+// TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned: a ctx from a dispatch that already returned no longer admits.
 func TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned(t *testing.T) {
 	var captured context.Context
 	probe := &dispatchProbe{probe: func(ctx context.Context, _ core.StepInput) { captured = ctx }}
@@ -119,8 +115,7 @@ func TestAdmitStepLaunch_RejectsAStaleTokenAfterTheStepReturned(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken: a live
-// token never extends to a different run, attempt or step.
+// TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken: a live token never extends to a different run, attempt or step.
 func TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken(t *testing.T) {
 	var results []error
 	probe := &dispatchProbe{}
@@ -140,8 +135,7 @@ func TestAdmitStepLaunch_RejectsSubstitutedIDsOnAGenuineToken(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsATokenFromADifferentEngineInstance: a
-// token live on one Engine never admits through another, same IDs.
+// TestAdmitStepLaunch_RejectsATokenFromADifferentEngineInstance: a live token never admits through another Engine, same IDs.
 func TestAdmitStepLaunch_RejectsATokenFromADifferentEngineInstance(t *testing.T) {
 	var captured context.Context
 	probe := &dispatchProbe{probe: func(ctx context.Context, _ core.StepInput) { captured = ctx }}
@@ -179,8 +173,7 @@ func TestAdmitStepLaunch_RejectsAMismatchedRunOrBaseCommit(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsATerminalRun: even with a live token, a
-// run moved to a terminal state (cancelled mid-dispatch) is refused.
+// TestAdmitStepLaunch_RejectsATerminalRun: even with a live token, a run moved to a terminal state (cancelled mid-dispatch) is refused.
 func TestAdmitStepLaunch_RejectsATerminalRun(t *testing.T) {
 	var admitErr error
 	probe := &dispatchProbe{}
@@ -216,8 +209,7 @@ func TestAdmitStepLaunch_RejectsANonCanonicalStep(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAnUnboundGeneration: a dispatched attempt
-// whose generation was never bound is still refused.
+// TestAdmitStepLaunch_RejectsAnUnboundGeneration: a dispatched attempt whose generation was never bound is still refused.
 func TestAdmitStepLaunch_RejectsAnUnboundGeneration(t *testing.T) {
 	var admitErr error
 	probe := &dispatchProbe{}
@@ -293,9 +285,8 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurn(t *testing.T) {
 
 // writeGenuineCompletionRecord drives a real ownership.Lock through
 // Reserved->Launching->Running->Complete (no process spawned) for
-// real, Lock.Read-verifiable Phase==ownership.Complete evidence tied
-// to this generation. Record.Attempt is the launch's own identity
-// (its directory's basename), never the business attempt ID.
+// real, Lock.Read-verifiable Phase==ownership.Complete evidence.
+// Record.Attempt is the launch's identity, never the business ID.
 func writeGenuineCompletionRecord(t *testing.T, home, attemptID, step string, generation uint64) {
 	t.Helper()
 	dir, err := ownership.LaunchDir(home, attemptID, step)
@@ -323,11 +314,9 @@ func writeGenuineCompletionRecord(t *testing.T, home, attemptID, step string, ge
 	}
 }
 
-// TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps proves legitimate
-// multi-stage execution still works: once 0/run_agent is admitted and
-// real Phase==ownership.Complete evidence exists for it, the same live
-// dispatch may then be admitted for 1/run_agent, with the right
-// Step()/Generation() on each.
+// TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps: once 0/run_agent
+// is admitted and real completion evidence exists for it, the same
+// dispatch may then be admitted for 1/run_agent too.
 func TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps(t *testing.T) {
 	var admission0, admission1 engine.Admission
 	var err0, err1 error
@@ -359,14 +348,30 @@ func TestAdmitStepLaunch_AllowsGenuineSuccessiveSteps(t *testing.T) {
 	}
 }
 
-// TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence covers
-// pass-4's two blockers on one shared harness: weak evidence at dir0
-// (empty, a file, a symlink, or a still-live Running record) must not
-// read as "completed," and checking it must create nothing; and a
-// dangling symlink at dir1, the requested step, must not read as
-// "nothing here" (Stat follows it; Lstat must not). No case may
-// admit, or write, remove or replace anything at either path.
+// TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence: weak
+// evidence at dir0 or a dangling symlink at dir1 must deny and change
+// nothing at either path.
 func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) {
+	// beginRunning drives dir through EnsureDir+Acquire+Begin+Running
+	// (never Complete), shared by the two cases that need a live lock.
+	beginRunning := func(t *testing.T, home, dir string, generation uint64) (*ownership.Lock, ownership.Record) {
+		if err := ownership.EnsureDir(home, dir); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := ownership.Acquire(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "n", HelperPID: 1, HelperStart: 1}
+		if err := lock.Begin(r); err != nil {
+			t.Fatal(err)
+		}
+		r.AgentPID = 1
+		if err := lock.Running(r); err != nil {
+			t.Fatal(err)
+		}
+		return lock, r
+	}
 	cases := []struct {
 		name string
 		// step0/step1 place a weak entry at that step's path; one per case.
@@ -396,20 +401,19 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) 
 			}
 		}},
 		{name: "still-live, unresolved launch (Running, never Complete)", step0: func(t *testing.T, home, dir string, generation uint64) {
-			if err := ownership.EnsureDir(home, dir); err != nil {
-				t.Fatal(err)
-			}
-			lock, err := ownership.Acquire(context.Background(), dir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			lock, _ := beginRunning(t, home, dir, generation)
 			defer func() { _ = lock.Close() }()
-			r := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "n", HelperPID: 1, HelperStart: 1}
-			if err := lock.Begin(r); err != nil {
+		}},
+		{name: "previously completed record whose lock file is absent", step0: func(t *testing.T, home, dir string, generation uint64) {
+			lock, r := beginRunning(t, home, dir, generation)
+			if err := lock.Complete(r); err != nil {
 				t.Fatal(err)
 			}
-			r.AgentPID = 1
-			if err := lock.Running(r); err != nil {
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Partial restore: the record survives, the lock does not.
+			if err := os.Remove(filepath.Join(dir, "ownership.lock")); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -467,9 +471,8 @@ func TestAdmitStepLaunch_RejectsAStepOutOfTurnDespiteWeakEvidence(t *testing.T) 
 	}
 }
 
-// pathFingerprint describes path's exact state (absent, a file's size,
-// a symlink's target, or a directory's sorted entries) so a test can
-// assert a denial changed nothing there.
+// pathFingerprint describes path's exact state so a test can assert
+// a denial changed nothing there.
 func pathFingerprint(t *testing.T, path string) string {
 	t.Helper()
 	info, err := os.Lstat(path)
@@ -504,9 +507,8 @@ func pathFingerprint(t *testing.T, path string) string {
 
 // storeExpireStepExecAfterTx deletes the live stepExecs entry the
 // instant the one Store transaction returns, with no cancellation at
-// all -- closing the gap in pass-3's liveness re-check: a step that
-// genuinely returns only deletes its entry (cleanup never cancels),
-// so ctx.Err()/se.ctx.Err() alone would miss it.
+// all: a step that genuinely returns only deletes its own entry, so
+// ctx.Err()/se.ctx.Err() alone would miss it.
 type storeExpireStepExecAfterTx struct {
 	core.Store
 	expire func()

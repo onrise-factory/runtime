@@ -48,9 +48,23 @@ type Lock struct {
 	dir  string
 }
 
-// Acquire opens a stable lock inode. Context expiration only defers a caller;
-// it never grants permission to overwrite state or act on a process.
+// Acquire opens a stable lock inode, creating it if absent. Context
+// expiration only defers a caller; it never grants permission to
+// overwrite state or act on a process.
 func Acquire(ctx context.Context, dir string) (*Lock, error) {
+	return acquire(ctx, dir, unix.O_CREAT|unix.O_RDWR)
+}
+
+// AcquireReadOnly opens dir's existing lock inode without creating it
+// -- a caller that only reads evidence, never mints it, must use this,
+// not Acquire, so a missing lock file (even with its record surviving,
+// as a partial restore might leave) is an open error, never silently
+// created. Writers still use Acquire.
+func AcquireReadOnly(ctx context.Context, dir string) (*Lock, error) {
+	return acquire(ctx, dir, unix.O_RDONLY)
+}
+
+func acquire(ctx context.Context, dir string, flags int) (*Lock, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
@@ -64,7 +78,7 @@ func Acquire(ctx context.Context, dir string) (*Lock, error) {
 		return nil, unix.ENOTDIR
 	}
 	path := filepath.Join(dir, lockName)
-	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	fd, err := unix.Open(path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -105,23 +119,6 @@ func Acquire(ctx context.Context, dir string) (*Lock, error) {
 
 // Close releases the lock; the stable lock file remains in place.
 func (l *Lock) Close() error { return l.file.Close() }
-
-// HasRecord reports whether dir already holds a persisted record, via
-// a read-only Lstat of recordName, creating or opening nothing --
-// check this before Acquire, whose lock file open is O_CREAT and
-// would otherwise create one on an empty or never-reserved directory
-// as a side effect of a check that ultimately denies. Every write path
-// opens the lock via Acquire before writing recordName, so recordName
-// existing implies the lock file already does too.
-func HasRecord(dir string) (bool, error) {
-	if _, err := os.Lstat(filepath.Join(dir, recordName)); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
 
 func (l *Lock) Read() (Record, error) {
 	if _, err := l.file.Stat(); err != nil {
