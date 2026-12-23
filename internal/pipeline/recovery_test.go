@@ -130,20 +130,7 @@ func TestRecover_NoStepRecordIsNoOp(t *testing.T) {
 		t.Fatalf("state = %s", run.State)
 	}
 }
-// recoveryLoad's Factory carries the single stage ("write") every
-// fixture's writeStep already records, so Recover's own Stage->index
-// lookup (the real recorded active-step identity) resolves to the same
-// "0/run_agent" launch ID these tests' ownership fixtures already use.
-func recoveryLoad() LoadResult {
-	return LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}}}}}
-}
-
-// multiStageRecoveryLoad adds a second stage ("review") after "write",
-// standing in for a multi-agent pipeline whose final stage is a second,
-// distinct StepRunAgent launch.
-func multiStageRecoveryLoad() LoadResult {
-	return LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}, {Name: "review"}}}}}
-}
+func recoveryLoad() LoadResult { return LoadResult{Factory: csfs.Factory{Name: "demo"}} }
 
 var _ = reflect.DeepEqual
 
@@ -176,7 +163,7 @@ func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("dirty"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -219,7 +206,7 @@ func humanRecoveryFixture(t *testing.T, state core.RunState) (*Pipeline, string,
 		}
 		return k.Label()
 	}
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	return p, home, spy
@@ -316,7 +303,7 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager, failOnce: true}
 	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err == nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/csfs"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
@@ -120,7 +121,7 @@ func TestRecover_ReservedNeverLaunched_AllowsReset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -151,7 +152,7 @@ func TestRecover_CrossedAuthorizationWithNoAgentRecorded_NeverResetsAndParksNeed
 	helper := deadProcess(t)
 	reserveAndFailSpawn(t, home, "attempt1", "0/run_agent", helper)
 
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -187,7 +188,7 @@ func TestRecover_LiveLeader_NeverResetsAndParksNeedsReconcile(t *testing.T) {
 	t.Cleanup(func() { _ = helperHandle.Stop(context.Background(), procs.StopOptions{}) })
 	reserveAndLaunch(t, home, "attempt1", "0/run_agent", helperHandle.Identity(), deadProcess(t).PID)
 
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -260,7 +261,7 @@ func TestRecover_CrossedAuthorizationWithVerifiedDrainProof_AllowsReset(t *testi
 		t.Fatalf("Wait: %v", err)
 	}
 
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -289,7 +290,7 @@ func TestRecover_EarlierAttemptUnsafeEvidence_BlocksLaterAttemptReplay(t *testin
 	helper := deadProcess(t)
 	reserveAndFailSpawn(t, home, "attempt1", "0/run_agent", helper)
 
-	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -338,7 +339,7 @@ func TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNever
 	legacyWithinManaged := liveProcess(t)
 	recordIdentity(t, home, "attempt2", legacyWithinManaged)
 
-	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -372,11 +373,12 @@ func TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNever
 // proves gap (c) directly: an attempt whose earlier managed stage ("0/
 // run_agent") already has safe, fenced evidence is thereby proven
 // enrolled in managed launch, not legacy -- so its own currently active
-// step, stage "review" (the pipeline's final agent stage, "1/run_agent"),
-// having no launch evidence at all is incomplete managed evidence, never
-// the same thing as a legitimate never-managed case. Recover must not
-// accept "every launch directory that happens to exist is safe" as proof
-// that this specific active step was never attempted.
+// step, persisted with its own real launch identity ("1/run_agent") at
+// original dispatch, having no matching directory at all is incomplete
+// managed evidence, never the same thing as a legitimate never-managed
+// case. Recover must not accept "every launch directory that happens to
+// exist is safe" as proof that this specific active step was never
+// attempted.
 func TestRecover_MissingFinalLaunchInMultiAgentPipeline_NeverResetsAndParksNeedsReconcile(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
@@ -395,10 +397,10 @@ func TestRecover_MissingFinalLaunchInMultiAgentPipeline_NeverResetsAndParksNeeds
 		t.Fatal(err)
 	}
 
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "review", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "review", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "1/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Recover(context.Background(), multiStageRecoveryLoad(), "run1"); err != nil {
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
 		t.Fatal(err)
 	}
 	if spy.resets != 0 {
@@ -406,6 +408,162 @@ func TestRecover_MissingFinalLaunchInMultiAgentPipeline_NeverResetsAndParksNeeds
 	}
 	run := getRecoveryRun(t, p)
 	stepRecord, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != core.RunNeedsReconcile || stepRecord.Status != stepNeedsReconcile {
+		t.Fatalf("run=%+v record=%+v", run, stepRecord)
+	}
+}
+
+// TestRecover_FactoryStageRenamedSincePersisting_StillUsesRecordedLaunchID
+// proves gap (3): the factory's stage name/order can change between the
+// original dispatch and recovery (a rename, a reorder, or a stage
+// removed entirely) without ever affecting this decision, because
+// Recover never reconstructs a launch identity from the current
+// factory at all -- it only ever uses the exact LaunchID persisted at
+// original dispatch. Here the step's own Stage name ("write") no
+// longer appears anywhere in the factory Recover is given, yet the
+// persisted LaunchID ("0/run_agent") still correctly matches real,
+// safe evidence and still allows reset.
+func TestRecover_FactoryStageRenamedSincePersisting_StillUsesRecordedLaunchID(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	dir, err := ownership.LaunchDir(home, "attempt1", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.EnsureDir(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	helper := deadProcess(t)
+	record := ownership.Record{Attempt: filepath.Base(dir), Generation: 7, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	if err := ownership.Reserve(context.Background(), dir, record); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
+		t.Fatal(err)
+	}
+	renamedFactoryLoad := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "renamed-first-stage"}, {Name: "write"}}}}}
+	if err := p.Recover(context.Background(), renamedFactoryLoad, "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 1 {
+		t.Fatalf("resets = %d, want 1 (persisted LaunchID must be used as-is, never reconstructed from the current factory's stage order)", spy.resets)
+	}
+	stepRecord, err := readStep(home, "run1", "attempt1")
+	if err != nil || stepRecord.Status != stepResetDone {
+		t.Fatalf("record=%+v err=%v", stepRecord, err)
+	}
+}
+
+// TestRecover_NonDirectoryAtExpectedActiveStepPath_NeverAcceptedAsEvidence
+// proves gap (1): a regular file (or, in spirit, a symlink -- both are
+// non-directory fs.DirEntry values os.ReadDir reports without following)
+// placed exactly where the active step's real launch directory would be
+// is never accepted in its place. ownershipReplaySafe only ever matches
+// a directory entry it has itself run through reconcileLaunch's real
+// verification; a non-directory is skipped before that match is even
+// attempted, so it can never satisfy activeStepID, and the sibling safe
+// stage's own presence must not paper over the missing real evidence.
+func TestRecover_NonDirectoryAtExpectedActiveStepPath_NeverAcceptedAsEvidence(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	// An earlier, genuinely safe stage, proving this attempt is enrolled
+	// in managed launch.
+	safeDir, err := ownership.LaunchDir(home, "attempt1", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.EnsureDir(home, safeDir); err != nil {
+		t.Fatal(err)
+	}
+	helper := deadProcess(t)
+	safeRecord := ownership.Record{Attempt: filepath.Base(safeDir), Generation: 7, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	if err := ownership.Reserve(context.Background(), safeDir, safeRecord); err != nil {
+		t.Fatal(err)
+	}
+
+	// The active step's own expected launch directory is instead a
+	// plain regular file -- never a real, verifiable ownership record.
+	activeDir, err := ownership.LaunchDir(home, "attempt1", "1/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(activeDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(activeDir, []byte("not a real launch record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "review", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "1/run_agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (a non-directory at the active step's expected path must never be accepted as its launch evidence)", spy.resets)
+	}
+	run := getRecoveryRun(t, p)
+	stepRecord, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != core.RunNeedsReconcile || stepRecord.Status != stepNeedsReconcile {
+		t.Fatalf("run=%+v record=%+v", run, stepRecord)
+	}
+}
+
+// TestRecover_EarlierAttemptMissingActiveStageEvidence_BlocksLaterAttemptReplay
+// proves gap (2): activeStepIDFor is evaluated for every attempt's own
+// persisted step record, not only the single attempt Recover selects as
+// "current". attempt1 (earlier) has its own safe, earlier stage (proving
+// it is managed) plus its own currently-recorded active step, persisted
+// with its own real LaunchID, that has no matching evidence at all --
+// exactly the "earlier safe stage, missing active stage" case the old
+// code (which only ever checked the one, last-selected current attempt)
+// missed. attempt2 is a wholly separate, purely legacy attempt. Even
+// though attempt2 is the one Recover selects as current, attempt1's own
+// unresolved evidence must still block attempt2's replay.
+func TestRecover_EarlierAttemptMissingActiveStageEvidence_BlocksLaterAttemptReplay(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	safeDir, err := ownership.LaunchDir(home, "attempt1", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.EnsureDir(home, safeDir); err != nil {
+		t.Fatal(err)
+	}
+	helper := deadProcess(t)
+	safeRecord := ownership.Record{Attempt: filepath.Base(safeDir), Generation: 7, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	if err := ownership.Reserve(context.Background(), safeDir, safeRecord); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "review", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "1/run_agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (attempt1's own missing active-stage evidence must block attempt2's replay even though attempt2 is the selected current attempt)", spy.resets)
+	}
+	run := getRecoveryRun(t, p)
+	stepRecord, err := readStep(home, "run1", "attempt2")
 	if err != nil {
 		t.Fatal(err)
 	}

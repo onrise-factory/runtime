@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/procs"
@@ -38,6 +37,7 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	}
 	var current interruptedStep
 	var currentAttempt string
+	attemptStep := make(map[string]interruptedStep, len(attempts))
 	for _, attempt := range attempts {
 		step, err := readStep(p.options.Home, runID, attempt)
 		if errors.Is(err, os.ErrNotExist) {
@@ -46,50 +46,28 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 		if err != nil {
 			return err
 		}
+		attemptStep[attempt] = step
 		if step.Status == stepInProgress || step.Status == stepResetDone || step.Status == stepNeedsReconcile {
 			current, currentAttempt = step, attempt
 		}
 	}
-	// activeStepID is the one durable launch identity the current
-	// attempt's own currently-tracked step would use for a real managed
-	// launch, derived only from its own recorded Stage and Kind -- the
-	// real recorded active-step identity, never inferred from git
-	// history, nor from whatever launch directories merely happen to
-	// exist on disk. Only StepRunAgent ever calls ownership.Reserve, so
-	// every other kind (and no current attempt at all) leaves this
-	// empty, exactly as the legacy/non-managed path always has.
-	var activeStepID string
-	if currentAttempt != "" && current.Kind == core.StepRunAgent {
-		idx := -1
-		for i, stage := range load.Factory.Pipeline.Stages {
-			if stage.Name == current.Stage {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			return fmt.Errorf("pipeline: interrupted step stage %q not found in factory %q", current.Stage, load.Factory.Name)
-		}
-		activeStepID = strconv.Itoa(idx) + "/" + string(current.Kind)
-	}
 	// Every attempt's own durable ownership evidence is inspected --
-	// and, for the current attempt, matched against activeStepID above
-	// -- before any survivor sweep, worktree reset or replay below, on
-	// every call including one that finds the current step already
-	// reset_done: a stored status is never trusted in place of
-	// revalidating here. The identities.json sweep that follows never
-	// sees anything for a real fenced host launch (nothing populates it
-	// there), so it alone is not enough to protect a live leader or
-	// verify a dead one, and an earlier attempt's own unresolved launch
-	// evidence is exactly as disqualifying as the current attempt's.
+	// and, for every attempt that has its own persisted step record (not
+	// only the one attempt recovery.go itself selects as "current"),
+	// matched against that attempt's own activeStepIDFor -- before any
+	// survivor sweep, worktree reset or replay below, on every call
+	// including one that finds the current step already reset_done: a
+	// stored status is never trusted in place of revalidating here. The
+	// identities.json sweep that follows never sees anything for a real
+	// fenced host launch (nothing populates it there), so it alone is
+	// not enough to protect a live leader or verify a dead one, and an
+	// earlier attempt's own unresolved launch evidence -- whether it is
+	// the attempt recovery.go selected as current or not -- is exactly
+	// as disqualifying as the current attempt's.
 	replaySafe := true
 	safeAttempt := make(map[string]bool, len(attempts))
 	for _, attempt := range attempts {
-		expected := ""
-		if attempt == currentAttempt {
-			expected = activeStepID
-		}
-		safe, err := ownershipReplaySafe(ctx, p.options.Home, attempt, expected)
+		safe, err := ownershipReplaySafe(ctx, p.options.Home, attempt, activeStepIDFor(attemptStep[attempt]))
 		if err != nil {
 			return err
 		}
