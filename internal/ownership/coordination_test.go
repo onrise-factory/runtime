@@ -29,6 +29,80 @@ func attemptDir(t *testing.T) string {
 	return dir
 }
 
+// shortSocketDir is attemptDir's counterpart for the tests that bind a real
+// drain-proof unix listener (serveGenuineHelper's callers): it anchors the
+// attempt directory under a fixed, short root ("/tmp" directly, never
+// os.TempDir()/$TMPDIR) so the socket path drainpeer_darwin.go's DialAddr
+// derives from it stays well under sockaddr_un.sun_path's limit regardless
+// of how long the ambient TMPDIR is -- see
+// TestFenceDrainedSocketFixtureBindsUnderLongTMPDIR and Factory #100 job
+// 158224393330.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	root, err := os.MkdirTemp("/tmp", "ofd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	dir := filepath.Join(root, "a")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestFenceDrainedSocketFixtureBindsUnderLongTMPDIR proves the drain-proof
+// listener fixture the four TestFenceDrained_* tests share keeps working no
+// matter how long the ambient TMPDIR is. Those tests bind a real unix
+// listener at a path derived from their attempt directory
+// (drainpeer_darwin.go's DialAddr joins it with "procs-drain.sock"), and
+// Factory #100 job 158224393330 failed on macOS CI binding
+// .../TestFenceDrained_GenuineHelperReplyFences1353962658/001/a/procs-drain.sock:
+// invalid argument, because sockaddr_un.sun_path is a fixed 104-byte buffer
+// there (108 on Linux) and t.TempDir() rooted under a long TMPDIR plus the
+// test's own name routinely overflows it. The failure mode is not
+// Darwin-specific -- it is any AF_UNIX filesystem path exceeding sun_path --
+// so it reproduces here on Linux by forcing TMPDIR long and binding the same
+// "procs-drain.sock" join directly, without needing drainpeer.DialAddr
+// itself (which on Linux already sidesteps this via the abstract namespace,
+// masking the bug for anything that isn't exactly this filesystem-path
+// formula).
+func TestFenceDrainedSocketFixtureBindsUnderLongTMPDIR(t *testing.T) {
+	// t.TempDir() caches its base directory on first use, so the long root
+	// must come from a plain os.MkdirTemp, not t.TempDir(): calling the
+	// latter before t.Setenv would lock in the short default root before
+	// TMPDIR ever takes effect, leaving every later t.TempDir() call (what
+	// attemptDir and shortSocketDir rely on) rooted under it regardless.
+	base, err := os.MkdirTemp("", "long-tmpdir-repro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	longRoot := filepath.Join(base, strings.Repeat("x", 80))
+	if err := os.MkdirAll(longRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", longRoot)
+
+	oldDir := attemptDir(t)
+	oldAddr := filepath.Join(oldDir, "procs-drain.sock")
+	if len(oldAddr) <= 108 {
+		t.Fatalf("test setup did not produce a long enough path to reproduce the bug: %d bytes: %s", len(oldAddr), oldAddr)
+	}
+	if ln, err := net.Listen("unix", oldAddr); err == nil {
+		_ = ln.Close()
+		t.Fatalf("expected the long-TMPDIR-rooted fixture path to fail to bind (reproducing the sun_path-overflow class of failure), got no error for %q (%d bytes)", oldAddr, len(oldAddr))
+	}
+
+	newDir := shortSocketDir(t)
+	newAddr := filepath.Join(newDir, "procs-drain.sock")
+	ln, err := net.Listen("unix", newAddr)
+	if err != nil {
+		t.Fatalf("shortSocketDir still produced an unbindable path under a long TMPDIR: %q (%d bytes): %v", newAddr, len(newAddr), err)
+	}
+	_ = ln.Close()
+}
+
 func TestRecoveryFencesDelayedInterprocessLaunch(t *testing.T) {
 	dir := attemptDir(t)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCoordinationActor$") //nolint:gosec // rerun this test binary
@@ -355,7 +429,7 @@ func serveGenuineHelper(t *testing.T, dir string, r Record, reply drainWireReply
 // this replaced: an unverified connection's reply alone used to be
 // enough).
 func TestFenceDrained_GenuineHelperReplyFences(t *testing.T) {
-	dir := attemptDir(t)
+	dir := shortSocketDir(t)
 	r := attempt()
 	realSelf(t, &r)
 	if err := Reserve(context.Background(), dir, r); err != nil {
@@ -403,7 +477,7 @@ func TestFenceDrained_GenuineHelperReplyFences(t *testing.T) {
 // substitutes for it (contrast the now-removed fakeHelperConn/net.Pipe
 // path this fixes, preserved at 074508a for reference).
 func TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply(t *testing.T) {
-	dir := attemptDir(t)
+	dir := shortSocketDir(t)
 	r := attempt()
 	// A fixed, specific (PID, start time) pair: no process in this test
 	// binary actually is it, which is exactly what an ordinary reader
@@ -454,7 +528,7 @@ func TestFenceDrained_OrdinaryReaderWithFullStateCannotFenceWithoutGenuineReply(
 // record must report Reconcile, never silently keep reporting success
 // from the phase byte alone.
 func TestFenceDrained_AlreadyFencedReverifiesAgainstCurrentRecord(t *testing.T) {
-	dir := attemptDir(t)
+	dir := shortSocketDir(t)
 	r := attempt()
 	realSelf(t, &r)
 	if err := Reserve(context.Background(), dir, r); err != nil {
@@ -496,7 +570,7 @@ func TestFenceDrained_AlreadyFencedReverifiesAgainstCurrentRecord(t *testing.T) 
 // between the reply's decode and the only write never reports success,
 // and never commits.
 func TestFenceDrained_RespectsCancellationBeforeCommit(t *testing.T) {
-	dir := attemptDir(t)
+	dir := shortSocketDir(t)
 	r := attempt()
 	realSelf(t, &r)
 	if err := Reserve(context.Background(), dir, r); err != nil {
