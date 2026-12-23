@@ -258,9 +258,7 @@ func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID
 	return n, err
 }
 
-// HasManagedClaimForTest reports whether this Engine holds attemptID's
-// managed-executor lock, so a test can prove a claim was released
-// rather than left abandoned.
+// HasManagedClaimForTest reports whether this Engine holds attemptID's claim.
 func HasManagedClaimForTest(e *Engine, attemptID string) bool {
 	return e.hasClaim(attemptID)
 }
@@ -270,15 +268,12 @@ func ClaimPendingManagedForTest(ctx context.Context, e *Engine, attemptID string
 	return e.claimPendingManagedFor(ctx, attemptID)
 }
 
-// SetAttemptRecoveryLockedHookForTest fires once ensureLaunchedForAttempt
-// has acquired attemptID's per-attempt recovery lock, letting a test
-// pause one caller there and prove a concurrent second one blocks.
+// SetAttemptRecoveryLockedHookForTest fires once attemptID's per-attempt recovery lock is held.
 func SetAttemptRecoveryLockedHookForTest(e *Engine, hook func(string)) {
 	e.onAttemptRecoveryLockedForTest = hook
 }
 
-// TryLockAttemptRecoveryForTest reports whether attemptID's per-attempt
-// recovery lock is free right now, releasing it immediately if so.
+// TryLockAttemptRecoveryForTest reports whether attemptID's recovery lock is free, releasing it if so.
 func TryLockAttemptRecoveryForTest(e *Engine, attemptID string) bool {
 	v, _ := e.recoveryLocks.LoadOrStore(attemptID, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
