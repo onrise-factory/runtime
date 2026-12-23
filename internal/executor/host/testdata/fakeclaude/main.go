@@ -162,6 +162,16 @@ func runScript() int {
 		_ = os.WriteFile(path, []byte("done"), 0o600) //nolint:gosec // test-owned marker
 	}
 	if os.Getenv("FAKECLAUDE_SELF_SIGNAL") == "1" {
+		// A fenced launch only writes to and closes stdin once the launch
+		// parent has reported this process's startup identity (start
+		// time, verified process group) as ready -- host.runFenced blocks
+		// on procs.LaunchFenced returning success before it ever touches
+		// h.Stdin. Draining stdin to EOF first is therefore positive,
+		// bounded evidence that identity verification has already
+		// happened, so the SIGKILL below can never race ahead of it (seen
+		// as a macOS-only "agent group unverified" startup flake, Factory
+		// #100).
+		_, _ = io.Copy(io.Discard, os.Stdin)
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 	}
 

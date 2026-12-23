@@ -103,18 +103,40 @@ func TestFencedHomeRejectsSymlinkedLaunchDir(t *testing.T) {
 // directory) while sharing the identical durable generation
 // ownership.BindGeneration mints once per attempt, matching what the
 // engine's own managed-attempt admission later re-derives and compares.
+//
+// The fixture must not let the fast-success fake agent race the host's
+// own startup verification: without a stdin handshake, fakeclaude emits
+// its single result line and exits as soon as it is exec'd, so a step's
+// identity/group verification can still be settling when the agent is
+// already gone. FAKECLAUDE_STDIN_OUT makes it block on reading stdin
+// first, and runFenced writes and closes stdin only once that
+// verification has resolved -- the same handshake
+// TestFencedRunDirectExitCleansSurvivingDescendant relies on -- so a
+// step's recorded success here can never be ahead of it. Each step gets
+// its own distinct prompt, checked and cleared immediately after that
+// step's Run call, so a stale leftover from the other step's handshake
+// can never be mistaken for this step's own.
 func TestFencedHomeDerivesDistinctDirsSharingOneGeneration(t *testing.T) {
 	home := t.TempDir()
 	blobs := newFakeBlobStore()
 	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
-	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)), host.WithFencedHome(home))
+	stdin := filepath.Join(t.TempDir(), "stdin")
+	e := host.New(blobs, host.WithClaudePath(fakeClaudeBin), host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script, "FAKECLAUDE_STDIN_OUT="+stdin)), host.WithFencedHome(home))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	for _, step := range []string{"0/run_agent", "1/run_agent"} {
-		result, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt"})
+		prompt := "prompt-" + step
+		result, err := e.Run(ctx, core.StepInput{WorkDir: t.TempDir(), RunID: "r", StepID: step, AttemptID: "shared-attempt", Prompt: prompt})
 		if err != nil || result.Status != core.StepSucceeded {
 			t.Fatalf("Run(%s): result=%+v err=%v", step, result, err)
+		}
+		got, err := os.ReadFile(stdin) //nolint:gosec // test-owned path under t.TempDir
+		if err != nil || string(got) != prompt {
+			t.Fatalf("Run(%s): stdin handshake = %q, %v, want %q (no stale pass from the other step)", step, got, err, prompt)
+		}
+		if err := os.Remove(stdin); err != nil {
+			t.Fatalf("Run(%s): clearing stdin capture before the next step: %v", step, err)
 		}
 	}
 

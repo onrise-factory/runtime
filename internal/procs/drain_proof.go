@@ -4,8 +4,6 @@ package procs
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,15 +27,6 @@ var drainProofGrace = 5 * time.Second
 // a reply and before its final ctx.Err() check -- a test-only hook to
 // cancel ctx at exactly that point deterministically.
 var afterDrainProofDecode func()
-
-// drainProofAddrHash derives a short, fixed-length socket name from one
-// attempt's own identity, never from fencedDir's length, so an ordinary
-// (long or deep) attempt directory can never push a real address past
-// AF_UNIX's limit. Server and client compute it identically, no extra IPC.
-func drainProofAddrHash(fencedDir string, generation uint64, nonce string, helperPID int, helperStart int64) string {
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s\x00%d\x00%d", fencedDir, generation, nonce, helperPID, helperStart)))
-	return hex.EncodeToString(h[:12])
-}
 
 // DrainProofStatus is the one-word outcome of a drain-proof query. Only
 // DrainProofDrained is positive evidence of anything; every other value
