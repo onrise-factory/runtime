@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onrise-factory/runtime/internal/drainpeer"
 	"github.com/onrise-factory/runtime/internal/ownership"
 )
 
@@ -188,6 +189,15 @@ func launchFencedWithAgent(t *testing.T, agentMode string) (context.Context, str
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), helperCommand(agentMode), dir, permit)
+	if h != nil {
+		// Register before any fatal path below, including the error
+		// check right after and recordFromDisk's own t.Fatalf: a
+		// drain-replay-gated-exit agent blocks on its own stdin until
+		// closed, and Close only releases local pipe fds (it never
+		// signals), which is exactly what lets that agent see EOF and
+		// exit instead of leaking as a live, un-cleaned-up process.
+		t.Cleanup(h.Close)
+	}
 	if err != nil {
 		t.Fatalf("LaunchFenced: %v", err)
 	}
@@ -356,7 +366,7 @@ func TestRequestDrainProof_UnreachableDirIsConnectionErrorNeverSuccess(t *testin
 func TestRequestDrainProof_RejectsSwappedPeerBeforeSendingRequestSecrets(t *testing.T) {
 	dir := shortTempDir(t)
 	req := DrainProofRequest{HelperPID: 1, HelperStart: 999999999, Generation: 1, Nonce: "n", AgentPID: 1}
-	addr := drainProofDialAddr(dir, req)
+	addr := drainpeer.DialAddr(dir, req.Generation, req.Nonce, req.HelperPID, req.HelperStart)
 	ln, err := net.Listen("unix", addr)
 	if err != nil {
 		t.Fatalf("net.Listen(%q): %v", addr, err)
@@ -473,7 +483,14 @@ func testCancellationAfterReadFailsClosed(t *testing.T, fullCoverage bool) {
 	if fullCoverage {
 		wantConcluded = DrainProofDrained
 	}
-	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
+	// LaunchFenced captures the agent's process group before this call
+	// returns. drain-replay-gated-exit keeps the agent alive (blocked
+	// on its own stdin) through that capture instead of racing it the
+	// way waitability-child-fast's immediate exit can on Darwin; only
+	// closing h.Stdin here, once the record is already confirmed, lets
+	// it exit so the lifecycle -- and drain proof -- can conclude.
+	ctx, dir, record, h := launchFencedWithAgent(t, "drain-replay-gated-exit")
+	_ = h.Stdin.Close()
 	if _, err := h.Wait(ctx); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
