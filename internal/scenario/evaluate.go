@@ -54,17 +54,10 @@ func effectiveCaseTimeout(d time.Duration) (time.Duration, error) {
 //     with errors.Join into whatever error the rest of the call
 //     already had.
 func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, report AgentReport, err error) {
-	if err := validateComponent(p.Factory); err != nil {
-		return Result{}, AgentReport{}, err
-	}
-	if err := validateComponent(p.Suite); err != nil {
-		return Result{}, AgentReport{}, err
-	}
-	if err := validateComponent(p.Run); err != nil {
-		return Result{}, AgentReport{}, err
-	}
-	if err := validateComponent(p.Attempt); err != nil {
-		return Result{}, AgentReport{}, err
+	for _, name := range []string{p.Factory, p.Suite, p.Run, p.Attempt} {
+		if err := validateComponent(name); err != nil {
+			return Result{}, AgentReport{}, err
+		}
 	}
 	caseTimeout, err := effectiveCaseTimeout(p.CaseTimeout)
 	if err != nil {
@@ -151,24 +144,19 @@ func (e *Evaluator) Evaluate(ctx context.Context, p Params) (result Result, repo
 	return result, report, nil
 }
 
-// ensureOutputDir builds runsDir/run/holdout/attempt, level by level,
-// refusing a symlink with ErrInvalidName at any level (AC11) and
-// otherwise creating or tightening each to 0700 (AC9's "one warning
-// per directory" convention, since this is not a suite read).
+// ensureOutputDir builds runsDir/run/holdout/attempt level by level,
+// refusing a symlink with ErrInvalidName at any level and otherwise
+// creating or tightening each to 0700, each with its own warning if
+// tightened (unlike a suite read's single aggregated warning).
 func ensureOutputDir(runsDir, run, attempt string, logger *slog.Logger) (string, error) {
-	runDir := filepath.Join(runsDir, run)
-	if err := ensureDirNoSymlink(runDir, logger); err != nil {
-		return "", err
+	dir := runsDir
+	for _, segment := range []string{run, "holdout", attempt} {
+		dir = filepath.Join(dir, segment)
+		if err := ensureDirNoSymlink(dir, logger); err != nil {
+			return "", err
+		}
 	}
-	holdoutDir := filepath.Join(runDir, "holdout")
-	if err := ensureDirNoSymlink(holdoutDir, logger); err != nil {
-		return "", err
-	}
-	attemptDir := filepath.Join(holdoutDir, attempt)
-	if err := ensureDirNoSymlink(attemptDir, logger); err != nil {
-		return "", err
-	}
-	return attemptDir, nil
+	return dir, nil
 }
 
 // writeCaseOutput writes caseID's stdout and stderr under dir, each

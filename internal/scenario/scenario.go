@@ -1,7 +1,7 @@
 // Package scenario reads a holdout suite from ONRISE_HOME, runs its
 // cases in a disposable git worktree checked out at a caller-given
 // commit, and scores the result against the suite's or stage's
-// threshold (CSFS §8, D6). Nothing here ever touches the agent's own
+// threshold (CSFS §8). Nothing here ever touches the agent's own
 // worktree or transcript.
 package scenario
 
@@ -35,7 +35,7 @@ type Params struct {
 	Suite   string
 
 	// Run and Attempt locate this call's disposable worktree and its
-	// case output. Attempt's worktree path must not already exist (A9).
+	// case output. Attempt's worktree path must not already exist.
 	Run     string
 	Attempt string
 

@@ -3,12 +3,14 @@ package scenario
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // isolateGitEnv points every git process a test starts away from the
@@ -68,6 +70,25 @@ func fixtureGit(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// installFakeGit puts a fake "git" executable at the front of PATH
+// for the rest of the test. Before falling through to the real git
+// (available to the script as $REAL_GIT) with the same arguments, it
+// runs script, letting a test make one specific git invocation fail
+// or stall deterministically without touching production code.
+func installFakeGit(t *testing.T, script string) {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath git: %v", err)
+	}
+	dir := t.TempDir()
+	body := "#!/bin/sh\nREAL_GIT=" + realGit + "\n" + script + "\nexec \"$REAL_GIT\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(body), 0o700); err != nil { //nolint:gosec // test fixture script, must be executable
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 // initTestRepo makes a real, isolated git repo in t.TempDir() with one
@@ -186,6 +207,103 @@ func TestCreateHoldoutWorktree_HooksAreDisabled(t *testing.T) {
 	fixtureGit(t, repoDir, "worktree", "add", "--detach", otherDir, baseCommit)
 	if _, err := os.Stat(filepath.Join(otherDir, ".hook-fired")); err != nil {
 		t.Errorf(".hook-fired missing in control worktree, hook did not fire as expected: %v", err)
+	}
+}
+
+// assertWorktreeRemoved checks that attemptPath no longer exists and
+// that repoDir's own worktree listing no longer mentions it.
+func assertWorktreeRemoved(t *testing.T, repoDir, attemptPath string) {
+	t.Helper()
+	if _, err := os.Stat(attemptPath); !os.IsNotExist(err) {
+		t.Errorf("attempt dir still exists (err=%v), want removed", err)
+	}
+	listing := fixtureGit(t, repoDir, "worktree", "list", "--porcelain")
+	if strings.Contains(listing, attemptPath) {
+		t.Errorf("worktree listing still mentions %s:\n%s", attemptPath, listing)
+	}
+}
+
+func TestCreateHoldoutWorktree_CleansUpAfterFailureFollowingSuccessfulAdd(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	holdoutDir := t.TempDir()
+	installFakeGit(t, `
+for a in "$@"; do
+  if [ "$a" = "--absolute-git-dir" ]; then exit 1; fi
+done`)
+
+	_, _, err := createHoldoutWorktree(context.Background(), repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	if err == nil {
+		t.Fatal("createHoldoutWorktree error = nil, want non-nil (rev-parse --absolute-git-dir was made to fail)")
+	}
+	assertWorktreeRemoved(t, repoDir, filepath.Join(holdoutDir, "run1", "attempt1"))
+}
+
+func TestCreateHoldoutWorktree_CancelledDuringCreationStillCleansUp(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	holdoutDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "marker")
+	installFakeGit(t, fmt.Sprintf(`
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "rev-parse" ] && [ "$a" = "HEAD" ]; then touch %q; sleep 1; fi
+  prev="$a"
+done`, marker))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for i := 0; i < 200; i++ {
+			if _, err := os.Stat(marker); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	_, _, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("createHoldoutWorktree error = %v, want context.Canceled", err)
+	}
+	assertWorktreeRemoved(t, repoDir, filepath.Join(holdoutDir, "run1", "attempt1"))
+}
+
+func TestResetWorktree_HooksAreDisabled(t *testing.T) {
+	repoDir, baseCommit := initTestRepo(t)
+	ctx := context.Background()
+	holdoutDir := t.TempDir()
+
+	attemptDir, gitDir, err := createHoldoutWorktree(ctx, repoDir, holdoutDir, "run1", "attempt1", baseCommit, slog.Default())
+	if err != nil {
+		t.Fatalf("createHoldoutWorktree: %v", err)
+	}
+
+	// The hook's marker file must live outside attemptDir: resetWorktree's
+	// own "clean -ffd" step would otherwise delete it as untracked before
+	// the assertion below ever sees it.
+	marker := filepath.Join(t.TempDir(), "reset-hook-fired")
+	hookPath := filepath.Join(repoDir, ".git", "hooks", "post-checkout")
+	hookBody := "#!/bin/sh\necho fired > " + marker + "\n"
+	if err := os.WriteFile(hookPath, []byte(hookBody), 0o700); err != nil { //nolint:gosec // test fixture hook script, must be executable
+		t.Fatalf("WriteFile hook: %v", err)
+	}
+
+	if err := resetWorktree(ctx, gitDir, attemptDir, baseCommit); err != nil {
+		t.Fatalf("resetWorktree: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("hook fired during resetWorktree despite core.hooksPath=/dev/null")
+	}
+
+	// Negative control: the identical checkout, run a second way without
+	// the override, does fire - proving the hook would otherwise have run.
+	cmd := exec.Command("git", "--git-dir="+gitDir, "--work-tree="+attemptDir, "checkout", "--force", "--detach", baseCommit) //nolint:gosec // fixed args, test-only
+	cmd.Dir = attemptDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("control checkout: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("marker missing after control checkout, hook did not fire as expected: %v", err)
 	}
 }
 
@@ -333,14 +451,7 @@ func TestRemoveHoldoutWorktree_RemovesDirtyWorktreeAndDeregisters(t *testing.T) 
 	if err := removeHoldoutWorktree(repoDir, attemptDir); err != nil {
 		t.Fatalf("removeHoldoutWorktree: %v", err)
 	}
-
-	if _, err := os.Stat(attemptDir); !os.IsNotExist(err) {
-		t.Errorf("attemptDir still exists (err=%v)", err)
-	}
-	listing := fixtureGit(t, repoDir, "worktree", "list", "--porcelain")
-	if strings.Contains(listing, attemptDir) {
-		t.Errorf("worktree listing still mentions %s:\n%s", attemptDir, listing)
-	}
+	assertWorktreeRemoved(t, repoDir, attemptDir)
 }
 
 func TestRemoveHoldoutWorktree_ReportsFailure(t *testing.T) {

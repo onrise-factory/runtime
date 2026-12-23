@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/csfs-dev/csfs/validator"
 	yaml "go.yaml.in/yaml/v3"
@@ -53,7 +54,7 @@ type rawCase struct {
 
 // permFix is one path readSuite found with wider-than-required
 // permissions, collected so every fix in one suite read is reported
-// in exactly one aggregated warning (AC9).
+// in exactly one aggregated warning.
 type permFix struct {
 	path string
 	mode os.FileMode
@@ -61,9 +62,7 @@ type permFix struct {
 
 // readSuite reads and validates the holdout suite named by factory
 // and suite under ONRISE_HOME (root), returning every listed case
-// usable to run plus the suite's own minSatisfaction. root is
-// resolved and symlink-checked the same way ONRISE_HOME's scenarios
-// subtree is everywhere else in this package (AC1, AC8, AC9, AC11).
+// usable to run plus the suite's own minSatisfaction.
 func readSuite(root, factory, suite string, logger *slog.Logger) (cases []parsedCase, minSatisfaction float64, err error) {
 	if err := validateComponent(factory); err != nil {
 		return nil, 0, err
@@ -114,85 +113,72 @@ func lstatNoSymlink(root *os.Root, name string) (os.FileInfo, error) {
 	return info, nil
 }
 
+// checkEntry Lstats name under root (refusing a symlink as
+// ErrInvalidName) and requires it be a directory (wantDir) or a
+// regular file; a missing, wrong-typed or otherwise unreadable entry
+// is wrapped as notFoundErr. It reports whether the entry's own
+// permissions are wider than mode, without changing them.
+func checkEntry(root *os.Root, name string, wantDir bool, mode os.FileMode, notFoundErr error) (needsFix bool, err error) {
+	info, err := lstatNoSymlink(root, name)
+	if err != nil {
+		if errors.Is(err, ErrInvalidName) {
+			return false, err
+		}
+		return false, fmt.Errorf("scenario: %s: %w", name, notFoundErr)
+	}
+	ok := info.IsDir()
+	if !wantDir {
+		ok = info.Mode().IsRegular()
+	}
+	if !ok {
+		return false, fmt.Errorf("scenario: %s: %w", name, notFoundErr)
+	}
+	return info.Mode().Perm()&^mode != 0, nil
+}
+
 func readSuiteFromRoot(scenariosRoot *os.Root, factory, suite string, logger *slog.Logger) (cases []parsedCase, minSatisfaction float64, err error) {
 	var fixes []permFix
-
-	factoryPath := factory
-	factoryInfo, ferr := lstatNoSymlink(scenariosRoot, factoryPath)
-	if ferr != nil {
-		if errors.Is(ferr, ErrInvalidName) {
-			return nil, 0, ferr
+	track := func(path string, mode os.FileMode, needsFix bool) {
+		if needsFix {
+			fixes = append(fixes, permFix{path: path, mode: mode})
 		}
-		if os.IsNotExist(ferr) {
-			return nil, 0, fmt.Errorf("scenario: factory %s not found: %w", factory, ErrSuiteNotFound)
-		}
-		return nil, 0, fmt.Errorf("scenario: lstat %s: %w", factoryPath, ferr)
 	}
-	if !factoryInfo.IsDir() {
-		return nil, 0, fmt.Errorf("scenario: %s is not a directory: %w", factoryPath, ErrSuiteNotFound)
+
+	// The factory directory's own permissions are never tightened:
+	// only the suite directory, cases directory, suite.yaml and each
+	// listed case file are.
+	if _, err := checkEntry(scenariosRoot, factory, true, 0o700, ErrSuiteNotFound); err != nil {
+		return nil, 0, err
 	}
 
 	suitePath := filepath.Join(factory, suite)
-	suiteDirInfo, serr := lstatNoSymlink(scenariosRoot, suitePath)
-	if serr != nil {
-		if errors.Is(serr, ErrInvalidName) {
-			return nil, 0, serr
-		}
-		if os.IsNotExist(serr) {
-			return nil, 0, fmt.Errorf("scenario: suite %s not found: %w", suite, ErrSuiteNotFound)
-		}
-		return nil, 0, fmt.Errorf("scenario: lstat %s: %w", suitePath, serr)
+	fix, err := checkEntry(scenariosRoot, suitePath, true, 0o700, ErrSuiteNotFound)
+	if err != nil {
+		return nil, 0, err
 	}
-	if !suiteDirInfo.IsDir() {
-		return nil, 0, fmt.Errorf("scenario: %s is not a directory: %w", suitePath, ErrSuiteNotFound)
-	}
-	if perm := suiteDirInfo.Mode().Perm(); perm&^0o700 != 0 {
-		fixes = append(fixes, permFix{path: suitePath, mode: 0o700})
-	}
+	track(suitePath, 0o700, fix)
 
-	casesDirPath := filepath.Join(factory, suite, "cases")
-	casesDirInfo, cerr := lstatNoSymlink(scenariosRoot, casesDirPath)
-	if cerr != nil {
-		if errors.Is(cerr, ErrInvalidName) {
-			return nil, 0, cerr
-		}
-		if os.IsNotExist(cerr) {
-			return nil, 0, fmt.Errorf("scenario: cases directory for suite %s not found: %w", suite, ErrSuiteNotFound)
-		}
-		return nil, 0, fmt.Errorf("scenario: lstat %s: %w", casesDirPath, cerr)
+	casesDirPath := filepath.Join(suitePath, "cases")
+	fix, err = checkEntry(scenariosRoot, casesDirPath, true, 0o700, ErrSuiteNotFound)
+	if err != nil {
+		return nil, 0, err
 	}
-	if !casesDirInfo.IsDir() {
-		return nil, 0, fmt.Errorf("scenario: %s is not a directory: %w", casesDirPath, ErrSuiteNotFound)
-	}
-	if perm := casesDirInfo.Mode().Perm(); perm&^0o700 != 0 {
-		fixes = append(fixes, permFix{path: casesDirPath, mode: 0o700})
-	}
+	track(casesDirPath, 0o700, fix)
 
-	suiteYAMLPath := filepath.Join(factory, suite, "suite.yaml")
-	suiteYAMLInfo, yerr := lstatNoSymlink(scenariosRoot, suiteYAMLPath)
-	if yerr != nil {
-		if errors.Is(yerr, ErrInvalidName) {
-			return nil, 0, yerr
-		}
-		if os.IsNotExist(yerr) {
-			return nil, 0, fmt.Errorf("scenario: %s not found: %w", suiteYAMLPath, ErrSuiteNotFound)
-		}
-		return nil, 0, fmt.Errorf("scenario: lstat %s: %w", suiteYAMLPath, yerr)
+	suiteYAMLPath := filepath.Join(suitePath, "suite.yaml")
+	fix, err = checkEntry(scenariosRoot, suiteYAMLPath, false, 0o600, ErrSuiteNotFound)
+	if err != nil {
+		return nil, 0, err
 	}
-	if !suiteYAMLInfo.Mode().IsRegular() {
-		return nil, 0, fmt.Errorf("scenario: %s is not a regular file: %w", suiteYAMLPath, ErrSuiteNotFound)
-	}
-	if perm := suiteYAMLInfo.Mode().Perm(); perm&^0o600 != 0 {
-		fixes = append(fixes, permFix{path: suiteYAMLPath, mode: 0o600})
-	}
+	track(suiteYAMLPath, 0o600, fix)
 
 	suiteBytes, rerr := scenariosRoot.ReadFile(suiteYAMLPath)
 	if rerr != nil {
-		return nil, 0, fmt.Errorf("scenario: %s not found: %w", suiteYAMLPath, ErrSuiteNotFound)
+		return nil, 0, fmt.Errorf("scenario: %s: %w", suiteYAMLPath, ErrSuiteNotFound)
 	}
 
 	var raw rawSuite
-	_ = yaml.Unmarshal(suiteBytes, &raw) // a parse failure leaves raw.Cases empty; validation below reports what is wrong with suite.yaml itself
+	_ = yaml.Unmarshal(suiteBytes, &raw) // a parse failure leaves raw.Cases empty; validation below reports what is wrong with suite.yaml
 
 	suffix, rerr := randomCheckSuffix()
 	if rerr != nil {
@@ -230,20 +216,12 @@ func readSuiteFromRoot(scenariosRoot *os.Root, factory, suite string, logger *sl
 			}
 
 			caseFileName := caseName + ".yaml"
-			casePath := filepath.Join(factory, suite, "cases", caseFileName)
-			caseInfo, lerr := lstatNoSymlink(scenariosRoot, casePath)
-			if lerr != nil {
-				if errors.Is(lerr, ErrInvalidName) {
-					return nil, 0, lerr
-				}
-				return nil, 0, fmt.Errorf("scenario: case %s: %w", caseName, ErrCaseNotFound)
+			casePath := filepath.Join(casesDirPath, caseFileName)
+			fix, err := checkEntry(scenariosRoot, casePath, false, 0o600, ErrCaseNotFound)
+			if err != nil {
+				return nil, 0, err
 			}
-			if !caseInfo.Mode().IsRegular() {
-				return nil, 0, fmt.Errorf("scenario: case %s is not a regular file: %w", caseName, ErrCaseNotFound)
-			}
-			if perm := caseInfo.Mode().Perm(); perm&^0o600 != 0 {
-				fixes = append(fixes, permFix{path: casePath, mode: 0o600})
-			}
+			track(casePath, 0o600, fix)
 
 			caseBytes, rerr := scenariosRoot.ReadFile(casePath)
 			if rerr != nil {
@@ -272,8 +250,7 @@ func readSuiteFromRoot(scenariosRoot *os.Root, factory, suite string, logger *sl
 		if err := yaml.Unmarshal(c.data, &rc); err != nil {
 			return nil, 0, fmt.Errorf("scenario: case %s: parse command: %w: %w", c.id, err, ErrSuiteInvalid)
 		}
-		command := trimSpace(rc.Command)
-		if command == "" {
+		if strings.TrimSpace(rc.Command) == "" {
 			return nil, 0, fmt.Errorf("scenario: case %s has no command: %w", c.id, ErrSuiteInvalid)
 		}
 		parsed = append(parsed, parsedCase{id: c.id, command: rc.Command})
@@ -302,23 +279,4 @@ func randomCheckSuffix() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
-}
-
-// trimSpace reports s with its ASCII leading/trailing whitespace
-// removed, enough to tell a blank command from a real one without
-// pulling in strings just for this.
-func trimSpace(s string) string {
-	start := 0
-	for start < len(s) && isSpace(s[start]) {
-		start++
-	}
-	end := len(s)
-	for end > start && isSpace(s[end-1]) {
-		end--
-	}
-	return s[start:end]
-}
-
-func isSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
