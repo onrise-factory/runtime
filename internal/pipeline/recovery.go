@@ -182,11 +182,12 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if managed && current.Kind == core.StepRunAgent && current.Status == stepInProgress {
 		stages := load.Factory.Pipeline.Stages
 		idx := current.StageIndex
-		// idx is this marker's own durable position (executor.go), never
-		// re-derived by name against whatever factory this call is given:
-		// a reordered factory could otherwise point this at a different
-		// stage's launch directory. Unprovable here is as unsafe as missing.
-		if idx < 0 || idx >= len(stages) || stages[idx].Name != current.Stage {
+		// idx is this marker's own durable position, never re-derived by
+		// name: a reordered factory could otherwise point this at a
+		// different stage's directory. A legacy marker (StageIndexKnown
+		// false) defaults idx to 0, ambiguous with a genuinely known 0
+		// once a second stage exists; harmless on a single-stage factory.
+		if idx < 0 || idx >= len(stages) || stages[idx].Name != current.Stage || (!current.StageIndexKnown && len(stages) > 1) {
 			replaySafe = false
 			currentLaunchUnproven = true
 		} else {
