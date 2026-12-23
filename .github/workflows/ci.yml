@@ -32,7 +32,6 @@ jobs:
       - name: Use job-local Go caches
         if: runner.environment == 'self-hosted'
         run: |
-          test "$RUNNER_NAME" = smd-mbp
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
