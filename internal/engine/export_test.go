@@ -220,3 +220,12 @@ func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID
 	).Scan(&n)
 	return n, err
 }
+
+// HasManagedClaimForTest reports whether this Engine currently holds
+// attemptID's own managed-executor lock, letting a test prove
+// ensureLaunchedForAttempt released a claim it had freshly acquired
+// once that attempt's executor recovery failed closed, rather than
+// leaving it abandoned until Close.
+func HasManagedClaimForTest(e *Engine, attemptID string) bool {
+	return e.hasClaim(attemptID)
+}
