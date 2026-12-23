@@ -581,8 +581,8 @@ func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool 
 //
 //   - row is durably Managed, bound to a non-zero generation that
 //     ownership.ReserveGeneration(e.home, row.AttemptID) itself still
-//     agrees with (never freshly minted here — Start already reserved
-//     it before this is ever called);
+//     agrees with (never freshly minted here — the caller already
+//     reserved it before this is ever called);
 //   - this Engine instance holds row.AttemptID's own exclusive,
 //     cross-process claim (claimManaged/tryExecutorLock), so no
 //     concurrent peer engine could be racing this same attempt;
@@ -593,15 +593,20 @@ func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool 
 //   - no DBOS workflow is already registered for row.AttemptID — this
 //     really is the first RunWorkflow call for that workflow ID.
 //
-// Only Start calls this, synchronously, after bindManagedAttempt's own
-// durable write and strictly before its own tdbos.RunWorkflow call.
-// Recover never does: a missing-proof attempt found on reopen keeps
-// parking at needs_reconcile exactly as before this function existed
-// (see Recover's own doc comment) — only the one call that is itself
-// about to mint the attempt's first-ever workflow may rely on this.
-// A false return (with a nil error) is never itself an error: Start
-// simply proceeds to RunWorkflow as before, and the existing
-// awaitAdmission parking is the unchanged fallback.
+// Only StartFreshManaged calls this, synchronously, after
+// bindManagedAttempt's own durable write and strictly before its own
+// tdbos.RunWorkflow call. Plain Start never does, even when the
+// Engine was opened WithManagedGeneration: that combination is left
+// exactly as it was before this function existed — a managed,
+// unadmitted attempt always parks at awaitAdmission, with only the
+// existing proof-based path (AdmitManagedAttempt / Recover) able to
+// admit it. Recover never calls this either: a missing-proof attempt
+// found on reopen keeps parking at needs_reconcile (see Recover's own
+// doc comment) — only StartFreshManaged's own caller, who is
+// synchronously about to mint the attempt's first-ever workflow, may
+// rely on this. A false return (with a nil error) is never itself an
+// error: StartFreshManaged simply proceeds to RunWorkflow as before,
+// and the existing awaitAdmission parking is the unchanged fallback.
 func (e *Engine) admitFreshManagedAttempt(ctx context.Context, row attemptRow) (bool, error) {
 	if !row.Managed || row.Generation == 0 {
 		return false, nil
@@ -722,6 +727,10 @@ func (e *Engine) recoverInactiveExecutors() error {
 	return recoveryErr
 }
 
+// ErrFreshManagedStartNotManaged means StartFreshManaged was called on
+// an Engine not opened WithManagedGeneration.
+var ErrFreshManagedStartNotManaged = errors.New("engine: StartFreshManaged requires an Engine opened WithManagedGeneration")
+
 // Start begins a new run: it records this package's own attempt
 // bookkeeping and the Store's attempt intent, then launches the DBOS
 // workflow keyed by attempt.ID. gate is the approval gate this attempt
@@ -733,7 +742,46 @@ func (e *Engine) recoverInactiveExecutors() error {
 // workflow reaches a durable waiting-for-approval point or a terminal
 // state — never blocking on an approval that may arrive in a much later
 // process.
+//
+// A managed attempt (WithManagedGeneration) that Start alone writes is
+// left exactly as before this package's fresh-start activation: it
+// still parks at awaitAdmission until the existing proof-based path
+// (AdmitManagedAttempt / Recover) admits it. Start itself never calls
+// admitFreshManagedAttempt — only StartFreshManaged's own, separate
+// entry point does.
 func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, gate string) error {
+	return e.start(ctx, runID, attempt, gate, false)
+}
+
+// StartFreshManaged is Factory #100's narrowly scoped entry point for a
+// genuinely new managed attempt's one and only first dispatch: the one
+// case proveManagedLaunches' replay-safety proof can never decide,
+// because a brand-new attempt has nothing yet to replay. It requires
+// this Engine to have been opened WithManagedGeneration
+// (ErrFreshManagedStartNotManaged otherwise) and otherwise behaves
+// exactly like Start, except that — strictly before its own
+// tdbos.RunWorkflow call — it also calls admitFreshManagedAttempt,
+// which performs the full, authenticated verification described on its
+// own doc comment (durable generation match, this Engine's own
+// exclusive cross-process claim, zero pre-existing ownership evidence,
+// no already-registered DBOS workflow) before ever admitting anything.
+// There is no boolean flag or external call that can grant admission
+// here on its own: every fact is re-checked from durable state inside
+// admitFreshManagedAttempt itself, and a failed check is never an
+// error — the attempt simply falls back to Start's own, unchanged
+// awaitAdmission parking. Calling this a second time for an attempt
+// already bound (by this call or any other) fails at the same
+// bindManagedAttempt conflict Start itself would hit — there is no
+// separate "retry" path here that could re-admit a stale or duplicate
+// attempt.
+func (e *Engine) StartFreshManaged(ctx context.Context, runID string, attempt core.Attempt, gate string) error {
+	if e.managedGeneration == 0 {
+		return ErrFreshManagedStartNotManaged
+	}
+	return e.start(ctx, runID, attempt, gate, true)
+}
+
+func (e *Engine) start(ctx context.Context, runID string, attempt core.Attempt, gate string, admitFresh bool) error {
 	e.startsMu.Lock()
 	if e.closing {
 		e.startsMu.Unlock()
@@ -807,14 +855,12 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		return err
 	}
 
-	if row.Managed {
-		// Factory #100's fresh-start activation: the one call that may
-		// admit without proveManagedLaunches' proof, because it is the
-		// call about to mint this attempt's first-ever workflow. See
+	if admitFresh && row.Managed {
+		// Only StartFreshManaged sets admitFresh. See
 		// admitFreshManagedAttempt's own doc comment for the exact,
 		// authenticated conditions this requires; a false return is not
 		// an error and leaves the attempt to park via awaitAdmission,
-		// unchanged.
+		// unchanged — exactly what plain Start always does.
 		if _, err := e.admitFreshManagedAttempt(ctx, row); err != nil {
 			return err
 		}
