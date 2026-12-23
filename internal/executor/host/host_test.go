@@ -1657,17 +1657,16 @@ func TestRun_IdleTimeoutStopsStep(t *testing.T) {
 
 // TestRun_IdleTimeoutResetsOnOutput covers AC5: output that keeps
 // arriving within the idle window, for longer in total than the idle
-// timeout, never trips it. idleTripped (host.go) judges a trip purely
-// off the real wall-clock gap between consecutive lines, so each gap
-// here must clear the 80ms idle timeout by a margin wide enough to
-// absorb ordinary scheduling jitter (process exec latency, GC pauses, a
-// loaded CI runner) on top of the fake CLI's own delay -- a 50ms gap
-// against an 80ms timeout (a 30ms margin) was observed to trip
-// spuriously under CI load despite output never actually having
-// stopped. Nine filler lines plus the final result line, spaced 20ms
-// apart (a 60ms margin per gap), take ~200ms in total, well past the
-// timeout itself, and require the watchdog to be reset ten times
-// running up to a normal successful exit.
+// timeout, never trips it. idleTripped (host.go) judges a trip from the
+// real wall-clock gap between consecutive lines, so the fixture's
+// inter-line gap must clear the 80ms idle timeout with enough margin to
+// tolerate ordinary added delay (process scheduling, GC pauses, and
+// similar) on top of the fake CLI's own sleep. Ten lines spaced 20ms
+// apart give a nominal total run of ~200ms against the 80ms idle
+// window, leaving more margin per gap than a tighter spacing would. A
+// watchdog that ignored this output and tripped anyway would stop well
+// short of ~200ms, so the test's >=150ms minimum-elapsed assertion only
+// passes if the watchdog kept treating the ongoing output as activity.
 func TestRun_IdleTimeoutResetsOnOutput(t *testing.T) {
 	lines := make([]string, 0, 10)
 	for i := 1; i <= 9; i++ {
