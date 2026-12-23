@@ -246,8 +246,8 @@ func TestRunAdmitted_RefusesWhenDispatchAlreadyEnded(t *testing.T) {
 // it ever asks admitter, resolves claude, or writes metadata.
 func TestRunAdmitted_ConcurrentDuplicateOnlyOneProceeds(t *testing.T) {
 	home := t.TempDir()
-	marker := filepath.Join(t.TempDir(), "argv")
-	exec := managedExecutor(newFakeBlobStore(), home, host.WithEnv(baseEnv("FAKECLAUDE_ARGV_OUT="+marker)))
+	script := writeScript(t, fakeScript{Lines: []string{`{"type":"result","is_error":false}`}})
+	exec := managedExecutor(newFakeBlobStore(), home, host.WithEnv(baseEnv("FAKECLAUDE_SCRIPT="+script)))
 	var results [2]core.StepResult
 	var errs [2]error
 	startDispatch(t, home, "run1", "base1", nil, func(ctx context.Context, eng *engine.Engine, input core.StepInput) (core.StepResult, error) {

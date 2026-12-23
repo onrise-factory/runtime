@@ -423,10 +423,10 @@ func (a *admittedAgent) Run(_ context.Context, _ core.StepInput, _ func(procs.Id
 }
 
 func (a *admittedAgent) RunAdmitted(ctx context.Context, input core.StepInput, admitter engine.StepAdmitter, baseCommit string) (core.StepResult, error) {
-	a.admittedCalls = append(a.admittedCalls, input)
 	if _, err := admitter.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, baseCommit, input.StepID); err != nil {
 		return core.StepResult{}, err
 	}
+	a.admittedCalls = append(a.admittedCalls, input)
 	if a.edit {
 		if err := os.WriteFile(filepath.Join(input.WorkDir, "edit-"+strings.ReplaceAll(input.StepID, "/", "-")), []byte(input.Prompt), 0o600); err != nil {
 			return core.StepResult{}, err
