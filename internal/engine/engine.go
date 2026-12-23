@@ -585,16 +585,59 @@ func (e *Engine) proveManagedLaunches(ctx context.Context, row attemptRow) bool 
 			return false
 		}
 	}
+	// writeStep (pipeline/executor.go) marks a step in_progress before
+	// its real fenced launch runs, so a crash in that exact gap leaves
+	// no launch directory above and no commit for durableStageCommitted
+	// to find either. Fail closed rather than mistake that gap for a
+	// clean, never-reached stage.
+	if len(entries) < len(steps) && pendingRunAgentLaunch(e.home, row.RunID, row.AttemptID) {
+		return false
+	}
 	return true
+}
+
+// pendingRunAgentLaunch reads pipeline's own interrupted-step file
+// (recovery_files.go's stepFile, duplicated here since pipeline
+// imports engine): true if it currently names a RunAgent step
+// in_progress, or if it exists but can't be read or parsed -- only a
+// clean absence, or a status the file itself calls done, is ever clear.
+func pendingRunAgentLaunch(home, runID, attemptID string) bool {
+	if !validRunPathPart(runID) || !validRunPathPart(attemptID) {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(home, "runs", runID, "attempts", attemptID, "interrupted-step.json")) //nolint:gosec // validated path parts
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	var step struct {
+		Kind   string `json:"kind"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(data, &step); err != nil {
+		return true
+	}
+	return step.Kind == string(core.StepRunAgent) && step.Status == "in_progress"
+}
+
+func validRunPathPart(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\\x00\r\n") && filepath.Base(s) == s
 }
 
 // durableStageCommitted checks row's worktree for stage's commit
 // trailers (pipeline/git.go's convention), duplicated here since
-// pipeline imports engine.
+// pipeline imports engine. No HEAD at all -- an uninitialized worktree
+// or a real, empty one -- is a legitimately unreached stage: nothing
+// has ever been committed there to find. Once HEAD resolves, though,
+// a log that still can't be read (a corrupt or permission-denied
+// object, say) proves nothing either way, so it fails closed rather
+// than passing as "not committed".
 func durableStageCommitted(workDir, attemptID string, stage int) bool {
+	if _, err := runGit(workDir, "rev-parse", "--verify", "-q", "HEAD"); err != nil {
+		return false
+	}
 	out, err := runGit(workDir, "log", "--format=%B%x00", "HEAD")
 	if err != nil {
-		return false
+		return true
 	}
 	wantAttempt, wantStage := "Onrise-Attempt: "+attemptID, "Onrise-Stage: "+strconv.Itoa(stage)
 	for _, commit := range strings.Split(out, "\x00") {

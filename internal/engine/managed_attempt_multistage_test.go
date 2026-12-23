@@ -335,3 +335,160 @@ func TestRecover_LaterStageCommittedWithoutProvenLaunchFailsClosed(t *testing.T)
 		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
 	}
 }
+
+// newMultiStageManagedAt is newMultiStageManaged but binds the attempt
+// against workDir (set via SetWorkDirForTest before binding, since
+// BindManagedAttemptForTest -- like Start -- computes and persists
+// WorkDir once, at bind time, never recomputing it later): needed by
+// any test whose admission outcome actually depends on workDir's real
+// git state, not just on ownership/launch-directory evidence.
+func newMultiStageManagedAt(t *testing.T, name, workDir string) (root string, store core.Store, eng *engine.Engine, exec *multiStepExecutor, run core.Run, attempt core.Attempt, generation uint64) {
+	t.Helper()
+	root, store = openRootedStore(t)
+	run = createRun(t, store, name)
+	attempt = core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
+	var err error
+	generation, err = ownership.BindGeneration(root, string(attempt.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec = &multiStepExecutor{steps: []string{"0/run_agent", "1/run_agent"}}
+	eng, err = engine.Open(context.Background(), root, store, exec)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	engine.SetWorkDirForTest(eng, func(string) string { return workDir })
+	if err := engine.BindManagedAttemptForTest(context.Background(), eng, run.ID, attempt, generation); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	return
+}
+
+// writeInterruptedStepForTest writes pipeline/recovery_files.go's own
+// stepFile directly (duplicating its wire format, not its package, to
+// avoid a test-only import of pipeline from engine_test), so a test can
+// simulate a crash between writeStep and the real fenced launch without
+// ever running pipeline's own executor.
+func writeInterruptedStepForTest(t *testing.T, root, runID, attemptID, kind, status string) {
+	t.Helper()
+	dir := filepath.Join(root, "runs", runID, "attempts", attemptID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"stage":"write","kind":"` + kind + `","status":"` + status + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "interrupted-step.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRecover_LaterStageInProgressMarkerWithNoLaunchEvidenceFailsClosed
+// proves the exact gap neither durableStageCommitted nor a launch
+// directory can ever see: writeStep marks a later RunAgent stage
+// in_progress before its real fenced launch runs, so a crash in that
+// instant leaves no launch directory and no commit either. Must fail
+// closed, not be mistaken for a clean, never-reached stage.
+func TestRecover_LaterStageInProgressMarkerWithNoLaunchEvidenceFailsClosed(t *testing.T) {
+	// A valid, empty git repo: isolates this test to the in_progress
+	// marker check, since an unborn HEAD alone must never fail closed
+	// (TestRecover_EmptyGitRepoForLaterStageStillAdmits below).
+	workDir := t.TempDir()
+	if _, err := shimRunGit(workDir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	root, store, eng, exec, run, attempt, generation := newMultiStageManagedAt(t, "multistage-crash-before-commit", workDir)
+	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
+	writeInterruptedStepForTest(t, root, run.ID, string(attempt.ID), "run_agent", "in_progress")
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n := exec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (a later stage's in_progress marker with no launch evidence must never admit)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_LaterStageDoneMarkerWithoutLaunchEvidenceStillAdmits
+// proves a leftover marker the executor itself already resolved
+// (reset_done, not in_progress) never blocks an otherwise-legitimate
+// unreached stage: only in_progress means a real fenced launch was
+// about to start.
+func TestRecover_LaterStageDoneMarkerWithoutLaunchEvidenceStillAdmits(t *testing.T) {
+	workDir := t.TempDir()
+	if _, err := shimRunGit(workDir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	root, store, eng, exec, run, attempt, generation := newMultiStageManagedAt(t, "multistage-stale-done-marker", workDir)
+	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
+	writeInterruptedStepForTest(t, root, run.ID, string(attempt.ID), "run_agent", "reset_done")
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+	if n := exec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls = %d, want 1 (a resolved marker must never block an otherwise-legitimate unreached stage)", n)
+	}
+}
+
+// TestRecover_UnreadableGitEvidenceForLaterStageFailsClosed proves
+// durableStageCommitted's own fail-closed stance: once HEAD resolves,
+// a log it genuinely can't read must never be mistaken for "not
+// committed". A permission-denied loose object gives a real,
+// deterministic way to make "rev-parse --verify HEAD" succeed (it
+// only resolves refs) while "git log" itself fails trying to read
+// that same commit's content.
+func TestRecover_UnreadableGitEvidenceForLaterStageFailsClosed(t *testing.T) {
+	workDir := t.TempDir()
+	if _, err := shimRunGit(workDir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shimRunGit(workDir, "commit", "-q", "--allow-empty", "-m", "unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := shimRunGit(workDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	objDir := filepath.Join(workDir, ".git", "objects", sha[:2])
+	if err := os.Chmod(objDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(objDir, 0o700) }) //nolint:gosec // a git object dir needs its own exec bit to list; test-owned temp path
+	root, store, eng, exec, run, attempt, generation := newMultiStageManagedAt(t, "multistage-unreadable-git", workDir)
+	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n := exec.calls.Load(); n != 0 {
+		t.Fatalf("executor calls = %d, want 0 (unreadable git evidence for a later stage must never admit)", n)
+	}
+	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
+		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
+	}
+}
+
+// TestRecover_EmptyGitRepoForLaterStageStillAdmits proves an unborn
+// HEAD (a real worktree, genuinely never committed) is not confused
+// with unreadable evidence: a legitimately unreached stage must still
+// admit and replay.
+func TestRecover_EmptyGitRepoForLaterStageStillAdmits(t *testing.T) {
+	workDir := t.TempDir()
+	if _, err := shimRunGit(workDir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	root, store, eng, exec, run, attempt, generation := newMultiStageManagedAt(t, "multistage-empty-repo-unreached", workDir)
+	reserveLaunchAt(t, root, string(attempt.ID), "0/run_agent", generation)
+
+	if err := eng.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	pollUntil(t, core.RunSucceeded, func() core.RunState { return getRun(t, store, run.ID).State })
+	if n := exec.calls.Load(); n != 1 {
+		t.Fatalf("executor calls = %d, want 1 (stage 1 is legitimately unreached, never committed; it must still admit and replay)", n)
+	}
+}
