@@ -4,10 +4,12 @@ package engine_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -376,14 +378,39 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_UnreachableDrainProofKeepsNeed
 		t.Fatalf("Wait: %v", err)
 	}
 
+	// Verify the precondition this test actually depends on, rather
+	// than assuming it from prose: dir is the real engine launch path,
+	// not a shortened fixture, so its own drain-proof socket path
+	// (drainpeer_darwin.go's DialAddr: dir joined with its fixed
+	// "procs-drain.sock" name) must itself already exceed Darwin's
+	// documented 104-byte sun_path limit. If a future layout change
+	// ever shortens this below the limit, this test must fail loudly
+	// here instead of silently asserting the wrong thing below.
+	const darwinSunPathLimit = 104 // see drainpeer_darwin.go's own DialAddr doc comment
+	const drainSocketName = "procs-drain.sock" // drainpeer_darwin.go's unexported drainSocketName
+	if socketPath := filepath.Join(dir, drainSocketName); len(socketPath) <= darwinSunPathLimit {
+		t.Fatalf("launch dir %q (socket path %q, %d bytes) no longer exceeds Darwin's %d-byte sun_path limit; this test's unreachable-socket precondition no longer holds", dir, socketPath, len(socketPath), darwinSunPathLimit)
+	}
+
 	// Confirm, directly against the real socket, exactly what this test
-	// depends on: dir's own length (the real engine launch path, not a
-	// shortened fixture) means RequestDrainProof cannot even connect --
-	// a dial/connect failure, never a decoded status -- so this test
-	// never mistakes that for an explicit DrainProofUncertain reply.
+	// depends on: a dial/connect failure, never a decoded status, and
+	// specifically not context cancellation or an identity-mismatch
+	// rejection (procs.ErrDrainProofPeerUnverified) -- either of which
+	// would be a different failure this test must not silently accept
+	// as proof of the overlong-path limitation.
 	req := procs.DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
-	if reply, rerr := procs.RequestDrainProof(ctx, dir, req); rerr == nil {
+	reply, rerr := procs.RequestDrainProof(ctx, dir, req)
+	if rerr == nil {
 		t.Fatalf("expected the overlong real launch path to make the drain-proof socket unreachable, got a reply instead: %+v", reply)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("RequestDrainProof failed because ctx was done (%v), not because the socket is unreachable", ctx.Err())
+	}
+	if errors.Is(rerr, procs.ErrDrainProofPeerUnverified) {
+		t.Fatalf("RequestDrainProof failed on peer identity verification, not the expected dial failure: %v", rerr)
+	}
+	if !strings.Contains(rerr.Error(), "drain proof dial") {
+		t.Fatalf("RequestDrainProof error = %v, want a dial failure (the expected consequence of the overlong path)", rerr)
 	}
 
 	if err := eng.Recover(context.Background()); err != nil {
