@@ -17,14 +17,28 @@ var ErrStepNotAdmitted = errors.New("engine: step launch not admitted")
 
 // Admission is the one value AdmitStepLaunch can produce: proof that
 // exactly this run/attempt/step was genuinely admitted, carrying the
-// durable generation a grant may mint from and the step admitted for.
-// Fields are unexported so nothing outside this package can forge or
-// retarget one -- a bare uint64 a caller independently read is never
-// mistakable for this.
+// durable generation a grant may mint from, and the run, attempt and
+// step it was admitted for. Fields are unexported so nothing outside
+// this package can forge, retarget or zero-fill one -- a bare uint64
+// or string a caller independently holds is never mistakable for
+// this, and there is no exported constructor: a consumer can only
+// ever hold a value this package itself returned. A caller that acts
+// on one must still re-check it against live state (see
+// host.Executor.RunAdmitted): this value alone proves only what was
+// true at the instant AdmitStepLaunch returned it, never that it is
+// still live, unconsumed or not yet superseded.
 type Admission struct {
+	runID      string
+	attemptID  string
 	generation uint64
 	step       string
 }
+
+// RunID returns the run this Admission was granted under.
+func (a Admission) RunID() string { return a.runID }
+
+// AttemptID returns the exact attempt this Admission was granted for.
+func (a Admission) AttemptID() string { return a.attemptID }
 
 // Generation returns the durable generation this Admission verified.
 func (a Admission) Generation() uint64 { return a.generation }
@@ -75,13 +89,20 @@ func (a Admission) Step() string { return a.step }
 // replay of one already fenced (recovery has its own, separate proof).
 // Every check is read-only: a denial never writes, signals or mints.
 //
-// Integration this package alone cannot provide: nothing currently
-// wired into this binary ever calls ownership.Lock.Complete. Only
-// whatever actually executes a step -- the host adapter, not yet wired
-// into this PR (preserved at 91a8cee) -- can supply that evidence,
+// Integration this package alone cannot provide: this function never
+// calls ownership.Lock.Complete itself. Only whatever actually
+// executes a step -- host.Executor.RunAdmitted, which this Admission
+// is the one authority it will accept -- can supply that evidence,
 // once it independently confirms a clean exit, before the engine is
 // asked to admit the next step. This fix refuses advancement without
-// genuine evidence; it cannot manufacture that evidence itself.
+// genuine evidence; it cannot manufacture that evidence itself. The
+// Admission returned here is a point-in-time verdict, not a lease:
+// RunAdmitted re-checks the generation against ownership.ReadGeneration
+// live, immediately before any side effect, so an Admission a caller
+// held onto past a later rebinding (recovery minting a fresh
+// generation, or this exact step's directory being fenced in the
+// interim) is rejected there, never trusted on this call's say-so
+// alone.
 func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (Admission, error) {
 	token, ok := ctx.Value(dispatchTokenKey{}).(*dispatchToken)
 	if !ok || token == nil || token.attemptID != attemptID {
@@ -155,7 +176,7 @@ func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseComm
 	if ctx.Err() != nil || se.ctx.Err() != nil {
 		return Admission{}, ErrStepNotAdmitted
 	}
-	return Admission{generation: generation, step: step}, nil
+	return Admission{runID: runID, attemptID: attemptID, generation: generation, step: step}, nil
 }
 
 // stepGenuinelyCompleted reports whether dir holds real evidence,
