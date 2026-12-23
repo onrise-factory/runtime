@@ -782,6 +782,102 @@ func wrapKillErr(err error, pid int, role string) error {
 	return fmt.Errorf("signaling pid %d (role=%q): %w", pid, role, err)
 }
 
+// CleanupFailureClass reduces an error KillLeftoverProcesses can return to
+// one of a small, fixed set of safe diagnostic classes -- "deadline",
+// "identity", "evidence", "child-evidence", or "other" -- never err's own
+// text, which can carry a pid, a filesystem path, or a role string this
+// function has no business reproducing. It is for a caller that must
+// report which kind of cleanup failure occurred (over a child process's
+// stderr, eventually a CI log) without ever embedding any of that
+// (Factory #100's K2 cleanup classification gap).
+//
+// A signal failure wrapKillErr produced for the agent-role group entry
+// (always exactly syscall.EPERM, see wrapKillErr's own doc) is
+// deliberately excluded by this function's one caller, TagCleanupFailure,
+// never routed through here at all: spike/harness/run.go's own
+// classifyCleanupEPerm already decomposes that one shape into a far more
+// specific diagnostic (role, pgid, errno=EPERM) than this coarser class
+// could add. Every other shape KillLeftoverProcesses can return --
+// including an "agent-child" role wrapKillErr produces from
+// stopRecordedChild, which classifyCleanupEPerm's own role enum never
+// matches -- is classified here instead.
+//
+// Matching is first by type, for the plain file-I/O and JSON-decode
+// failures KillLeftoverProcesses's own file-reading preamble and
+// stopRecordedChild's child-record read can return unwrapped and
+// untemplated; then by fixed literal fragments of this package's own
+// error message templates, never a regular expression over arbitrary
+// text. Every fragment is a compile-time constant this file's own
+// error-producing call sites use verbatim, so a match can never depend
+// on, or be spoofed by, any dynamic content (a pid, a path, a duration)
+// those templates also carry. Anything this does not recognize falls
+// safely to "other" rather than guessing.
+func CleanupFailureClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return "evidence"
+	}
+	var syntaxErr *json.SyntaxError
+	var unmarshalErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr) {
+		return "evidence"
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "did not fully exit within"),
+		strings.Contains(msg, "did not exit before cleanup deadline"):
+		return "deadline"
+	case strings.Contains(msg, "is gone while group"),
+		strings.Contains(msg, "after recorded child exit"),
+		strings.Contains(msg, "no attributable child identity"),
+		strings.Contains(msg, "without a child record"),
+		strings.Contains(msg, "invalid child identity"):
+		return "child-evidence"
+	case strings.Contains(msg, "refusing to signal"):
+		return "identity"
+	case strings.Contains(msg, "looking up pid"),
+		strings.Contains(msg, "looking up group leader pid"),
+		strings.Contains(msg, "with invalid start time"),
+		strings.Contains(msg, "byte limit"):
+		return "evidence"
+	default:
+		return "other"
+	}
+}
+
+// cleanupAgentEPermMarker is the fixed substring of wrapKillErr's own
+// output (fmt.Errorf("signaling pid %d (role=%q): %w", ...)) that appears
+// only when role is exactly "agent" -- the one shape
+// spike/harness/run.go's classifyCleanupEPerm already decomposes with
+// full role/pgid/errno detail. TagCleanupFailure uses it, together with
+// errors.Is(err, syscall.EPERM), to recognize that one case and leave it
+// untouched rather than replacing it with CleanupFailureClass's coarser
+// label.
+const cleanupAgentEPermMarker = `(role="agent"):`
+
+// TagCleanupFailure annotates err, returned by KillLeftoverProcesses, with
+// a fixed "cleanup-stage=<class>: " prefix spike/harness/run.go's own
+// classifyChildStderr can decompose into one of CleanupFailureClass's safe
+// labels (Factory #100's K2 cleanup classification gap) -- except for the
+// one shape classifyCleanupEPerm already decomposes with far more detail
+// (an agent-role group signal failure, always exactly syscall.EPERM),
+// which is returned untouched so that existing, more specific diagnostic
+// is never replaced by this coarser one. err is still wrapped (%w), so a
+// caller that inspects the result with errors.Is/As continues to see the
+// original cause.
+func TagCleanupFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, syscall.EPERM) && strings.Contains(err.Error(), cleanupAgentEPermMarker) {
+		return err
+	}
+	return fmt.Errorf("cleanup-stage=%s: %w", CleanupFailureClass(err), err)
+}
+
 // killPID sends SIGKILL to pid (negative to target a process group),
 // treating "no such process" as success.
 func killPID(pid int) error {

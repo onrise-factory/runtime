@@ -621,6 +621,103 @@ func TestWrapKillErr_MalformedProcsRoleClassifiedNotLeaked(t *testing.T) {
 	}
 }
 
+// TestCleanupFailureClass is the regression for Factory #100's K2 cleanup
+// classification gap: every shape KillLeftoverProcesses can return other
+// than the one agent-role EPERM wrapKillErr produces (TagCleanupFailure's
+// own job, tested separately below) must reduce to one of
+// CleanupFailureClass's five fixed labels, purely from the error's type or
+// its own fixed message fragments -- never by inspecting, let alone
+// reproducing, any dynamic content (a pid, a path, a role) those messages
+// also carry.
+func TestCleanupFailureClass(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, ""},
+		{"main-loop deadline", fmt.Errorf("process(es) for pid %d did not fully exit within %s", 4242, 5*time.Second), "deadline"},
+		{"recorded-child deadline", fmt.Errorf("recorded child %d in group %d did not exit before cleanup deadline", 7, 4242), "deadline"},
+		{"no recorded start time (single)", fmt.Errorf("pid %d is alive but has no recorded start time to verify against: refusing to signal it", 4242), "identity"},
+		{"reused pid (single)", fmt.Errorf("pid %d now has start time %d, recorded start time was %d: the OS has reused this pid; refusing to signal it", 4242, 2, 1), "identity"},
+		{"no recorded start time (group)", fmt.Errorf("group %d has no valid recorded start time: refusing to signal", 4242), "identity"},
+		{"no longer group leader", fmt.Errorf("pid %d is alive but no longer leads process group %d: refusing to signal it", 4242, 4242), "identity"},
+		{"unsafe pid", fmt.Errorf("refusing to signal pid %d from procs.json: not a valid leftover-process record", 0), "identity"},
+		{"recorded child gone, group live", fmt.Errorf("recorded child %d is gone while group %d remains live", 7, 4242), "child-evidence"},
+		{"checking group after child exit", fmt.Errorf("checking group %d after recorded child exit: %w", 4242, errors.New("boom")), "child-evidence"},
+		{"no attributable child", fmt.Errorf("no attributable child identity for live group %d", 4242), "child-evidence"},
+		{"no child record", fmt.Errorf("checking group %d without a child record: %w", 4242, errors.New("boom")), "child-evidence"},
+		{"invalid child identity", fmt.Errorf("invalid child identity for group %d", 4242), "child-evidence"},
+		{"lookup failure (single)", fmt.Errorf("looking up pid %d: %w", 4242, errors.New("boom")), "evidence"},
+		{"lookup failure (group leader)", fmt.Errorf("looking up group leader pid %d: %w", 4242, errors.New("boom")), "evidence"},
+		{"invalid start time probe", fmt.Errorf("checking group %d with invalid start time: %w", 4242, errors.New("boom")), "evidence"},
+		{"byte limit", fmt.Errorf("%s is over the %d byte limit", "/tmp/procs.json", 1<<20), "evidence"},
+		{"path error", &os.PathError{Op: "open", Path: "/tmp/procs.json", Err: errors.New("permission denied")}, "evidence"},
+		{"wrapped path error", fmt.Errorf("reading procs.json: %w", &os.PathError{Op: "read", Path: "/tmp/procs.json", Err: errors.New("boom")}), "evidence"},
+		{"json syntax error", &json.SyntaxError{}, "evidence"},
+		{"unrecognized", errors.New("something this function was never written to expect"), "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CleanupFailureClass(tc.err); got != tc.want {
+				t.Errorf("CleanupFailureClass(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTagCleanupFailure_NilPassesThrough confirms a successful cleanup
+// (nil error) is never turned into a failure by tagging.
+func TestTagCleanupFailure_NilPassesThrough(t *testing.T) {
+	if err := TagCleanupFailure(nil); err != nil {
+		t.Fatalf("TagCleanupFailure(nil) = %v, want nil", err)
+	}
+}
+
+// TestTagCleanupFailure_AgentRoleEPermLeftUntouched is the regression for
+// preserving classifyCleanupEPerm's existing, more detailed decomposition
+// (role, pgid, errno=EPERM): the one shape wrapKillErr produces for the
+// agent-role group entry must pass through TagCleanupFailure completely
+// unmodified -- no "cleanup-stage=" prefix added -- so
+// spike/harness/run.go's classifyCleanupEPerm still recognizes it exactly
+// as it did before TagCleanupFailure existed.
+func TestTagCleanupFailure_AgentRoleEPermLeftUntouched(t *testing.T) {
+	original := wrapKillErr(syscall.EPERM, 4242, "agent")
+	got := TagCleanupFailure(original)
+	if got.Error() != original.Error() {
+		t.Errorf("TagCleanupFailure(%v) = %v, want it unmodified", original, got)
+	}
+	if !errors.Is(got, syscall.EPERM) {
+		t.Errorf("TagCleanupFailure(%v) = %v lost errors.Is(syscall.EPERM)", original, got)
+	}
+}
+
+// TestTagCleanupFailure_EverythingElseGetsTagged covers both a non-agent
+// role EPERM (wrapKillErr's "agent-child" shape, which classifyCleanupEPerm
+// can never decompose -- its role enum only ever matches "agent") and an
+// ordinary non-EPERM cleanup failure: both must come back wrapped with a
+// fixed "cleanup-stage=<class>: " prefix carrying CleanupFailureClass's own
+// label, with errors.Is/As still reaching the original cause through %w.
+func TestTagCleanupFailure_EverythingElseGetsTagged(t *testing.T) {
+	agentChild := wrapKillErr(syscall.EPERM, 99, "agent-child")
+	got := TagCleanupFailure(agentChild)
+	if !strings.HasPrefix(got.Error(), "cleanup-stage=other: ") {
+		t.Errorf("TagCleanupFailure(%v) = %q, want it prefixed with cleanup-stage=other", agentChild, got)
+	}
+	if !errors.Is(got, syscall.EPERM) {
+		t.Errorf("TagCleanupFailure(%v) = %v lost errors.Is(syscall.EPERM)", agentChild, got)
+	}
+
+	sentinel := errors.New("deadline sentinel")
+	deadline := fmt.Errorf("process(es) for pid %d did not fully exit within %s: %w", 4242, 5*time.Second, sentinel)
+	got = TagCleanupFailure(deadline)
+	if !strings.HasPrefix(got.Error(), "cleanup-stage=deadline: ") {
+		t.Errorf("TagCleanupFailure(%v) = %q, want it prefixed with cleanup-stage=deadline", deadline, got)
+	}
+	if !errors.Is(got, sentinel) {
+		t.Errorf("TagCleanupFailure(%v) = %v lost errors.Is(sentinel)", deadline, got)
+	}
+}
+
 // killDeadLeaderFixture wires procs.DefaultLookup so KillProcessGroupUntilDead
 // sees pgid's leader as a verified, live identity on the very first two
 // lookups (the function's initial check plus the loop's first pass, which

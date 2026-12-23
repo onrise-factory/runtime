@@ -304,14 +304,19 @@ func (s *shimEngine) Start(ctx context.Context, env *harness.Env, run harness.Ru
 // (fix round 4, issue 1) and marks it needs_reconcile; there is no
 // third case where Resume itself needs to invent a fresh attempt.
 func (s *shimEngine) Resume(ctx context.Context, env *harness.Env, run harness.RunSpec) error {
-	// The leftover-cleanup failure below is deliberately left untagged:
-	// harness.KillLeftoverProcesses's own EPERM shape is already decomposed
-	// by spike/harness/run.go's classifyCleanupEPerm into a more specific
-	// diagnostic (role, pgid, errno=EPERM) than k2TagResumeStage could add;
-	// tagging it here would only replace that with a coarser "cleanup"
-	// label.
+	// harness.KillLeftoverProcesses's one specific agent-role EPERM shape
+	// is already decomposed by spike/harness/run.go's classifyCleanupEPerm
+	// into a more detailed diagnostic (role, pgid, errno=EPERM) than a
+	// stage tag could add, so harness.TagCleanupFailure leaves that one
+	// shape untouched. Every other failure it can return -- a deadline, an
+	// identity mismatch, an unreadable procs/child record, or a
+	// stopRecordedChild inconsistency -- previously fell through
+	// untagged to classifyChildStderr's generic "action failed" fallback,
+	// indistinguishable from every other kind of Resume failure (Factory
+	// #100's K2 cleanup classification gap); TagCleanupFailure now tags
+	// those with harness.CleanupFailureClass's own bounded class instead.
 	if err := harness.KillLeftoverProcesses(harness.ProcsPath(env.Home), 5*time.Second); err != nil {
-		return err
+		return harness.TagCleanupFailure(err)
 	}
 
 	eng, store, err := openShim(ctx, env, run)
@@ -416,8 +421,10 @@ func k2ResumeStageClass(err error) string {
 
 // k2TagResumeStage returns err annotated with stage — one of this Resume
 // call's own fixed, hardcoded steps ("open", "read-attempt", "reset",
-// "commit-record", "recover", "settle"; "cleanup" is deliberately never
-// tagged this way, see its own call site's comment above) — and
+// "commit-record", "recover", "settle"; the leading leftover-cleanup sweep
+// is never one of these steps — it is tagged separately, by
+// harness.TagCleanupFailure at its own call site above, into its own
+// "cleanup-stage=<class>" shape rather than one of this function's) — and
 // k2ResumeStageClass's bounded error class, as a fixed-shape prefix
 // spike/harness/run.go's own classifyChildStderr recognizes and decomposes
 // into K2 failure evidence (Factory #100) without ever relaying err's own
