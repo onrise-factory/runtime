@@ -290,7 +290,7 @@ func TestRunRestartTrackingStatus_ExitsZeroWithoutStatus_FailsI4(t *testing.T) {
 
 	f := childFlags{engine: "stub", action: "resume", runID: "r", step: "K3", attemptID: "a"}
 	killAt := time.Now()
-	latencyMS, i4ok, i4detail, err := runRestartTrackingStatus(context.Background(), scriptPath, f, killAt, 300*time.Millisecond)
+	latencyMS, i4ok, i4detail, _, err := runRestartTrackingStatus(context.Background(), scriptPath, f, killAt, 300*time.Millisecond)
 	if err != nil {
 		t.Fatalf("runRestartTrackingStatus: %v", err)
 	}
