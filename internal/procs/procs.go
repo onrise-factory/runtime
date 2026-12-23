@@ -2,10 +2,17 @@
 // whole group — including children a group member starts on its own —
 // rather than only the one process it launched directly.
 //
-// Known limitation: a descendant that calls setsid(2) leaves the process
-// group this package signals. Stop and StopIdentity still return
-// successfully once the rest of the group is gone, but that detached
-// descendant survives; this package does not walk /proc to find it.
+// Known limitation, Start/Stop/StopIdentity only: a descendant that calls
+// setsid(2) leaves the process group this package signals. Stop and
+// StopIdentity still return successfully once the rest of the group is
+// gone, but that detached descendant survives; this path does not walk
+// /proc to find it. The dedicated launch parent behind Launch/LaunchFenced
+// does not share this limitation on Linux: it registers itself as a child
+// subreaper (becomeChildSubreaper) before starting anything, so a
+// setsid'd descendant reparents to it, not to PID 1, once its own
+// immediate parent dies; killAndConfirmAgent's reapAdoptedDescendants
+// cleans those up too. Darwin has no subreaper equivalent, so the launch
+// parent keeps this same limitation there.
 package procs
 
 import (
