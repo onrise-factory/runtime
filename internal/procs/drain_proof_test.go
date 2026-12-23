@@ -189,11 +189,11 @@ func recordFromDisk(t *testing.T, dir string) ownership.Record {
 // not-yet-settled zombie snapshot (CI finding, GH job 158442736695:
 // "agent group unverified: group=0 error=procs: identity no longer matches
 // a live process" from testCancellationAfterReadFailsClosed's
-// "uncertain (no full coverage)" case). "mark-start-wait-exit" blocks on
-// its own stdin, so it is provably still alive while LaunchFenced verifies
-// it; closing h.Stdin right after a successful LaunchFenced -- the same
-// verified-startup handshake TestFencedLaunchCancellationAfterGrantRetainsActionableState
-// already uses -- then lets it exit immediately, same as
+// "uncertain (no full coverage)" case). "block-until-stdin-eof" blocks on
+// its own stdin -- no fallible setup before that wait, unlike
+// "mark-start-wait-exit" -- so it is provably still alive while
+// LaunchFenced verifies it; closing h.Stdin right after a successful
+// LaunchFenced then lets it exit immediately, same as
 // "waitability-child-fast" would, without racing the check.
 func launchFencedWithAgent(t *testing.T, agentMode string) (context.Context, string, ownership.Record, *LaunchHandle) {
 	t.Helper()
@@ -203,10 +203,22 @@ func launchFencedWithAgent(t *testing.T, agentMode string) (context.Context, str
 	agent := helperCommand(agentMode)
 	deterministicFastExit := agentMode == "waitability-child-fast"
 	if deterministicFastExit {
-		agent = helperCommand("mark-start-wait-exit")
-		agent.Env = append(agent.Env, startMarkerEnv+"="+filepath.Join(shortTempDir(t), "started"))
+		agent = helperCommand("block-until-stdin-eof")
 	}
 	h, err := LaunchFenced(ctx, helperCommand("waitability-child-fast"), agent, dir, permit)
+	if h != nil {
+		// Register before either fatal path below -- the error check
+		// right after, and recordFromDisk's own t.Fatalf on a record
+		// read failure -- because LaunchFenced can return a nonnil
+		// handle together with a nonnil error (e.g. an
+		// ownership-registration failure after a genuine spawn): a
+		// deterministicFastExit agent is already blocked on its own
+		// stdin at that point, with nothing else ever closing it.
+		// Close only releases local pipe fds and never itself signals
+		// the process, which is exactly what lets that agent see EOF
+		// and exit on its own instead of leaking as a live process.
+		t.Cleanup(h.Close)
+	}
 	if err != nil {
 		t.Fatalf("LaunchFenced: %v", err)
 	}
@@ -279,8 +291,8 @@ func TestRequestDrainProof_HelperGoneAfterGraceIsConnectionErrorNotSuccess(t *te
 	defer func() { drainProofGrace = orig }()
 
 	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
-	if _, err := h.Wait(ctx); err != nil {
-		t.Fatalf("Wait: %v", err)
+	if code, err := h.Wait(ctx); err != nil || code != 0 {
+		t.Fatalf("Wait: code=%d err=%v", code, err)
 	}
 	// Past the grace window the helper has exited and released its
 	// listener; a query must fail to connect, never report drained from
@@ -471,8 +483,8 @@ func TestRequestDrainProof_FailsClosedDespiteGenuineCleanup(t *testing.T) {
 		defer func() { drainProofFullCoverage = origCoverage }()
 
 		ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
-		if _, err := h.Wait(ctx); err != nil {
-			t.Fatalf("Wait: %v", err)
+		if code, err := h.Wait(ctx); err != nil || code != 0 {
+			t.Fatalf("Wait: code=%d err=%v", code, err)
 		}
 		req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
 		if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != DrainProofUncertain {
@@ -498,8 +510,8 @@ func testCancellationAfterReadFailsClosed(t *testing.T, fullCoverage bool) {
 		wantConcluded = DrainProofDrained
 	}
 	ctx, dir, record, h := launchFencedWithAgent(t, "waitability-child-fast")
-	if _, err := h.Wait(ctx); err != nil {
-		t.Fatalf("Wait: %v", err)
+	if code, err := h.Wait(ctx); err != nil || code != 0 {
+		t.Fatalf("Wait: code=%d err=%v", code, err)
 	}
 	req := DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
 	if reply := pollDrainProofConcluded(ctx, t, dir, req); reply.Status != wantConcluded {
