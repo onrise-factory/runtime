@@ -22,6 +22,19 @@ import (
 // defaultGrace is the grace period used when StopOptions.Grace is zero.
 const defaultGrace = 10 * time.Second
 
+// killConfirmLimit is killConfirmTimeout's default.
+const killConfirmLimit = 5 * time.Second
+
+// killConfirmTimeout bounds confirmGroupEmptyAfterDeniedKill regardless of
+// its ctx argument's own deadline -- the same budget lifecycle.go's
+// waitLimit gives killAndConfirmAgent for its analogous post-SIGKILL
+// confirmation. Without this, a caller supplying a context with no
+// deadline of its own (several call sites pass context.Background())
+// could otherwise block here forever on a group this process can never
+// successfully signal. A var, like launchProbeTimeout, so a test can
+// shrink or grow it instead of waiting out the real default.
+var killConfirmTimeout = killConfirmLimit
+
 // pollInterval is how often stopGroup polls for group emptiness.
 const pollInterval = 20 * time.Millisecond
 
@@ -241,8 +254,9 @@ func validateGroupID(pgid int) error {
 // SIGKILL send: ESRCH, or EPERM for a real signal aimed at a group holding
 // only an already-exited, unreaped zombie leader (observed on Darwin).
 // Neither is proof the signal was, or was not, delivered to every member,
-// so neither short-circuits Stop; the emptiness probes below, which still
-// treat an EPERM from their own signal-0 check as not-empty, decide.
+// so neither short-circuits Stop; the emptiness probes decide, and never
+// trust an EPERM from their own signal-0 check as proof of emptiness
+// either.
 func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 	if err := validateGroupID(pgid); err != nil {
 		return err
@@ -265,11 +279,52 @@ func stopGroup(ctx context.Context, pgid int, opts StopOptions) error {
 		return nil
 	}
 
-	if err := signalGroupFn(pgid, syscall.SIGKILL); err != nil && !inconclusiveGroupSignalErr(err) {
-		return err
+	killErr := signalGroupFn(pgid, syscall.SIGKILL)
+	if killErr != nil && !inconclusiveGroupSignalErr(killErr) {
+		return killErr
 	}
+	if killErr == nil {
+		return pollGroupEmptyNoDeadline(ctx, pgid)
+	}
+	return confirmGroupEmptyAfterDeniedKill(ctx, pgid, killErr)
+}
 
-	return pollGroupEmptyNoDeadline(ctx, pgid)
+// confirmGroupEmptyAfterDeniedKill is reached only when the SIGKILL send
+// itself returned ESRCH or EPERM: its delivery to every group member is
+// not confirmed, so groupIsEmptyAfterKill's zombie-aware scan -- safe
+// only once a real SIGKILL is known to have reached the whole group
+// atomically (see its own comment, and group_darwin.go's) -- cannot be
+// trusted here; a live member this process still cannot touch could just
+// as easily fork a new child the scan would miss. This polls only the
+// strict, zombie-blind groupIsEmpty check instead, which fails closed
+// (reports not empty) on a live, unknown, or still-signal-0-able
+// (including zombie) group, bounded by killConfirmTimeout regardless of
+// ctx's own deadline so a caller with no deadline of its own (e.g.
+// context.Background()) can never hang here forever on a group this
+// process genuinely cannot empty.
+//
+// killErr is preserved with %w in the returned error so a caller can
+// still detect, for example, syscall.EPERM with errors.Is -- except when
+// ctx's own deadline is what actually ended the wait, in which case
+// ctx.Err() is returned unwrapped, exactly like every other ctx-bounded
+// poll in this package: a caller's own, tighter deadline is never
+// overridden or outlasted by this function's internal budget.
+func confirmGroupEmptyAfterDeniedKill(ctx context.Context, pgid int, killErr error) error {
+	confirmCtx, cancel := context.WithTimeout(ctx, killConfirmTimeout)
+	defer cancel()
+	for {
+		if groupIsEmpty(pgid) {
+			return nil
+		}
+		select {
+		case <-confirmCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("procs: group %d not confirmed empty after SIGKILL: %w", pgid, killErr)
+		case <-time.After(pollInterval):
+		}
+	}
 }
 
 // pollGroupEmpty polls for up to timeout, returning (true, nil) as soon as

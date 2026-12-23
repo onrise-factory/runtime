@@ -228,6 +228,133 @@ func TestStop_SIGTERMUnexpectedSignalErr_StillPropagates(t *testing.T) {
 	}
 }
 
+// withKillConfirmTimeout overrides the package var for the duration of a
+// test, restoring it on cleanup, so a test can shrink or grow the budget
+// confirmGroupEmptyAfterDeniedKill is bounded by without waiting out the
+// real default.
+func withKillConfirmTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := killConfirmTimeout
+	killConfirmTimeout = d
+	t.Cleanup(func() { killConfirmTimeout = orig })
+}
+
+// mockDeniedSIGKILL replaces signalGroupFn so SIGTERM and SIGKILL both
+// report success/denial without ever touching the real process: neither
+// call forwards to the original signalGroup, so the leader is never
+// actually sent a real signal by this send path at all -- a true
+// simulated denial, not "send a real signal then wrap its result," which
+// would leave the fix's bounding and strict-probe behavior unexercised
+// (a real SIGKILL would just kill the leader regardless of what error is
+// reported for it).
+func mockDeniedSIGKILL(t *testing.T) {
+	t.Helper()
+	orig := signalGroupFn
+	signalGroupFn = func(_ int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			return syscall.EPERM
+		}
+		return nil
+	}
+	t.Cleanup(func() { signalGroupFn = orig })
+}
+
+// TestStop_SIGKILLDeniedWithNoDelivery_BoundedTimeoutPreservesEPERM
+// reproduces the two pass-1 blockers together for a leader that
+// genuinely never dies on its own and is never actually signalled by
+// this send path (SIGTERM and SIGKILL both report success/denial
+// without any real delivery): with ctx.Background() -- the context
+// several real call sites (internal/executor/host) pass to Stop --
+// confirmGroupEmptyAfterDeniedKill must still return within
+// killConfirmTimeout rather than hang on pollGroupEmptyNoDeadline (which
+// has no deadline but ctx's own), the returned error must still match
+// syscall.EPERM via errors.Is (the original signal error is not lost
+// behind a bare timeout), and the group must be reported not empty: the
+// leader is genuinely still alive, so a false "confirmed empty" here
+// would be an unsafe probe result, not merely an inconvenient one.
+func TestStop_SIGKILLDeniedWithNoDelivery_BoundedTimeoutPreservesEPERM(t *testing.T) {
+	withKillConfirmTimeout(t, 150*time.Millisecond)
+	mockDeniedSIGKILL(t)
+
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	// context.Background() deliberately matches the exact shape
+	// internal/executor/host's own Stop call sites use.
+	start := time.Now()
+	err := h.Stop(context.Background(), StopOptions{Grace: 30 * time.Millisecond})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("Stop err = %v, want a wrapped syscall.EPERM", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Stop took %s with ctx.Background() and a never-delivered SIGKILL; want bounded by killConfirmTimeout", elapsed)
+	}
+	if processGone(h.Identity().PID) {
+		t.Fatalf("process %d reported gone, but it was genuinely never signalled: false success", h.Identity().PID)
+	}
+}
+
+// TestStop_SIGKILLDeniedWithNoDelivery_CallerDeadlineStillWins proves the
+// fix does not weaken an existing, tighter caller timeout: even though
+// killConfirmTimeout here is longer than ctx's own deadline, ctx's
+// deadline must still be what ends the wait, and Stop's error must be
+// the plain ctx error (matching every other ctx-bounded poll in this
+// package), not the internal-budget-exceeded wrapped EPERM -- the two
+// outcomes are distinguishable, and a caller relying on
+// errors.Is(err, context.DeadlineExceeded) elsewhere in this codebase
+// must keep seeing exactly that here too.
+func TestStop_SIGKILLDeniedWithNoDelivery_CallerDeadlineStillWins(t *testing.T) {
+	withKillConfirmTimeout(t, 5*time.Second)
+	mockDeniedSIGKILL(t)
+
+	h, _ := startReadyHelper(t, "sleep-ignore-term")
+	ensureHandleCleanup(t, h)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	err := h.Stop(ctx, StopOptions{Grace: 30 * time.Millisecond})
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop err = %v, want context.DeadlineExceeded", err)
+	}
+	if errors.Is(err, syscall.EPERM) {
+		t.Fatalf("Stop err = %v, want the caller's own deadline, not the longer internal killConfirmTimeout budget, to end the wait", err)
+	}
+}
+
+// TestStop_SIGKILLDeniedWithNoDelivery_GroupEmptiesOnItsOwn_Succeeds
+// proves the fix still reports the real, documented Darwin scenario as a
+// success: the leader here is never killed by this send path (SIGTERM
+// and SIGKILL both denied/no-op), but it is a real, short-lived command
+// that exits on its own partway through the wait -- exactly like a
+// Darwin leader that is already an unreaped zombie by the time a real
+// signal send returns EPERM. The strict, zombie-blind groupIsEmpty probe
+// must still notice that genuine exit (via the concurrent reaper in
+// stopLocked) and report success, proving the fix did not trade the
+// original hang/lost-error bugs for a probe that can never succeed.
+func TestStop_SIGKILLDeniedWithNoDelivery_GroupEmptiesOnItsOwn_Succeeds(t *testing.T) {
+	withKillConfirmTimeout(t, 2*time.Second)
+	mockDeniedSIGKILL(t)
+
+	cmd := exec.Command("sh", "-c", "sleep 0.3") //nolint:gosec // test-only: fixed args, no attacker-controlled input
+	h, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ensureHandleCleanup(t, h)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.Stop(ctx, StopOptions{Grace: 50 * time.Millisecond}); err != nil {
+		t.Fatalf("Stop: %v, want nil: the leader exited on its own and must still be confirmed empty", err)
+	}
+	if !processGone(h.Identity().PID) {
+		t.Fatalf("process %d still alive after Stop returned", h.Identity().PID)
+	}
+}
+
 func TestStop_GrandchildIgnoringTerm_KilledBySIGKILL_WithinGracePlusTwoSeconds(t *testing.T) {
 	// AC4 names a GRANDCHILD that ignores SIGTERM, not the direct child:
 	// use spawn-grandchild so the timing bound is measured against the
