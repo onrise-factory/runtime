@@ -47,8 +47,18 @@ func realAdmission(t *testing.T, home, runID, baseCommit string) (engine.Admissi
 		t.Fatalf("sqlite.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC(), BaseCommit: baseCommit}
 	capture := &admissionCapture{baseCommit: baseCommit}
-	eng, err := engine.Open(context.Background(), home, store, capture)
+	// WithPrelaunchCheck mirrors exactly what Pipeline.Run itself wires
+	// (internal/pipeline/pipeline.go) before any real dispatch: without
+	// a durably bound generation, AdmitStepLaunch's own live check (see
+	// internal/engine/admission.go) refuses every admission outright --
+	// this is not a stand-in for that check, it is the same one real
+	// callers rely on.
+	eng, err := engine.Open(context.Background(), home, store, capture, engine.WithPrelaunchCheck(func() error {
+		_, err := ownership.BindGeneration(home, string(attempt.ID))
+		return err
+	}))
 	if err != nil {
 		t.Fatalf("engine.Open: %v", err)
 	}
@@ -61,7 +71,6 @@ func realAdmission(t *testing.T, home, runID, baseCommit string) (engine.Admissi
 	if err := os.MkdirAll(filepath.Join(home, "worktrees", runID), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC(), BaseCommit: baseCommit}
 	if err := eng.Start(context.Background(), runID, attempt, ""); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
