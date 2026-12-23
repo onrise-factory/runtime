@@ -8,9 +8,26 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/procs"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
+
+// AdmittedAgent is implemented by a production Agent whose real step
+// launch the engine's own exact-step admission gates (Factory #100's
+// activation): compositeExecutor calls RunAdmitted instead of Run
+// whenever both this Agent implements it and admitter is set, passing
+// admitter itself and this attempt's own baseCommit straight through.
+// RunAdmitted asks admitter for its own grant, atomically, at the
+// moment it is about to act -- this package never calls
+// AdmitStepLaunch itself, mints an engine.Admission, or holds one
+// across two calls. pipeline.HostAgent is the one production
+// implementation. Every other Agent -- every existing test fake, and
+// any future non-host executor -- keeps going through the unmanaged
+// Run path unchanged.
+type AdmittedAgent interface {
+	RunAdmitted(ctx context.Context, input core.StepInput, admitter engine.StepAdmitter, baseCommit string) (core.StepResult, error)
+}
 
 var stageSteps = []core.StepKind{
 	core.StepPrepareWorktree,
@@ -27,6 +44,12 @@ type compositeExecutor struct {
 	runID   string
 	attempt core.Attempt
 	reason  string
+
+	// admitter, set by Pipeline.Run right after engine.Open succeeds,
+	// is this attempt's own *engine.Engine. Nil for every direct,
+	// engine-less construction (every existing test), which keeps the
+	// pre-activation Run path exactly as it always was.
+	admitter engine.StepAdmitter
 }
 
 // ManagedLaunchSteps is the durable stage order the engine records before
@@ -81,18 +104,28 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				if committed {
 					continue
 				}
-				agentCtx, cancel := context.WithCancel(ctx)
-				var saveErr error
-				result, err := e.options.Agent.Run(agentCtx, core.StepInput{
+				launchID := strconv.Itoa(i) + "/" + string(kind)
+				stepInput := core.StepInput{
 					Kind: core.StepRunAgent, WorkDir: input.WorkDir, Prompt: stage.Prompt,
-					RunID: e.runID, StepID: strconv.Itoa(i) + "/" + string(kind), AttemptID: string(e.attempt.ID),
-				}, func(id procs.Identity) {
-					saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
-					if saveErr != nil {
-						cancel()
-					}
-				})
-				cancel()
+					RunID: e.runID, StepID: launchID, AttemptID: string(e.attempt.ID),
+				}
+				var result core.StepResult
+				var err error
+				var saveErr error
+				if admitted, ok := e.options.Agent.(AdmittedAgent); ok && e.admitter != nil {
+					agentCtx, cancel := context.WithCancel(ctx)
+					result, err = admitted.RunAdmitted(agentCtx, stepInput, e.admitter, e.attempt.BaseCommit)
+					cancel()
+				} else {
+					agentCtx, cancel := context.WithCancel(ctx)
+					result, err = e.options.Agent.Run(agentCtx, stepInput, func(id procs.Identity) {
+						saveErr = saveIdentity(e.options.Home, e.runID, string(e.attempt.ID), id)
+						if saveErr != nil {
+							cancel()
+						}
+					})
+					cancel()
+				}
 				identityPath, pathErr := attemptFile(e.options.Home, e.runID, string(e.attempt.ID), identitiesFile)
 				if pathErr != nil {
 					return core.StepResult{}, pathErr

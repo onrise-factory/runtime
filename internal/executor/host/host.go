@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/onrise-factory/runtime/internal/core"
+	"github.com/onrise-factory/runtime/internal/engine"
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
@@ -83,6 +84,7 @@ type Executor struct {
 	fenced           *fencedLaunch
 	fencedHome       string
 	fencedHomeSet    bool
+	managedHost      bool
 }
 
 type fencedLaunch struct {
@@ -121,6 +123,27 @@ func WithFencedLaunch(dir string, permit ownership.Record, probe func() *exec.Cm
 func WithFencedHome(home string) Option {
 	return func(e *Executor) { e.fencedHome = home; e.fencedHomeSet = true }
 }
+
+// WithManagedHost disables Run entirely: the only way to launch a step
+// on an Executor configured with this option is RunAdmitted, which
+// requires a genuine engine.Admission. WithFencedHome alone (every
+// pre-existing caller of this package, including this file's own
+// extensive Run-based test suite) keeps Run exactly as it has always
+// behaved -- self-minting a generation and launching on its own
+// authority is still correct for those callers, since none of them is
+// the real, engine-coordinated production path. WithManagedHost is for
+// the one production path that is: pipeline.NewManagedHostAgent's own
+// construction, and nothing else, so that path can never be reached
+// except through RunAdmitted, with no alternate or wrapped way to
+// launch a managed host's step. Setting it without WithFencedHome is a
+// caller error Run reports, not a silent downgrade.
+func WithManagedHost() Option {
+	return func(e *Executor) { e.managedHost = true }
+}
+
+// ErrManagedHost means Run was called on an Executor configured with
+// WithManagedHost: this Executor only launches through RunAdmitted.
+var ErrManagedHost = errors.New("host: this Executor is a managed host; call RunAdmitted, not Run")
 
 // Option configures an Executor.
 type Option func(*Executor)
@@ -247,6 +270,9 @@ var _ core.Executor = (*Executor)(nil)
 // opposed to ctx cancellation) is reported as a StepResult with Status
 // StepTimeout and a nil error, once the process tree has fully exited.
 func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResult, error) {
+	if e.managedHost {
+		return core.StepResult{}, ErrManagedHost
+	}
 	claudePath, err := e.resolveClaudePath()
 	if err != nil {
 		return core.StepResult{}, err
@@ -277,13 +303,20 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		if e.fencedHome == "" {
 			return core.StepResult{}, fmt.Errorf("%w: fenced home must not be empty", ErrFencedStartup)
 		}
-		fenced, err = e.deriveFencedLaunch(input, claudePath)
+		if input.AttemptID == "" || input.StepID == "" {
+			return core.StepResult{}, fmt.Errorf("%w: fenced launch requires an attempt and step id", ErrFencedStartup)
+		}
+		generation, genErr := ownership.BindGeneration(e.fencedHome, input.AttemptID)
+		if genErr != nil {
+			return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, genErr)
+		}
+		fenced, err = e.deriveFencedLaunch(input, claudePath, generation)
 		if err != nil {
 			return core.StepResult{}, err
 		}
 	}
 	if fenced != nil {
-		return e.runFenced(ctx, input, cmd, cliVersion, fenced)
+		return e.runFenced(ctx, input, cmd, cliVersion, fenced, nil)
 	}
 
 	// Plain os.Pipe() pairs, owned entirely by us, rather than
@@ -437,6 +470,156 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 			return core.StepResult{}, sink.err()
 		}
 	}
+}
+
+// ErrAdmissionNotHonored means RunAdmitted refused before any side
+// effect: no genuine engine was supplied, its own home does not
+// match this Executor's WithFencedHome, this Executor is a managed
+// host but this attempt has no durable managed row with a verified
+// recovery binding, the engine's own AdmitStepLaunch itself refused
+// (including a dispatch that has already ended, or a concurrent call
+// for the same step that lost the engine's own one-use race, since
+// that call re-verifies liveness and uniqueness every time), or this
+// Executor was never configured with WithFencedHome at all. There is
+// no weaker fallback RunAdmitted ever launches instead.
+var ErrAdmissionNotHonored = errors.New("host: admission does not authorize this launch")
+
+// RunAdmitted is Factory #100's activation: the one production entry
+// point for a step launch this package itself never authorizes. eng
+// must be the genuine, live *engine.Engine actually dispatching this
+// attempt -- a concrete type, never engine.StepAdmitter or any other
+// interface a caller could satisfy with a wrapper that fabricates,
+// caches or retargets an Admission, since Admission's own fields are
+// unexported and there is no way to construct a non-zero one outside
+// package engine. RunAdmitted calls eng.AdmitStepLaunch itself, right
+// here, using the exact ctx its own caller is already inside, for
+// this exact input.RunID/AttemptID/StepID -- there is no separate
+// Admission value for any caller to mint once and act on later. A
+// dispatch that has already ended is refused by that same call, not
+// a weaker proxy here: its dispatch-token/stepExecs checks
+// (internal/engine/admission.go) run fresh against eng's own
+// in-memory state every time -- a different, stale, or zero-value
+// *engine.Engine shares none of it, so it can never admit anything --
+// and eng.Home() must equal this Executor's own WithFencedHome first.
+//
+// AdmitStepLaunch's own se.claimedSteps is the one-use authority this
+// call actually consumes, atomically, as its own last check before
+// minting -- engine-owned, so two concurrent RunAdmitted calls for
+// the same run/attempt/step, from two distinct *host.Executor
+// instances or any other caller, can never both proceed, not only
+// two funneled through one Executor's own state. ownership.Reserve,
+// deep inside procs.LaunchFenced via runFenced, remains the only
+// authority that ever actually launches a second process, and the
+// first point genuinely available to it: ownership.valid
+// (internal/ownership/record.go:193-198) requires a real
+// HelperPID/HelperStart, which procs.launch only learns once its own
+// wait-parent subprocess has started (internal/procs/launch.go:
+// 292-294) -- no caller outside that package can Reserve before
+// that, short of restructuring procs.launch into two phases or
+// relaxing that invariant; neither is done here.
+//
+// When e.managedHost (host.WithManagedHost, NewManagedHostAgent's own
+// construction), eng.AttemptManagedAndAdmitted must also report true
+// first: AdmitStepLaunch admits a step regardless of managed status,
+// so without this a managed host's fenced launch could run under a
+// plain, unmanaged row with no crash-replay protection at all -- the
+// very thing WithManagedHost exists to prevent. Wiring Pipeline.Run
+// to produce a genuinely managed, admitted row is a separate,
+// still-deferred activation (see pipeline.go); until then this
+// refuses every unmanaged row outright, never silently launching one.
+//
+// Once the real process exits cleanly -- no cancellation, timeout,
+// watchdog or fatal transcript error, the same outcome Run's own
+// fenced path reports through finishWithExitCode -- this records
+// genuine completion (recordStepComplete): ownership.Lock.Complete on
+// this exact step's own launch directory, using the record this
+// launch's own Launching/Running transitions already wrote, re-read
+// fresh rather than reconstructed from input, so the next step's own
+// AdmitStepLaunch can find real evidence instead of none. A Complete
+// record is not itself proof nothing crashed: it only means this
+// process's own, independently-confirmed cleanup (killAndConfirmAgent)
+// already ran and found the process group gone.
+func (e *Executor) RunAdmitted(ctx context.Context, input core.StepInput, eng *engine.Engine, baseCommit string) (core.StepResult, error) {
+	if err := ctx.Err(); err != nil {
+		return core.StepResult{}, fmt.Errorf("host: run cancelled before admission could be honored: %w", err)
+	}
+	if !e.fencedHomeSet || e.fencedHome == "" {
+		return core.StepResult{}, fmt.Errorf("%w: WithFencedHome was never configured", ErrAdmissionNotHonored)
+	}
+	if eng == nil {
+		return core.StepResult{}, fmt.Errorf("%w: no genuine engine supplied", ErrAdmissionNotHonored)
+	}
+	if eng.Home() != e.fencedHome {
+		return core.StepResult{}, fmt.Errorf("%w: engine home %q does not match this executor's fenced home %q", ErrAdmissionNotHonored, eng.Home(), e.fencedHome)
+	}
+	if e.managedHost {
+		managed, err := eng.AttemptManagedAndAdmitted(input.AttemptID)
+		if err != nil {
+			return core.StepResult{}, fmt.Errorf("%w: checking managed attempt binding: %v", ErrAdmissionNotHonored, err)
+		}
+		if !managed {
+			return core.StepResult{}, fmt.Errorf("%w: this attempt has no durable managed row with a verified recovery binding", ErrAdmissionNotHonored)
+		}
+	}
+	admission, err := eng.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, baseCommit, input.StepID)
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("%w: %w", ErrAdmissionNotHonored, err)
+	}
+	if admission.Generation() == 0 {
+		return core.StepResult{}, fmt.Errorf("%w: zero generation", ErrAdmissionNotHonored)
+	}
+	claudePath, err := e.resolveClaudePath()
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	cliVersion := e.captureVersion(ctx, claudePath)
+	metaBytes, err := json.Marshal(struct {
+		CLIVersion string `json:"cli_version"`
+	}{CLIVersion: cliVersion})
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: encoding metadata: %w", err)
+	}
+	if err := e.blobs.Put(ctx, metadataKey(input), bytes.NewReader(metaBytes)); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", cerr)
+		}
+		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
+	}
+	cmd, err := e.buildCmd(claudePath, input)
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	fenced, err := e.deriveFencedLaunch(input, claudePath, admission.Generation())
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	return e.runFenced(ctx, input, cmd, cliVersion, fenced, recordStepComplete)
+}
+
+// recordStepComplete writes genuine completion evidence at dir, so a
+// later Engine.AdmitStepLaunch for the next step in this same
+// attempt's canonical order can find real evidence this step actually
+// ran, instead of none. It never invents a record: the one read back
+// here is exactly what this launch's own Launching/Running
+// transitions already wrote (ownership.Launch, inside
+// procs.LaunchFenced), and ownership.Lock.Complete itself refuses
+// unless that record is still genuinely in the Running phase this
+// call's own caller just confirmed a clean exit from -- never this
+// call's own say-so.
+func recordStepComplete(ctx context.Context, dir string) error {
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		return fmt.Errorf("host: acquire launch lock for completion: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
+	record, err := lock.Read()
+	if err != nil {
+		return fmt.Errorf("host: read launch record for completion: %w", err)
+	}
+	if err := lock.Complete(record); err != nil {
+		return fmt.Errorf("host: record genuine completion: %w", err)
+	}
+	return nil
 }
 
 // onProcessExited handles every return path once the direct process has
@@ -865,13 +1048,18 @@ func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd,
 // e.fencedHome: dir and permit are never reused across calls, since they
 // are derived fresh from input's own AttemptID/StepID (ownership.LaunchDir,
 // matching what the engine's own managed-attempt admission reads back)
-// and from e.fencedHome's own durable generation (ownership.BindGeneration,
-// idempotent: the pipeline mints it once, before this ever runs, and every
-// later caller -- this one included -- reads the identical value back).
-// dir must exist before procs.LaunchFenced's own ownership.Reserve call.
-func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string) (*fencedLaunch, error) {
+// and from generation, which this call only ever reads into the
+// returned permit, never mints or rebinds itself -- Run's own fenced
+// path passes its own freshly-minted ownership.BindGeneration value;
+// RunAdmitted passes the engine-verified value its own Admission
+// argument already carried, read-only. dir must exist before
+// procs.LaunchFenced's own ownership.Reserve call.
+func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string, generation uint64) (*fencedLaunch, error) {
 	if input.AttemptID == "" || input.StepID == "" {
 		return nil, fmt.Errorf("%w: fenced launch requires an attempt and step id", ErrFencedStartup)
+	}
+	if generation == 0 {
+		return nil, fmt.Errorf("%w: fenced launch requires a non-zero generation", ErrFencedStartup)
 	}
 	dir, err := ownership.LaunchDir(e.fencedHome, input.AttemptID, input.StepID)
 	if err != nil {
@@ -882,10 +1070,6 @@ func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string) (
 	// level against a symlink before Reserve ever authorizes anything
 	// here -- a plain os.MkdirAll does neither.
 	if err := ownership.EnsureDir(e.fencedHome, dir); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
-	}
-	generation, err := ownership.BindGeneration(e.fencedHome, input.AttemptID)
-	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
 	}
 	nonce, err := randomNonce()

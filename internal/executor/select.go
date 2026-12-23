@@ -18,15 +18,38 @@ import (
 func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
-		// Factory #100: the real fenced host launch (host.WithFencedHome)
-		// is deliberately not wired in here yet. It stays available as
-		// an explicit, opt-in Executor option -- this package's own
-		// callers can already construct it directly -- but defaulting
-		// every level-0 selection to it is the next atomic activation,
-		// landed together with a production Agent that actually reaches
-		// it (through its own managed-startup bridge, not yet exposed)
-		// and replay safety that covers every attempt, not just the
-		// current one.
+		// Factory #100: this generic, plain-core.Executor selection is
+		// deliberately NOT the real managed host launch's own
+		// construction path. An earlier version of this comment
+		// defaulted level 0 to host.WithFencedHome unconditionally; a
+		// review of that change (PR #133) found it unsafe to treat as
+		// the genuine default production path, for two independent
+		// reasons this package alone cannot fix:
+		//
+		//   - core.Executor's own Run(ctx, input) signature carries no
+		//     admission and no identity callback, so any holder of this
+		//     return value could call Run directly on a WithFencedHome
+		//     executor -- exactly the self-minting, admission-bypassing
+		//     path host.WithManagedHost now exists to close off, which
+		//     this generic selection cannot opt into without breaking
+		//     every other level's uniform core.Executor contract; and
+		//   - Pipeline.Run still leaves every attempt's engine_attempts
+		//     row unmanaged (see pipeline.go's own comment on
+		//     Pipeline.Run), so even a correctly admission-gated launch
+		//     here would run under an attempt the engine's own verified
+		//     crash-recovery proof (Engine.Recover's managed path) never
+		//     covers -- a real gap, not yet closed.
+		//
+		// pipeline.NewManagedHostAgent is this codebase's one blessed,
+		// hardened construction for the real launch: its Executor's Run
+		// is disabled (host.WithManagedHost), so it can only ever launch
+		// through RunAdmitted, gated on a fresh engine.Admission
+		// Pipeline.Run's own admitter obtains from Engine.AdmitStepLaunch
+		// for each exact step. A caller wiring the real pipeline path
+		// uses that constructor directly as Options.Agent, not this
+		// function; defaulting this generic selection to it, before the
+		// attempt-level managed-admission prerequisite above is closed,
+		// would silently reintroduce the exact gap PR #133 flagged.
 		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
 	case 1:
 		store, err := config.Load(config.WithHome(home))

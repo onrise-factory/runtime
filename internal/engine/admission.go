@@ -15,16 +15,47 @@ import (
 // bound generation, a foreign step, or a step already launched.
 var ErrStepNotAdmitted = errors.New("engine: step launch not admitted")
 
+// StepAdmitter is satisfied by *Engine. pipeline.AdmittedAgent and
+// compositeExecutor's own admitter field are typed against it, so
+// compositeExecutor's unit tests exercise its own routing decision
+// without a real engine. host.Executor.RunAdmitted itself takes a
+// concrete *Engine, never this interface, so nothing outside this
+// package can satisfy it with a wrapper that fabricates, caches or
+// retargets an Admission; pipeline.HostAgent.RunAdmitted type-asserts
+// its own StepAdmitter argument down to *Engine first and refuses if
+// that fails.
+type StepAdmitter interface {
+	Home() string
+	AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (Admission, error)
+}
+
+// Home returns this Engine's own configured home: e.home, never a
+// caller's claim.
+func (e *Engine) Home() string { return e.home }
+
 // Admission is the one value AdmitStepLaunch can produce: proof that
 // exactly this run/attempt/step was genuinely admitted, carrying the
-// durable generation a grant may mint from and the step admitted for.
-// Fields are unexported so nothing outside this package can forge or
-// retarget one -- a bare uint64 a caller independently read is never
-// mistakable for this.
+// durable generation a grant may mint from, and the run, attempt and
+// step it was admitted for. Fields are unexported so nothing outside
+// this package can forge, retarget or zero-fill one -- a bare uint64
+// or string a caller independently holds is never mistakable for
+// this, and there is no exported constructor: a consumer can only
+// ever hold a value this package itself returned. host.Executor.
+// RunAdmitted never holds one past the single AdmitStepLaunch call it
+// makes itself (see StepAdmitter): this value is never retained,
+// copied, or reused across calls.
 type Admission struct {
+	runID      string
+	attemptID  string
 	generation uint64
 	step       string
 }
+
+// RunID returns the run this Admission was granted under.
+func (a Admission) RunID() string { return a.runID }
+
+// AttemptID returns the exact attempt this Admission was granted for.
+func (a Admission) AttemptID() string { return a.attemptID }
 
 // Generation returns the durable generation this Admission verified.
 func (a Admission) Generation() uint64 { return a.generation }
@@ -75,13 +106,19 @@ func (a Admission) Step() string { return a.step }
 // replay of one already fenced (recovery has its own, separate proof).
 // Every check is read-only: a denial never writes, signals or mints.
 //
-// Integration this package alone cannot provide: nothing currently
-// wired into this binary ever calls ownership.Lock.Complete. Only
-// whatever actually executes a step -- the host adapter, not yet wired
-// into this PR (preserved at 91a8cee) -- can supply that evidence,
-// once it independently confirms a clean exit, before the engine is
-// asked to admit the next step. This fix refuses advancement without
-// genuine evidence; it cannot manufacture that evidence itself.
+// Integration this package alone cannot provide: this function never
+// calls ownership.Lock.Complete itself. Only whatever actually
+// executes a step -- host.Executor.RunAdmitted, via StepAdmitter --
+// can supply that evidence, once it independently confirms a clean
+// exit, before the engine is asked to admit the next step. This fix
+// refuses advancement without genuine evidence; it cannot manufacture
+// that evidence itself. The Admission returned here is a
+// point-in-time verdict, not a lease, and RunAdmitted never treats it
+// as one: it calls this function itself, through StepAdmitter, using
+// the live ctx its own caller is already inside, and acts on the
+// result immediately -- there is no separate caller that mints one
+// here and uses it elsewhere, so no later rebinding, fencing, or
+// dispatch ending in between is ever possible for it to miss.
 func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseCommit, step string) (Admission, error) {
 	token, ok := ctx.Value(dispatchTokenKey{}).(*dispatchToken)
 	if !ok || token == nil || token.attemptID != attemptID {
@@ -155,7 +192,36 @@ func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseComm
 	if ctx.Err() != nil || se.ctx.Err() != nil {
 		return Admission{}, ErrStepNotAdmitted
 	}
-	return Admission{generation: generation, step: step}, nil
+	// Consume this step's one-use authority here, engine-owned on se
+	// itself, as the last check before minting: two concurrent
+	// AdmitStepLaunch calls for the same step, from any caller or
+	// *host.Executor, can never both pass this LoadOrStore, closing the
+	// race a per-Executor claims map alone cannot (that gate only ever
+	// sees calls funneled through one Executor instance). se.claimedSteps
+	// lives only as long as se does, so a later, genuinely new dispatch
+	// for this same attempt starts unclaimed.
+	if _, already := se.claimedSteps.LoadOrStore(step, struct{}{}); already {
+		return Admission{}, ErrStepNotAdmitted
+	}
+	return Admission{runID: runID, attemptID: attemptID, generation: generation, step: step}, nil
+}
+
+// AttemptManagedAndAdmitted reports whether attemptID's own durable
+// row is a managed one -- bindManagedAttempt's row, written only
+// under WithManagedGeneration, never saveAttemptRow's legacy,
+// unmanaged row -- and this process has already verified its
+// recovery binding (AdmitManagedAttempt, or Recover's own
+// replay-safety check over ownership.Recover). A host.Executor
+// configured with WithManagedHost requires this before ever acting:
+// AdmitStepLaunch's own checks above admit a step regardless of
+// managed status, since that is a distinct property this method
+// alone answers for.
+func (e *Engine) AttemptManagedAndAdmitted(attemptID string) (bool, error) {
+	managed, err := e.isAttemptManagedNow(attemptID)
+	if err != nil {
+		return false, err
+	}
+	return managed && e.isAttemptAdmittedNow(attemptID), nil
 }
 
 // stepGenuinelyCompleted reports whether dir holds real evidence,

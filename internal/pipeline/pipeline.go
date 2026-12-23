@@ -118,29 +118,38 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 		// Factory #100 Gate 2: bind this attempt's own generation,
 		// durably, before DBOS ever launches its workflow. This only
 		// mints and persists the value (ownership.BindGeneration is
-		// never itself a replay or a signal); the engine's own
-		// managed-attempt binding and the host's later real launch, once
-		// activated, read this same file back instead of minting an
-		// independent one. A failure here -- including ctx already being
-		// cancelled -- leaves ensureLaunched's launchOnce holding the
-		// error, so DBOS's own Launch never runs and nothing executes.
-		//
-		// Deferred here, deliberately: wiring WithManagedGeneration and
-		// WithOriginatingAttempt into this call -- so every Pipeline.Run
-		// self-admits a managed attempt by default, with no flag -- is
-		// Factory #100's next atomic activation, not this change. It
-		// depends on a real production Agent actually wired to the
-		// fenced host launch (executor.Select's level 0 still defaults
-		// to the legacy unfenced path) and on replay safety that covers
-		// every attempt, not just the current one; landing it before
-		// those are true would self-admit managed attempts no real
-		// launch evidence will ever back.
+		// never itself a replay or a signal); AdmitStepLaunch's own
+		// ownership.ReadGeneration (below, via exec.admitter) and the
+		// host's real fenced launch both read this same file back
+		// instead of minting an independent one. A failure here --
+		// including ctx already being cancelled -- leaves
+		// ensureLaunched's launchOnce holding the error, so DBOS's own
+		// Launch never runs and nothing executes.
 		_, err := ownership.BindGeneration(p.options.Home, attemptID)
 		return err
 	}))
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline: open engine: %w", err)
 	}
+	// Factory #100's activation: exec.admitter lets compositeExecutor
+	// ask Engine.AdmitStepLaunch for a fresh, exact-step grant before
+	// every core.StepRunAgent launch this attempt makes. An Agent that
+	// does not implement AdmittedAgent (every existing test fake) is
+	// unaffected: compositeExecutor falls back to its unmanaged Run
+	// call exactly as before. This attempt is never a managed row here
+	// -- Start below always writes the legacy, unmanaged one, since
+	// WithManagedGeneration is never passed to engine.Open -- so a
+	// managed host.Executor (host.WithManagedHost,
+	// pipeline.NewManagedHostAgent) refuses every launch this Run
+	// drives (RunAdmitted requires a durable managed row with a
+	// verified recovery binding); only a plain, non-managed HostAgent
+	// actually launches through this path today. Wiring
+	// WithManagedGeneration itself -- so a crashed, never-replayed
+	// managed attempt resumes under this same admission -- is a
+	// separate, still-deferred activation: it requires a self-admission
+	// path for a brand-new attempt this process just
+	// started, which this package does not yet have.
+	exec.admitter = eng
 	defer func() {
 		if err := eng.Close(); err != nil {
 			if errors.Is(err, engine.ErrShutdownIncomplete) {
