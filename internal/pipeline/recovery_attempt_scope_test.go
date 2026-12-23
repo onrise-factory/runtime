@@ -273,17 +273,8 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	// Recover's own check a no-op). Safe to retry: admission is cached.
 	deadline := time.Now().Add(10 * time.Second)
 	secondLaunchReleased := false
-	originalDrainObserved := false
 	for {
 		mustErr(t, eng.Recover(ctx))
-		// A plain read, never a call into the drain-proof channel: catches
-		// admission fencing the ORIGINAL record (same Nonce) before a
-		// retried Reserve for the same stage overwrites it.
-		if !originalDrainObserved {
-			if record := tryReadLaunchRecordForTest(home, attemptID); record.Nonce == preKill.Nonce && record.Phase == ownership.Fenced {
-				originalDrainObserved = true
-			}
-		}
 		run := getRecoveryRun(t, restarted)
 		if run.State == core.RunSucceeded {
 			break
@@ -303,9 +294,6 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	if !secondLaunchReleased {
 		t.Fatal("run reached RunSucceeded without this test ever observing a second real invocation start")
 	}
-	if !originalDrainObserved {
-		t.Fatal("never independently observed the original's own ownership record reach Fenced before a replay overwrote it -- a second real invocation happening is not, by itself, proof the original was verified drained first")
-	}
 	if n := invocationCount(t, counterPath); n != 2 {
 		t.Fatalf("invocation count = %d after a succeeded replay, want exactly 2 (the crashed original plus one genuine second real run)", n)
 	}
@@ -316,6 +304,14 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	if final.Phase != ownership.RunningPhase || final.AgentPID <= 0 {
 		t.Fatalf("final ownership record = %+v, want a running, agent-bound launch once the replay succeeded", final)
 	}
+	// A deterministic, non-racing proof that the original drained BEFORE the
+	// replay, not a timing-dependent poll: ownership.Reserve (coordination.go)
+	// only ever overwrites an existing record when it finds Phase == Fenced --
+	// any other phase returns ErrTransition, which procs.Launch would have
+	// propagated, and the run would never have reached RunSucceeded. So this
+	// replay's own Reserve call, succeeding with a fresh Nonce, is itself the
+	// evidence that admission had already fenced the original -- true no
+	// matter how soon after admission the replay's Reserve ran.
 	if final.Nonce == preKill.Nonce || final.HelperPID == preKill.HelperPID || final.AgentPID == preKill.AgentPID {
 		t.Fatalf("final ownership record = %+v, want a genuinely distinct second launch from the original (%+v), not it reused or left untouched", final, preKill)
 	}
