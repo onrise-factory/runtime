@@ -186,7 +186,7 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile(t
 // above proves the same gate still refuses when no such proof exists.
 func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofProvesSafeReplay(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("DrainProofDrained (full coverage) is Linux-only; see TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsReconcile for Darwin's pinned no-full-coverage case")
+		t.Skip("DrainProofDrained (full coverage) is Linux-only; see TestRecover_ManagedAttemptLaunchedAndRunning_UnreachableDrainProofKeepsNeedsReconcile for Darwin's pinned filesystem-path limitation")
 	}
 	root, store := openRootedStore(t)
 	run := createRun(t, store, "recover-managed-drain-proof")
@@ -274,25 +274,42 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofProvesSafeReplay(t *
 	}
 }
 
-// TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsReconcile
-// is Darwin's half of the pair above: the same genuinely crossed-
-// authorization launch, with its agent genuinely exited and the real
-// helper's own drain-proof lifecycle genuinely concluded, still yields
-// only DrainProofUncertain there -- procs.RequestDrainProof's pinned
-// platform limitation (drain_proof_darwin.go: no SO_PEERCRED-equivalent
-// full-coverage cleanup confirmation) -- so VerifyLaunchReplaySafe must
-// still refuse to replay rather than guess, leaving the run parked at
+// TestRecover_ManagedAttemptLaunchedAndRunning_UnreachableDrainProofKeepsNeedsReconcile
+// is Darwin's half of the pair above, using the real, full-length
+// engine-managed attempt/launch path (ownership.LaunchDir via
+// engine.OwnershipLaunchDirForTest), not a shortened test fixture --
+// because on Darwin that real path is itself the limitation: Darwin's
+// drain-proof listener binds to a filesystem path
+// (drainpeer_darwin.go's DialAddr, unchanged by this PR), and the
+// fixed "attempts/a-<hex attempt id>/launches/l-<hex step id>/procs-
+// drain.sock" suffix this production layout always produces is itself
+// already ~123 bytes -- over Darwin's 104-byte sun_path limit before
+// any ONRISE_HOME prefix is even added. So the listener genuinely
+// never binds (startDrainProofServer's own documented non-fatal
+// no-op), and a real query against it genuinely fails to connect: an
+// unavailable proof, never a decoded DrainProofUncertain reply, and
+// this test must not call it that. (Darwin's own DrainProofUncertain
+// *reply* case -- a short-pathed real helper that does reach
+// conclusion -- is proved directly over its real socket by
+// internal/procs's TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch/no_full_coverage_(darwin),
+// which VerifyLaunchReplaySafe (Engine.Recover's own default) also
+// goes through; this test is Engine.Recover's complementary
+// "unavailable" branch of the same fail-closed contract, with a real
+// agent that genuinely exited.) VerifyLaunchReplaySafe folds this
+// connection failure into the same Reconcile/ErrReconciliationRequired
+// outcome as an explicit Uncertain reply (see its own doc comment:
+// "fail closed on ... missing helper"), so the run still parks at
 // needs_reconcile with nothing dispatched, exactly like
 // TestRecover_ManagedAttemptLaunchedAndRunning_OwnershipKeepsNeedsReconcile.
-// Runs only on Darwin: on Linux this same lifecycle genuinely concludes
-// DrainProofDrained (the sibling test above), so asserting Uncertain here
-// would not be testing Darwin's limitation at all.
-func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsReconcile(t *testing.T) {
+// Runs only on Darwin: on Linux the identical real path's drain-proof
+// listener binds via the abstract namespace regardless of length and
+// genuinely concludes DrainProofDrained (the sibling test above).
+func TestRecover_ManagedAttemptLaunchedAndRunning_UnreachableDrainProofKeepsNeedsReconcile(t *testing.T) {
 	if runtime.GOOS != "darwin" {
-		t.Skip("DrainProofUncertain-without-full-coverage is Darwin's own pinned limitation; see the DrainProofDrained sibling test for Linux")
+		t.Skip("the real engine launch path's drain-proof socket is unreachable only under Darwin's own pinned filesystem-path limitation; see the DrainProofDrained sibling test for Linux")
 	}
 	root, store := openRootedStore(t)
-	run := createRun(t, store, "recover-managed-drain-proof-uncertain")
+	run := createRun(t, store, "recover-managed-drain-proof-unreachable")
 	attempt := core.Attempt{ID: core.NewAttemptID(), StartedAt: time.Now().UTC()}
 	generation, err := ownership.BindGeneration(root, string(attempt.ID))
 	if err != nil {
@@ -320,7 +337,7 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsR
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	permit := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "drain-proof-uncertain-nonce"}
+	permit := ownership.Record{Attempt: filepath.Base(dir), Generation: generation, Nonce: "drain-proof-unreachable-nonce"}
 	agent := osexec.Command("/bin/sh", "-c", "cat >/dev/null")
 	probe, err := osexec.LookPath("true")
 	if err != nil {
@@ -351,9 +368,7 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsR
 	}
 
 	// Only now, with the real launch identity confirmed from disk, let
-	// the agent exit and the helper conclude its own drain lifecycle --
-	// genuinely, on this platform, to DrainProofUncertain rather than
-	// DrainProofDrained.
+	// the agent genuinely exit.
 	if err := handle.Stdin.Close(); err != nil {
 		t.Fatalf("close agent stdin: %v", err)
 	}
@@ -361,32 +376,21 @@ func TestRecover_ManagedAttemptLaunchedAndRunning_DrainProofUncertainKeepsNeedsR
 		t.Fatalf("Wait: %v", err)
 	}
 
-	// Poll the real drain-proof socket directly first, so a failure here
-	// names the actual platform behavior this test depends on, rather
-	// than only showing up as a wrong Recover outcome below.
+	// Confirm, directly against the real socket, exactly what this test
+	// depends on: dir's own length (the real engine launch path, not a
+	// shortened fixture) means RequestDrainProof cannot even connect --
+	// a dial/connect failure, never a decoded status -- so this test
+	// never mistakes that for an explicit DrainProofUncertain reply.
 	req := procs.DrainProofRequest{HelperPID: record.HelperPID, HelperStart: record.HelperStart, Generation: record.Generation, Nonce: record.Nonce, AgentPID: record.AgentPID}
-	deadline := time.Now().Add(8 * time.Second)
-	var reply procs.DrainProofReply
-	for {
-		var rerr error
-		reply, rerr = procs.RequestDrainProof(ctx, dir, req)
-		if rerr == nil && reply.Status != procs.DrainProofPending {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("drain proof never concluded: reply=%+v err=%v", reply, rerr)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if reply.Status != procs.DrainProofUncertain {
-		t.Fatalf("concluded drain proof status = %q, want %q (Darwin's pinned no-full-coverage limitation)", reply.Status, procs.DrainProofUncertain)
+	if reply, rerr := procs.RequestDrainProof(ctx, dir, req); rerr == nil {
+		t.Fatalf("expected the overlong real launch path to make the drain-proof socket unreachable, got a reply instead: %+v", reply)
 	}
 
 	if err := eng.Recover(context.Background()); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
 	if n := countedExec.calls.Load(); n != 0 {
-		t.Fatalf("executor calls = %d, want 0 (uncertain drain proof must never be replayed)", n)
+		t.Fatalf("executor calls = %d, want 0 (unavailable drain proof must never be replayed)", n)
 	}
 	if got := getRun(t, store, run.ID).State; got != core.RunNeedsReconcile {
 		t.Fatalf("run state = %q, want %q", got, core.RunNeedsReconcile)
