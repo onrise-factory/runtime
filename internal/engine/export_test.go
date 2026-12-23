@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"time"
 
 	tdbos "github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -255,4 +256,42 @@ func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID
 		attemptID, approvalTopic,
 	).Scan(&n)
 	return n, err
+}
+
+// HasManagedClaimForTest reports whether this Engine holds attemptID's claim.
+func HasManagedClaimForTest(e *Engine, attemptID string) bool {
+	return e.hasClaim(attemptID)
+}
+
+// ClaimPendingManagedForTest races claimPendingManagedFor directly.
+func ClaimPendingManagedForTest(ctx context.Context, e *Engine, attemptID string) (bool, error) {
+	return e.claimPendingManagedFor(ctx, attemptID)
+}
+
+// SetAttemptRecoveryLockedHookForTest fires once attemptID's per-attempt recovery lock is held.
+func SetAttemptRecoveryLockedHookForTest(e *Engine, hook func(string)) {
+	e.onAttemptRecoveryLockedForTest = hook
+}
+
+// TryLockAttemptRecoveryForTest reports whether attemptID's recovery lock is free, releasing it if so.
+func TryLockAttemptRecoveryForTest(e *Engine, attemptID string) bool {
+	v, _ := e.recoveryLocks.LoadOrStore(attemptID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	if !mu.TryLock() {
+		return false
+	}
+	mu.Unlock()
+	return true
+}
+
+// WaiterCountForTest reports how many WaitForEvent/Start subscribers attemptID currently has registered.
+func WaiterCountForTest(e *Engine, attemptID string) int {
+	v, ok := e.waiters.Load(attemptID)
+	if !ok {
+		return 0
+	}
+	wg := v.(*waiterGroup)
+	wg.mu.Lock()
+	defer wg.mu.Unlock()
+	return len(wg.subs)
 }

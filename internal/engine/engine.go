@@ -89,6 +89,13 @@ type waitSignal struct {
 	waitingApproval bool
 }
 
+// waiterGroup holds every concurrent subscriber for one attemptID, so
+// one signal reaches all of them and each unregisters only itself.
+type waiterGroup struct {
+	mu   sync.Mutex
+	subs map[chan waitSignal]struct{}
+}
+
 // Engine implements the runtime's start/durable-step/wait/cancel/recover
 // contract over DBOS Transact Go, sharing one SQLite file with the
 // caller's core.Store (AC7).
@@ -120,15 +127,19 @@ type Engine struct {
 	// to exercise the "still active" path without a real multi-second wait.
 	shutdownTimeout time.Duration
 
-	launchOnce       sync.Once
-	launchErr        error
-	prelaunchCheck   func() error
-	onLaunchAttempt  func()
-	onWaitSignal     func(string, waitSignal)
-	onWaitSignalDone func(string, waitSignal)
-	onWaitRegistered func(string)
+	launchOnce sync.Once
+	launchErr  error
+	// sweepOnce gates ensureGenericSweepOnce separately from launchOnce.
+	sweepOnce                      sync.Once
+	sweepErr                       error
+	prelaunchCheck                 func() error
+	onLaunchAttempt                func()
+	onWaitSignal                   func(string, waitSignal)
+	onWaitSignalDone               func(string, waitSignal)
+	onWaitRegistered               func(string)
+	onAttemptRecoveryLockedForTest func(string)
 
-	waiters   sync.Map // map[string]chan waitSignal
+	waiters   sync.Map // map[string]*waiterGroup
 	stepExecs sync.Map // map[string]*stepExecution
 
 	// admitted holds attempt IDs AdmitManagedAttempt verified, for this
@@ -136,6 +147,8 @@ type Engine struct {
 	admitted sync.Map
 	claimsMu sync.Mutex
 	claims   map[string]*os.File
+	// recoveryLocks (map[string]*sync.Mutex) serializes ensureLaunchedForAttempt per attemptID.
+	recoveryLocks sync.Map
 
 	// managedGeneration, set by WithManagedGeneration, is the durable
 	// generation (ownership.BindGeneration's own value) this Engine's one
@@ -423,21 +436,22 @@ func (e *Engine) Close() error {
 	return e.cleanup()
 }
 
-// ensureLaunched calls tdbos.Context.Launch exactly once per Engine, then
-// recovers PENDING workflows whose prior executor is no longer active.
-// Start, WaitForEvent and Recover all need this to have happened before
-// RunWorkflow/Recv can do anything useful, but Launch itself must run at
-// most once (research.md's own finding: a second Launch on an
-// already-launched Context is not what any of these methods want).
+// ensureLaunched is Start/WaitForEvent/Recover's shared bootstrap: the
+// one-shot Launch, then the home-wide sweep, separately gated.
 func (e *Engine) ensureLaunched() error {
+	if err := e.ensureEngineLaunchedOnly(); err != nil {
+		return err
+	}
+	return e.ensureGenericSweepOnce()
+}
+
+// ensureEngineLaunchedOnly runs tdbos.Context.Launch exactly once; nothing
+// claimed or recovered here. Shared by ensureLaunched and RecoverAttempt.
+func (e *Engine) ensureEngineLaunchedOnly() error {
 	if e.onLaunchAttempt != nil {
 		e.onLaunchAttempt()
 	}
 	e.launchOnce.Do(func() {
-		if err := e.claimPendingManaged(); err != nil {
-			e.launchErr = err
-			return
-		}
 		if e.prelaunchCheck != nil {
 			if err := e.prelaunchCheck(); err != nil {
 				e.launchErr = err
@@ -445,11 +459,21 @@ func (e *Engine) ensureLaunched() error {
 			}
 		}
 		e.launchErr = e.ctx.Launch()
-		if e.launchErr == nil {
-			e.launchErr = e.recoverInactiveExecutors()
-		}
 	})
 	return e.launchErr
+}
+
+// ensureGenericSweepOnce claims and recovers, home-wide, once per Engine --
+// run by Start, WaitForEvent or Recover, never by RecoverAttempt.
+func (e *Engine) ensureGenericSweepOnce() error {
+	e.sweepOnce.Do(func() {
+		if err := e.claimPendingManaged(); err != nil {
+			e.sweepErr = err
+			return
+		}
+		e.sweepErr = e.recoverInactiveExecutors()
+	})
+	return e.sweepErr
 }
 
 // claimPendingManaged runs before DBOS Launch, which may itself replay PENDING workflows.
@@ -726,8 +750,8 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 		return err
 	}
 
-	ch := e.registerWaiter(attemptID)
-	defer e.waiters.Delete(attemptID)
+	ch, unregister := e.registerWaiter(attemptID)
+	defer unregister()
 
 	handle, err := tdbos.RunWorkflow(e.ctx, e.runAttempt, attemptInput{AttemptID: attemptID}, tdbos.WithWorkflowID(attemptID))
 	if err != nil {
@@ -750,17 +774,22 @@ func (e *Engine) Start(ctx context.Context, runID string, attempt core.Attempt, 
 // interrupted (a fresh process, after Recover's own Launch already
 // replayed it).
 func (e *Engine) WaitForEvent(ctx context.Context, runID string, attemptID string) error {
-	if err := e.ensureLaunched(); err != nil {
+	// Register before the sweep below can resume attemptID's dead
+	// executor straight to a checkpoint signal with nobody listening.
+	if err := e.ensureEngineLaunchedOnly(); err != nil {
 		return err
 	}
+	ch, unregister := e.registerWaiter(attemptID)
+	defer unregister()
+
 	if done, err := e.reportIfTerminal(attemptID); err != nil {
 		return err
 	} else if done {
 		return nil
 	}
-
-	ch := e.registerWaiter(attemptID)
-	defer e.waiters.Delete(attemptID)
+	if err := e.ensureGenericSweepOnce(); err != nil {
+		return err
+	}
 
 	select {
 	case sig := <-ch:
@@ -1196,13 +1225,23 @@ func (e *Engine) beginStepExec(attemptID string) (context.Context, func()) {
 	}
 }
 
-func (e *Engine) registerWaiter(attemptID string) chan waitSignal {
+// registerWaiter adds a subscriber for attemptID's next signal without
+// replacing any already registered; the returned func removes only it.
+func (e *Engine) registerWaiter(attemptID string) (chan waitSignal, func()) {
+	v, _ := e.waiters.LoadOrStore(attemptID, &waiterGroup{subs: map[chan waitSignal]struct{}{}})
+	wg := v.(*waiterGroup)
 	ch := make(chan waitSignal, 2)
-	e.waiters.Store(attemptID, ch)
+	wg.mu.Lock()
+	wg.subs[ch] = struct{}{}
+	wg.mu.Unlock()
 	if e.onWaitRegistered != nil {
 		e.onWaitRegistered(attemptID)
 	}
-	return ch
+	return ch, func() {
+		wg.mu.Lock()
+		delete(wg.subs, ch)
+		wg.mu.Unlock()
+	}
 }
 
 func (e *Engine) signalWaiter(attemptID string, s waitSignal) {
@@ -1216,13 +1255,14 @@ func (e *Engine) signalWaiter(attemptID string, s waitSignal) {
 	if !ok {
 		return
 	}
-	ch, ok := v.(chan waitSignal)
-	if !ok {
-		return
-	}
-	select {
-	case ch <- s:
-	default:
+	wg := v.(*waiterGroup)
+	wg.mu.Lock()
+	defer wg.mu.Unlock()
+	for ch := range wg.subs {
+		select {
+		case ch <- s:
+		default:
+		}
 	}
 }
 
