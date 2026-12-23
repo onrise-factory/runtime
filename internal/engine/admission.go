@@ -18,16 +18,21 @@ var ErrStepNotAdmitted = errors.New("engine: step launch not admitted")
 
 // Admission is the one value AdmitStepLaunch can produce: proof that
 // exactly this run/attempt/step was genuinely admitted, carrying the
-// durable generation a grant may be minted from. Fields are unexported
-// so nothing outside this package can construct or forge one -- a bare
-// uint64 a caller independently read (ownership.ReadGeneration is
-// public) is never mistakable for this.
+// durable generation a grant may be minted from and the exact step it
+// was admitted for. Fields are unexported so nothing outside this
+// package can construct or forge one, or silently retarget it at a
+// different step -- a bare uint64 a caller independently read
+// (ownership.ReadGeneration is public) is never mistakable for this.
 type Admission struct {
 	generation uint64
+	step       string
 }
 
 // Generation returns the durable generation this Admission verified.
 func (a Admission) Generation() uint64 { return a.generation }
+
+// Step returns the exact step this Admission was granted for.
+func (a Admission) Step() string { return a.step }
 
 // AdmitStepLaunch is the one trusted check a per-step grant may be
 // minted from, for a fresh (first-ever) launch of step. Non-terminal is
@@ -51,12 +56,26 @@ func (a Admission) Generation() uint64 { return a.generation }
 //     a non-current, cancelled or finished run never admits a further
 //     step, foreclosing both of those cases and the "foreign step on a
 //     dead run" variant in one check;
-//   - step is among this attempt's own declared canonical steps (the
-//     executor's ManagedLaunchSteps), foreclosing a step foreign to
-//     this attempt even on a still-live run;
+//   - step is exactly this attempt's trusted current step: the
+//     earliest of its own declared canonical steps (the executor's
+//     ManagedLaunchSteps, in their fixed stage order) that has not yet
+//     been launched. A live dispatch token is bound only to the
+//     attempt, not to any one step, because a single core.Executor.Run
+//     invocation may legitimately walk several canonical steps in
+//     turn -- so step membership alone is not enough: asking ahead of
+//     turn (e.g. step 1 while step 0 has not yet launched, even though
+//     1 is a genuine canonical step and 1's own launch directory is
+//     still empty) is refused without writing anything, and asking for
+//     a step already launched is refused too, not replayed here;
 //   - the attempt's generation is already durably bound (read-only,
 //     never minted here); and
-//   - no launch directory exists for this run/attempt/step yet.
+//   - ctx (the caller-supplied context) and the dispatch's own trusted
+//     context (e.stepExecs' live entry, not whatever ctx the caller
+//     passed) are both still live at the moment of decision -- checked
+//     last, so a cancellation delivered at any point during these
+//     checks, including one a caller tries to hide by presenting a
+//     context detached from the real dispatch's cancellation chain but
+//     still carrying its token value, still denies.
 //
 // Because the dispatch token lives on this Engine's own in-memory
 // e.stepExecs, a token minted by one Engine instance (one home) never
@@ -64,7 +83,7 @@ func (a Admission) Generation() uint64 { return a.generation }
 // IDs: there is nothing to substitute across runs, homes, attempts or
 // steps by raw generation or ID alone.
 //
-// The launch-directory check is scoped to fresh admission only: it
+// The launch-directory ordering is scoped to fresh admission only: it
 // denies a second first-time launch of the same step, not a lawful
 // recovery-authorized replay of one already fenced. Recovery has its
 // own, separate proof (proveManagedLaunches/AdmitManagedAttempt) for
@@ -111,24 +130,37 @@ func (e *Engine) AdmitStepLaunch(ctx context.Context, runID, attemptID, baseComm
 	if err != nil {
 		return Admission{}, err
 	}
-	admitted := false
+	// Scan canonical steps in their fixed stage order: the trusted
+	// current step is exactly the first one not yet launched. A later
+	// canonical step is refused out of turn even though it is a genuine
+	// member of steps and its own directory is empty, closing the gap
+	// where a live, attempt-scoped (not step-scoped) token could
+	// otherwise admit any not-yet-launched step regardless of order.
+	found := false
 	for _, s := range steps {
-		if s == step {
-			admitted = true
-			break
+		dir, dirErr := ownership.LaunchDir(e.home, attemptID, s)
+		if dirErr != nil {
+			return Admission{}, dirErr
 		}
+		if _, statErr := os.Stat(dir); statErr == nil {
+			if s == step {
+				return Admission{}, ErrStepNotAdmitted // already launched, not a replay here
+			}
+			continue // s already launched; the current step is later
+		} else if !os.IsNotExist(statErr) {
+			return Admission{}, statErr
+		}
+		if s != step {
+			return Admission{}, ErrStepNotAdmitted // step is out of turn
+		}
+		found = true
+		break
 	}
-	if !admitted {
+	if !found {
 		return Admission{}, ErrStepNotAdmitted
 	}
-	launchDir, err := ownership.LaunchDir(e.home, attemptID, step)
-	if err != nil {
-		return Admission{}, err
-	}
-	if _, statErr := os.Stat(launchDir); statErr == nil {
+	if ctx.Err() != nil || se.ctx.Err() != nil {
 		return Admission{}, ErrStepNotAdmitted
-	} else if !os.IsNotExist(statErr) {
-		return Admission{}, statErr
 	}
-	return Admission{generation: generation}, nil
+	return Admission{generation: generation, step: step}, nil
 }

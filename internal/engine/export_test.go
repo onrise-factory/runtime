@@ -212,6 +212,42 @@ func OwnershipLaunchDirForTest(e *Engine, attemptID string) (string, error) {
 // distinct messages Send actually delivered to DBOS, independent of
 // this package's own engine_attempts bookkeeping (fix round 4 pass 2,
 // issue 3).
+// DispatchTokenValueForTest extracts, as an opaque value, the dispatch
+// token ctx carries (beginStepExec's own, unexported type), so a test
+// can rebuild a context that carries a genuine token's value but is
+// detached from its real dispatch's own cancellation chain, proving
+// AdmitStepLaunch still consults the trusted dispatch, not the value
+// alone.
+func DispatchTokenValueForTest(ctx context.Context) any {
+	return ctx.Value(dispatchTokenKey{})
+}
+
+// WithDetachedDispatchTokenForTest embeds token (from
+// DispatchTokenValueForTest) into base, which never itself cancels --
+// simulating a caller who presents a context carrying a stale/stolen
+// token value without inheriting the real dispatch's cancellation.
+func WithDetachedDispatchTokenForTest(base context.Context, token any) context.Context {
+	return context.WithValue(base, dispatchTokenKey{}, token)
+}
+
+// CancelStepExecutionForTest cancels attemptID's live stepExecution
+// context directly, without waiting (unlike Cancel) for the step
+// itself to observe it and return -- letting a test deterministically
+// put a dispatch into "cancelled but not yet unwound" without a
+// goroutine race or a sleep.
+func CancelStepExecutionForTest(e *Engine, attemptID string) bool {
+	v, ok := e.stepExecs.Load(attemptID)
+	if !ok {
+		return false
+	}
+	se, ok := v.(*stepExecution)
+	if !ok {
+		return false
+	}
+	se.cancel()
+	return true
+}
+
 func CountApprovalNotificationsForTest(ctx context.Context, e *Engine, attemptID string) (int, error) {
 	var n int
 	err := e.db.QueryRowContext(ctx,

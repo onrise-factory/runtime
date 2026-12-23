@@ -196,11 +196,18 @@ func WithManagedGeneration(generation uint64) Option {
 // can interrupt it: cancel stops core.Executor.Run's context, and done
 // closes once runStep has actually returned (fix round 4, issue 2).
 // token is the one value proving a context genuinely came from this
-// specific, currently in-flight dispatch -- see AdmitStepLaunch.
+// specific, currently in-flight dispatch -- see AdmitStepLaunch. ctx is
+// that same dispatch's own context (the one core.Executor.Run itself
+// received): AdmitStepLaunch re-checks ctx.Err() through this trusted,
+// e.stepExecs-held reference, not only the caller-supplied ctx
+// argument, so a cancellation already delivered to the genuine dispatch
+// is still caught even if a caller presents a detached context that
+// merely carries the same token value but never itself cancels.
 type stepExecution struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	token  *dispatchToken
+	ctx    context.Context
 }
 
 // dispatchToken is engine-issued, inseparable authority for one
@@ -1181,7 +1188,7 @@ func (e *Engine) beginStepExec(attemptID string) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	token := &dispatchToken{attemptID: attemptID}
 	ctx = context.WithValue(ctx, dispatchTokenKey{}, token)
-	se := &stepExecution{cancel: cancel, done: make(chan struct{}), token: token}
+	se := &stepExecution{cancel: cancel, done: make(chan struct{}), token: token, ctx: ctx}
 	e.stepExecs.Store(attemptID, se)
 	return ctx, func() {
 		e.stepExecs.Delete(attemptID)
