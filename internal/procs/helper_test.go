@@ -111,6 +111,17 @@ func runHelperMode(mode string) int {
 			return 1
 		}
 		return 0
+	case "block-until-stdin-eof":
+		// No marker write, nothing fallible before the handshake: this
+		// mode only blocks on its own stdin, so a caller that holds the
+		// write end controls exactly when this process goes away, and
+		// it stays alive (Getpgid-observable, no exited-child fallback
+		// needed) until the caller closes stdin, then exits cleanly.
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	case "mark-start-sleep":
 		if err := os.WriteFile(os.Getenv(startMarkerEnv), []byte("started"), 0600); err != nil { //nolint:gosec // test-owned marker path
 			return 1
