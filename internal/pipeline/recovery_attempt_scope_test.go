@@ -8,12 +8,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	blobfs "github.com/onrise-factory/runtime/internal/blob/fs"
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/csfs"
+	"github.com/onrise-factory/runtime/internal/executor"
+	"github.com/onrise-factory/runtime/internal/executor/host"
 	"github.com/onrise-factory/runtime/internal/store/sqlite"
 	"github.com/onrise-factory/runtime/internal/worktree"
 )
@@ -82,33 +86,54 @@ func (blockingAgentExecutorAdapter) Run(context.Context, core.StepInput) (core.S
 	return core.StepResult{Status: core.StepSucceeded}, nil
 }
 
-// TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine
-// proves the positive path against a genuine crash: an in-process
-// "crash" never releases the original Engine's executor lock, so
-// recoverInactiveExecutors refuses to touch it -- the CI failure this
-// test originally hit. The original therefore runs as a subprocess
-// (ONRISE_PIPELINE_TEST_CRASH_HOME set), killed outright; a second,
-// independent *Pipeline then picks the attempt back up.
-func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testing.T) {
-	if home := os.Getenv("ONRISE_PIPELINE_TEST_CRASH_HOME"); home != "" {
-		runCrashingOriginalForTest(t, home)
-		return
-	}
+// crashTestClaudeScript answers --version, sleeps 1s after EOF (observable mid-launch), then reports success.
+const crashTestClaudeScript = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-1; exit 0; fi\n" +
+	"cat >/dev/null\nsleep 1\necho changed > change.txt\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
 
-	ctx := context.Background()
-	home, _, manager := repoFixture(t)
-	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
-
-	cmd := exec.Command(os.Args[0], "-test.run=^TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine$") //nolint:gosec // invokes this test binary only, with a fixed test selector
-	cmd.Env = append(os.Environ(), "ONRISE_PIPELINE_TEST_CRASH_HOME="+home)
-	cmd.Stderr = os.Stderr
-	stdout, err := cmd.StdoutPipe()
+func mustErr(t *testing.T, err error) {
+	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+}
+
+// realFencedHostAgentForTest is the one sanctioned bridge: NewFencedHostAgent over executor.Select(0, ...).
+func realFencedHostAgentForTest(t *testing.T, home, claudeDir string) FencedHostAgent {
+	t.Helper()
+	t.Setenv("PATH", claudeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	blobs, err := blobfs.New(blobfs.WithRoot(home))
+	mustErr(t, err)
+	t.Cleanup(func() { _ = blobs.Close() })
+	selected, err := executor.Select(0, blobs, home)
+	mustErr(t, err)
+	// executor.Select(0, ...) always returns a *host.Executor.
+	agent, err := NewFencedHostAgent(selected.(*host.Executor))
+	mustErr(t, err)
+	return agent
+}
+
+// TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine proves the real managed drain-proof
+// replay path, never an unmanaged substitute: both halves use FencedHostAgent, so the original's real agent
+// and its detached helper survive the parent's SIGKILL; a second *Pipeline replays via Reopen+Recover alone.
+func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testing.T) {
+	if home := os.Getenv("ONRISE_PIPELINE_TEST_CRASH_HOME"); home != "" {
+		runCrashingOriginalForTest(t, home, os.Getenv("ONRISE_PIPELINE_TEST_CLAUDE_DIR"))
+		return
 	}
+	if runtime.GOOS == "darwin" { // no subreaper equivalent; see TestVerifyLaunchReplaySafe_DrainProofFencesCrossedAuthorizationLaunch
+		t.Skip("drain-proof full coverage is linux-only")
+	}
+	ctx := context.Background()
+	home, _, manager := repoFixture(t)
+	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
+	launcherDir := t.TempDir()
+	mustErr(t, os.WriteFile(filepath.Join(launcherDir, "claude"), []byte(crashTestClaudeScript), 0o700))             //nolint:gosec // temp launcher must be executable, no credential
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine$") //nolint:gosec // this binary only, fixed selector
+	cmd.Env = append(os.Environ(), "ONRISE_PIPELINE_TEST_CRASH_HOME="+home, "ONRISE_PIPELINE_TEST_CLAUDE_DIR="+launcherDir)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	mustErr(t, err)
+	mustErr(t, cmd.Start())
 	ready := make(chan string, 1)
 	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); ready <- line }()
 	var attemptID, base string
@@ -124,37 +149,25 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 		_ = cmd.Wait()
 		t.Fatal("original process did not report readiness")
 	}
-
-	// A genuine crash: kill it outright, never Close.
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
+	// Genuine crash mid-launch: kill outright, never Close.
+	mustErr(t, cmd.Process.Kill())
 	_ = cmd.Wait()
-
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustErr(t, err)
 	defer func() { _ = store.Close() }()
-	restarted, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: &editingAgent{edit: true}, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	agent := realFencedHostAgentForTest(t, home, launcherDir)
+	restarted, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	mustErr(t, err)
 	attempt := core.Attempt{ID: core.AttemptID(attemptID), BaseCommit: base, StartedAt: time.Now().UTC()}
 	eng, err := restarted.Reopen(ctx, load, "run1", attempt)
-	if err != nil {
-		t.Fatalf("Reopen: %v", err)
-	}
+	mustErr(t, err)
 	defer func() { _ = eng.Close() }()
-	if err := eng.Recover(ctx); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
-
+	mustErr(t, eng.Recover(ctx))
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		run := getRecoveryRun(t, restarted)
 		if run.State == core.RunSucceeded {
-			break
+			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("run state = %q after waiting for the restarted engine to replay attempt %s, want %q", run.State, attemptID, core.RunSucceeded)
@@ -163,51 +176,38 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	}
 }
 
-// runCrashingOriginalForTest is the child-process half of the test
-// above: rebuilds the worktree.Manager over repoFixture's layout
-// (a separate process shares no Go objects), starts the attempt,
-// reports its ID and base commit on stdout, then blocks until killed.
-func runCrashingOriginalForTest(t *testing.T, home string) {
+// runCrashingOriginalForTest is the child half above: launches the real FencedHostAgent bridge, reports the
+// attempt on stdout once recorded, then blocks until killed.
+func runCrashingOriginalForTest(t *testing.T, home, claudeDir string) {
 	t.Helper()
 	ctx := context.Background()
-	source := filepath.Join(filepath.Dir(home), "source")
-	manager, err := worktree.New(source, worktree.WithRoot(home))
-	if err != nil {
-		t.Fatal(err)
-	}
+	manager, err := worktree.New(filepath.Join(filepath.Dir(home), "source"), worktree.WithRoot(home))
+	mustErr(t, err)
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustErr(t, err)
 	load := LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write", Prompt: "write"}}}}}
-	stuck := &blockingAgent{entered: make(chan core.StepInput, 1), release: make(chan struct{})}
-	original, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: stuck, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	agent := realFencedHostAgentForTest(t, home, claudeDir)
+	original, err := New(Options{Home: home, Store: store, Worktrees: manager, Agent: agent, GitHub: &githubSpy{}, Owner: "o", Repo: "r", BaseBranch: "main", PRTitle: "title", IssueNumber: 1})
+	mustErr(t, err)
 	go func() { _, _ = original.Run(ctx, load, "run1", "HEAD") }()
-
-	var input core.StepInput
-	select {
-	case input = <-stuck.entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("original executor was not entered")
-	}
-	if input.WorkDir == "" {
-		t.Fatal("original executor saw no work dir")
-	}
-	db, err := sql.Open("sqlite", filepath.Join(home, "onrise.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	var attemptID, base string
-	if err := db.QueryRow("SELECT id, base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&attemptID, &base); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(10 * time.Second)
+	for attemptID == "" {
+		if db, dberr := sql.Open("sqlite", filepath.Join(home, "onrise.db")); dberr == nil {
+			_ = db.QueryRow("SELECT id, base_commit FROM attempts WHERE run_id = ?", "run1").Scan(&attemptID, &base)
+			_ = db.Close()
+		}
+		if attemptID == "" {
+			if time.Now().After(deadline) {
+				t.Fatal("original attempt was never recorded")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
-	if _, err := fmt.Fprintf(os.Stdout, "READY %s %s\n", attemptID, base); err != nil {
-		t.Fatal(err)
-	}
-	<-stuck.release // never closed: the parent kills this process first.
+	time.Sleep(300 * time.Millisecond) // script's 1s sleep leaves room for the real launch to be underway
+	_, err = fmt.Fprintf(os.Stdout, "READY %s %s\n", attemptID, base)
+	mustErr(t, err)
+	select {} // never returns; the parent kills this process first.
 }
 
 // TestReopen_RejectsAttemptNotPersistedUnderGivenRun proves a wrong
