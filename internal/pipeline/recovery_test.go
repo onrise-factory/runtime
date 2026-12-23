@@ -148,6 +148,12 @@ func (w *countingWorktrees) Reset(ctx context.Context, runID string) error {
 	}
 	return w.Manager.Reset(ctx, runID)
 }
+// TestRecover_ReplaySafeResetsToBaseOnce proves both the unchanged
+// legacy-only reset (no ownership evidence at all, first call) and the
+// idempotent revisit of an already reset_done step: the second call
+// never resets a second time, but still revalidates ownership and still
+// runs the legacy sweep -- it no longer short-circuits before either,
+// the way a bare "already reset_done" check once did.
 func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
@@ -157,7 +163,7 @@ func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("dirty"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err != nil {
@@ -180,8 +186,12 @@ func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	if spy.resets != 1 {
 		t.Fatalf("second reset: %d", spy.resets)
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("second sweep: %v", err)
+	stepRecord, err := readStep(home, "run1", "attempt1")
+	if err != nil || stepRecord.Status != stepResetDone {
+		t.Fatalf("revisit changed the already-settled step: record=%+v err=%v", stepRecord, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("revisiting an already reset_done step must still sweep the legacy survivor recorded afterward: %v", err)
 	}
 }
 
@@ -196,7 +206,7 @@ func humanRecoveryFixture(t *testing.T, state core.RunState) (*Pipeline, string,
 		}
 		return k.Label()
 	}
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	return p, home, spy
@@ -293,7 +303,7 @@ func TestRecover_ResetFailureCanRetry(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager, failOnce: true}
 	p.options.Worktrees = spy
-	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress, LaunchID: "0/run_agent"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), recoveryLoad(), "run1"); err == nil {

@@ -55,7 +55,11 @@ func (e *compositeExecutor) Run(ctx context.Context, input core.StepInput) (core
 				return core.StepResult{}, fmt.Errorf("pipeline: undeclared step kind %q", kind)
 			}
 			if e.options.Home != "" {
-				if err := writeStep(e.options.Home, e.runID, string(e.attempt.ID), interruptedStep{Stage: stage.Name, Kind: kind, Status: stepInProgress}); err != nil {
+				var launchID string
+				if kind == core.StepRunAgent {
+					launchID = strconv.Itoa(i) + "/" + string(kind)
+				}
+				if err := writeStep(e.options.Home, e.runID, string(e.attempt.ID), interruptedStep{Stage: stage.Name, Kind: kind, Status: stepInProgress, LaunchID: launchID}); err != nil {
 					return core.StepResult{}, err
 				}
 			}
