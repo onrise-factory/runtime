@@ -139,9 +139,11 @@ func (h *LaunchHandle) localCause(ctx context.Context, control <-chan struct{}, 
 // agent for the whole of its life after "ready": it races a
 // non-reaping observation of agent's own exit against stop reporting
 // that the caller gave up waiting, then hands off to the single
-// cleanup path shared by every outcome, and sends exactly one final
-// "exit" reply carrying that authoritative outcome.
-func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os.File) {
+// cleanup path shared by every outcome, records that same outcome on
+// drainSrv (nil-safe; only set for a fenced launch) for any
+// RequestDrainProof query to find, and sends exactly one final "exit"
+// reply carrying that authoritative outcome.
+func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os.File, drainSrv *drainProofServer) {
 	outcome := awaitExitOrStop(id, stop)
 	exitAt := time.Now()
 	waitErr, cleanupErr := killAndConfirmAgent(agent, id, waitLimit)
@@ -149,6 +151,7 @@ func runAgentLifecycle(enc *json.Encoder, agent *exec.Cmd, id Identity, stop *os
 	if agent.ProcessState != nil {
 		code = agent.ProcessState.ExitCode()
 	}
+	drainSrv.conclude(outcome, exitAt, cleanupErr == nil)
 	_ = enc.Encode(launchReply{Kind: "exit", PID: id.PID, ExitCode: code, Error: waitErrorExceptExit(waitErr), CleanupError: cleanupErrString(cleanupErr), Outcome: outcome, ExitAt: exitAt})
 }
 
