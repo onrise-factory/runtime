@@ -26,6 +26,7 @@ import (
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/ownership"
+	"github.com/onrise-factory/runtime/internal/procs"
 )
 
 // appName is DBOS Config.AppName: required, and must match
@@ -147,9 +148,17 @@ type Engine struct {
 	managedGeneration uint64
 
 	// ownershipRecover decides whether a managed, unadmitted attempt's
-	// launch evidence proves it is safe to replay. Defaulted to the real
-	// ownership.Recover in Open; always that function in production, so
-	// this is not a flag -- just a seam a test can still point elsewhere.
+	// launch evidence proves it is safe to replay. Defaulted to
+	// procs.VerifyLaunchReplaySafe in Open: ownership.Recover's own
+	// decision stands for anything it already resolves (a never-launched
+	// Reserved record, or a lock it cannot acquire -- live-leader
+	// protection unchanged), and only a launch it hands back
+	// unresolved for crossing authorization is escalated through a
+	// real, kernel-verified drain-proof query against the exact helper
+	// that launch's own record names (ownership.FenceDrained via
+	// internal/drainpeer) before ever being treated as safe to replay.
+	// Always that function in production, so this is not a flag -- just
+	// a seam a test can still point elsewhere.
 	ownershipRecover func(context.Context, string) (ownership.Decision, error)
 
 	// workDirFunc computes the worktree directory for one run's attempt.
@@ -291,7 +300,7 @@ func Open(_ context.Context, home string, store core.Store, exec core.Executor, 
 		opt(e)
 	}
 	if e.ownershipRecover == nil {
-		e.ownershipRecover = ownership.Recover
+		e.ownershipRecover = procs.VerifyLaunchReplaySafe
 	}
 	e.workDirFunc = e.defaultWorkDir
 	tdbos.RegisterWorkflow(dctx, e.runAttempt)
