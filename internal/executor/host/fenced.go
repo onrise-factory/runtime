@@ -167,7 +167,12 @@ exited:
 		if ferr != nil || onComplete == nil {
 			return result, ferr
 		}
-		if cerr := onComplete(ctx, fenced.dir); cerr != nil {
+		// context.Background(), not ctx: this call's own clean-exit
+		// verdict is already final by this point, and a cancellation
+		// landing in the narrow window right after it must never turn a
+		// genuinely clean step into a reported failure just because the
+		// completion write raced it.
+		if cerr := onComplete(context.Background(), fenced.dir); cerr != nil {
 			return core.StepResult{}, cerr
 		}
 		return result, nil
