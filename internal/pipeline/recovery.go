@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/onrise-factory/runtime/internal/core"
 	"github.com/onrise-factory/runtime/internal/procs"
@@ -49,27 +50,65 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 			current, currentAttempt = step, attempt
 		}
 	}
-	if current.Status == stepResetDone {
-		return nil
+	// activeStepID is the one durable launch identity the current
+	// attempt's own currently-tracked step would use for a real managed
+	// launch, derived only from its own recorded Stage and Kind -- the
+	// real recorded active-step identity, never inferred from git
+	// history, nor from whatever launch directories merely happen to
+	// exist on disk. Only StepRunAgent ever calls ownership.Reserve, so
+	// every other kind (and no current attempt at all) leaves this
+	// empty, exactly as the legacy/non-managed path always has.
+	var activeStepID string
+	if currentAttempt != "" && current.Kind == core.StepRunAgent {
+		idx := -1
+		for i, stage := range load.Factory.Pipeline.Stages {
+			if stage.Name == current.Stage {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("pipeline: interrupted step stage %q not found in factory %q", current.Stage, load.Factory.Name)
+		}
+		activeStepID = strconv.Itoa(idx) + "/" + string(current.Kind)
 	}
-	// Every attempt's own durable ownership evidence, inspected before
-	// any survivor sweep, worktree reset or replay below -- not just the
-	// current one: the identities.json sweep that follows never sees
-	// anything for a real fenced host launch (nothing populates it
+	// Every attempt's own durable ownership evidence is inspected --
+	// and, for the current attempt, matched against activeStepID above
+	// -- before any survivor sweep, worktree reset or replay below, on
+	// every call including one that finds the current step already
+	// reset_done: a stored status is never trusted in place of
+	// revalidating here. The identities.json sweep that follows never
+	// sees anything for a real fenced host launch (nothing populates it
 	// there), so it alone is not enough to protect a live leader or
 	// verify a dead one, and an earlier attempt's own unresolved launch
 	// evidence is exactly as disqualifying as the current attempt's.
 	replaySafe := true
+	safeAttempt := make(map[string]bool, len(attempts))
 	for _, attempt := range attempts {
-		safe, err := ownershipReplaySafe(ctx, p.options.Home, attempt)
+		expected := ""
+		if attempt == currentAttempt {
+			expected = activeStepID
+		}
+		safe, err := ownershipReplaySafe(ctx, p.options.Home, attempt, expected)
 		if err != nil {
 			return err
 		}
+		safeAttempt[attempt] = safe
 		if !safe {
 			replaySafe = false
 		}
 	}
+	// The legacy identities.json sweep is gated per attempt, never for
+	// the run as a whole: an attempt whose own managed evidence is not
+	// yet proven safe must never be signalled or have its survivor
+	// record deleted, but a sibling attempt with no such evidence, or
+	// whose own evidence is independently safe, is still swept exactly
+	// as before -- one attempt's unresolved evidence never masks
+	// another's legacy-only cleanup.
 	for _, attempt := range attempts {
+		if !safeAttempt[attempt] {
+			continue
+		}
 		path, err := attemptFile(p.options.Home, runID, attempt, identitiesFile)
 		if err != nil {
 			return err
@@ -105,20 +144,29 @@ func (p *Pipeline) Recover(ctx context.Context, load LoadResult, runID string) e
 	if run.State == core.RunBlocked || currentAttempt == "" {
 		return nil
 	}
-	label := p.options.StepLabel
-	if label == nil {
-		label = core.StepKind.Label
-	}
-	value, ok := label(current.Kind)
-	if !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
-		return fmt.Errorf("pipeline: unknown step label for %q", current.Kind)
-	}
-	if value == core.StepReplaySafe && replaySafe {
-		if err := p.options.Worktrees.Reset(ctx, runID); err != nil {
-			return err
+	if current.Status == stepResetDone {
+		if replaySafe {
+			return nil
 		}
-		current.Status = stepResetDone
-		return writeStep(p.options.Home, runID, currentAttempt, current)
+		// Revalidation found evidence no longer safe: never reset a
+		// second time, never signal -- fall through and park
+		// needs_reconcile below exactly like any other unsafe decision.
+	} else {
+		label := p.options.StepLabel
+		if label == nil {
+			label = core.StepKind.Label
+		}
+		value, ok := label(current.Kind)
+		if !ok || (value != core.StepReplaySafe && value != core.StepRequiresHuman) {
+			return fmt.Errorf("pipeline: unknown step label for %q", current.Kind)
+		}
+		if value == core.StepReplaySafe && replaySafe {
+			if err := p.options.Worktrees.Reset(ctx, runID); err != nil {
+				return err
+			}
+			current.Status = stepResetDone
+			return writeStep(p.options.Home, runID, currentAttempt, current)
+		}
 	}
 	if current.Status != stepNeedsReconcile {
 		status, err := p.options.Worktrees.Status(ctx, runID)

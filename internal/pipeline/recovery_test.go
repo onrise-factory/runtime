@@ -130,7 +130,20 @@ func TestRecover_NoStepRecordIsNoOp(t *testing.T) {
 		t.Fatalf("state = %s", run.State)
 	}
 }
-func recoveryLoad() LoadResult { return LoadResult{Factory: csfs.Factory{Name: "demo"}} }
+// recoveryLoad's Factory carries the single stage ("write") every
+// fixture's writeStep already records, so Recover's own Stage->index
+// lookup (the real recorded active-step identity) resolves to the same
+// "0/run_agent" launch ID these tests' ownership fixtures already use.
+func recoveryLoad() LoadResult {
+	return LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}}}}}
+}
+
+// multiStageRecoveryLoad adds a second stage ("review") after "write",
+// standing in for a multi-agent pipeline whose final stage is a second,
+// distinct StepRunAgent launch.
+func multiStageRecoveryLoad() LoadResult {
+	return LoadResult{Factory: csfs.Factory{Name: "demo", Pipeline: csfs.Pipeline{Stages: []csfs.Stage{{Name: "write"}, {Name: "review"}}}}}
+}
 
 var _ = reflect.DeepEqual
 
@@ -148,6 +161,12 @@ func (w *countingWorktrees) Reset(ctx context.Context, runID string) error {
 	}
 	return w.Manager.Reset(ctx, runID)
 }
+// TestRecover_ReplaySafeResetsToBaseOnce proves both the unchanged
+// legacy-only reset (no ownership evidence at all, first call) and the
+// idempotent revisit of an already reset_done step: the second call
+// never resets a second time, but still revalidates ownership and still
+// runs the legacy sweep -- it no longer short-circuits before either,
+// the way a bare "already reset_done" check once did.
 func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
 	spy := &countingWorktrees{Manager: manager}
@@ -180,8 +199,12 @@ func TestRecover_ReplaySafeResetsToBaseOnce(t *testing.T) {
 	if spy.resets != 1 {
 		t.Fatalf("second reset: %d", spy.resets)
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("second sweep: %v", err)
+	stepRecord, err := readStep(home, "run1", "attempt1")
+	if err != nil || stepRecord.Status != stepResetDone {
+		t.Fatalf("revisit changed the already-settled step: record=%+v err=%v", stepRecord, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("revisiting an already reset_done step must still sweep the legacy survivor recorded afterward: %v", err)
 	}
 }
 

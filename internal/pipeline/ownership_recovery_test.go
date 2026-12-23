@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,19 @@ import (
 	"github.com/onrise-factory/runtime/internal/ownership"
 	"github.com/onrise-factory/runtime/internal/procs"
 )
+
+func fileExists(t *testing.T, path string) bool {
+	t.Helper()
+	_, err := os.Stat(path)
+	if err == nil {
+		return true
+	}
+	if os.IsNotExist(err) {
+		return false
+	}
+	t.Fatal(err)
+	return false
+}
 
 // deadProcess starts and immediately stops a real process, so its PID is
 // (overwhelmingly likely to be) unassigned by the time the caller uses
@@ -295,12 +309,16 @@ func TestRecover_EarlierAttemptUnsafeEvidence_BlocksLaterAttemptReplay(t *testin
 }
 
 // TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNeverResetsOrSignals
-// proves the legacy identities.json survivor sweep and the managed
-// ownership gate stay independent and correctly ordered when a run mixes
-// both kinds of attempt: the legacy attempt's own recorded identity is
-// still stopped (unchanged behavior), the managed attempt's still-live
-// leader is never signalled (protected exactly as a lone managed attempt
-// would be), and the run is parked at needs_reconcile rather than reset.
+// proves the legacy identities.json survivor sweep is gated per attempt,
+// not for the run as a whole: attempt1's own recorded identity is still
+// swept (its own evidence is independently safe -- it has none), but
+// nothing recorded for attempt2 is ever touched while attempt2's own
+// managed evidence remains unresolved, including a second, legacy-style
+// identity recorded within attempt2 itself (standing in for an attempt
+// that used both mechanisms) -- proving the gate is attempt2's own
+// unresolved ownership evidence, not merely "this run has a managed
+// attempt in it" generally, and that it is never masked by attempt1's
+// unrelated, independently-safe sweep.
 func TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNeverResetsOrSignals(t *testing.T) {
 	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1", "attempt2")
 	spy := &countingWorktrees{Manager: manager}
@@ -317,6 +335,9 @@ func TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNever
 	t.Cleanup(func() { _ = helperHandle.Stop(context.Background(), procs.StopOptions{}) })
 	reserveAndLaunch(t, home, "attempt2", "0/run_agent", helperHandle.Identity(), deadProcess(t).PID)
 
+	legacyWithinManaged := liveProcess(t)
+	recordIdentity(t, home, "attempt2", legacyWithinManaged)
+
 	if err := writeStep(home, "run1", "attempt2", interruptedStep{Stage: "write", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
 		t.Fatal(err)
 	}
@@ -324,10 +345,19 @@ func TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNever
 		t.Fatal(err)
 	}
 	if procs.IsAlive(legacy.PID) {
-		t.Fatal("legacy identity survivor was not swept")
+		t.Fatal("attempt1's own legacy identity survivor was not swept despite being independently safe")
+	}
+	if path, _ := attemptFile(home, "run1", "attempt1", identitiesFile); fileExists(t, path) {
+		t.Fatal("attempt1's identities file was not removed after sweeping")
 	}
 	if !procs.IsAlive(helperHandle.Identity().PID) {
 		t.Fatal("managed live leader was signalled despite being unresolved and protected")
+	}
+	if !procs.IsAlive(legacyWithinManaged.PID) {
+		t.Fatal("attempt2's own legacy-recorded identity was signalled despite attempt2's managed evidence being unresolved")
+	}
+	if path, _ := attemptFile(home, "run1", "attempt2", identitiesFile); !fileExists(t, path) {
+		t.Fatal("attempt2's identities file was deleted despite attempt2's managed evidence being unresolved")
 	}
 	if spy.resets != 0 {
 		t.Fatalf("resets = %d, want 0 (unresolved managed evidence must block replay even alongside a swept legacy attempt)", spy.resets)
@@ -335,5 +365,51 @@ func TestRecover_MixedLegacyIdentityAndUnsafeManagedAttempt_SweepsLegacyButNever
 	run := getRecoveryRun(t, p)
 	if run.State != core.RunNeedsReconcile {
 		t.Fatalf("run.State = %s, want needs_reconcile", run.State)
+	}
+}
+
+// TestRecover_MissingFinalLaunchInMultiAgentPipeline_NeverResetsAndParksNeedsReconcile
+// proves gap (c) directly: an attempt whose earlier managed stage ("0/
+// run_agent") already has safe, fenced evidence is thereby proven
+// enrolled in managed launch, not legacy -- so its own currently active
+// step, stage "review" (the pipeline's final agent stage, "1/run_agent"),
+// having no launch evidence at all is incomplete managed evidence, never
+// the same thing as a legitimate never-managed case. Recover must not
+// accept "every launch directory that happens to exist is safe" as proof
+// that this specific active step was never attempted.
+func TestRecover_MissingFinalLaunchInMultiAgentPipeline_NeverResetsAndParksNeedsReconcile(t *testing.T) {
+	p, home, manager := recoveryFixture(t, core.RunRunning, "attempt1")
+	spy := &countingWorktrees{Manager: manager}
+	p.options.Worktrees = spy
+
+	dir, err := ownership.LaunchDir(home, "attempt1", "0/run_agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownership.EnsureDir(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	helper := deadProcess(t)
+	record := ownership.Record{Attempt: filepath.Base(dir), Generation: 7, Nonce: "n", HelperPID: helper.PID, HelperStart: helper.StartTime}
+	if err := ownership.Reserve(context.Background(), dir, record); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeStep(home, "run1", "attempt1", interruptedStep{Stage: "review", Kind: core.StepRunAgent, Status: stepInProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), multiStageRecoveryLoad(), "run1"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.resets != 0 {
+		t.Fatalf("resets = %d, want 0 (the active run_agent stage's own launch evidence is missing, not merely never-managed)", spy.resets)
+	}
+	run := getRecoveryRun(t, p)
+	stepRecord, err := readStep(home, "run1", "attempt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != core.RunNeedsReconcile || stepRecord.Status != stepNeedsReconcile {
+		t.Fatalf("run=%+v record=%+v", run, stepRecord)
 	}
 }

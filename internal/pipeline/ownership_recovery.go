@@ -15,14 +15,31 @@ import (
 // explicit opt-in Executor option; not yet the default anywhere this
 // package or executor.Select calls it), never by this package -- and
 // reports whether that one attempt's interrupted step may be reset and
-// replayed. An attempt with no launch evidence at all reports (true,
-// nil): nothing here changes that attempt's existing, unchanged
-// StepLabel-driven decision (the legacy/unfenced path, or a managed
-// attempt that crashed before its step ever reached a real launch). The
-// caller (recovery.go's Recover) calls this for every attempt the run
-// has, current or earlier, and requires every one of them safe: an
-// earlier attempt's own still-live or unverifiable launch evidence
-// blocks replay just as the current attempt's own would.
+// replayed. An attempt with NO launch evidence whatsoever (its launches
+// directory does not exist at all) reports (true, nil): the legacy/
+// unfenced path, or a managed attempt whose very first launch crashed
+// before ever reaching ownership.Reserve, is unaffected. The caller
+// (recovery.go's Recover) calls this for every attempt the run has,
+// current or earlier, and requires every one of them safe: an earlier
+// attempt's own still-live or unverifiable launch evidence blocks replay
+// just as the current attempt's own would.
+//
+// activeStepID, non-empty only for the attempt recovery.go has itself
+// determined is currently active on a StepRunAgent step, names the one
+// launch directory (ownership.LaunchDir's own basename for that exact
+// stepID) that step's own real managed launch would use. Once an
+// attempt's launches directory exists at all -- proving it is enrolled
+// in managed launch, not legacy -- a missing directory for its own
+// active step is never silently accepted the way a wholly absent
+// launches directory is: that is incomplete managed evidence (a torn
+// write, not a never-attempted launch), and is reported unsafe exactly
+// like a launch this function can find but cannot verify. This is what
+// distinguishes a positively never-authorized launch (its own directory
+// exists, Phase Reserved, fenced on the spot by ownership.Recover) from
+// incomplete managed evidence (no directory at all for the step
+// genuinely in progress, despite a sibling stage's own evidence proving
+// this attempt uses managed launch) and from a purely legacy attempt
+// (no launches directory exists for it at all).
 //
 // A launch whose own record proves it never crossed authorization
 // (ownership.Recover's FencedDecision, covering both an already-fenced
@@ -38,7 +55,7 @@ import (
 // fails closed, (false, nil): never a guess, never a signal. This is
 // the same procs.VerifyLaunchReplaySafe internal/engine.Engine.Recover
 // uses; this package never reimplements that decision itself.
-func ownershipReplaySafe(ctx context.Context, home, attemptID string) (bool, error) {
+func ownershipReplaySafe(ctx context.Context, home, attemptID, activeStepID string) (bool, error) {
 	dir := filepath.Join(ownership.AttemptDir(home, attemptID), ownership.LaunchesSubdir)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -58,6 +75,18 @@ func ownershipReplaySafe(ctx context.Context, home, attemptID string) (bool, err
 		if !safe {
 			return false, nil
 		}
+	}
+	if activeStepID == "" {
+		return true, nil
+	}
+	activeDir, err := ownership.LaunchDir(home, attemptID, activeStepID)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(activeDir); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
 	}
 	return true, nil
 }
