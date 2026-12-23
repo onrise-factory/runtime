@@ -788,10 +788,10 @@ func runChildToCompletion(ctx context.Context, binary string, f childFlags) erro
 // recovery (a status announcement) before that. i4Timeout is I4Timeout
 // in every production caller; tests needing a bound shorter than the
 // real 30s recovery window pass their own.
-func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, killAt time.Time, i4Timeout time.Duration) (latencyMS int64, i4ok bool, i4detail string, err error) {
+func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, killAt time.Time, i4Timeout time.Duration) (latencyMS int64, i4ok bool, i4detail string, resumeStageClass string, err error) {
 	ap, stderr, err := startChild(ctx, binary, f)
 	if err != nil {
-		return 0, false, "", err
+		return 0, false, "", "", err
 	}
 
 	statusCh := make(chan string, 16)
@@ -861,7 +861,7 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 	if readerErr != nil {
 		killChildAndWait(ap, stderr)
 		<-i4Done
-		return 0, false, "", fmt.Errorf("reading announcements during restart (action %s): %w", f.action, readerErr)
+		return 0, false, "", "", fmt.Errorf("reading announcements during restart (action %s): %w", f.action, readerErr)
 	}
 	// A restart's exit code is deliberately not turned into a status, and
 	// never changes i4ok: whether this restart recovered is exactly what
@@ -894,9 +894,26 @@ func runRestartTrackingStatus(ctx context.Context, binary string, f childFlags, 
 			exitDesc = fmt.Sprintf("with error: %v", waitErr)
 		}
 		detail := fmt.Sprintf("%s; child (action %s) exited %s%s", i4DetailLocal, f.action, exitDesc, stderrSuffix(stderr))
-		return 0, i4OkLocal, detail, nil
+		// classifyChildStderr(stderr.awaited()) only ever returns one of
+		// its own fixed, bounded labels or a byte count (run.go's own
+		// doc on classifyChildStderr) -- never i4DetailLocal, waitErr's
+		// text, or lastStatus (CheckI4's own %q embed of poll's return
+		// value, invariant.go), all three of which detail above still
+		// carries and which k2FailureEvidence's resumeStage parameter
+		// must never see. awaited() has already been called once, by
+		// stderrSuffix above, so this adds no new synchronization here.
+		return 0, i4OkLocal, detail, classifyChildStderr(stderr.awaited()), nil
 	}
-	return firstStatusAt.Sub(killAt).Milliseconds(), i4OkLocal, i4DetailLocal, nil
+	// sawStatus means the resumed process reported at least one real
+	// status: whatever it failed at (if I4 still timed out) is not one of
+	// shimEngine.Resume's own early steps k2TagResumeStage covers, so
+	// there is no fixed stage classification to report, and -- unlike the
+	// !sawStatus branch above -- stderr.awaited() has not already been
+	// forced to complete on this path; calling it here for the first time
+	// would add a new wait (up to childStderrDrainTimeout) this function
+	// never had on what can be the ordinary success path, so it is
+	// deliberately left uncomputed.
+	return firstStatusAt.Sub(killAt).Milliseconds(), i4OkLocal, i4DetailLocal, "", nil
 }
 
 // runOneAttempt drives one (killPoint, iteration) attempt end to end: a
@@ -972,7 +989,7 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 
 	resumeF := f
 	resumeF.action = "resume"
-	latencyMS, i4ok, i4detail, err := runRestartTrackingStatus(ctx, p.Binary, resumeF, killAt, I4Timeout)
+	latencyMS, i4ok, i4detail, resumeStageClass, err := runRestartTrackingStatus(ctx, p.Binary, resumeF, killAt, I4Timeout)
 	if err != nil {
 		return nil, fmt.Errorf("restart after %s: %w", kp, err)
 	}
@@ -982,7 +999,11 @@ func runOneAttempt(ctx context.Context, p RunParams, kp KillPoint, iteration int
 		return nil, err
 	}
 	if p.Engine == "engine-adapter" && os.Getenv("ONRISE_K2_FAILURE_EVIDENCE") == "1" && kp == "K2" && !rec.InvariantResults["I2"] {
-		fmt.Fprintln(os.Stderr, k2FailureEvidence(rec, home, worktreeDir, i4detail))
+		// resumeStageClass only -- never i4detail, which still embeds
+		// CheckI4's own unvalidated status text and exit description
+		// (see runRestartTrackingStatus's own doc on why those two
+		// stay separate).
+		fmt.Fprintln(os.Stderr, k2FailureEvidence(rec, home, worktreeDir, resumeStageClass))
 	}
 	return rec, nil
 }
@@ -999,17 +1020,18 @@ func cleanupAttemptHome(home string) error {
 
 // k2FailureEvidence reads only the fake agent's known edit file and the
 // test shim's one-byte Resume exit record. It reports counts, never
-// contents. resumeDetail is runOneAttempt's own i4detail for this attempt's
-// resume: already bounded to fixed sentence fragments, a core.RunState
-// enum value, exit-status wording, and -- when the resumed child's own
-// stderr carries one -- classifyChildStderr's classification (never a raw
-// error, stderr, path or content), so it is safe to report verbatim here,
-// and it is what closes the K2 resume-stage discriminator gap (Factory
-// #100): which of Resume's own steps (leftover cleanup, open, persisted
-// attempt/commit read, reset, commit record, recover, settled wait)
-// failed, or that none of those classifiers matched ("unrecognized
-// diagnostic").
-func k2FailureEvidence(rec *RunRecord, home, worktree, resumeDetail string) string {
+// contents. resumeStage must be either "" or classifyChildStderr's own
+// return value for this attempt's resumed child (run.go's doc on that
+// function: always one of a small fixed set of labels, or a byte count --
+// never a raw error, stderr, path or arbitrary content) -- never
+// runRestartTrackingStatus's i4detail, which still carries CheckI4's own
+// unvalidated %q-embedded status (a string the runtime-under-test child
+// fully controls over fd 3, invariant.go's CheckI4 and killpoint.go's
+// Announcer.Status) and exit-description prose, and which review pass 1
+// flagged this function must never see, even as the sole discriminator
+// for I2 -- not I4 -- failing (Factory #100). An empty resumeStage reports
+// as "none".
+func k2FailureEvidence(rec *RunRecord, home, worktree, resumeStage string) string {
 	editPath := filepath.Join(worktree, "agent-edit.txt")
 	state := "present"
 	var original, replay, unknown int
@@ -1048,11 +1070,11 @@ func k2FailureEvidence(rec *RunRecord, home, worktree, resumeDetail string) stri
 			resumeExit = string(data)
 		}
 	}
-	detail := resumeDetail
-	if detail == "" {
-		detail = "none"
+	stage := resumeStage
+	if stage == "" {
+		stage = "none"
 	}
-	return fmt.Sprintf("K2 failure evidence: edit_file=%s original=%d replay=%d unknown=%d resume_exit=%s I4=%v I5=%v resume_detail=%s", state, original, replay, unknown, resumeExit, rec.InvariantResults["I4"], rec.InvariantResults["I5"], detail)
+	return fmt.Sprintf("K2 failure evidence: edit_file=%s original=%d replay=%d unknown=%d resume_exit=%s I4=%v I5=%v resume_stage=%s", state, original, replay, unknown, resumeExit, rec.InvariantResults["I4"], rec.InvariantResults["I5"], stage)
 }
 
 // checkAllInvariants runs I1..I5 against one attempt's on-disk state and
