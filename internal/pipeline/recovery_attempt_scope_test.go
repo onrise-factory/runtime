@@ -529,8 +529,9 @@ func TestEngineRecover_FabricatedMissingLaterStageNeverDispatches(t *testing.T) 
 	mustErr(t, err)
 	defer func() { _ = store.Close() }()
 	// Unrelated run, present throughout: proves none of what follows mutates it.
+	// CreateRun only ever accepts/stores RunQueued as the initial state.
 	mustErr(t, store.WithTx(ctx, func(tx core.StoreTx) error {
-		return tx.CreateRun(ctx, core.Run{ID: "bystander", Factory: "demo", State: core.RunRunning, CreatedAt: time.Now(), Version: 1})
+		return tx.CreateRun(ctx, core.Run{ID: "bystander", Factory: "demo", State: core.RunQueued, CreatedAt: time.Now(), Version: 1})
 	}))
 	var bystanderBefore core.Run
 	mustErr(t, store.WithTx(ctx, func(tx core.StoreTx) error {
