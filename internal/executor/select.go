@@ -18,16 +18,17 @@ import (
 func Select(level int, blobs core.BlobStore, home string, stores ...core.Store) (core.Executor, error) {
 	switch level {
 	case 0:
-		// Factory #100: the real fenced host launch (host.WithFencedHome)
-		// is deliberately not wired in here yet. It stays available as
-		// an explicit, opt-in Executor option -- this package's own
-		// callers can already construct it directly -- but defaulting
-		// every level-0 selection to it is the next atomic activation,
-		// landed together with a production Agent that actually reaches
-		// it (through its own managed-startup bridge, not yet exposed)
-		// and replay safety that covers every attempt, not just the
-		// current one.
-		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs"))), nil
+		// Factory #100's activation: every level-0 selection is the real
+		// fenced host launch (host.WithFencedHome) by default, with no
+		// flag or test-only switch. pipeline.HostAgent is the production
+		// Agent that reaches it through host.Executor.RunAdmitted, gated
+		// on a fresh engine.Admission compositeExecutor's own admitter
+		// obtains from Engine.AdmitStepLaunch for each exact step; a
+		// caller that only needs a plain core.Executor (every existing
+		// one of this package's own tests included) still gets the same
+		// fenced launch, since WithFencedHome's own Run path derives its
+		// launch evidence independently of that activation.
+		return host.New(blobs, host.WithSettingsRoot(filepath.Join(home, "runs")), host.WithFencedHome(home)), nil
 	case 1:
 		store, err := config.Load(config.WithHome(home))
 		if err != nil {

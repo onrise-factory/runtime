@@ -16,9 +16,15 @@ import (
 // owns the child, and the single Run call below owns its whole lifecycle.
 // fenced is this call's own dir/permit/probe -- either e.fenced (fixed at
 // construction, WithFencedLaunch) or this call's own deriveFencedLaunch
-// result (WithFencedHome) -- never read from e directly, so a fresh
-// per-attempt derivation can never be confused with another call's.
-func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, fenced *fencedLaunch) (core.StepResult, error) {
+// result (WithFencedHome or RunAdmitted) -- never read from e directly, so
+// a fresh per-attempt derivation can never be confused with another
+// call's. onComplete, when non-nil (RunAdmitted only; Run's own fenced
+// path always passes nil, unchanged), runs once, exactly in the one
+// branch below that reports a clean exit (no cancel, timeout, watchdog
+// or fatal transcript error): an error from it fails the whole call
+// closed, never silently reporting the agent's own result without
+// genuine completion evidence next to it.
+func (e *Executor) runFenced(ctx context.Context, input core.StepInput, cmd *exec.Cmd, cliVersion string, fenced *fencedLaunch, onComplete func(context.Context, string) error) (core.StepResult, error) {
 	if fenced.dir == "" || fenced.probe == nil {
 		return core.StepResult{}, fmt.Errorf("%w: missing trusted launch configuration", ErrFencedStartup)
 	}
@@ -157,7 +163,14 @@ exited:
 	case stopFatal:
 		return core.StepResult{}, sink.err()
 	default:
-		return e.finishWithExitCode(ctx, input, sink, tail, out.ExitCode, cliVersion)
+		result, ferr := e.finishWithExitCode(ctx, input, sink, tail, out.ExitCode, cliVersion)
+		if ferr != nil || onComplete == nil {
+			return result, ferr
+		}
+		if cerr := onComplete(ctx, fenced.dir); cerr != nil {
+			return core.StepResult{}, cerr
+		}
+		return result, nil
 	}
 }
 

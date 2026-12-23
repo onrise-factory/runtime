@@ -277,13 +277,20 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 		if e.fencedHome == "" {
 			return core.StepResult{}, fmt.Errorf("%w: fenced home must not be empty", ErrFencedStartup)
 		}
-		fenced, err = e.deriveFencedLaunch(input, claudePath)
+		if input.AttemptID == "" || input.StepID == "" {
+			return core.StepResult{}, fmt.Errorf("%w: fenced launch requires an attempt and step id", ErrFencedStartup)
+		}
+		generation, genErr := ownership.BindGeneration(e.fencedHome, input.AttemptID)
+		if genErr != nil {
+			return core.StepResult{}, fmt.Errorf("%w: %w", ErrFencedStartup, genErr)
+		}
+		fenced, err = e.deriveFencedLaunch(input, claudePath, generation)
 		if err != nil {
 			return core.StepResult{}, err
 		}
 	}
 	if fenced != nil {
-		return e.runFenced(ctx, input, cmd, cliVersion, fenced)
+		return e.runFenced(ctx, input, cmd, cliVersion, fenced, nil)
 	}
 
 	// Plain os.Pipe() pairs, owned entirely by us, rather than
@@ -437,6 +444,106 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 			return core.StepResult{}, sink.err()
 		}
 	}
+}
+
+// Admission is engine-verified proof admitting exactly one step
+// launch, satisfied by engine.Admission's own Generation()/Step()
+// methods -- this package never imports internal/engine (that would
+// cycle back through internal/pipeline, which already imports both),
+// so it accepts the two methods structurally instead.
+type Admission interface {
+	Generation() uint64
+	Step() string
+}
+
+// ErrAdmissionNotHonored means RunAdmitted refused before any side
+// effect: admission's own step did not match input.StepID, or this
+// Executor was never configured with WithFencedHome. There is no
+// weaker fallback RunAdmitted ever launches instead.
+var ErrAdmissionNotHonored = errors.New("host: admission does not authorize this launch")
+
+// RunAdmitted is Factory #100's activation: the one production entry
+// point for a step launch this package itself never authorizes --
+// the caller (always compositeExecutor, immediately after a fresh,
+// successful Engine.AdmitStepLaunch for this exact run/attempt/step)
+// supplies admission, whose Generation()/Step() this call trusts
+// read-only. RunAdmitted never mints or re-derives either value
+// itself (deriveFencedLaunch's own internal ownership.BindGeneration
+// call, which Run's own fenced path still uses, is never reached from
+// here), and never falls back to Run's unfenced or self-deriving
+// paths: a mismatched step, or an Executor never given
+// WithFencedHome, is refused outright before buildCmd ever runs.
+//
+// Once the real process exits cleanly -- no cancellation, timeout,
+// watchdog or fatal transcript error, the same outcome Run's own
+// fenced path reports through finishWithExitCode -- this records
+// genuine completion (recordStepComplete): ownership.Lock.Complete on
+// this exact step's own launch directory, using the record this
+// launch's own Launching/Running transitions already wrote, re-read
+// fresh rather than reconstructed from input or admission, so the
+// next step's own AdmitStepLaunch can find real evidence instead of
+// none. A Complete record is not itself proof nothing crashed: it
+// only means this process's own, independently-confirmed cleanup
+// (killAndConfirmAgent) already ran and found the process group gone.
+func (e *Executor) RunAdmitted(ctx context.Context, input core.StepInput, admission Admission) (core.StepResult, error) {
+	if admission == nil || admission.Step() != input.StepID {
+		return core.StepResult{}, fmt.Errorf("%w: step %q", ErrAdmissionNotHonored, input.StepID)
+	}
+	if !e.fencedHomeSet || e.fencedHome == "" {
+		return core.StepResult{}, fmt.Errorf("%w: WithFencedHome was never configured", ErrAdmissionNotHonored)
+	}
+	claudePath, err := e.resolveClaudePath()
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	cliVersion := e.captureVersion(ctx, claudePath)
+	metaBytes, err := json.Marshal(struct {
+		CLIVersion string `json:"cli_version"`
+	}{CLIVersion: cliVersion})
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: encoding metadata: %w", err)
+	}
+	if err := e.blobs.Put(ctx, metadataKey(input), bytes.NewReader(metaBytes)); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", cerr)
+		}
+		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
+	}
+	cmd, err := e.buildCmd(claudePath, input)
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	fenced, err := e.deriveFencedLaunch(input, claudePath, admission.Generation())
+	if err != nil {
+		return core.StepResult{}, err
+	}
+	return e.runFenced(ctx, input, cmd, cliVersion, fenced, recordStepComplete)
+}
+
+// recordStepComplete writes genuine completion evidence at dir, so a
+// later Engine.AdmitStepLaunch for the next step in this same
+// attempt's canonical order can find real evidence this step actually
+// ran, instead of none. It never invents a record: the one read back
+// here is exactly what this launch's own Launching/Running
+// transitions already wrote (ownership.Launch, inside
+// procs.LaunchFenced), and ownership.Lock.Complete itself refuses
+// unless that record is still genuinely in the Running phase this
+// call's own caller just confirmed a clean exit from -- never this
+// call's own say-so.
+func recordStepComplete(ctx context.Context, dir string) error {
+	lock, err := ownership.Acquire(ctx, dir)
+	if err != nil {
+		return fmt.Errorf("host: acquire launch lock for completion: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
+	record, err := lock.Read()
+	if err != nil {
+		return fmt.Errorf("host: read launch record for completion: %w", err)
+	}
+	if err := lock.Complete(record); err != nil {
+		return fmt.Errorf("host: record genuine completion: %w", err)
+	}
+	return nil
 }
 
 // onProcessExited handles every return path once the direct process has
@@ -865,13 +972,18 @@ func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd,
 // e.fencedHome: dir and permit are never reused across calls, since they
 // are derived fresh from input's own AttemptID/StepID (ownership.LaunchDir,
 // matching what the engine's own managed-attempt admission reads back)
-// and from e.fencedHome's own durable generation (ownership.BindGeneration,
-// idempotent: the pipeline mints it once, before this ever runs, and every
-// later caller -- this one included -- reads the identical value back).
-// dir must exist before procs.LaunchFenced's own ownership.Reserve call.
-func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string) (*fencedLaunch, error) {
+// and from generation, which this call only ever reads into the
+// returned permit, never mints or rebinds itself -- Run's own fenced
+// path passes its own freshly-minted ownership.BindGeneration value;
+// RunAdmitted passes the engine-verified value its own Admission
+// argument already carried, read-only. dir must exist before
+// procs.LaunchFenced's own ownership.Reserve call.
+func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string, generation uint64) (*fencedLaunch, error) {
 	if input.AttemptID == "" || input.StepID == "" {
 		return nil, fmt.Errorf("%w: fenced launch requires an attempt and step id", ErrFencedStartup)
+	}
+	if generation == 0 {
+		return nil, fmt.Errorf("%w: fenced launch requires a non-zero generation", ErrFencedStartup)
 	}
 	dir, err := ownership.LaunchDir(e.fencedHome, input.AttemptID, input.StepID)
 	if err != nil {
@@ -882,10 +994,6 @@ func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string) (
 	// level against a symlink before Reserve ever authorizes anything
 	// here -- a plain os.MkdirAll does neither.
 	if err := ownership.EnsureDir(e.fencedHome, dir); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
-	}
-	generation, err := ownership.BindGeneration(e.fencedHome, input.AttemptID)
-	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
 	}
 	nonce, err := randomNonce()
