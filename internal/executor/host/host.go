@@ -122,6 +122,14 @@ func WithFencedHome(home string) Option {
 	return func(e *Executor) { e.fencedHome = home; e.fencedHomeSet = true }
 }
 
+// FencedHome reports the home WithFencedHome configured, or "" if the
+// option was never given. Exported so a caller that must independently
+// re-derive this Executor's own durable attempt state -- pipeline's
+// GrantedAgent mints a grant against it before calling RunGranted -- can
+// never end up consulting a different home than this Executor itself
+// uses: there is exactly one source of truth for it.
+func (e *Executor) FencedHome() string { return e.fencedHome }
+
 // Option configures an Executor.
 type Option func(*Executor)
 
@@ -254,18 +262,8 @@ func (e *Executor) Run(ctx context.Context, input core.StepInput) (core.StepResu
 
 	cliVersion := e.captureVersion(ctx, claudePath)
 
-	metaKey := metadataKey(input)
-	metaBytes, err := json.Marshal(struct {
-		CLIVersion string `json:"cli_version"`
-	}{CLIVersion: cliVersion})
-	if err != nil {
-		return core.StepResult{}, fmt.Errorf("host: encoding metadata: %w", err)
-	}
-	if err := e.blobs.Put(ctx, metaKey, bytes.NewReader(metaBytes)); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", cerr)
-		}
-		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
+	if result, err := e.putRunMetadata(ctx, input, cliVersion); err != nil {
+		return result, err
 	}
 
 	cmd, err := e.buildCmd(claudePath, input)
@@ -814,6 +812,27 @@ func (e *Executor) captureVersion(ctx context.Context, claudePath string) string
 	return strings.TrimSpace(string(out))
 }
 
+// putRunMetadata writes this run's metadata blob before anything is
+// launched. Extracted out of Run so RunGranted's own preamble can share it
+// without duplicating the ctx-cancellation handling: a cancelled ctx is
+// reported as StepCancelled, any other write failure as a plain error.
+func (e *Executor) putRunMetadata(ctx context.Context, input core.StepInput, cliVersion string) (core.StepResult, error) {
+	metaKey := metadataKey(input)
+	metaBytes, err := json.Marshal(struct {
+		CLIVersion string `json:"cli_version"`
+	}{CLIVersion: cliVersion})
+	if err != nil {
+		return core.StepResult{}, fmt.Errorf("host: encoding metadata: %w", err)
+	}
+	if err := e.blobs.Put(ctx, metaKey, bytes.NewReader(metaBytes)); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return core.StepResult{Status: core.StepCancelled}, fmt.Errorf("host: run cancelled: %w", cerr)
+		}
+		return core.StepResult{}, fmt.Errorf("host: writing metadata blob: %w", err)
+	}
+	return core.StepResult{}, nil
+}
+
 // transcriptKey, metadataKey and stderrTailKey are the per-attempt blob
 // keys this package writes to. <run>/<step>/<attempt> are input's
 // RunID/StepID/AttemptID verbatim: callers are internal, not untrusted
@@ -870,24 +889,58 @@ func (e *Executor) buildCmd(claudePath string, input core.StepInput) (*exec.Cmd,
 // later caller -- this one included -- reads the identical value back).
 // dir must exist before procs.LaunchFenced's own ownership.Reserve call.
 func (e *Executor) deriveFencedLaunch(input core.StepInput, claudePath string) (*fencedLaunch, error) {
+	dir, err := e.ensureLaunchDir(input)
+	if err != nil {
+		return nil, err
+	}
+	generation, err := ownership.BindGeneration(e.fencedHome, input.AttemptID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
+	}
+	return e.buildFencedLaunch(dir, generation, claudePath)
+}
+
+// deriveGrantedFencedLaunch is deriveFencedLaunch's grant-bound sibling,
+// used by RunGranted: generation is whatever RunGranted has already
+// independently re-derived and confirmed durable for this attempt, never
+// a fresh ownership.BindGeneration call made from here. This function
+// therefore never mints a generation on its own -- it only ever builds a
+// launch around one the caller has already proven.
+func (e *Executor) deriveGrantedFencedLaunch(input core.StepInput, claudePath string, generation uint64) (*fencedLaunch, error) {
+	dir, err := e.ensureLaunchDir(input)
+	if err != nil {
+		return nil, err
+	}
+	return e.buildFencedLaunch(dir, generation, claudePath)
+}
+
+// ensureLaunchDir resolves and durably creates input's own per-step
+// ownership directory, shared by deriveFencedLaunch and
+// deriveGrantedFencedLaunch.
+func (e *Executor) ensureLaunchDir(input core.StepInput) (string, error) {
 	if input.AttemptID == "" || input.StepID == "" {
-		return nil, fmt.Errorf("%w: fenced launch requires an attempt and step id", ErrFencedStartup)
+		return "", fmt.Errorf("%w: fenced launch requires an attempt and step id", ErrFencedStartup)
 	}
 	dir, err := ownership.LaunchDir(e.fencedHome, input.AttemptID, input.StepID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
+		return "", fmt.Errorf("%w: %w", ErrFencedStartup, err)
 	}
 	// ownership.EnsureDir durably syncs every new directory entry this
 	// creates, including dir's own parent hierarchy, and guards every
 	// level against a symlink before Reserve ever authorizes anything
 	// here -- a plain os.MkdirAll does neither.
 	if err := ownership.EnsureDir(e.fencedHome, dir); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
+		return "", fmt.Errorf("%w: %w", ErrFencedStartup, err)
 	}
-	generation, err := ownership.BindGeneration(e.fencedHome, input.AttemptID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
-	}
+	return dir, nil
+}
+
+// buildFencedLaunch finishes a fencedLaunch for dir/generation: a fresh
+// nonce, a probe of the same resolved CLI binary Run itself launches, and
+// the ownership.Record both deriveFencedLaunch and
+// deriveGrantedFencedLaunch hand to procs.LaunchFenced. dir must already
+// exist (ensureLaunchDir) before this is called.
+func (e *Executor) buildFencedLaunch(dir string, generation uint64, claudePath string) (*fencedLaunch, error) {
 	nonce, err := randomNonce()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrFencedStartup, err)
