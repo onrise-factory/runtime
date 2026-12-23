@@ -267,30 +267,6 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	// ever reads this file, and a helper that already drained its agent
 	// on its own has nothing left to release.
 	mustErr(t, os.WriteFile(proceedPath, nil, 0o600))
-	// Whether the detached helper tears its own agent down immediately
-	// on noticing the orchestrator is gone, or leaves it running until
-	// released above, is an internal, legitimate choice either way --
-	// a bare PID liveness check cannot tell that valid cleanup apart
-	// from a premature, unrelated exit, so it asserts nothing here. What
-	// must hold, deterministically, is that this exact launch can now be
-	// verified drained through the same authenticated channel
-	// Pipeline.Recover and Engine.Recover themselves trust (reconcileLaunch,
-	// wrapping ownership's own Fenced-phase and FenceDrained checks) --
-	// never a raced re-read of the launch directory itself, which a
-	// concurrent replay could already have re-reserved.
-	launchDir, err := ownership.LaunchDir(home, attemptID, "0/run_agent")
-	mustErr(t, err)
-	drainDeadline := time.Now().Add(10 * time.Second)
-	for {
-		drained, _ := reconcileLaunch(ctx, launchDir)
-		if drained {
-			break
-		}
-		if time.Now().After(drainDeadline) {
-			t.Fatal("original launch never verified drained through the authenticated FenceDrained channel")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 	store, err := sqlite.Open(ctx, sqlite.WithRoot(home))
 	mustErr(t, err)
 	defer func() { _ = store.Close() }()
@@ -303,9 +279,22 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 	eng, err := restarted.Reopen(ctx, load, "run1", attempt)
 	mustErr(t, err)
 	defer func() { _ = eng.Close() }()
-	mustErr(t, eng.Recover(ctx))
+	// Whether the detached helper tears its own agent down immediately on
+	// noticing the orchestrator is gone, or leaves it running until
+	// released above, is an internal, legitimate choice either way, and
+	// this test asserts nothing about which: Engine.Recover's own
+	// admission (proveManagedLaunches) is what must authenticate the
+	// original's drain, synchronously, before it ever admits a replay for
+	// this row -- not this test calling the same drain-proof channel
+	// itself first, which would durably fence the record on the test's
+	// own say-so and make Recover's own check a no-op it never had to
+	// pass. Recover is safe to call repeatedly (admission, once reached,
+	// is cached per-row for this Engine's lifetime); retrying it here is
+	// exactly the realistic caller pattern for "not drained yet", not a
+	// substitute for its own verification.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
+		mustErr(t, eng.Recover(ctx))
 		run := getRecoveryRun(t, restarted)
 		if run.State == core.RunSucceeded {
 			break
@@ -319,12 +308,19 @@ func TestReopen_RealRestartPathReplaysTheExactAttemptThroughANewEngine(t *testin
 		t.Fatalf("invocation count = %d after a succeeded replay, want exactly 2 (the crashed original plus one genuine second real run)", n)
 	}
 	// Safe only now: the whole replay has already succeeded, so nothing
-	// else is still Reserving this directory. A distinct identity from
-	// preKill proves the replay's own second real launch, not the
-	// original's identity merely echoed back or left untouched.
+	// else is still touching this directory. Production never moves a
+	// launch's own record past RunningPhase on a normal, successful
+	// completion -- Lock.Complete (ownership/record.go) exists but has no
+	// production caller, and Fenced is reserved for admission's own
+	// recovery of an interrupted predecessor, never the current
+	// successful launch -- so RunningPhase here is the real, stable
+	// contract, not a weakened stand-in for it. A distinct identity from
+	// preKill is what actually proves the replay's own second real
+	// launch, not the original's identity merely echoed back or left
+	// untouched.
 	final := readLaunchRecordForTest(t, home, attemptID)
-	if final.Phase != ownership.Fenced {
-		t.Fatalf("final ownership record phase = %q, want %q once the replay's own launch finished", final.Phase, ownership.Fenced)
+	if final.Phase != ownership.RunningPhase || final.AgentPID <= 0 {
+		t.Fatalf("final ownership record = %+v, want a running, agent-bound launch once the replay succeeded", final)
 	}
 	if final.Nonce == preKill.Nonce || final.HelperPID == preKill.HelperPID || final.AgentPID == preKill.AgentPID {
 		t.Fatalf("final ownership record = %+v, want a genuinely distinct second launch from the original (%+v), not it reused or left untouched", final, preKill)
