@@ -51,10 +51,10 @@ func (a HostAgent) Run(ctx context.Context, input core.StepInput, _ func(procs.I
 	return a.Exec.Run(ctx, input)
 }
 
-// RunAdmitted trusts admission read-only, never minting or re-deriving
-// either of its own values: it is exactly *host.Executor.RunAdmitted,
-// Factory #100's one production entry point for a step launch this
-// package itself does not authorize.
-func (a HostAgent) RunAdmitted(ctx context.Context, input core.StepInput, admission engine.Admission) (core.StepResult, error) {
-	return a.Exec.RunAdmitted(ctx, input, admission)
+// RunAdmitted is exactly *host.Executor.RunAdmitted, Factory #100's
+// one production entry point for a step launch this package itself
+// does not authorize: admitter's own AdmitStepLaunch is called from
+// inside it, at the moment of use, never by this method.
+func (a HostAgent) RunAdmitted(ctx context.Context, input core.StepInput, admitter engine.StepAdmitter, baseCommit string) (core.StepResult, error) {
+	return a.Exec.RunAdmitted(ctx, input, admitter, baseCommit)
 }

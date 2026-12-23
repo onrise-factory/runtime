@@ -385,15 +385,20 @@ func (a executorAdapter) Run(ctx context.Context, input core.StepInput, _ func(p
 // admitCall is one recorded (*fakeAdmitter).AdmitStepLaunch invocation.
 type admitCall struct{ runID, attemptID, baseCommit, step string }
 
-// fakeAdmitter is a stepAdmitter standing in for a real *engine.Engine:
-// these tests exercise compositeExecutor's own routing decision --
-// whether and how it asks for, and acts on, admission -- never the
-// engine's own AdmitStepLaunch logic, which internal/engine already
-// covers.
+// fakeAdmitter is an engine.StepAdmitter standing in for a real
+// *engine.Engine: these tests exercise compositeExecutor's own
+// routing decision -- does it hand RunAdmitted this exact admitter
+// and baseCommit, for this exact step -- never AdmitStepLaunch's own
+// logic, which internal/engine already covers. Its AdmitStepLaunch is
+// called by admittedAgent.RunAdmitted below, standing in for what
+// host.Executor.RunAdmitted does for real: ask admitter itself, at
+// the moment of use.
 type fakeAdmitter struct {
 	calls  []admitCall
 	errFor map[string]error
 }
+
+func (f *fakeAdmitter) Home() string { return "fake-home" }
 
 func (f *fakeAdmitter) AdmitStepLaunch(_ context.Context, runID, attemptID, baseCommit, step string) (engine.Admission, error) {
 	f.calls = append(f.calls, admitCall{runID, attemptID, baseCommit, step})
@@ -417,8 +422,11 @@ func (a *admittedAgent) Run(_ context.Context, _ core.StepInput, _ func(procs.Id
 	return core.StepResult{Status: core.StepSucceeded}, nil
 }
 
-func (a *admittedAgent) RunAdmitted(_ context.Context, input core.StepInput, _ engine.Admission) (core.StepResult, error) {
+func (a *admittedAgent) RunAdmitted(ctx context.Context, input core.StepInput, admitter engine.StepAdmitter, baseCommit string) (core.StepResult, error) {
 	a.admittedCalls = append(a.admittedCalls, input)
+	if _, err := admitter.AdmitStepLaunch(ctx, input.RunID, input.AttemptID, baseCommit, input.StepID); err != nil {
+		return core.StepResult{}, err
+	}
 	if a.edit {
 		if err := os.WriteFile(filepath.Join(input.WorkDir, "edit-"+strings.ReplaceAll(input.StepID, "/", "-")), []byte(input.Prompt), 0o600); err != nil {
 			return core.StepResult{}, err
