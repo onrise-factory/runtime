@@ -124,6 +124,17 @@ func (p *Pipeline) Run(ctx context.Context, load LoadResult, runID, baseRef stri
 		// independent one. A failure here -- including ctx already being
 		// cancelled -- leaves ensureLaunched's launchOnce holding the
 		// error, so DBOS's own Launch never runs and nothing executes.
+		//
+		// Deferred here, deliberately: wiring WithManagedGeneration and
+		// WithOriginatingAttempt into this call -- so every Pipeline.Run
+		// self-admits a managed attempt by default, with no flag -- is
+		// Factory #100's next atomic activation, not this change. It
+		// depends on a real production Agent actually wired to the
+		// fenced host launch (executor.Select's level 0 still defaults
+		// to the legacy unfenced path) and on replay safety that covers
+		// every attempt, not just the current one; landing it before
+		// those are true would self-admit managed attempts no real
+		// launch evidence will ever back.
 		_, err := ownership.BindGeneration(p.options.Home, attemptID)
 		return err
 	}))

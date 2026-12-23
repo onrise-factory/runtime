@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
 )
 
 // Decision is a replay gate, not a cleanup certificate. Reconcile means
@@ -23,7 +26,14 @@ const (
 
 // Reserve records intent before the trusted helper reaches its launch point.
 // The caller supplies a unique generation and unpredictable nonce for this
-// attempt. A record, including a fenced one, is never silently replaced.
+// attempt. A record whose launch ever crossed authorization -- Launching,
+// running or complete -- is never silently replaced: begin's own ENOENT
+// requirement still refuses those. The one exception is a record this same
+// directory's Recover already fenced (Decision FencedDecision, Phase
+// Fenced): that phase is itself the durable, independently-written proof
+// that the retried stage never ran, so a fresh reservation may supersede
+// it -- never by deleting the old record, only by atomically overwriting it
+// with the new one, same as every other write here.
 func Reserve(ctx context.Context, dir string, r Record) error {
 	l, err := Acquire(ctx, dir)
 	if err != nil {
@@ -31,7 +41,20 @@ func Reserve(ctx context.Context, dir string, r Record) error {
 	}
 	defer func() { _ = l.Close() }()
 	r.Phase = Reserved
-	return l.begin(r)
+	existing, readErr := l.Read()
+	if readErr != nil {
+		if !errors.Is(readErr, unix.ENOENT) {
+			return readErr
+		}
+		return l.begin(r)
+	}
+	if existing.Phase != Fenced {
+		return ErrTransition
+	}
+	if !valid(r) || r.Attempt != filepath.Base(l.dir) {
+		return ErrTransition
+	}
+	return l.write(r)
 }
 
 // Launch is the only authorization path for a reserved attempt. The stable
